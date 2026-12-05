@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import glob
+import os
 import threading
 import time
 from pathlib import Path
@@ -405,15 +406,35 @@ def test_l4_and_l5_misc_hardening(tmp_path, monkeypatch):
 
     # element_rescrape ignores SAF OSError from os.utime during rollback
     target = tmp_path / "cover.jpg"
+    staged = tmp_path / "staged.jpg"
+    work_tmp = tmp_path / "work"
+    work_tmp.mkdir()
     target.write_bytes(b"old")
-    monkeypatch.setattr(element_rescrape.os, "utime", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
-    with pytest.raises(RuntimeError, match="commit-fail"):
-        element_rescrape._publish(
-            {target: target},
-            tmp_path,
-            threading.Event(),
-            lambda: (_ for _ in ()).throw(RuntimeError("commit-fail")),
-        )
+    staged.write_bytes(b"new")
+
+    real_utime = os.utime
+    utime_calls = []
+    exc_logs = []
+
+    def fail_target_utime(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == target:
+            utime_calls.append(Path(path))
+            raise PermissionError("denied")
+        return real_utime(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(element_rescrape.os, "utime", fail_target_utime)
+        mp.setattr(element_rescrape.logger, "exception", lambda *a, **_kw: exc_logs.append(a))
+        with pytest.raises(RuntimeError, match="commit-fail"):
+            element_rescrape._publish(
+                {target: staged},
+                work_tmp,
+                threading.Event(),
+                lambda: (_ for _ in ()).throw(RuntimeError("commit-fail")),
+            )
+    assert utime_calls == [target]
+    assert target.read_bytes() == b"old"
+    assert exc_logs == []
 
     # L5: no shadowed /api/version in web.app; /api/actresses/photo strips Accept-Encoding
     version_handlers = [
