@@ -58,9 +58,20 @@ final class FlutterEngineManager {
                     result.success(buildBootstrapPayload(appContext));
                     break;
                 case "syncNativeTheme":
-                case "syncUiLocale":
+                    NativeUiTheme.persist(appContext, call.argument("theme"));
                     result.success(null);
                     break;
+                case "syncUiLocale": {
+                    String locale = call.argument("locale");
+                    if (locale != null && !locale.isEmpty()) {
+                        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putString(PREF_UI_LOCALE, locale)
+                                .apply();
+                    }
+                    result.success(null);
+                    break;
+                }
                 case "consumeTaskCenterRequest":
                     result.success(false);
                     break;

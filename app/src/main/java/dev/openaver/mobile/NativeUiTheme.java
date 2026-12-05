@@ -23,11 +23,21 @@ final class NativeUiTheme {
                 : R.style.Theme_OpenAverMobile_Dialog;
     }
 
+    static void persist(Context context, String theme) {
+        if (!"light".equals(theme) && !"dim".equals(theme) && !"dark".equals(theme)) return;
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, theme).apply();
+    }
+
+    static void applyStored(Activity activity) {
+        String stored = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "dim");
+        apply(activity, stored);
+    }
+
     static void apply(Activity activity, String theme) {
-        if (!"light".equals(theme) && !"dim".equals(theme)) return;
-        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY, theme).apply();
+        if (!"light".equals(theme) && !"dim".equals(theme) && !"dark".equals(theme)) return;
+        persist(activity, theme);
         boolean light = "light".equals(theme);
-        int color = Color.parseColor(light ? "#FFFFFF" : "#1A1D24");
+        int color = Color.parseColor(light ? "#FFFFFF" : ("dark".equals(theme) ? "#12151B" : "#1A1D24"));
         activity.getWindow().setStatusBarColor(color);
         activity.getWindow().setNavigationBarColor(color);
         View decor = activity.getWindow().getDecorView();

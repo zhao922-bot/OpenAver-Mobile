@@ -250,6 +250,13 @@ class AppStrings {
   String get playVideo => tr(zhCn: '播放影片', zhTw: '播放影片', ja: '再生', en: 'Play', ko: '재생');
   String get builtinPlayer => tr(zhCn: '内置播放器', zhTw: '內建播放器', ja: '内蔵プレーヤー', en: 'Built-in Player', ko: '내장 플레이어');
   String get externalPlayer => tr(zhCn: '外部播放器', zhTw: '外部播放器', ja: '外部プレーヤー', en: 'External Player', ko: '외부 플레이어');
+  String get externalPlayerUnavailable => tr(
+        zhCn: '无法打开外部播放器或未找到应用',
+        zhTw: '無法開啟外部播放器或找不到應用程式',
+        ja: '外部プレーヤーを開けないかアプリが見つかりません',
+        en: 'Unable to open an external player',
+        ko: '외부 플레이어를 열 수 없거나 앱을 찾을 수 없습니다',
+      );
   String get rescrape => tr(zhCn: '重刮元数据', zhTw: '重刮中繼資料', ja: '再スクレイプ', en: 'Rescrape', ko: '재스크랩');
   String rescrapeFieldsHint(String video) => tr(
         zhCn: '只替换「$video」中选了来源的项目，跳过的项目保留原值。',

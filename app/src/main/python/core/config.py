@@ -12,6 +12,7 @@ import copy
 import json
 import shutil
 import threading
+from pathlib import Path
 from typing import Callable, Dict, Literal, Optional, List
 
 from pydantic import BaseModel, Field, field_validator
@@ -200,6 +201,21 @@ class CoverBadgesConfig(BaseModel):
     items: dict[str, bool] = {}      # 稀疏覆寫；缺 id 視為 True
 
 
+def validate_gallery_output_filename(value: str) -> str:
+    """Validate gallery.output_filename as a single safe basename."""
+    if not isinstance(value, str):
+        raise ValueError("output_filename must be a string")
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or any(sep in cleaned for sep in ("/", "\\", "\x00", ":"))
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError("invalid gallery output_filename")
+    return cleaned
+
+
 class GalleryConfig(BaseModel):
     directories: List[DirectoryConfig] = []
 
@@ -214,6 +230,11 @@ class GalleryConfig(BaseModel):
 
     output_dir: str = ""
     output_filename: str = "gallery_output.html"
+
+    @field_validator("output_filename")
+    @classmethod
+    def _validate_output_filename(cls, v):
+        return validate_gallery_output_filename(v)
     path_mappings: dict = {}
     min_size_mb: int = 0
     default_mode: str = "image"
@@ -568,8 +589,12 @@ def _migrate_legacy_sections(raw_config: dict) -> bool:
             need_save = True
             logger.info("[Config] 遷移配置：添加 Claude 支持")
 
+    if 'scraper' not in raw_config or not isinstance(raw_config.get('scraper'), dict):
+        raw_config['scraper'] = {}
+        need_save = True
+    scraper = raw_config['scraper']
+
     # Migration: folder_format → folder_layers（舊版只存 folder_format）
-    scraper = raw_config.get('scraper', {})
     if 'folder_layers' not in scraper and 'folder_format' in scraper:
         folder_format = scraper['folder_format'].replace('\\', '/')
         scraper['folder_layers'] = [
@@ -580,19 +605,16 @@ def _migrate_legacy_sections(raw_config: dict) -> bool:
         need_save = True
 
     # 確保 scraper.suffix_keywords 存在（Fix-1 版本標記）
-    scraper = raw_config.get('scraper', {})
     if 'suffix_keywords' not in scraper:
         scraper['suffix_keywords'] = ['-cd1', '-cd2', '-4k', '-uc']
         need_save = True
 
     # 確保 scraper.jellyfin_mode 存在（Fix-6 Jellyfin 圖片模式）
-    scraper = raw_config.get('scraper', {})
     if 'jellyfin_mode' not in scraper:
         scraper['jellyfin_mode'] = False
         need_save = True
 
     # Migration: scraper.jellyfin_mode(bool) → scraper.external_manager(str)（Fix-72b）
-    scraper = raw_config.get('scraper', {})
     if 'external_manager' not in scraper:
         scraper['external_manager'] = (
             'jellyfin' if scraper.get('jellyfin_mode', False) else 'off'
@@ -605,13 +627,11 @@ def _migrate_legacy_sections(raw_config: dict) -> bool:
         need_save = True
 
     # 確保 scraper.download_sample_images 存在（Task 38e 拆分 extrafanart 下載）
-    scraper = raw_config.get('scraper', {})
     if 'download_sample_images' not in scraper:
         scraper['download_sample_images'] = False
         need_save = True
 
     # 確保 scraper.strm_path_mappings 存在（TASK-90a-T2：strm 路徑映射表）
-    scraper = raw_config.get('scraper', {})
     if 'strm_path_mappings' not in scraper:
         scraper['strm_path_mappings'] = {}
         need_save = True

@@ -11,6 +11,7 @@ import ctypes
 import math
 import os
 import sys
+import threading
 
 from PIL import Image
 
@@ -48,30 +49,43 @@ _classifier = None
 
 
 _lib = None
+_lib_lock = threading.Lock()
 
 
 def _get_lib():
     """Load the Android NDK pigo accelerator on demand."""
     global _lib
-    if _lib is None:
-        lib_path = os.environ.get('OPENAVER_NATIVE_LIB') or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-                os.path.abspath(__file__)
-            )))),
-            'lib', 'libopenaver_mobile.so',
-        )
-        _lib = ctypes.CDLL(lib_path)
-        _lib.openaver_focal_detect.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
-        ]
-        _lib.openaver_focal_detect.restype = ctypes.c_int
-        _lib.openaver_focal_detect_timed.argtypes = [
-            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
-        ]
-        _lib.openaver_focal_detect_timed.restype = ctypes.c_int
-    return _lib
+    lib = _lib
+    if lib is not None:
+        return lib
+    with _lib_lock:
+        if _lib is None:
+            lib_path = os.environ.get('OPENAVER_NATIVE_LIB') or os.path.join(
+                os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+                    os.path.abspath(__file__)
+                )))),
+                'lib', 'libopenaver_mobile.so',
+            )
+            loaded = ctypes.CDLL(lib_path)
+            loaded.openaver_focal_detect.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
+            ]
+            loaded.openaver_focal_detect.restype = ctypes.c_int
+            loaded.openaver_focal_detect_timed.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
+            ]
+            loaded.openaver_focal_detect_timed.restype = ctypes.c_int
+            if hasattr(loaded, 'openaver_focal_detect_timed_ratio'):
+                loaded.openaver_focal_detect_timed_ratio.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_char_p, ctypes.c_int, ctypes.c_float,
+                    ctypes.POINTER(ctypes.c_float),
+                ]
+                loaded.openaver_focal_detect_timed_ratio.restype = ctypes.c_int
+            _lib = loaded
+        return _lib
 
 
 def _cascade_path():
@@ -110,7 +124,7 @@ def detect_faces(img, angles=None):
     return faces
 
 
-def _native_detect_focal_status(img, timeout_ms=0):
+def _native_detect_focal_status(img, timeout_ms=0, ratio=0.71):
     """Return (focal, status) for an already-resized RGB image."""
     rgb = img.convert('RGB')
     width, height = rgb.size
@@ -118,25 +132,38 @@ def _native_detect_focal_status(img, timeout_ms=0):
     pixel_buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
     out = (ctypes.c_float * 2)()
     lib = _get_lib()
+    effective_ratio = float(ratio) if ratio is not None and math.isfinite(ratio) and ratio > 0 else 0.71
     try:
-        found = lib.openaver_focal_detect_timed(
+        found = lib.openaver_focal_detect_timed_ratio(
             pixel_buffer,
             width,
             height,
             MIN_FACE_SIZE,
             os.fsencode(_cascade_path()),
             max(0, int(timeout_ms)),
+            effective_ratio,
             out,
         )
     except AttributeError:
-        found = lib.openaver_focal_detect(
-            pixel_buffer,
-            width,
-            height,
-            MIN_FACE_SIZE,
-            os.fsencode(_cascade_path()),
-            out,
-        )
+        try:
+            found = lib.openaver_focal_detect_timed(
+                pixel_buffer,
+                width,
+                height,
+                MIN_FACE_SIZE,
+                os.fsencode(_cascade_path()),
+                max(0, int(timeout_ms)),
+                out,
+            )
+        except AttributeError:
+            found = lib.openaver_focal_detect(
+                pixel_buffer,
+                width,
+                height,
+                MIN_FACE_SIZE,
+                os.fsencode(_cascade_path()),
+                out,
+            )
     if found == -2:
         return None, "timeout"
     if found <= 0:
@@ -164,10 +191,10 @@ def native_focal_status():
             return "cascade_missing"
         out = (ctypes.c_float * 2)()
         probe = (ctypes.c_ubyte * 3)(0, 0, 0)
-        lib.openaver_focal_detect(
+        res = lib.openaver_focal_detect(
             probe, 1, 1, MIN_FACE_SIZE, os.fsencode(path), out
         )
-        return "loaded"
+        return "unavailable" if isinstance(res, int) and res < 0 else "loaded"
     except Exception:
         logger.warning("native focal health check failed", exc_info=True)
         return "unavailable"
@@ -405,7 +432,7 @@ def detect_focal_with_status(fs_path, ratio, work_width=MAX_IMAGE_WIDTH,
 
         if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
             timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
-            return _native_detect_focal_status(work, timeout_ms)
+            return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
 
         faces = detect_faces(work)  # single-angle only (CD-98a-2)
 

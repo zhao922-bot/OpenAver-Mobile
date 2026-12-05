@@ -54,7 +54,11 @@ def _publish(files, temp, cancel, commit):
                     backup = backups[target]
                     write_bytes(target, backup.read_bytes())
                     stat = backup.stat()
-                    os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    try:
+                        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                    except OSError as exc:
+                        if not android_storage.is_access_error(exc):
+                            raise
             except OSError:
                 logger.exception('Could not restore rescrape backup for %s', target)
         for directory in sorted(new_dirs, key=lambda path: len(path.parts), reverse=True):

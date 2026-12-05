@@ -936,6 +936,14 @@ public final class MainActivity extends Activity {
     }
 
     private void startCfMobile() {
+        AndroidCfTransport existingTransport = MobileRuntimeSession.getCfTransport();
+        CfMobileAgent existingMobile = MobileRuntimeSession.getCfMobile();
+        if (existingTransport != null && existingMobile != null) {
+            cfTransport = existingTransport;
+            cfMobile = existingMobile;
+            cfTransport.setHost(this, root);
+            return;
+        }
         if (cfMobile != null) {
             return;
         }
@@ -958,6 +966,7 @@ public final class MainActivity extends Activity {
         if (!MobileRuntimeSession.isReady()) {
             return;
         }
+        TaskKeepAliveService.stop(this);
         webContainer.setVisibility(View.GONE);
         Intent intent = new Intent(this, OpenAverFlutterActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
@@ -1203,6 +1212,7 @@ public final class MainActivity extends Activity {
                     .edit()
                     .putString(PREF_UI_MODE, UI_MODE_FLUTTER)
                     .apply();
+            TaskKeepAliveService.stop(this);
             TaskKeepAliveService.refreshNotification();
             launchFlutterUi();
         });
@@ -1565,24 +1575,33 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        FlutterEngineManager.destroy();
-        MobileRuntimeSession.clear();
-        TaskKeepAliveService.stopAll(this);
+        boolean finishing = isFinishing();
+        if (finishing) {
+            FlutterEngineManager.destroy();
+            MobileRuntimeSession.clear();
+            TaskKeepAliveService.stopAll(this);
+        }
         mainHandler.removeCallbacksAndMessages(null);
         runtimeExecutor.shutdownNow();
-        if (localAuthCookieName != null && !localAuthCookieName.isEmpty()) {
+        if (finishing && localAuthCookieName != null && !localAuthCookieName.isEmpty()) {
             CookieManager.getInstance().setCookie(
                     localBaseUrl(),
                     localAuthCookieName + "=; Max-Age=0; Path=/"
             );
         }
-        if (cfMobile != null) {
-            cfMobile.stop();
-            cfMobile = null;
-        }
-        if (cfTransport != null) {
-            cfTransport.destroy();
+        if (finishing) {
+            if (cfMobile != null) {
+                cfMobile.stop();
+                cfMobile = null;
+            }
+            if (cfTransport != null) {
+                cfTransport.destroy();
+                cfTransport = null;
+            }
+        } else if (cfTransport != null) {
+            cfTransport.detachHost(this);
             cfTransport = null;
+            cfMobile = null;
         }
         if (webView != null) {
             webView.stopLoading();

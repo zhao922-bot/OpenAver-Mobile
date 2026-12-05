@@ -231,6 +231,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       if (!mounted) return;
       if (resp['success'] == true) {
         final count = (resp['provider_count'] as num?)?.toInt() ?? 0;
+        final wasEnabled = metatube['enabled'] == true;
+        final currentSources = (_config['sources'] as List?)
+                ?.whereType<Map>()
+                .map((e) => Map<String, dynamic>.from(e))
+                .toList() ??
+            const <Map<String, dynamic>>[];
         final freshCfg = await ref
             .read(apiClientProvider)
             .getJson('/api/config')
@@ -240,10 +246,49 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         setState(() {
           if (freshData is Map) {
             if (freshData['sources'] is List) {
-              _config['sources'] = jsonDecode(jsonEncode(freshData['sources']));
+              final freshList = (freshData['sources'] as List)
+                  .whereType<Map>()
+                  .map((e) => Map<String, dynamic>.from(jsonDecode(jsonEncode(e)) as Map))
+                  .toList();
+              final freshById = <String, Map<String, dynamic>>{};
+              for (final item in freshList) {
+                final id = (item['id'] ?? '').toString().trim();
+                if (id.isNotEmpty) freshById[id] = item;
+              }
+              final mergedSources = <Map<String, dynamic>>[];
+              final seenIds = <String>{};
+              for (final existing in currentSources) {
+                final id = (existing['id'] ?? '').toString().trim();
+                if (id.isEmpty) continue;
+                final fresh = freshById[id];
+                if (fresh != null) {
+                  final combined = Map<String, dynamic>.from(fresh);
+                  combined['enabled'] = existing['enabled'] == true;
+                  mergedSources.add(combined);
+                  seenIds.add(id);
+                } else if (existing['type'] != 'metatube') {
+                  mergedSources.add(existing);
+                  seenIds.add(id);
+                }
+              }
+              for (final fresh in freshList) {
+                final id = (fresh['id'] ?? '').toString().trim();
+                if (id.isNotEmpty && seenIds.add(id)) {
+                  mergedSources.add(fresh);
+                }
+              }
+              _config['sources'] = mergedSources;
             }
             if (freshData['metatube'] is Map) {
-              _config['metatube'] = jsonDecode(jsonEncode(freshData['metatube']));
+              final mergedMt = Map<String, dynamic>.from(
+                jsonDecode(jsonEncode(freshData['metatube'])) as Map,
+              );
+              final serverEnabled = mergedMt['enabled'] == true;
+              mergedMt['enabled'] = wasEnabled;
+              _config['metatube'] = mergedMt;
+              if (wasEnabled != serverEnabled && !_dirty) {
+                _draftRevision++;
+              }
             }
           }
           _metatubeConnected = true;
@@ -885,6 +930,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final general = _section('general');
     final fontSize = (general['font_size'] ?? 'md').toString();
     final defaultPage = (general['default_page'] ?? 'search').toString();
+    final normalizedDefaultPage = defaultPage == 'gallery' ? 'scanner' : defaultPage;
 
     final gallery = _section('gallery');
     final dirs = ((gallery['directories'] as List?) ?? const []).toList();
@@ -896,7 +942,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
     final scraper = _section('scraper');
     final createFolder = scraper['create_folder'] != false;
-    final folderFormat = (scraper['folder_format'] ?? '{actor}').toString();
+    final rawFolderLayers = (scraper['folder_layers'] as List?)
+            ?.map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList() ??
+        const <String>[];
+    final folderFormat = rawFolderLayers.isNotEmpty
+        ? rawFolderLayers.join('/')
+        : (scraper['folder_format'] ?? '{actor}').toString();
     final filenameFormat = (scraper['filename_format'] ?? '{num} {title}').toString();
     final nfoTitleFormat = (scraper['nfo_title_format'] ?? '[{num}]{title}').toString();
     final coverFilename = (scraper['cover_filename'] ?? 'poster.jpg').toString();
@@ -1021,10 +1074,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             const SizedBox(height: 14),
                             _SettingsDropdown(
                               label: strings.defaultPageTitle,
-                              initialValue: const {'search', 'gallery', 'showcase'}.contains(defaultPage) ? defaultPage : 'search',
+                              initialValue: const {'search', 'scanner', 'showcase'}.contains(normalizedDefaultPage)
+                                  ? normalizedDefaultPage
+                                  : 'search',
                               items: [
                                 DropdownMenuItem(value: 'search', child: Text(strings.tabSearch)),
-                                DropdownMenuItem(value: 'gallery', child: Text(strings.tabScanner)),
+                                DropdownMenuItem(value: 'scanner', child: Text(strings.tabScanner)),
                                 DropdownMenuItem(value: 'showcase', child: Text(strings.tabShowcase)),
                               ],
                               onChanged: (v) {
@@ -1208,7 +1263,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               label: strings.folderFormatTitle,
                               note: strings.folderFormatHelp,
                               initialValue: folderFormat,
-                              onChanged: (v) => _markDirty(() => scraper['folder_format'] = v),
+                              onChanged: (v) => _markDirty(() {
+                                scraper['folder_format'] = v;
+                                scraper['folder_layers'] = v
+                                    .split('/')
+                                    .map((s) => s.trim())
+                                    .where((s) => s.isNotEmpty)
+                                    .toList();
+                              }),
                             ),
                             const SizedBox(height: _settingsFieldSpacing),
                             _SettingsTextField(

@@ -136,8 +136,8 @@
         // Close dialogs and media before the page's sorting menu and toolbar.
         return closeFlag(page, 'displayOpen', null)
             || closeFlag(page, '_maskVisible', 'cancelMask')
-            || closeFlag(page, '_pillEditor', '_cancelPillEditor')
-            || closeFlag(page, '_releaseEditor', '_cancelReleaseEditor')
+            || closeNonNull(page, '_pillEditor', '_cancelPillEditor')
+            || closeNonNull(page, '_releaseEditor', '_cancelReleaseEditor')
             || closeFlag(page, 'similarModeMobileOpen', 'closeMobilePanel')
             || closeFlag(page, 'similarModeOpen', 'closeSimilarMode')
             || closeFlag(page, 'removeActressModalOpen', 'cancelRemoveActressModal')
@@ -195,6 +195,8 @@
         if (!page) return false;
         var overlayHandled = closeFlag(page, 'dirtyCheckModalOpen', 'dirtyCheckCancel')
             || closeFlag(page, 'maintenanceSourceModalOpen', 'closeMaintenanceSourcePicker')
+            || closeFlag(page, 'plotTranslationConfirmOpen', 'keepOriginalPlots')
+            || closeFlag(page, 'renamePreviewOpen', 'closeRenamePreview')
             || closeFlag(page, 'missingConfirmModalOpen', 'cancelLargeMissingEnrich')
             || closeFlag(page, 'nfoUpdateConfirmModalOpen', 'cancelNfoUpdate')
             || closeFlag(page, 'deleteAliasGroupModalOpen', 'cancelDeleteAliasGroupModal')

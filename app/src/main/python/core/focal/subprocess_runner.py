@@ -449,34 +449,56 @@ def _run_in_process(
     on_outcome: Callable[[RunnerOutcome], None] | None,
 ) -> RunnerOutcome:
     """Android cannot spawn the Chaquopy interpreter as a child process."""
-    if pre_spawn_check is not None:
-        try:
-            if pre_spawn_check():
-                return _abandoned("skipped_disabled")
-        except Exception:
-            logger.warning("focal pre_spawn_check raised; failing open", exc_info=True)
+    if _breaker_streak >= _BREAKER_THRESHOLD:
+        outcome = _abandoned("circuit_open")
+        _log_abandoned(outcome, fs_path, just_tripped=False)
+        return outcome
 
-    outcome = _abandoned("crashed")
+    outcome_for_callback: RunnerOutcome | None = None
+    _slot_lock.acquire()
     try:
-        from core.focal.detector import WORK_WIDTH, detect_focal_with_status
+        if _breaker_streak >= _BREAKER_THRESHOLD:
+            outcome = _abandoned("circuit_open")
+            _log_abandoned(outcome, fs_path, just_tripped=False)
+            outcome_for_callback = outcome
+            return outcome
 
-        focal, status = detect_focal_with_status(
-            fs_path, ratio, WORK_WIDTH, timeout_s
-        )
-        if status == "timeout":
-            outcome = _abandoned("detect_timeout")
-        elif status == "failed":
-            outcome = _abandoned("crashed")
-        else:
-            outcome = _found(*focal) if focal is not None else _no_face()
-    except Exception:
-        logger.exception("in-process focal detection failed")
+        if pre_spawn_check is not None:
+            try:
+                disabled = pre_spawn_check()
+            except Exception:
+                logger.warning("focal pre_spawn_check raised; failing open", exc_info=True)
+                disabled = False
+            if disabled:
+                return _abandoned("skipped_disabled")
 
-    if on_outcome is not None:
+        outcome = _abandoned("crashed")
         try:
-            on_outcome(outcome)
+            from core.focal.detector import WORK_WIDTH, detect_focal_with_status
+
+            focal, status = detect_focal_with_status(
+                fs_path, ratio, WORK_WIDTH, timeout_s
+            )
+            if status == "timeout":
+                outcome = _abandoned("detect_timeout")
+            elif status == "failed":
+                outcome = _abandoned("crashed")
+            else:
+                outcome = _found(*focal) if focal is not None else _no_face()
         except Exception:
-            logger.exception("focal on_outcome callback raised")
-    return outcome
+            logger.exception("in-process focal detection failed")
+
+        just_tripped = _apply_breaker(outcome)
+        if outcome.kind == "ABANDONED":
+            _log_abandoned(outcome, fs_path, just_tripped)
+        outcome_for_callback = outcome
+        return outcome
+    finally:
+        if on_outcome is not None and outcome_for_callback is not None:
+            try:
+                on_outcome(outcome_for_callback)
+            except Exception:
+                logger.exception("focal on_outcome callback raised")
+        _slot_lock.release()
 
 

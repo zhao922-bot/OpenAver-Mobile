@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, List
 
 from core.logger import get_logger
+from core.nfo_utils import find_sidecar_nfos
 from core.path_utils import uri_to_local_fs_path
 from core.readonly_paths import resolve_owning_output_root
 
@@ -68,7 +69,14 @@ def _write_nfo(
         if video.output_dir:
             try:
                 out_fs = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-                nfo_candidates = list(out_fs.glob("*.nfo"))
+                nfo_candidates = sorted(
+                    (
+                        p
+                        for p in out_fs.iterdir()
+                        if p.is_file() and p.suffix.lower() == ".nfo"
+                    ),
+                    key=lambda p: p.name.casefold(),
+                )
                 # 份數不是恰好一份時不猜（full-mode produce 是 holistic，正常恰有一份）
                 if len(nfo_candidates) == 1:
                     nfo_updated = nfo_writer(str(nfo_candidates[0]), merged)
@@ -76,7 +84,12 @@ def _write_nfo(
                 logger.warning("[user-tags] 唯讀輸出夾 NFO 寫入失敗（忽略）: %s", e)
     else:
         try:
-            nfo_path = str(Path(local_fs_path).with_suffix(".nfo"))
+            nfo_matches = find_sidecar_nfos(local_fs_path)
+            nfo_path = (
+                str(nfo_matches[0])
+                if nfo_matches
+                else str(Path(local_fs_path).with_suffix(".nfo"))
+            )
             nfo_exists = Path(nfo_path).exists()
             nfo_updated = nfo_writer(nfo_path, merged)
         except Exception as e:

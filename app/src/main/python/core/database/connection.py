@@ -180,6 +180,19 @@ CREATE TABLE IF NOT EXISTS maker_javbus_map (
 def _init_db_schema(db_path: Path = None) -> None:
     """初始化資料庫 Schema"""
     conn = get_connection(db_path)
+    try:
+        _apply_db_schema_migrations(conn)
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+    _record_wal_enabled(db_path if db_path is not None else get_db_path())
+
+
+def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
     cursor = conn.cursor()
 
     # 創建影片表格
@@ -447,10 +460,6 @@ def _init_db_schema(db_path: Path = None) -> None:
         cursor.execute("ALTER TABLE actresses ADD COLUMN photo_fp_mtime_ns INTEGER DEFAULT 0")
     if 'photo_fp_size' not in existing_actress_cols:
         cursor.execute("ALTER TABLE actresses ADD COLUMN photo_fp_size INTEGER DEFAULT 0")
-
-    conn.commit()
-    conn.close()
-    _record_wal_enabled(db_path if db_path is not None else get_db_path())
 
 
 def _normalized_db_path(db_path: Path = None) -> Path:

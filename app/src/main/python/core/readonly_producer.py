@@ -45,6 +45,7 @@ from core.focal_trigger import maybe_submit_video_focal, schedule_focal_after_co
 from core.gallery_scanner import IMAGE_EXTENSIONS, VideoScanner, fast_scan_directory
 from core.i18n import get_config_locale, t as i18n_t
 from core.logger import get_logger
+from core.nfo_utils import find_sidecar_nfos
 from core.nfo_read import (
     nfo_actor_names,
     nfo_first_text,
@@ -467,7 +468,8 @@ def resolve_ingest_plan(
     the scrape/rescrape write path (`source_media is None` in
     `_write_movie_assets`) stays byte-identical to before this fix.
     """
-    nfo_path = Path(src_fs_path).with_suffix('.nfo')
+    _sidecar_nfos = find_sidecar_nfos(src_fs_path)
+    nfo_path = _sidecar_nfos[0] if _sidecar_nfos else Path(src_fs_path).with_suffix('.nfo')
     root = None
     if nfo_path.exists():
         _, root = parse_nfo(str(nfo_path))

@@ -53,6 +53,20 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _post_restore_refresh() -> None:
+    """Refresh access auth schema/snapshot and invalidate caches after DB restore."""
+    from core import access_auth
+    from core.ai_services.embedding_cache import EmbeddingMatrixCache
+    from core.similar import SimilarRankerCache, canonicalize
+    from web.routers import scanner
+
+    access_auth.ensure_schema()
+    SimilarRankerCache.invalidate()
+    canonicalize._invalidate_cache()
+    EmbeddingMatrixCache.invalidate()
+    scanner.invalidate_jellyfin_cache()
+
+
 def _safe_unlink(path: str) -> None:
     try:
         Path(path).unlink(missing_ok=True)
@@ -242,6 +256,7 @@ def _restore_snapshot(db_path: Path, new_db: Path) -> str | None:
         replacement_started = True
         os.replace(new_db, db_path)
         init_db(force=True)
+        _post_restore_refresh()
     except Exception:
         logger.exception("database restore failed")
         if replacement_started:
@@ -251,6 +266,7 @@ def _restore_snapshot(db_path: Path, new_db: Path) -> str | None:
                 try:
                     os.replace(backup_path, db_path)
                     init_db(force=True)
+                    _post_restore_refresh()
                 except Exception:
                     logger.exception("database rollback failed")
         raise

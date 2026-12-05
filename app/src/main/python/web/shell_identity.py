@@ -18,14 +18,25 @@ def shell_key(request: Request) -> str | None:
     PIN 狀態讀 `snapshot()`（零 I/O，async middleware 內可直接呼叫）；冷快取（None）視同
     PIN 開啟＝看票（與 access_gate 冷載前 fail-closed 的方向一致）。
     """
+    from mobile_auth import is_loopback_token
     from web.app import _bearer_token, _is_loopback_host  # noqa: PLC2701 — 延遲 import 避免循環，同 web/routers/client.py 先例
 
     snap = snapshot()
     pin_off = snap is not None and not snap.enabled
-    ticket = None if pin_off else (request.cookies.get("sid") or _bearer_token(request))
+    host = request.client.host if request.client else None
+    cookie_sid = request.cookies.get("sid")
+    bearer = _bearer_token(request)
+    if (
+        not cookie_sid
+        and bearer
+        and host
+        and _is_loopback_host(host)
+        and is_loopback_token(bearer)
+    ):
+        bearer = ""
+    ticket = None if pin_off else (cookie_sid or bearer)
     if ticket:
         return "t:" + hashlib.sha256(ticket.encode("utf-8")).hexdigest()[:16]
-    host = request.client.host if request.client else None
     if not host:
         return None
     if _is_loopback_host(host):

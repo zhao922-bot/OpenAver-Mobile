@@ -7,7 +7,8 @@ Consumers load config themselves and pass dicts in.
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Optional
+from urllib.parse import urlsplit
 
 # Single inventory for opaque secrets rendered to the browser.
 SECRET_FIELDS: tuple[str, ...] = (
@@ -39,6 +40,48 @@ def mask_secret(value: str) -> str:
     if len(value) <= 4:
         return _MASK4
     return _MASK4 + value[-4:]
+
+
+def is_masked_placeholder(value: str) -> bool:
+    """Return True if *value* uses the masked bullet placeholder prefix."""
+    return isinstance(value, str) and value.startswith(_MASK4)
+
+
+def secret_origin(url: str) -> Optional[tuple[str, str, int]]:
+    """Normalize an HTTP/HTTPS URL to ``(scheme, host, port)`` or ``None``."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def resolve_secret_for_url(
+    incoming: str,
+    stored: str,
+    target_url: str,
+    stored_url: str,
+) -> str:
+    """Resolve an opaque secret, refusing to replay *stored* to another origin."""
+    if not incoming or is_masked_placeholder(incoming):
+        target_origin = secret_origin(target_url)
+        stored_origin = secret_origin(stored_url)
+        if stored and target_origin is not None and target_origin == stored_origin:
+            return stored
+        return ""
+    return incoming
 
 
 def resolve_secret(incoming: str, stored: str) -> str:

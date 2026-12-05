@@ -170,7 +170,7 @@ def minifyReleaseWebAssets = tasks.register("minifyReleaseWebAssets") {
     inputs.file(rootProject.file("tools/minify-release-web-assets.py"))
     inputs.file(rootProject.file("tools/echarts-build/minify-entrypoints.mjs"))
     inputs.file(rootProject.file("tools/echarts-build/package-lock.json"))
-    inputs.files(fileTree("app/src/main/python/web/static") {
+    inputs.files(fileTree("src/main/python/web/static") {
         include "js/**/*.js"
         include "css/**/*.css"
     })

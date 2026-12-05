@@ -257,10 +257,11 @@ export function stateScan() {
                     id: source.id,
                     display_name: source.display_name_raw || source.display_name_key || source.id,
                     disabled: false,
+                    requires_cf: Boolean(source.requires_cf),
                 });
             }
             for (const [id, display_name] of reserved) {
-                options.push({ id, display_name, disabled: false });
+                options.push({ id, display_name, disabled: false, requires_cf: true });
             }
             return options;
         },
@@ -595,13 +596,25 @@ export function stateScan() {
                     this.jellyfinImageVisible = false;
                     this.jellyfinCheckState = 'idle';
                     this.clearCacheModalOpen = false;
-                    // T10: reset missing pill state
+                    // T10: reset missing pill & element backfill counts/queues
                     this.missingPillVisible = false;
                     this.resumePillVisible = false;
+                    this.missingBothCount = 0;
+                    this.missingNfoCount = 0;
+                    this.missingCoverCount = 0;
+                    this.untranslatedTitleCount = 0;
+                    this.missingSampleCount = 0;
+                    this.missingPlotCount = 0;
+                    this.untranslatedTitleItems = [];
+                    this.missingSampleItems = [];
+                    this.missingPlotItems = [];
+                    this.pendingPlotTranslation = null;
+                    this.pendingPlotTranslations = [];
                     this.missingItems = [];
                     this.missingCoverItems = [];
                     this.pendingEnrichItems = [];
                     localStorage.removeItem('avlist_enrich_pending');
+                    localStorage.removeItem('avlist_plot_translation_pending');
                 } else {
                     this.showToast(window.t('scanner.toast.clear_failed', { error: result.error || window.t('common.unknown_error') }), 'error');
                 }

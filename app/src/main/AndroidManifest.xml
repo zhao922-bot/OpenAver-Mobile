@@ -35,7 +35,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode|density"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode|density|locale|layoutDirection|fontScale|screenLayout|keyboard"
             android:exported="true"
             android:launchMode="singleTop"
             android:resizeableActivity="true"

@@ -40,7 +40,9 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   bool _landscape = false;
   bool _playbackFailed = false;
   bool _acceptPlayerErrors = false;
+  bool _disposed = false;
   int _loadGeneration = 0;
+  int _orientationEpoch = 0;
   String? _loadedPath;
   Duration _lastSavedPosition = Duration.zero;
   Duration _resumeFloor = Duration.zero;
@@ -55,10 +57,14 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _player = Player();
     _controller = VideoController(_player);
     _completedSub = _player.stream.completed.listen(_onCompleted);
-    _errorSub = _player.stream.error.listen((_) {
+    _errorSub = _player.stream.error.listen((err) {
+      if (_player.state.playing || _player.state.duration > Duration.zero) {
+        debugPrint('BuiltInPlayer non-fatal mpv error: $err');
+        return;
+      }
       if (_acceptPlayerErrors) _showPlaybackFailure();
     });
-    _lifecycleListener = AppLifecycleListener(onHide: _savePosition);
+    _lifecycleListener = AppLifecycleListener(onHide: _onAppHide);
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       _savePosition();
     });
@@ -188,19 +194,29 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     }
   }
 
+  void _onAppHide() {
+    _savePosition();
+    if (_player.state.playing) {
+      unawaited(_player.pause());
+    }
+  }
+
   void _showPlaybackFailure() {
     if (!mounted || _playbackFailed) return;
     _savePosition();
+    unawaited(_player.pause());
     setState(() => _playbackFailed = true);
   }
 
   Future<void> _toggleLandscape() async {
+    final epoch = ++_orientationEpoch;
     _landscape = !_landscape;
     if (_landscape) {
       await SystemChrome.setPreferredOrientations([
         DeviceOrientation.landscapeLeft,
         DeviceOrientation.landscapeRight,
       ]);
+      if (_disposed || !mounted || epoch != _orientationEpoch) return;
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
       await SystemChrome.setPreferredOrientations([
@@ -209,9 +225,10 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         DeviceOrientation.landscapeLeft,
         DeviceOrientation.landscapeRight,
       ]);
+      if (_disposed || !mounted || epoch != _orientationEpoch) return;
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
-    if (mounted) setState(() {});
+    if (!_disposed && mounted && epoch == _orientationEpoch) setState(() {});
   }
 
   void _finishPlayback() {
@@ -229,6 +246,8 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
 
   @override
   void dispose() {
+    _disposed = true;
+    _orientationEpoch++;
     _finishPlayback();
     _saveTimer.cancel();
     _lifecycleListener.dispose();
@@ -307,11 +326,21 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                 ),
                 IconButton(
                   icon: const Icon(Icons.open_in_new_rounded),
-                  onPressed: () {
-                    if (widget.partPaths.isNotEmpty) {
-                      _player.pause();
-                      NativeBridge.instance.openExternalPlayer(
-                        path: widget.partPaths[_currentPart],
+                  onPressed: () async {
+                    if (widget.partPaths.isEmpty) return;
+                    _player.pause();
+                    final messenger = ScaffoldMessenger.of(context);
+                    final strings = ref.read(stringsProvider);
+                    final opened = await NativeBridge.instance.openExternalPlayer(
+                      path: widget.partPaths[_currentPart],
+                      allowFallback: false,
+                    );
+                    if (!opened && mounted) {
+                      messenger.showSnackBar(
+                        SnackBar(
+                          content: Text(strings.externalPlayerUnavailable),
+                          duration: const Duration(seconds: 2),
+                        ),
                       );
                     }
                   },

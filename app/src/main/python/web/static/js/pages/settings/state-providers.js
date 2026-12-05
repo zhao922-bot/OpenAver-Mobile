@@ -6,6 +6,14 @@ function requiresProviderKey(provider, url) {
     const value = (url || '').trim().replace(/\/+$/, '');
     return !value || value === KEY_REQUIRED_URLS[provider];
 }
+function escapeHtml(text) {
+    return String(text ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+}
 
 export function stateProviders() {
     return {
@@ -63,7 +71,7 @@ export function stateProviders() {
 
                     this.ollamaStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${window.t('settings.status.n_models', {count: result.models.length})}</span>`;
                 } else {
-                    this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${result.error || window.t('settings.status.connection_failed')}</span>`;
+                    this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${escapeHtml(result.error || window.t('settings.status.connection_failed'))}</span>`;
                 }
             } catch (e) {
                 this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${window.t('settings.status.connection_failed')}</span>`;
@@ -93,11 +101,11 @@ export function stateProviders() {
 
                     this.ollamaStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${window.t('settings.status.connected_n_models', {count: result.models.length})}</span>`;
                 } else {
-                    this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${result.error || window.t('settings.status.no_models')}</span>`;
+                    this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(result.error || window.t('settings.status.no_models'))}</span>`;
                     this.ollamaModels = [];
                 }
             } catch (e) {
-                this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${e.message}</span>`;
+                this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(e.message)}</span>`;
                 this.ollamaModels = [];
             } finally {
                 this.testOllamaLoading = false;
@@ -125,21 +133,16 @@ export function stateProviders() {
                 const result = await resp.json();
 
                 if (result.success) {
-                    const escapeHtml = (text) => {
-                        const div = document.createElement('div');
-                        div.textContent = text;
-                        return div.innerHTML;
-                    };
                     if (result.result === 'ja_skip') {
                         this.modelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
                     } else {
                         this.modelStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${escapeHtml(result.result)}</span>`;
                     }
                 } else {
-                    this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${result.error}</span>`;
+                    this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(result.error)}</span>`;
                 }
             } catch (e) {
-                this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${e.message}</span>`;
+                this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(e.message)}</span>`;
             } finally {
                 this.testModelLoading = false;
             }
@@ -177,12 +180,12 @@ export function stateProviders() {
                         if (this.savedState) this.savedState.geminiModel = this.form.geminiModel;
                     }
                 } else {
-                    this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${data.error || window.t('settings.status.connect_failed')}</span>`;
+                    this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(data.error || window.t('settings.status.connect_failed'))}</span>`;
                     this.geminiModels = [];
                     this.geminiModelStatus = '';
                 }
             } catch (error) {
-                this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${error.message}</span>`;
+                this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(error.message)}</span>`;
             } finally {
                 this.testGeminiLoading = false;
             }
@@ -219,11 +222,6 @@ export function stateProviders() {
                 const data = await response.json();
 
                 if (data.success) {
-                    const escapeHtml = (text) => {
-                        const div = document.createElement('div');
-                        div.textContent = text;
-                        return div.innerHTML;
-                    };
                     if (data.translation === 'ja_skip') {
                         this.geminiModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
                     } else {
@@ -231,7 +229,7 @@ export function stateProviders() {
                     }
                 } else {
                     const errorKey = `settings.status.gemini_${data.error || 'translate_failed'}`;
-                    this.geminiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
+                    this.geminiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 this.geminiModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.gemini_translate_failed')}</span>`;
@@ -284,7 +282,7 @@ export function stateProviders() {
                 } else {
                     // 不清空 openaiModels — 保留舊清單
                     const errorKey = `settings.status.openai_${data.error || 'connection_failed'}`;
-                    this.openaiStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${window.t(errorKey)}</span>`;
+                    this.openaiStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 // 不清空 openaiModels — 保留舊清單
@@ -325,11 +323,6 @@ export function stateProviders() {
                 const data = await response.json();
 
                 if (data.success) {
-                    const escapeHtml = (text) => {
-                        const div = document.createElement('div');
-                        div.textContent = text;
-                        return div.innerHTML;
-                    };
                     if (data.translation === 'ja_skip') {
                         this.openaiModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
                     } else {
@@ -337,7 +330,7 @@ export function stateProviders() {
                     }
                 } else {
                     const errorKey = `settings.status.openai_${data.error || 'translate_failed'}`;
-                    this.openaiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
+                    this.openaiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 this.openaiModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_translate_failed')}</span>`;
@@ -375,7 +368,7 @@ export function stateProviders() {
                     const failClass = source === 'manual' ? 'text-error' : 'text-warning';
                     const failIcon = source === 'manual' ? 'bi-x-circle' : 'bi-exclamation-circle';
                     const errorKey = `settings.status.openai_official_${data.error || 'connection_failed'}`;
-                    this.openaiOfficialStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${window.t(errorKey)}</span>`;
+                    this.openaiOfficialStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 this.openaiOfficialStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_official_connection_failed')}</span>`;
@@ -406,11 +399,6 @@ export function stateProviders() {
                 });
                 const data = await response.json();
                 if (data.success) {
-                    const escapeHtml = (text) => {
-                        const div = document.createElement('div');
-                        div.textContent = text;
-                        return div.innerHTML;
-                    };
                     if (data.translation === 'ja_skip') {
                         this.openaiOfficialModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
                     } else {
@@ -418,7 +406,7 @@ export function stateProviders() {
                     }
                 } else {
                     const errorKey = `settings.status.openai_official_${data.error || 'translate_failed'}`;
-                    this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
+                    this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_official_translate_failed')}</span>`;
@@ -467,7 +455,7 @@ export function stateProviders() {
                     const failClass = source === 'manual' ? 'text-error' : 'text-warning';
                     const failIcon = source === 'manual' ? 'bi-x-circle' : 'bi-exclamation-circle';
                     const errorKey = `settings.status.claude_${data.error || 'connection_failed'}`;
-                    this.claudeStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${window.t(errorKey)}</span>`;
+                    this.claudeStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 // 不清空 claudeModels — 保留舊清單
@@ -508,11 +496,6 @@ export function stateProviders() {
                 const data = await response.json();
 
                 if (data.success) {
-                    const escapeHtml = (text) => {
-                        const div = document.createElement('div');
-                        div.textContent = text;
-                        return div.innerHTML;
-                    };
                     if (data.translation === 'ja_skip') {
                         this.claudeModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
                     } else {
@@ -520,7 +503,7 @@ export function stateProviders() {
                     }
                 } else {
                     const errorKey = `settings.status.claude_${data.error || 'translate_failed'}`;
-                    this.claudeModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
+                    this.claudeModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
                 }
             } catch (error) {
                 this.claudeModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.claude_translate_failed')}</span>`;

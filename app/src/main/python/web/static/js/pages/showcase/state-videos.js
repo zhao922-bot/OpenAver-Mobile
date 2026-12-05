@@ -640,7 +640,7 @@ export function stateVideos() {
                 }
             }
 
-            if (!this._fullVideosLoaded && !this._serverActressFilter) {
+            if (!this.showFavoriteActresses && !this._fullVideosLoaded && !this._serverActressFilter) {
                 var loaded = await this._ensureFullVideos();
                 if (!loaded) {
                     if (grid) grid.classList.remove('flip-guard');
@@ -713,7 +713,7 @@ export function stateVideos() {
             // The first filter/search may start from a server-paged subset.
             // Capture the current DOM first, then load the complete collection
             // so local filtering and sorting keep their existing semantics.
-            if (!this._fullVideosLoaded && !this._serverActressFilter) {
+            if (!this.showFavoriteActresses && !this._fullVideosLoaded && !this._serverActressFilter) {
                 var loaded = await this._ensureFullVideos();
                 if (!loaded) {
                     if (grid) grid.classList.remove('flip-guard');

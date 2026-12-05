@@ -21,6 +21,7 @@ class SearchResultDetailPage extends ConsumerStatefulWidget {
     required this.wishlistedNumbers,
     required this.onToggleWishlist,
     required this.onSearchActor,
+    this.onLocalVideoDeleted,
   });
 
   final List<SearchResultItem> results;
@@ -29,6 +30,7 @@ class SearchResultDetailPage extends ConsumerStatefulWidget {
   final Set<String> wishlistedNumbers;
   final Future<bool?> Function(SearchResultItem item) onToggleWishlist;
   final ValueChanged<String> onSearchActor;
+  final ValueChanged<String>? onLocalVideoDeleted;
 
   @override
   ConsumerState<SearchResultDetailPage> createState() => _SearchResultDetailPageState();
@@ -38,6 +40,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
   late final PageController _pageController;
   late int _index;
   late Set<String> _wishlisted;
+  late Map<String, LocalStatusInfo> _localStatus;
   final Map<String, String> _translatedTitles = {};
   bool _translating = false;
 
@@ -50,6 +53,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
     );
     _pageController = PageController(initialPage: _index);
     _wishlisted = Set<String>.from(widget.wishlistedNumbers);
+    _localStatus = Map<String, LocalStatusInfo>.from(widget.localStatus);
   }
 
   @override
@@ -126,10 +130,34 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
               onVideoUpdated: (_) {
                 if (mounted) ref.read(libraryRevisionProvider.notifier).bump();
               },
-              onVideoDeleted: (_) {},
+              onVideoDeleted: (deletedPath) {
+                if (mounted) {
+                  setState(() {
+                    _localStatus.removeWhere(
+                      (k, info) => info.primaryPath == deletedPath || k == video.number.toUpperCase(),
+                    );
+                  });
+                }
+                ref.read(libraryRevisionProvider.notifier).bump();
+                widget.onLocalVideoDeleted?.call(deletedPath);
+              },
               onSelectActress: (name) {
                 Navigator.of(context).pop();
                 widget.onSearchActor(name);
+              },
+              onSelectTag: (tag) {
+                ref.read(showcaseActressFilterProvider.notifier).setActress(null);
+                ref.read(showcaseSearchTextFilterProvider.notifier).setText(null);
+                ref.read(showcaseTagFilterProvider.notifier).setTag(tag);
+                ref.read(activeTabProvider.notifier).setTab(0);
+                if (mounted) Navigator.of(context).pop();
+              },
+              onSelectFilterText: (term) {
+                ref.read(showcaseActressFilterProvider.notifier).setActress(null);
+                ref.read(showcaseTagFilterProvider.notifier).setTag(null);
+                ref.read(showcaseSearchTextFilterProvider.notifier).setText(term);
+                ref.read(activeTabProvider.notifier).setTab(0);
+                if (mounted) Navigator.of(context).pop();
               },
             ),
           ),
@@ -179,7 +207,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
         onPageChanged: (idx) => setState(() => _index = idx),
         itemBuilder: (_, idx) {
           final item = widget.results[idx];
-          final local = widget.localStatus[item.number.toUpperCase()];
+          final local = _localStatus[item.number.toUpperCase()];
           final saved = _wishlisted.contains(item.number.toUpperCase());
           final translated = _translatedTitles[item.number] ?? item.translatedTitle;
           final coverUrl = _proxyImage(item.cover);

@@ -12,7 +12,8 @@ import java.util.Set;
 final class VideoPartParser {
     private static final String[] VIDEO_EXTENSIONS = {
             ".mp4", ".mkv", ".avi", ".wmv", ".rmvb", ".flv", ".mov",
-            ".m4v", ".ts", ".m2ts", ".webm", ".mpeg", ".mpg"
+            ".m4v", ".ts", ".m2ts", ".webm", ".mpeg", ".mpg",
+            ".asf", ".divx", ".iso", ".rm", ".vob"
     };
     private static final int MAX_LABEL_LENGTH = 80;
 

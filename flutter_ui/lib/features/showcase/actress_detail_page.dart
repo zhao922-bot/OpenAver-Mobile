@@ -276,6 +276,12 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
     if (result != null && mounted) {
       await OpenAverNetworkImage.evictUrl(api, _profile.photoUrl);
       await OpenAverNetworkImage.evictUrl(api, result.photoUrl);
+      final oldCanonical = '/api/actresses/photo/${Uri.encodeComponent(_profile.name)}';
+      await OpenAverNetworkImage.evictUrl(api, oldCanonical);
+      if (result.name != _profile.name) {
+        final newCanonical = '/api/actresses/photo/${Uri.encodeComponent(result.name)}';
+        await OpenAverNetworkImage.evictUrl(api, newCanonical);
+      }
       setState(() => _profile = result);
       widget.onUpdated(result);
     }

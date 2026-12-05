@@ -136,6 +136,7 @@ public final class TaskKeepAliveService extends Service {
         try {
             context.startForegroundService(intent);
         } catch (RuntimeException error) {
+            requested = false;
             Log.w(TAG, "Unable to start task keep-alive service", error);
         }
     }
@@ -167,6 +168,10 @@ public final class TaskKeepAliveService extends Service {
     @Override
     public void onDestroy() {
         runningService = null;
+        requested = false;
+        classicRequested = false;
+        flutterRequested = false;
+        clearFlutterNotification();
         handler.removeCallbacks(notificationRefresh);
         stopForeground(true);
         super.onDestroy();

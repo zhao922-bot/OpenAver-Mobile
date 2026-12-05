@@ -29,7 +29,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 
-from core.database.connection import get_connection, get_db_path
+from core.database import connection as _db_connection
 from core.logger import get_logger
 
 logger = get_logger(__name__)
@@ -97,7 +97,7 @@ def _now() -> float:
 
 
 def _connect() -> sqlite3.Connection:
-    return get_connection(get_db_path())
+    return _db_connection.get_connection(_db_connection.get_db_path())
 
 
 def _new_agent_token() -> str:

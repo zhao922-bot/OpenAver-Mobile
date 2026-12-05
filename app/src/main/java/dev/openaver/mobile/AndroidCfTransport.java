@@ -2,13 +2,18 @@ package dev.openaver.mobile;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.Context;
+import android.content.MutableContextWrapper;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
@@ -60,6 +65,8 @@ public final class AndroidCfTransport {
             SITE_JAVLIBRARY, SITE_FC2_JAVTEN, SITE_JABLE
     );
 
+    private final Context appContext;
+    private final MutableContextWrapper webViewContext;
     private Activity activity;
     private FrameLayout root;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -74,6 +81,8 @@ public final class AndroidCfTransport {
     private String activeSite;
 
     public AndroidCfTransport(Activity activity, FrameLayout root) {
+        this.appContext = activity.getApplicationContext();
+        this.webViewContext = new MutableContextWrapper(activity);
         this.activity = activity;
         this.root = root;
         createOverlay();
@@ -91,6 +100,7 @@ public final class AndroidCfTransport {
         Runnable attach = () -> {
             this.activity = newActivity;
             this.root = newRoot;
+            this.webViewContext.setBaseContext(newActivity);
             if (overlay == null) {
                 createOverlay();
                 return;
@@ -98,6 +108,7 @@ public final class AndroidCfTransport {
             if (overlay.getParent() == newRoot) {
                 if (overlay.getVisibility() == View.VISIBLE) {
                     overlay.bringToFront();
+                    overlay.requestApplyInsets();
                 }
                 return;
             }
@@ -108,6 +119,7 @@ public final class AndroidCfTransport {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
             ));
+            overlay.requestApplyInsets();
             if (overlay.getVisibility() == View.VISIBLE) {
                 overlay.bringToFront();
             }
@@ -116,6 +128,28 @@ public final class AndroidCfTransport {
             attach.run();
         } else {
             mainHandler.post(attach);
+        }
+    }
+
+    public void detachHost(Activity host) {
+        if (host == null) {
+            return;
+        }
+        Runnable detach = () -> {
+            if (this.activity != host) {
+                return;
+            }
+            if (overlay != null && overlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) overlay.getParent()).removeView(overlay);
+            }
+            this.activity = null;
+            this.root = null;
+            this.webViewContext.setBaseContext(appContext);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detach.run();
+        } else {
+            mainHandler.post(detach);
         }
     }
 
@@ -132,19 +166,34 @@ public final class AndroidCfTransport {
     }
 
     public void onPause() {
-        for (SiteView site : sites.values()) {
-            site.webView.onPause();
+        Runnable pauseTask = () -> {
+            for (SiteView site : sites.values()) {
+                site.webView.onPause();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            pauseTask.run();
+        } else {
+            mainHandler.post(pauseTask);
         }
     }
 
     public void onResume() {
-        for (SiteView site : sites.values()) {
-            site.webView.onResume();
+        Runnable resumeTask = () -> {
+            for (SiteView site : sites.values()) {
+                site.webView.onResume();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            resumeTask.run();
+        } else {
+            mainHandler.post(resumeTask);
         }
     }
 
     public void destroy() {
         hideOverlay();
+        failPendingFetches("CF transport destroyed");
         for (SiteView site : new ArrayList<>(sites.values())) {
             destroySite(site, false);
         }
@@ -153,6 +202,9 @@ public final class AndroidCfTransport {
         if (overlay != null && overlay.getParent() instanceof ViewGroup) {
             ((ViewGroup) overlay.getParent()).removeView(overlay);
         }
+        this.activity = null;
+        this.root = null;
+        this.webViewContext.setBaseContext(appContext);
     }
 
     private void destroySite(SiteView site, boolean removeFromMap) {
@@ -164,10 +216,16 @@ public final class AndroidCfTransport {
                 return;
             }
             site.destroyed = true;
+            site.error = "CF WebView was destroyed";
+            site.finished = true;
+            site.currentUrl = "";
+            site.lock.notifyAll();
         }
+        site.releaseEvalLatches();
         if (removeFromMap) {
             sites.remove(site.key, site);
         }
+        failPendingFetches("CF WebView was destroyed");
         ViewGroup parent = site.webView.getParent() instanceof ViewGroup
                 ? (ViewGroup) site.webView.getParent()
                 : null;
@@ -195,20 +253,32 @@ public final class AndroidCfTransport {
     public void beginSolve(String originUrl, String cacheKey) throws TransportException {
         SiteView site = requireSite(cacheKey);
         mainHandler.post(() -> {
+            if (site.isDestroyed()) {
+                return;
+            }
             showSite(site);
             statusText.setText("请在下方完成 Cloudflare 验证");
-            site.load(originUrl);
+            try {
+                site.load(originUrl);
+            } catch (TransportException ignored) {
+                // Site destroyed concurrently before load could start.
+            }
         });
     }
 
     public boolean isReady(String cacheKey) {
         SiteView site = sites.get(cacheKey);
-        if (site == null) {
+        if (site == null || site.isDestroyed()) {
             return false;
         }
         boolean ready = evaluateReady(site);
         if (ready) {
-            mainHandler.post(this::hideOverlayNow);
+            mainHandler.post(() -> {
+                if (cacheKey.equals(activeSite)) {
+                    activeSite = null;
+                    hideOverlayNow();
+                }
+            });
         }
         return ready;
     }
@@ -335,7 +405,14 @@ public final class AndroidCfTransport {
                 "{finalUrl:u,status:0,html:'',error:String(e)}));" +
                 "}})();return true;})()";
 
-        mainHandler.post(() -> site.webView.evaluateJavascript(script, null));
+        mainHandler.post(() -> {
+            if (!site.isDestroyed()) {
+                site.webView.evaluateJavascript(script, null);
+            } else {
+                pendingFetches.remove(requestId);
+                future.complete("{\"finalUrl\":\"\",\"status\":0,\"html\":\"\",\"error\":\"WebView destroyed\"}");
+            }
+        });
 
         String raw;
         try {
@@ -375,7 +452,7 @@ public final class AndroidCfTransport {
 
     @SuppressLint("SetJavaScriptEnabled")
     private SiteView createSiteView(String key) {
-        WebView webView = new WebView(activity);
+        WebView webView = new WebView(webViewContext);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -411,20 +488,36 @@ public final class AndroidCfTransport {
     }
 
     private void createOverlay() {
-        overlay = new FrameLayout(activity);
+        overlay = new FrameLayout(webViewContext);
         overlay.setBackgroundColor(Color.WHITE);
         overlay.setVisibility(View.GONE);
+        overlay.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = windowInsets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                );
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                view.setPadding(
+                        windowInsets.getSystemWindowInsetLeft(),
+                        windowInsets.getSystemWindowInsetTop(),
+                        windowInsets.getSystemWindowInsetRight(),
+                        windowInsets.getSystemWindowInsetBottom()
+                );
+            }
+            return windowInsets;
+        });
 
-        LinearLayout panel = new LinearLayout(activity);
+        LinearLayout panel = new LinearLayout(webViewContext);
         panel.setOrientation(LinearLayout.VERTICAL);
         panel.setBackgroundColor(Color.WHITE);
 
-        LinearLayout toolbar = new LinearLayout(activity);
+        LinearLayout toolbar = new LinearLayout(webViewContext);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
         toolbar.setOrientation(LinearLayout.HORIZONTAL);
         toolbar.setPadding(dp(16), dp(8), dp(8), dp(8));
 
-        TextView title = new TextView(activity);
+        TextView title = new TextView(webViewContext);
         title.setText("Cloudflare 验证");
         title.setTextSize(16);
         title.setTextColor(Color.rgb(32, 32, 32));
@@ -432,22 +525,25 @@ public final class AndroidCfTransport {
         toolbar.addView(title, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button close = new Button(activity);
+        Button close = new Button(webViewContext);
         close.setText("关闭");
         close.setAllCaps(false);
-        close.setOnClickListener(view -> hideOverlayNow());
+        close.setOnClickListener(view -> {
+            activeSite = null;
+            hideOverlayNow();
+        });
         toolbar.addView(close, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        statusText = new TextView(activity);
+        statusText = new TextView(webViewContext);
         statusText.setText("请完成验证后返回 OpenAver");
         statusText.setTextSize(12);
         statusText.setTextColor(Color.rgb(90, 90, 90));
         statusText.setPadding(dp(16), 0, dp(16), dp(8));
 
-        webHost = new FrameLayout(activity);
+        webHost = new FrameLayout(webViewContext);
         panel.addView(toolbar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -466,10 +562,13 @@ public final class AndroidCfTransport {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
-        root.addView(overlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-        ));
+        if (root != null) {
+            root.addView(overlay, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+            overlay.requestApplyInsets();
+        }
     }
 
     private void showSite(SiteView site) {
@@ -479,6 +578,7 @@ public final class AndroidCfTransport {
         }
         overlay.setVisibility(View.VISIBLE);
         overlay.bringToFront();
+        overlay.requestApplyInsets();
     }
 
     private void hideOverlayNow() {
@@ -556,7 +656,7 @@ public final class AndroidCfTransport {
     }
 
     private int dp(int value) {
-        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+        return Math.round(value * webViewContext.getResources().getDisplayMetrics().density);
     }
 
     private final class NativeBridge {
@@ -573,10 +673,12 @@ public final class AndroidCfTransport {
         final String key;
         final WebView webView;
         final Object lock = new Object();
+        final java.util.Set<CountDownLatch> evalLatches = ConcurrentHashMap.newKeySet();
 
         long generation;
         boolean started;
         boolean finished;
+        boolean renderGone;
         boolean destroyed;
         String error;
         String currentUrl = "";
@@ -586,31 +688,51 @@ public final class AndroidCfTransport {
             this.webView = webView;
         }
 
+        boolean isDestroyed() {
+            synchronized (lock) {
+                return destroyed || renderGone;
+            }
+        }
+
+        void releaseEvalLatches() {
+            for (CountDownLatch latch : evalLatches) {
+                latch.countDown();
+            }
+        }
+
         String currentUrl() {
             synchronized (lock) {
                 return currentUrl;
             }
         }
 
-        long load(String url) {
+        long load(String url) throws TransportException {
             long generation;
             synchronized (lock) {
+                if (destroyed) {
+                    throw new TransportException("CF WebView was destroyed");
+                }
                 generation = ++this.generation;
                 started = false;
                 finished = false;
                 error = null;
-                currentUrl = url;
+                currentUrl = "";
             }
-            mainHandler.post(() -> webView.loadUrl(url));
+            mainHandler.post(() -> {
+                if (!isDestroyed()) {
+                    webView.loadUrl(url);
+                }
+            });
             return generation;
         }
 
         void awaitPage(long generation, long timeoutMs) throws TransportException {
             long deadline = System.currentTimeMillis() + timeoutMs;
             synchronized (lock) {
-                while (this.generation == generation && !finished) {
+                while (this.generation == generation && !finished && !destroyed && !renderGone) {
                     long remaining = deadline - System.currentTimeMillis();
                     if (remaining <= 0) {
+                        currentUrl = "";
                         throw new TransportTimeoutException("page load timed out");
                     }
                     try {
@@ -619,6 +741,9 @@ public final class AndroidCfTransport {
                         Thread.currentThread().interrupt();
                         throw new TransportException("page load interrupted");
                     }
+                }
+                if (destroyed || renderGone) {
+                    throw new TransportException(error != null && !error.isEmpty() ? error : "CF WebView was destroyed");
                 }
                 if (this.generation != generation) {
                     return;
@@ -655,19 +780,34 @@ public final class AndroidCfTransport {
         }
 
         private String evaluateRaw(String script, long timeoutMs) throws TransportException {
+            if (isDestroyed()) {
+                throw new TransportException("CF WebView was destroyed");
+            }
             CountDownLatch latch = new CountDownLatch(1);
             AtomicReference<String> value = new AtomicReference<>();
-            mainHandler.post(() -> webView.evaluateJavascript(script, result -> {
-                value.set(result);
-                latch.countDown();
-            }));
+            evalLatches.add(latch);
             try {
+                mainHandler.post(() -> {
+                    if (isDestroyed()) {
+                        latch.countDown();
+                        return;
+                    }
+                    webView.evaluateJavascript(script, result -> {
+                        value.set(result);
+                        latch.countDown();
+                    });
+                });
                 if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                     throw new TransportTimeoutException("JavaScript evaluation timed out");
+                }
+                if (isDestroyed()) {
+                    throw new TransportException("CF WebView was destroyed");
                 }
             } catch (InterruptedException exc) {
                 Thread.currentThread().interrupt();
                 throw new TransportException("JavaScript evaluation interrupted");
+            } finally {
+                evalLatches.remove(latch);
             }
             return value.get();
         }
@@ -688,15 +828,14 @@ public final class AndroidCfTransport {
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             synchronized (lock) {
                 started = true;
-                currentUrl = url;
             }
         }
 
         @Override
         public void onPageFinished(WebView view, String url) {
             synchronized (lock) {
-                if (started) {
-                    currentUrl = url;
+                if (started && !destroyed) {
+                    currentUrl = url != null ? url : "";
                     finished = true;
                     lock.notifyAll();
                 }
@@ -708,6 +847,7 @@ public final class AndroidCfTransport {
                                     WebResourceError errorInfo) {
             if (request.isForMainFrame()) {
                 synchronized (lock) {
+                    currentUrl = "";
                     error = errorInfo.getDescription() == null
                             ? "WebView error"
                             : errorInfo.getDescription().toString();
@@ -729,10 +869,14 @@ public final class AndroidCfTransport {
                     ? "WebView renderer crashed"
                     : "WebView renderer stopped to reclaim memory";
             synchronized (lock) {
+                currentUrl = "";
                 error = message;
                 finished = true;
+                renderGone = true;
                 lock.notifyAll();
             }
+            sites.remove(this.key, this);
+            releaseEvalLatches();
             failPendingFetches(message);
             mainHandler.post(() -> destroySite(this, true));
             return true;

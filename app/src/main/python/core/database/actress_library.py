@@ -139,13 +139,18 @@ def get_favorite_actress_stats(now=None, *, actress_repo=None, alias_repo=None) 
     """
     if now is None:
         now = time.time()
+    custom_repo = actress_repo is not None
     actress_repo = actress_repo or ActressRepository()
     alias_repo = alias_repo or AliasRepository()
     pairs = actress_repo.get_video_actress_mtime_pairs()
     lookup = _alias_name_sets(alias_repo)
     favorites = [actress.name for actress in actress_repo.get_all()]
 
-    videos = VideoRepository().get_all()
+    videos = (
+        VideoRepository(actress_repo.db_path).get_all()
+        if custom_repo
+        else VideoRepository().get_all()
+    )
     path_mappings = (
         load_config().get("gallery", {}).get("path_mappings", {})
     )

@@ -145,4 +145,19 @@ class FavoriteFileItem {
       size: (json['size'] as num?)?.toInt() ?? 0,
     );
   }
+
+  factory FavoriteFileItem.fromPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    final normalized = trimmed.replaceAll('\\', '/');
+    final slash = normalized.lastIndexOf('/');
+    final name = slash >= 0 && slash + 1 < normalized.length
+        ? normalized.substring(slash + 1)
+        : trimmed;
+    return FavoriteFileItem(
+      path: trimmed,
+      name: name,
+      number: '',
+      size: 0,
+    );
+  }
 }

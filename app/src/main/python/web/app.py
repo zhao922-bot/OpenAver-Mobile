@@ -764,8 +764,8 @@ async def help_page(request: Request):
     context["version"] = os.environ.get("OPENAVER_MOBILE_VERSION", VERSION)
     # 81b-T5 + Codex P2：僅桌面主機（loopback）覆寫成可分享 LAN URL；
     # 遠端裝置走自身 request.base_url（已是可分享位址，nas.local / 反向代理皆保留）。
-    lan_ip = context.get("lan_ip")
-    from web.lan_listener import lan_listener
+    from web.lan_listener import get_lan_ip, lan_listener
+    lan_ip = context.get("lan_ip") or get_lan_ip()
     lan_port = lan_listener.lan_port
     client_host = request.client.host if request.client else None  # 純 TCP 對端，不信任 XFF（同 80a 閘門）
     if client_host in _LOOPBACK_HOSTS and lan_ip and lan_port:
@@ -801,9 +801,3 @@ async def help_page(request: Request):
 async def health_check():
     """健康檢查"""
     return {"status": "ok", "version": VERSION}
-
-
-@app.get("/api/version")
-async def get_version():
-    """取得應用程式版本"""
-    return {"success": True, "version": VERSION}

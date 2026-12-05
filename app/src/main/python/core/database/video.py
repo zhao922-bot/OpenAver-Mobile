@@ -523,6 +523,7 @@ class VideoRepository:
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
+            cursor.execute("BEGIN IMMEDIATE")
             db_columns = self._get_columns(conn)
             cursor.execute(
                 "SELECT * FROM videos WHERE path IN (?, ?)",
@@ -540,6 +541,7 @@ class VideoRepository:
 
             # ── 分支 4：old-not-in-DB ─────────────────────────────────────────
             if not old_exists and not new_exists:
+                conn.rollback()
                 conn.close()
                 conn = None
                 self.upsert(video)
@@ -643,6 +645,28 @@ class VideoRepository:
             old_ur = old_row.user_rating if old_row else 0
             new_ur = new_row.user_rating if new_row else 0
             merged_rating = max(old_ur, new_ur)
+            merged_output_dir = (
+                video.output_dir
+                or (new_row.output_dir if new_row and new_row.output_dir else '')
+                or (old_row.output_dir if old_row and old_row.output_dir else '')
+            )
+            if new_row is not None and video.cover_path == new_row.cover_path:
+                merged_auto_focal = new_row.auto_focal or ''
+                merged_crop_mode = new_row.crop_mode or 'auto'
+                merged_focal_attempted_at = new_row.focal_attempted_at
+            elif old_row is not None and video.cover_path == old_row.cover_path:
+                merged_auto_focal = old_row.auto_focal or ''
+                merged_crop_mode = old_row.crop_mode or 'auto'
+                merged_focal_attempted_at = old_row.focal_attempted_at
+            else:
+                merged_auto_focal = ''
+                if new_row is not None and new_row.crop_mode == 'manual':
+                    merged_crop_mode = 'auto'
+                elif new_row is not None and new_row.crop_mode:
+                    merged_crop_mode = new_row.crop_mode
+                else:
+                    merged_crop_mode = video.crop_mode or 'auto'
+                merged_focal_attempted_at = None
 
             video_dict = video.to_dict()
             video_dict.pop('id', None)
@@ -659,6 +683,14 @@ class VideoRepository:
                     values[i] = json.dumps(merged_tags, ensure_ascii=False)
                 elif col == 'user_rating':
                     values[i] = merged_rating
+                elif col == 'output_dir':
+                    values[i] = merged_output_dir
+                elif col == 'auto_focal':
+                    values[i] = merged_auto_focal
+                elif col == 'crop_mode':
+                    values[i] = merged_crop_mode
+                elif col == 'focal_attempted_at':
+                    values[i] = merged_focal_attempted_at
 
             if earliest_ca:
                 columns.append('created_at')
@@ -671,12 +703,7 @@ class VideoRepository:
                 if col == 'path':
                     continue
                 elif col in _FOCAL_PRESERVE:
-                    if col == 'crop_mode':
-                        update_parts.append(_FOCAL_CROP_MODE_CASE_SQL)
-                    elif col == 'auto_focal':
-                        update_parts.append(_FOCAL_AUTO_FOCAL_CASE_SQL)
-                    elif col == 'focal_attempted_at':
-                        update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
+                    update_parts.append(f"{col} = excluded.{col}")
                 elif col == 'created_at':
                     update_parts.append("created_at = excluded.created_at")
                 elif col == 'user_rating':
@@ -687,10 +714,7 @@ class VideoRepository:
                         "THEN videos.user_tags ELSE excluded.user_tags END"
                     )
                 elif col == 'output_dir':
-                    update_parts.append(
-                        "output_dir = CASE WHEN excluded.output_dir = '' "
-                        "THEN videos.output_dir ELSE excluded.output_dir END"
-                    )
+                    update_parts.append("output_dir = excluded.output_dir")
                 elif col == 'scrape_attempted_at':
                     update_parts.append(
                         "scrape_attempted_at = CASE WHEN excluded.scrape_attempted_at = 0 "
@@ -706,14 +730,14 @@ class VideoRepository:
                 f"ON CONFLICT(path) DO UPDATE SET {update_clause}"
             )
 
-            try:
-                if old_exists:
-                    cursor.execute("DELETE FROM videos WHERE path = ?", (old_uri,))
-                cursor.execute(insert_sql, values)
-                conn.commit()
-            except Exception:
+            if old_exists:
+                cursor.execute("DELETE FROM videos WHERE path = ?", (old_uri,))
+            cursor.execute(insert_sql, values)
+            conn.commit()
+        except Exception:
+            if conn is not None and conn.in_transaction:
                 conn.rollback()
-                raise
+            raise
         finally:
             if conn is not None:
                 conn.close()
@@ -888,7 +912,7 @@ class VideoRepository:
                 cursor.execute(
                     "UPDATE videos SET cover_path = ?, "
                     "updated_at = CURRENT_TIMESTAMP "
-                    "WHERE path = ? AND cover_path = ?",
+                    "WHERE path = ? AND COALESCE(cover_path, '') = ?",
                     (new_cover, new_uri, old_cover),
                 )
                 if cursor.rowcount != 1:
@@ -2259,6 +2283,24 @@ class VideoRepository:
         finally:
             conn.close()
 
+    def update_cover_path_and_reset_focal(
+        self, path: str, new_cover_path: str, expected_old_cover_path: str
+    ) -> bool:
+        """Replace cover_path on cover backfill and reset auto-focal state."""
+        conn = self._get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                "UPDATE videos SET cover_path = ?, auto_focal = '', crop_mode = 'auto', "
+                "focal_attempted_at = NULL, updated_at = CURRENT_TIMESTAMP "
+                "WHERE path = ? AND COALESCE(cover_path, '') = ?",
+                (new_cover_path, path, expected_old_cover_path or ""),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
     def reset_focal_to_auto(self, path: str) -> bool:
         """作廢手動焦點、降回未偵測狀態（99a-T1b mutator，CD-4）。
 
@@ -2325,16 +2367,18 @@ class VideoRepository:
         folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
         """
         assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
-        escaped = self._escape_like(folder_uri_prefix)
+        upper = folder_uri_prefix[:-1] + chr(ord('/') + 1)
+        prefix_len = len(folder_uri_prefix)
         conn = self._get_connection()
         try:
             row = conn.execute(
                 """
                 SELECT COUNT(*) FROM videos
-                WHERE path LIKE ? ESCAPE '\\'
-                  AND path NOT LIKE ? ESCAPE '\\'
+                WHERE path >= ? AND path < ?
+                  AND length(path) > ?
+                  AND instr(substr(path, ?), '/') = 0
                 """,
-                (escaped + '%', escaped + '%/%'),
+                (folder_uri_prefix, upper, prefix_len, prefix_len + 1),
             ).fetchone()
             return row[0] if row else 0
         finally:
@@ -2344,19 +2388,21 @@ class VideoRepository:
         """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
         分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
         例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
-        而非 count，且共用同一份 `_escape_like()` 跳脫規則。
+        而非 count，並確保大小寫精確比對。
         """
         assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
-        escaped = self._escape_like(folder_uri_prefix)
+        upper = folder_uri_prefix[:-1] + chr(ord('/') + 1)
+        prefix_len = len(folder_uri_prefix)
         conn = self._get_connection()
         try:
             cursor = conn.execute(
                 """
                 SELECT * FROM videos
-                WHERE path LIKE ? ESCAPE '\\'
-                  AND path NOT LIKE ? ESCAPE '\\'
+                WHERE path >= ? AND path < ?
+                  AND length(path) > ?
+                  AND instr(substr(path, ?), '/') = 0
                 """,
-                (escaped + '%', escaped + '%/%'),
+                (folder_uri_prefix, upper, prefix_len, prefix_len + 1),
             )
             columns = self._get_columns(conn)
             return [Video.from_row(row, columns) for row in cursor.fetchall()]

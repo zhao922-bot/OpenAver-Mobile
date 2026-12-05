@@ -12,6 +12,8 @@ import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -277,19 +279,54 @@ final class ExternalPlayer {
         return null;
     }
 
-    private static String normalizePath(String rawPath) {
+    static String normalizePath(String rawPath) {
         if (rawPath == null) {
             return "";
         }
         String value = rawPath.trim();
-        Uri parsed = Uri.parse(value);
-        if ("file".equals(parsed.getScheme())) {
-            value = parsed.getPath() == null ? "" : parsed.getPath();
+        if (value.regionMatches(true, 0, "file://", 0, 7)) {
+            value = value.substring(7);
+            if (value.regionMatches(true, 0, "localhost/", 0, 10)) {
+                value = value.substring(9);
+            }
+            value = decodePercentUtf8(value);
         }
         while (value.startsWith("//")) {
             value = value.substring(1);
         }
         return value;
+    }
+
+    private static String decodePercentUtf8(String input) {
+        if (input.indexOf('%') < 0) {
+            return input;
+        }
+        StringBuilder out = new StringBuilder(input.length());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        int i = 0;
+        int len = input.length();
+        while (i < len) {
+            char ch = input.charAt(i);
+            if (ch == '%' && i + 2 < len) {
+                int hi = Character.digit(input.charAt(i + 1), 16);
+                int lo = Character.digit(input.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    bytes.write((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            if (bytes.size() > 0) {
+                out.append(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+                bytes.reset();
+            }
+            out.append(ch);
+            i++;
+        }
+        if (bytes.size() > 0) {
+            out.append(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+        }
+        return out.toString();
     }
 
     private static void toast(Activity activity, int message) {

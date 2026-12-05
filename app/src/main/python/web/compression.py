@@ -17,6 +17,8 @@ class SafeGZipMiddleware(GZipMiddleware):
         "/api/proxy-image",
         "/api/actress/photo",
         "/api/actress/crop",
+        "/api/actresses/photo",
+        "/api/actresses/crop",
     )
 
     async def __call__(self, scope, receive, send):

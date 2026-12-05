@@ -242,9 +242,11 @@ export function stateActress() {
             if (!this._isExpectedHeroCardTerm(capturedTerm, source)) return;
             this._heroCardImageError = false;
             this._heroCardImageLoaded = false;   // 67-A3: 換命中對象要重現 skeleton
+            var capturedLower = capturedTerm.toLowerCase();
             var found = _actresses.find(function(a) {
-                var group = _nameToGroup[a.name] || [a.name];
-                return group.indexOf(capturedTerm) !== -1;
+                var key = (a.name || '').toLowerCase();
+                var group = _nameToGroup[key] || [a.name];
+                return group.some(function(n) { return n && n.toLowerCase() === capturedLower; });
             });
             if (found) {
                 this._isPreciseActressMatch = true;
@@ -358,7 +360,8 @@ export function stateActress() {
             if (q) {
                 var ql = q.toLowerCase();
                 filtered = base.filter(function (a) {
-                    var group = _nameToGroup[a.name] || [a.name];
+                    var key = (a.name || '').toLowerCase();
+                    var group = _nameToGroup[key] || [a.name];
                     return group.some(function(n) { return n && n.toLowerCase().includes(ql); });
                 });
             }

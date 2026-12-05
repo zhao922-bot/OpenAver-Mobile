@@ -721,7 +721,7 @@
  
          _ca = _cainfo_override_bytes()
          extra = {"curl_options": {CurlOpt.CAINFO: _ca}} if _ca is not None else {}
-@@ -285,6 +304,50 @@
+@@ -285,6 +304,51 @@
              raise SourceUnreachable(f"javdb: {e}") from e
  
          return None
@@ -747,14 +747,15 @@
 +            )
 +            text = resp.text
 +            if resp.status_code == 200:
-+                lower = text.lower()
-+                if (
-+                    "cf-browser-verification" in lower
-+                    or "just a moment" in lower
-+                    or "challenge-platform" in lower
-+                ):
-+                    logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
-+                    raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
++                if len(text) < 20000:
++                    lower = text.lower()
++                    if (
++                        "cf-browser-verification" in lower
++                        or "just a moment" in lower
++                        or "challenge-platform" in lower
++                    ):
++                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
++                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
 +                return text
 +            if resp.status_code in (403, 429, 503):
 +                logger.warning("JavDB blocked (%s) for %s", resp.status_code, url)
@@ -772,7 +773,7 @@
  
      def search_via_api(self, number: str) -> Optional[Video]:
          """走 App 資料介面。呼叫端必須傳入已正規化的番號。
-@@ -418,7 +481,9 @@
+@@ -418,7 +482,9 @@
          """
          number = self.normalize_number(number)
  
@@ -783,6 +784,17 @@
              raise ValueError(f"Invalid number format: {number}")
  
          try:
+--- a/core/scrapers/javlibrary.py
++++ b/core/scrapers/javlibrary.py
+@@ -321,7 +321,7 @@
+ def _raise_if_cf(html: str) -> None:
+     """CF challenge 偵測 helper。偵測到 CF challenge 則拋 CfChallengeRequired。"""
+     soup_title_tag = BeautifulSoup(html, "html.parser").title
+-    page_title = soup_title_tag.string if soup_title_tag else ""
++    page_title = (soup_title_tag.get_text() if soup_title_tag else "") or ""
+     if _is_cf_challenge(page_title, html):
+         raise CfChallengeRequired("CF challenge detected")
+ 
 --- a/core/scrapers/utils.py
 +++ b/core/scrapers/utils.py
 @@ -121,6 +121,7 @@

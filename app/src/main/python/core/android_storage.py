@@ -116,7 +116,7 @@ def rename(source: str, target: str) -> None:
 
     if not is_access_error(direct_error):
         raise direct_error
-    if not has_access(source):
+    if not (has_access(source) and has_access(target)):
         raise AndroidStoragePermissionError(
             "storage_tree_not_authorized"
         ) from direct_error
@@ -139,7 +139,7 @@ def move(source: str, target: str) -> None:
 
     if not is_access_error(direct_error):
         raise direct_error
-    if not has_access(source):
+    if not (has_access(source) and has_access(target)):
         raise AndroidStoragePermissionError(
             "storage_tree_not_authorized"
         ) from direct_error

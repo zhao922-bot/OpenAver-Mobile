@@ -575,6 +575,11 @@ export function stateBatch() {
                 if (Array.isArray(d.pending_plot_translations)) {
                     this.pendingPlotTranslations = d.pending_plot_translations;
                     this._savePendingPlotTranslations();
+                    const activeId = this.pendingPlotTranslation?.batch_id;
+                    const matched = activeId
+                        ? this.pendingPlotTranslations.find(b => b.batch_id === activeId)
+                        : null;
+                    this.pendingPlotTranslation = matched || this.pendingPlotTranslations[0] || null;
                 }
                 this.untranslatedTitleItems = Array.isArray(d.untranslated_title_items)
                     ? d.untranslated_title_items

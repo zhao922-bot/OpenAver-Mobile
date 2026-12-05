@@ -17,6 +17,7 @@ from PIL import Image
 from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import urlparse
 
+from core import android_storage
 from core.android_storage import AndroidStoragePermissionError
 from core.atomic_write import atomic_move, atomic_write
 from core.config import STEM_IMAGE_MODES
@@ -389,7 +390,7 @@ def format_string(template: str, data: Dict[str, Any], use_fallback: bool = Fals
     result = result.replace('{maker}', maker)
 
     # 日期
-    date = data.get('date', '')
+    date = str(data.get('date') or '')
     result = result.replace('{date}', date or fb.get('date', ''))
     result = result.replace('{year}', date[:4] if date else fb.get('year', ''))
     result = result.replace('{month}', date[5:7] if len(date) >= 7 else fb.get('month', ''))
@@ -1317,7 +1318,7 @@ def _acquire_cover(
     if uploaded_cover:
         cover_path = resolve_cover_target(base_stem, ext_mode)
         try:
-            shutil.copyfile(uploaded_cover, cover_path)
+            _copy_file_with_mobile_fallback(uploaded_cover, cover_path)
         except Exception:
             logger.warning("上传封面复制失败 %s", uploaded_cover, exc_info=True)
             return None
@@ -1480,8 +1481,22 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
                 result['duplicate'] = True
                 result['duplicate_target'] = os.path.basename(target_path)
                 return result
-            os.close(fd)
-            atomic_move(file_path, target_path)
+            except OSError as e:
+                if not android_storage.is_access_error(e):
+                    raise
+                if os.path.exists(target_path):
+                    result['success'] = False
+                    result['duplicate'] = True
+                    result['duplicate_target'] = os.path.basename(target_path)
+                    return result
+            else:
+                os.close(fd)
+
+            try:
+                atomic_move(file_path, target_path)
+            except (PermissionError, AndroidStoragePermissionError):
+                result['error'] = _permission_error_message()
+                return result
 
             # 搬移字幕檔（影片有搬移時才執行）
             subs_to_move = subtitle_files
@@ -1491,7 +1506,7 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
                     sub_name = os.path.basename(sub_path)
                     sub_suffix = sub_name[len(video_stem):]  # e.g. ".cht.srt" or ".srt"
                     sub_target = os.path.join(target_dir, filename_base + sub_suffix)
-                    shutil.move(sub_path, sub_target)
+                    atomic_move(sub_path, sub_target)
                 except Exception as e:
                     logger.warning(f"字幕搬移失敗 {sub_path}: {e}")
 

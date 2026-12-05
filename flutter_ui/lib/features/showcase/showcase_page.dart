@@ -51,6 +51,14 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   void initState() {
     super.initState();
     _gridScroll.addListener(_onScroll);
+    final initialText = ref.read(showcaseSearchTextFilterProvider);
+    if (initialText != null && initialText.isNotEmpty) {
+      _searchCtrl.text = initialText;
+      _actressMode = false;
+      Future.microtask(() {
+        if (mounted) ref.read(showcaseSearchTextFilterProvider.notifier).setText(null);
+      });
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadData());
   }
 
@@ -635,6 +643,16 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
     ref.listen<String?>(showcaseActressFilterProvider, _onFilterChanged);
     ref.listen<String?>(showcaseTagFilterProvider, _onFilterChanged);
+    ref.listen<String?>(showcaseSearchTextFilterProvider, (prev, next) {
+      if (next != null && next.isNotEmpty && next != prev) {
+        _searchCtrl.text = next;
+        _actressMode = false;
+        Future.microtask(() {
+          if (mounted) ref.read(showcaseSearchTextFilterProvider.notifier).setText(null);
+        });
+        _scheduleLoad(Duration.zero);
+      }
+    });
     ref.listen(libraryRevisionProvider, (_, _) => _loadData());
 
     return Scaffold(

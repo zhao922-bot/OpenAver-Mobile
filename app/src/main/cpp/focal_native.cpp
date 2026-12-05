@@ -205,11 +205,12 @@ bool g_cascade_loaded = false;
 std::string g_cascade_path;
 
 int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
-               const char *cascade_path_utf8, float *out, int timeout_ms) {
+               const char *cascade_path_utf8, float *out, int timeout_ms,
+               float ratio = 0.71f) {
     if (rgb == nullptr || out == nullptr || width <= 0 || height <= 0 ||
         width > 10000 || height > 10000 || min_face <= 0 ||
         cascade_path_utf8 == nullptr || cascade_path_utf8[0] == '\0') {
-        return 0;
+        return -1;
     }
 
     try {
@@ -217,7 +218,7 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
         if (!g_cascade_loaded) {
             if (!unpack_cascade(g_cascade, cascade_path_utf8)) {
                 ALOGW("unable to unpack facefinder: %s", cascade_path_utf8);
-                return 0;
+                return -1;
             }
             g_cascade_path = cascade_path_utf8;
             g_cascade_loaded = true;
@@ -244,7 +245,12 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
             return 0;
         }
 
-        const int axis = (int(float(height) * 0.71f) < width) ? 0 : 1;
+        const float effective_ratio =
+            (std::isfinite(ratio) && ratio > 0.0f) ? ratio : 0.71f;
+        const int axis =
+            (static_cast<int>(static_cast<float>(height) * effective_ratio) < width)
+                ? 0
+                : 1;
         const std::vector<Cluster> clusters =
             strongest_cluster(faces, width, height, axis);
         if (clusters.empty() || clusters.front().weight <= 0.0f) {
@@ -256,10 +262,10 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
         return 1;
     } catch (const std::exception &e) {
         ALOGW("native focal detection failed: %s", e.what());
-        return 0;
+        return -1;
     } catch (...) {
         ALOGW("native focal detection failed");
-        return 0;
+        return -1;
     }
 }
 
@@ -270,7 +276,7 @@ int openaver_focal_detect(const uint8_t *rgb, int width, int height,
                           int min_face, const char *cascade_path_utf8,
                           float *out) {
     return detect_rgb(
-        rgb, width, height, min_face, cascade_path_utf8, out, 0
+        rgb, width, height, min_face, cascade_path_utf8, out, 0, 0.71f
     );
 }
 
@@ -279,7 +285,16 @@ int openaver_focal_detect_timed(const uint8_t *rgb, int width, int height,
                                 int min_face, const char *cascade_path_utf8,
                                 int timeout_ms, float *out) {
     return detect_rgb(
-        rgb, width, height, min_face, cascade_path_utf8, out, timeout_ms
+        rgb, width, height, min_face, cascade_path_utf8, out, timeout_ms, 0.71f
+    );
+}
+
+extern "C" __attribute__((visibility("default")))
+int openaver_focal_detect_timed_ratio(const uint8_t *rgb, int width, int height,
+                                      int min_face, const char *cascade_path_utf8,
+                                      int timeout_ms, float ratio, float *out) {
+    return detect_rgb(
+        rgb, width, height, min_face, cascade_path_utf8, out, timeout_ms, ratio
     );
 }
 

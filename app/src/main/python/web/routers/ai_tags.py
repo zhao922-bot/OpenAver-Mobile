@@ -29,7 +29,7 @@ from core.config import load_config
 from core.database import VideoRepository
 from core.logger import get_logger
 from core.path_utils import uri_to_local_fs_path
-from core.secret_fields import read_secret, resolve_secret
+from core.secret_fields import read_secret, resolve_secret_for_url
 from web.routers.collection import _normalize_to_uri  # noqa: PLC2701 — CD-188b-15 指定沿用 collection 的路徑正規化
 
 logger = get_logger(__name__)
@@ -77,17 +77,25 @@ class TagsTestRequest(BaseModel):
 
 
 def _tags_connection_config(body: TagsTestRequest):
-    from core.ai_services.connections import migrate_tags_connection
+    from core.ai_services.connections import migrate_tags_connection, provider_base_url
     config = copy.deepcopy(load_config())
     migrate_tags_connection(config)
     tags = config["ai_services"]["tags"]
+    stored_provider = str(tags.get("provider") or "")
+    stored_url = provider_base_url(stored_provider, tags)
     stored_key = str(tags.get("api_key") or "")
     for name in ("provider", "model", "base_url"):
         value = getattr(body, name)
         if value is not None:
             tags[name] = value
-    if body.api_key is not None:
-        tags["api_key"] = resolve_secret(body.api_key, stored_key)
+    target_provider = str(tags.get("provider") or "")
+    target_url = provider_base_url(target_provider, tags)
+    tags["api_key"] = resolve_secret_for_url(
+        "" if body.api_key is None else body.api_key,
+        stored_key,
+        target_url,
+        stored_url,
+    )
     return config
 
 

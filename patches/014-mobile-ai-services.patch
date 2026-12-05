@@ -5655,9 +5655,13 @@
 +    return extract_text(data)
 --- a/core/secret_fields.py
 +++ b/core/secret_fields.py
-@@ -9,12 +9,17 @@
+@@ -7,14 +7,20 @@
+ from __future__ import annotations
+ 
  import copy
- from typing import Any
+-from typing import Any
++from typing import Any, Optional
++from urllib.parse import urlsplit
  
 -# CD-114c-1: four opaque secrets. Single inventory for render_config_secrets.
 +# Single inventory for opaque secrets rendered to the browser.
@@ -5674,6 +5678,55 @@
  )
  
  # CD-114c-2: U+2022 BULLET × 4 (not ASCII *, not U+25CF).
+@@ -34,6 +40,48 @@
+     if len(value) <= 4:
+         return _MASK4
+     return _MASK4 + value[-4:]
++
++
++def is_masked_placeholder(value: str) -> bool:
++    """Return True if *value* uses the masked bullet placeholder prefix."""
++    return isinstance(value, str) and value.startswith(_MASK4)
++
++
++def secret_origin(url: str) -> Optional[tuple[str, str, int]]:
++    """Normalize an HTTP/HTTPS URL to ``(scheme, host, port)`` or ``None``."""
++    raw = (url or "").strip()
++    if not raw:
++        return None
++    parts = urlsplit(raw)
++    scheme = parts.scheme.lower()
++    if scheme not in ("http", "https"):
++        return None
++    host = (parts.hostname or "").lower()
++    if not host:
++        return None
++    try:
++        port = parts.port
++    except ValueError:
++        return None
++    if port is None:
++        port = 443 if scheme == "https" else 80
++    return (scheme, host, port)
++
++
++def resolve_secret_for_url(
++    incoming: str,
++    stored: str,
++    target_url: str,
++    stored_url: str,
++) -> str:
++    """Resolve an opaque secret, refusing to replay *stored* to another origin."""
++    if not incoming or is_masked_placeholder(incoming):
++        target_origin = secret_origin(target_url)
++        stored_origin = secret_origin(stored_url)
++        if stored and target_origin is not None and target_origin == stored_origin:
++            return stored
++        return ""
++    return incoming
+ 
+ 
+ def resolve_secret(incoming: str, stored: str) -> str:
 --- a/core/similar/canonicalize.py
 +++ b/core/similar/canonicalize.py
 @@ -99,3 +99,18 @@
@@ -5955,7 +6008,7 @@
 +        return self._rank_fused(target, top_k, vectors)
 --- /dev/null
 +++ b/core/user_tags_write.py
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,177 @@
 +"""user_tags_write.py — 共用 user_tags 寫入（DB + NFO），鎖內讀→算→寫。
 +
 +TASK-188b-T2a：從 web.routers.collection.post_user_tags 步驟 2–5 抽出。
@@ -5971,6 +6024,7 @@
 +from typing import Callable, List
 +
 +from core.logger import get_logger
++from core.nfo_utils import find_sidecar_nfos
 +from core.path_utils import uri_to_local_fs_path
 +from core.readonly_paths import resolve_owning_output_root
 +
@@ -6026,7 +6080,14 @@
 +        if video.output_dir:
 +            try:
 +                out_fs = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-+                nfo_candidates = list(out_fs.glob("*.nfo"))
++                nfo_candidates = sorted(
++                    (
++                        p
++                        for p in out_fs.iterdir()
++                        if p.is_file() and p.suffix.lower() == ".nfo"
++                    ),
++                    key=lambda p: p.name.casefold(),
++                )
 +                # 份數不是恰好一份時不猜（full-mode produce 是 holistic，正常恰有一份）
 +                if len(nfo_candidates) == 1:
 +                    nfo_updated = nfo_writer(str(nfo_candidates[0]), merged)
@@ -6034,7 +6095,12 @@
 +                logger.warning("[user-tags] 唯讀輸出夾 NFO 寫入失敗（忽略）: %s", e)
 +    else:
 +        try:
-+            nfo_path = str(Path(local_fs_path).with_suffix(".nfo"))
++            nfo_matches = find_sidecar_nfos(local_fs_path)
++            nfo_path = (
++                str(nfo_matches[0])
++                if nfo_matches
++                else str(Path(local_fs_path).with_suffix(".nfo"))
++            )
 +            nfo_exists = Path(nfo_path).exists()
 +            nfo_updated = nfo_writer(nfo_path, merged)
 +        except Exception as e:
@@ -6122,7 +6188,7 @@
 +        )
 --- /dev/null
 +++ b/web/routers/ai_services.py
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,326 @@
 +"""AI services endpoints for embeddings samples and consistency test (186-T3 / 187-T1).
 +
 +- GET  /api/ai/sample/embeddings
@@ -6165,7 +6231,7 @@
 +from core.ai_services.faces_config import active_in
 +from core.config import load_config
 +from core.logger import get_logger
-+from core.secret_fields import read_secret, resolve_secret
++from core.secret_fields import read_secret, resolve_secret_for_url
 +
 +logger = get_logger(__name__)
 +
@@ -6211,10 +6277,12 @@
 +    url = stored.get("url", "") if body.url is None else body.url
 +    model = stored.get("model", "") if body.model is None else body.model
 +    stored_key = read_secret(config, "ai_services.image_similar.api_key")
-+    if body.api_key is None:
-+        api_key = stored_key
-+    else:
-+        api_key = resolve_secret(body.api_key, stored_key)
++    api_key = resolve_secret_for_url(
++        "" if body.api_key is None else body.api_key,
++        stored_key,
++        url or "",
++        str(stored.get("url") or ""),
++    )
 +    return SimpleNamespace(url=url or "", api_key=api_key or "", model=model or "",
 +        provider=body.provider if body.provider is not None else stored.get("provider", "endpoint"))
 +
@@ -6224,10 +6292,12 @@
 +    url = stored.get("url", "") if body.url is None else body.url
 +    model = stored.get("model", "") if body.model is None else body.model
 +    stored_key = read_secret(config, "ai_services.faces.api_key")
-+    if body.api_key is None:
-+        api_key = stored_key
-+    else:
-+        api_key = resolve_secret(body.api_key, stored_key)
++    api_key = resolve_secret_for_url(
++        "" if body.api_key is None else body.api_key,
++        stored_key,
++        url or "",
++        str(stored.get("url") or ""),
++    )
 +    return SimpleNamespace(url=url or "", api_key=api_key or "", model=model or "",
 +        provider=body.provider if body.provider is not None else stored.get("provider", "endpoint"))
 +
@@ -6447,7 +6517,7 @@
 +    return await asyncio.to_thread(faces_recompute.start_rebuild)
 --- /dev/null
 +++ b/web/routers/ai_tags.py
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,333 @@
 +"""AI tags HTTP endpoints (TASK-188b-T9a / CD-188b-15)."""
 +
 +from __future__ import annotations
@@ -6479,7 +6549,7 @@
 +from core.database import VideoRepository
 +from core.logger import get_logger
 +from core.path_utils import uri_to_local_fs_path
-+from core.secret_fields import read_secret, resolve_secret
++from core.secret_fields import read_secret, resolve_secret_for_url
 +from web.routers.collection import _normalize_to_uri  # noqa: PLC2701 — CD-188b-15 指定沿用 collection 的路徑正規化
 +
 +logger = get_logger(__name__)
@@ -6527,17 +6597,25 @@
 +
 +
 +def _tags_connection_config(body: TagsTestRequest):
-+    from core.ai_services.connections import migrate_tags_connection
++    from core.ai_services.connections import migrate_tags_connection, provider_base_url
 +    config = copy.deepcopy(load_config())
 +    migrate_tags_connection(config)
 +    tags = config["ai_services"]["tags"]
++    stored_provider = str(tags.get("provider") or "")
++    stored_url = provider_base_url(stored_provider, tags)
 +    stored_key = str(tags.get("api_key") or "")
 +    for name in ("provider", "model", "base_url"):
 +        value = getattr(body, name)
 +        if value is not None:
 +            tags[name] = value
-+    if body.api_key is not None:
-+        tags["api_key"] = resolve_secret(body.api_key, stored_key)
++    target_provider = str(tags.get("provider") or "")
++    target_url = provider_base_url(target_provider, tags)
++    tags["api_key"] = resolve_secret_for_url(
++        "" if body.api_key is None else body.api_key,
++        stored_key,
++        target_url,
++        stored_url,
++    )
 +    return config
 +
 +

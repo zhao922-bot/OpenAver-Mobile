@@ -21,7 +21,7 @@ from fastapi import Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from core.config import iter_gallery_sources, load_config
+from core.config import iter_gallery_sources, load_config, validate_gallery_output_filename
 from core.data_root import resolve_gallery_output_path
 from core.database import VideoRepository, get_db_path
 from core.gallery_generator import HTMLGenerator
@@ -91,8 +91,21 @@ def view_list():
         gallery_config = config.get('gallery', {})
         output_dir = gallery_config.get('output_dir', '') or ''
         output_filename = gallery_config.get('output_filename', 'gallery_output.html')
+        try:
+            safe_filename = validate_gallery_output_filename(output_filename)
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": "invalid_output_filename"},
+            )
 
-        html_path = resolve_out(output_dir) / output_filename
+        output_root = resolve_out(output_dir)
+        html_path = (output_root / safe_filename).resolve()
+        if html_path.parent != output_root.resolve():
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": "invalid_output_filename"},
+            )
 
         if not html_path.exists():
             return HTMLResponse(

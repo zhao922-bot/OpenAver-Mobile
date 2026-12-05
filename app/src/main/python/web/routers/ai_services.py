@@ -40,7 +40,7 @@ from core.ai_services.samples import (
 from core.ai_services.faces_config import active_in
 from core.config import load_config
 from core.logger import get_logger
-from core.secret_fields import read_secret, resolve_secret
+from core.secret_fields import read_secret, resolve_secret_for_url
 
 logger = get_logger(__name__)
 
@@ -86,10 +86,12 @@ def _resolve_similar_cfg(body: SimilarTestRequest, config: dict) -> SimpleNamesp
     url = stored.get("url", "") if body.url is None else body.url
     model = stored.get("model", "") if body.model is None else body.model
     stored_key = read_secret(config, "ai_services.image_similar.api_key")
-    if body.api_key is None:
-        api_key = stored_key
-    else:
-        api_key = resolve_secret(body.api_key, stored_key)
+    api_key = resolve_secret_for_url(
+        "" if body.api_key is None else body.api_key,
+        stored_key,
+        url or "",
+        str(stored.get("url") or ""),
+    )
     return SimpleNamespace(url=url or "", api_key=api_key or "", model=model or "",
         provider=body.provider if body.provider is not None else stored.get("provider", "endpoint"))
 
@@ -99,10 +101,12 @@ def _resolve_faces_cfg(body: FacesTestRequest, config: dict) -> SimpleNamespace:
     url = stored.get("url", "") if body.url is None else body.url
     model = stored.get("model", "") if body.model is None else body.model
     stored_key = read_secret(config, "ai_services.faces.api_key")
-    if body.api_key is None:
-        api_key = stored_key
-    else:
-        api_key = resolve_secret(body.api_key, stored_key)
+    api_key = resolve_secret_for_url(
+        "" if body.api_key is None else body.api_key,
+        stored_key,
+        url or "",
+        str(stored.get("url") or ""),
+    )
     return SimpleNamespace(url=url or "", api_key=api_key or "", model=model or "",
         provider=body.provider if body.provider is not None else stored.get("provider", "endpoint"))
 

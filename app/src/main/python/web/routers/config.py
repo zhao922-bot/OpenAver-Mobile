@@ -43,6 +43,7 @@ from core.secret_fields import (
     read_secret,
     render_config_secrets,
     resolve_secret,
+    resolve_secret_for_url,
 )
 from core.database import VideoRepository, get_db_path, init_db
 from core import thumbnail_cache
@@ -782,9 +783,15 @@ class OllamaModelsRequest(BaseModel):
 
 @router.post("/ollama/models")
 async def post_ollama_models(request: OllamaModelsRequest) -> dict:
-    from core.ai_services.connections import fetch_provider_models
+    from core.ai_services.connections import fetch_provider_models, provider_base_url
     config = await asyncio.to_thread(load_config)
-    key = resolve_secret(request.api_key, read_secret(config, "translate.ollama.api_key"))
+    stored_ollama = (config.get("translate") or {}).get("ollama") or {}
+    key = resolve_secret_for_url(
+        request.api_key,
+        read_secret(config, "translate.ollama.api_key"),
+        request.url.strip(),
+        provider_base_url("ollama", stored_ollama),
+    )
     try:
         models = await fetch_provider_models("ollama", request.url.strip(), key)
         return {"success": True, "models": models}
@@ -817,7 +824,14 @@ async def test_ollama_model(request: OllamaTestRequest) -> dict:
         if locale == "ja":
             return {"success": True, "result": "ja_skip"}
 
-        key = resolve_secret(request.api_key, read_secret(config, "translate.ollama.api_key"))
+        from core.ai_services.connections import provider_base_url
+        stored_ollama = (config.get("translate") or {}).get("ollama") or {}
+        key = resolve_secret_for_url(
+            request.api_key,
+            read_secret(config, "translate.ollama.api_key"),
+            url,
+            provider_base_url("ollama", stored_ollama),
+        )
         service = OllamaTranslateService({"url": url, "model": request.model, "api_key": key}, locale)
         result = await service.translate_or_raise("新人女優デビュー")
         return {"success": True, "result": _config_text("ollama_response", locale, result=result)}

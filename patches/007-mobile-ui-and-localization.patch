@@ -140,7 +140,7 @@
      "api_error": "translate_failed",
 --- a/core/config.py
 +++ b/core/config.py
-@@ -8,6 +8,7 @@
+@@ -8,9 +8,11 @@
  - save_config()                    — 儲存設定至 config.json
  """
  
@@ -148,7 +148,11 @@
  import json
  import shutil
  import threading
-@@ -36,6 +37,14 @@
++from pathlib import Path
+ from typing import Callable, Dict, Literal, Optional, List
+ 
+ from pydantic import BaseModel, Field, field_validator
+@@ -36,6 +38,14 @@
  # asyncio.Lock 保護不到；且 plain Lock（非 RLock）—— public locked / private
  # unlocked 嚴格分層，鎖內絕不二次 acquire（mutator 契約禁呼 public API）。
  _config_write_lock = threading.Lock()
@@ -163,7 +167,7 @@
  
  
  class ConfigRootNotFinalizedError(Exception):
-@@ -116,12 +125,14 @@
+@@ -116,12 +126,14 @@
  class OllamaConfig(BaseModel):
      """串接結構：Ollama 配置"""
      url: str = "http://localhost:11434"
@@ -178,7 +182,7 @@
      model: str = "gemini-flash-lite-latest"  # 預設使用 latest 別名（自動路由可用版本）
  
  
-@@ -136,7 +147,15 @@
+@@ -136,7 +148,15 @@
  class ClaudeConfig(BaseModel):
      """串接結構：Claude 配置"""
      api_key: str = ""
@@ -194,7 +198,7 @@
  
  
  class MetatubeConfig(BaseModel):
-@@ -149,13 +168,14 @@
+@@ -149,13 +169,14 @@
  
  class TranslateConfig(BaseModel):
      enabled: bool = False
@@ -210,7 +214,41 @@
      claude: ClaudeConfig = ClaudeConfig()
  
      # 舊字段（保留向後兼容）
-@@ -204,8 +224,24 @@
+@@ -178,6 +199,21 @@
+ class CoverBadgesConfig(BaseModel):
+     enabled: bool = False
+     items: dict[str, bool] = {}      # 稀疏覆寫；缺 id 視為 True
++
++
++def validate_gallery_output_filename(value: str) -> str:
++    """Validate gallery.output_filename as a single safe basename."""
++    if not isinstance(value, str):
++        raise ValueError("output_filename must be a string")
++    cleaned = value.strip()
++    if (
++        not cleaned
++        or cleaned in {".", ".."}
++        or any(sep in cleaned for sep in ("/", "\\", "\x00", ":"))
++        or Path(cleaned).name != cleaned
++    ):
++        raise ValueError("invalid gallery output_filename")
++    return cleaned
+ 
+ 
+ class GalleryConfig(BaseModel):
+@@ -194,6 +230,11 @@
+ 
+     output_dir: str = ""
+     output_filename: str = "gallery_output.html"
++
++    @field_validator("output_filename")
++    @classmethod
++    def _validate_output_filename(cls, v):
++        return validate_gallery_output_filename(v)
+     path_mappings: dict = {}
+     min_size_mb: int = 0
+     default_mode: str = "image"
+@@ -204,8 +245,24 @@
      cover_badges: CoverBadgesConfig = CoverBadgesConfig()
  
  
@@ -235,7 +273,7 @@
  
  
  # Valid values for the window close-action preference（feature/82, single source of truth）.
-@@ -220,7 +256,7 @@
+@@ -220,7 +277,7 @@
      sidebar_collapsed: bool = False  # 側邊欄預設收合 (僅影響 Desktop)
      tutorial_completed: bool = False  # 新手引導是否已完成
      font_size: str = "md"  # 全站字體大小: xs, sm, md, lg, xl
@@ -244,7 +282,7 @@
      server_mode: bool = False  # LAN 伺服器模式開關（feature/80）
      close_action: Literal["ask", "tray", "exit"] = "ask"  # 視窗關閉行為（feature/82）
      auto_check_update: bool = True  # 啟動時檢查更新（feature/107）
-@@ -237,6 +273,40 @@
+@@ -237,6 +294,40 @@
      consecutive_timeout_count: int = 0
      judged_at_version: str = ""   # 累積目前這個 streak／disabled 狀態時的 App 版本號
      set_by_user: bool = False  # True = 使用者決定；自動關閉／版本 reset 不得覆寫
@@ -285,7 +323,7 @@
  
  
  class AppConfig(BaseModel):
-@@ -251,6 +321,44 @@
+@@ -251,6 +342,44 @@
      thumbnail_cache_enabled: bool = False  # 縮圖快取開關（feature/71 T2）；預設關閉；top-level additive migration 補缺漏
      metatube: MetatubeConfig = MetatubeConfig()  # CD-63b-3；Pydantic default 自動補缺漏（no migration needed）
      focal_device: FocalDeviceState = FocalDeviceState()
@@ -330,7 +368,7 @@
  
  
  # ============ 載入 / 儲存 ============
-@@ -302,345 +410,431 @@
+@@ -302,345 +431,430 @@
          return False
  
  
@@ -503,8 +541,12 @@
 +            need_save = True
 +            logger.info("[Config] 遷移配置：添加 Claude 支持")
 +
++    if 'scraper' not in raw_config or not isinstance(raw_config.get('scraper'), dict):
++        raw_config['scraper'] = {}
++        need_save = True
++    scraper = raw_config['scraper']
++
 +    # Migration: folder_format → folder_layers（舊版只存 folder_format）
-+    scraper = raw_config.get('scraper', {})
 +    if 'folder_layers' not in scraper and 'folder_format' in scraper:
 +        folder_format = scraper['folder_format'].replace('\\', '/')
 +        scraper['folder_layers'] = [
@@ -515,19 +557,16 @@
 +        need_save = True
 +
 +    # 確保 scraper.suffix_keywords 存在（Fix-1 版本標記）
-+    scraper = raw_config.get('scraper', {})
 +    if 'suffix_keywords' not in scraper:
 +        scraper['suffix_keywords'] = ['-cd1', '-cd2', '-4k', '-uc']
 +        need_save = True
 +
 +    # 確保 scraper.jellyfin_mode 存在（Fix-6 Jellyfin 圖片模式）
-+    scraper = raw_config.get('scraper', {})
 +    if 'jellyfin_mode' not in scraper:
 +        scraper['jellyfin_mode'] = False
 +        need_save = True
 +
 +    # Migration: scraper.jellyfin_mode(bool) → scraper.external_manager(str)（Fix-72b）
-+    scraper = raw_config.get('scraper', {})
 +    if 'external_manager' not in scraper:
 +        scraper['external_manager'] = (
 +            'jellyfin' if scraper.get('jellyfin_mode', False) else 'off'
@@ -540,13 +579,11 @@
 +        need_save = True
 +
 +    # 確保 scraper.download_sample_images 存在（Task 38e 拆分 extrafanart 下載）
-+    scraper = raw_config.get('scraper', {})
 +    if 'download_sample_images' not in scraper:
 +        scraper['download_sample_images'] = False
 +        need_save = True
 +
 +    # 確保 scraper.strm_path_mappings 存在（TASK-90a-T2：strm 路徑映射表）
-+    scraper = raw_config.get('scraper', {})
 +    if 'strm_path_mappings' not in scraper:
 +        scraper['strm_path_mappings'] = {}
 +        need_save = True
@@ -1078,7 +1115,7 @@
              _save_config_unlocked(raw_config)
  
          return raw_config
-@@ -648,10 +842,47 @@
+@@ -648,10 +862,47 @@
      return AppConfig().model_dump()
  
  
@@ -1129,7 +1166,7 @@
  
  
  def _save_config_unlocked(config: dict) -> None:
-@@ -672,6 +903,7 @@
+@@ -672,6 +923,7 @@
  
      with atomic_write(CONFIG_PATH, mode='w', encoding='utf-8') as f:
          json.dump(config, f, indent=2, ensure_ascii=False)
@@ -1137,7 +1174,7 @@
  
  
  def save_config(config: dict) -> None:
-@@ -691,16 +923,19 @@
+@@ -691,16 +943,19 @@
      mutate_config / reset_config_file）—— 會在已持鎖時二次 acquire → 自我死鎖。
      """
      with _config_write_lock:
@@ -1588,15 +1625,17 @@
 +    raise build_error(TAG, "api_error", None, "", "vision retry exhausted")
 --- a/core/readonly_producer.py
 +++ b/core/readonly_producer.py
-@@ -43,6 +43,7 @@
+@@ -43,7 +43,9 @@
  from core.focal import requires_face_detection
  from core.focal_trigger import maybe_submit_video_focal, schedule_focal_after_cover_write
  from core.gallery_scanner import IMAGE_EXTENSIONS, VideoScanner, fast_scan_directory
 +from core.i18n import get_config_locale, t as i18n_t
  from core.logger import get_logger
++from core.nfo_utils import find_sidecar_nfos
  from core.nfo_read import (
      nfo_actor_names,
-@@ -67,6 +68,15 @@
+     nfo_first_text,
+@@ -67,6 +69,15 @@
  from core.video_extensions import get_video_extensions
  
  logger = get_logger(__name__)
@@ -1612,7 +1651,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -379,6 +389,8 @@
+@@ -379,6 +390,8 @@
      scraper_data: Optional[dict] = None,
      source: Optional[str] = None,
      javbus_lang: Optional[str] = None,
@@ -1621,7 +1660,17 @@
  ) -> tuple:
      """Metadata + cover two-axis decision for one source file (CD-104-3a).
  
-@@ -477,9 +489,15 @@
+@@ -455,7 +468,8 @@
+     the scrape/rescrape write path (`source_media is None` in
+     `_write_movie_assets`) stays byte-identical to before this fix.
+     """
+-    nfo_path = Path(src_fs_path).with_suffix('.nfo')
++    _sidecar_nfos = find_sidecar_nfos(src_fs_path)
++    nfo_path = _sidecar_nfos[0] if _sidecar_nfos else Path(src_fs_path).with_suffix('.nfo')
+     root = None
+     if nfo_path.exists():
+         _, root = parse_nfo(str(nfo_path))
+@@ -477,9 +491,15 @@
          # javbus_lang instead of hardcoding source="auto" — mirrors the
          # rescrape branch's dispatch below.
          elif source and source not in (None, 'auto'):
@@ -1639,7 +1688,7 @@
  
          nfo_thumb = root.findtext('thumb') if valid_nfo else None
          cover_fs = VideoScanner().find_cover_image(src_fs_path, nfo_thumb=nfo_thumb)
-@@ -551,9 +569,15 @@
+@@ -551,9 +571,15 @@
          if scraper_data:
              meta = scraper_data
          elif source and source not in (None, 'auto'):
@@ -1657,7 +1706,7 @@
          cover_strategy = ('download', meta['cover']) if meta and meta.get('cover') else ('none',)
  
      if meta is None:
-@@ -1036,6 +1060,9 @@
+@@ -1036,6 +1062,9 @@
      after_produce: Optional[Callable[[], None]] = None,
      focal_before_cover_recheck: bool = False,
      preserve_title: bool = False,
@@ -1667,7 +1716,7 @@
  ) -> EnrichResult:
      """單片/批次唯讀 enrich 共用的「產出核心」——薄搬移自
      `web/routers/scraper.py` 單片 enrich 端點（POST /enrich-single）的唯讀分支
-@@ -1082,13 +1109,15 @@
+@@ -1082,13 +1111,15 @@
      compute 呼叫、step 11 的 `if cover_written:` focal 區塊）本身的內容不因
      這個旗標而改變，只有先後順序被此旗標決定。
      """
@@ -1684,7 +1733,7 @@
      )
      if not meta:
          # FIX P2-A / FIX#4 (P2 parity closeout): mirror non-readonly
-@@ -1103,7 +1132,14 @@
+@@ -1103,7 +1134,14 @@
          # step 3
          repo = repo_factory()
          _readonly_stub_not_found(repo, canonical, number, fs_path)
@@ -15253,14 +15302,17 @@
      # re-read record
 --- a/web/routers/claude_translate.py
 +++ b/web/routers/claude_translate.py
-@@ -23,6 +23,7 @@
+@@ -23,8 +23,9 @@
  )
  from core.cloud_translate import settings_error_key
  from core.config import load_config
 +from core.ai_services.connections import provider_base_url, requires_api_key
  from core.logger import get_logger
- from core.secret_fields import read_secret, resolve_secret
+-from core.secret_fields import read_secret, resolve_secret
++from core.secret_fields import read_secret, resolve_secret_for_url
  from core.translate_service import build_cloud_translate_prompt
+ 
+ logger = get_logger(__name__)
 @@ -33,6 +34,7 @@
  
  class ModelsRequest(BaseModel):
@@ -15277,16 +15329,36 @@
      model: str = ""
  
  
-@@ -65,7 +68,7 @@
+@@ -54,8 +57,14 @@
+     error: str = ""
+ 
+ 
+-def _resolve_claude_key(request_key: str, config: dict) -> str:
+-    return resolve_secret(request_key, read_secret(config, "translate.claude.api_key"))
++def _resolve_claude_key(request_key: str, config: dict, target_base_url: str = "") -> str:
++    stored_claude = (config.get("translate") or {}).get("claude") or {}
++    return resolve_secret_for_url(
++        request_key,
++        read_secret(config, "translate.claude.api_key"),
++        provider_base_url("claude", {"base_url": target_base_url}),
++        provider_base_url("claude", stored_claude),
++    )
+ 
+ 
+ @router.post("/models", response_model=ModelsResponse)
+@@ -63,9 +72,9 @@
+     """查詢 Anthropic 可用模型，過濾／排序後回 Haiku／Sonnet 清單。"""
+     default_model = DEFAULT_CLAUDE_MODEL
      config = await asyncio.to_thread(load_config)
-     key = _resolve_claude_key(request.api_key, config)
+-    key = _resolve_claude_key(request.api_key, config)
++    key = _resolve_claude_key(request.api_key, config, request.base_url)
  
 -    if not key:
 +    if not key and requires_api_key("claude", request.base_url):
          return ModelsResponse(
              success=False,
              default_model=default_model,
-@@ -73,7 +76,7 @@
+@@ -73,7 +82,7 @@
          )
  
      try:
@@ -15295,9 +15367,12 @@
          models = pick_translate_models(data)
          latest_haiku = next((m for m in models if "haiku" in m.lower()), "")
          return ModelsResponse(
-@@ -106,10 +109,10 @@
+@@ -104,12 +113,12 @@
+         return TestTranslateResponse(success=False, error="missing_model")
+ 
      config = await asyncio.to_thread(load_config)
-     key = _resolve_claude_key(request.api_key, config)
+-    key = _resolve_claude_key(request.api_key, config)
++    key = _resolve_claude_key(request.api_key, config, request.base_url)
  
 -    if not key:
 +    if not key and requires_api_key("claude", request.base_url):
@@ -15308,7 +15383,7 @@
      if locale == "ja":
          return TestTranslateResponse(success=True, translation="ja_skip")
  
-@@ -118,7 +121,7 @@
+@@ -118,7 +127,7 @@
  
      try:
          translation = await request_translation(
@@ -15319,14 +15394,18 @@
      except AnthropicError as e:
 --- a/web/routers/gemini.py
 +++ b/web/routers/gemini.py
-@@ -5,6 +5,7 @@
+@@ -5,9 +5,10 @@
  - POST /api/gemini/test - 測試 API Key 並獲取可用模型
  """
  
 +from core.ai_services.connections import provider_base_url, requires_api_key
  from core.logger import get_logger
  from core.config import load_config
- from core.secret_fields import read_secret, resolve_secret
+-from core.secret_fields import read_secret, resolve_secret
++from core.secret_fields import read_secret, resolve_secret_for_url
+ from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, settings_error_key
+ from core.gemini_client import request_translation
+ from core.translate_service import build_cloud_translate_prompt
 @@ -33,6 +34,7 @@
  class TestRequest(BaseModel):
      """測試 Gemini API Key 請求"""
@@ -15343,7 +15422,7 @@
      model: str = "gemini-flash-lite-latest"
  
  
-@@ -79,7 +82,7 @@
+@@ -79,16 +82,24 @@
      Returns:
          TestResponse: 包含成功狀態和模型列表
      """
@@ -15352,7 +15431,16 @@
          raise HTTPException(status_code=400, detail="API Key is required")
  
      config = await asyncio.to_thread(load_config)
-@@ -87,8 +90,8 @@
+-    key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key")).strip()
++    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
++    target_url = provider_base_url("gemini", {"base_url": request.base_url})
++    stored_url = provider_base_url("gemini", stored_gemini)
++    key = resolve_secret_for_url(
++        request.api_key,
++        read_secret(config, "translate.gemini.api_key"),
++        target_url,
++        stored_url,
++    ).strip()
  
      try:
          # 調用 Gemini API 獲取模型列表
@@ -15363,11 +15451,23 @@
  
          async with httpx.AsyncClient() as client:
              response = await client.get(url, headers=headers, timeout=30.0)
-@@ -163,10 +166,10 @@
+@@ -161,12 +172,20 @@
+ async def test_gemini_translate(request: TestTranslateRequest):
+     """測試 Gemini 翻譯；與搜尋頁真翻譯共用 request_translation 路徑。"""
      config = await asyncio.to_thread(load_config)
-     key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key"))
- 
+-    key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key"))
+-
 -    if not key:
++    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
++    target_url = provider_base_url("gemini", {"base_url": request.base_url})
++    stored_url = provider_base_url("gemini", stored_gemini)
++    key = resolve_secret_for_url(
++        request.api_key,
++        read_secret(config, "translate.gemini.api_key"),
++        target_url,
++        stored_url,
++    )
++
 +    if not key and requires_api_key("gemini", request.base_url):
          return TestTranslateResponse(success=False, error="missing_key")
  
@@ -15376,7 +15476,7 @@
      if locale == "ja":
          return TestTranslateResponse(success=True, translation="ja_skip")
  
-@@ -176,7 +179,8 @@
+@@ -176,7 +195,8 @@
  
      try:
          translation = await request_translation(
@@ -15395,7 +15495,8 @@
 +from core.ai_services.connections import provider_base_url, requires_api_key
  from core.logger import get_logger
  from core.config import load_config
- from core.secret_fields import read_secret, resolve_secret
+-from core.secret_fields import read_secret, resolve_secret
++from core.secret_fields import read_secret, resolve_secret_for_url
  from core.translate_service import build_cloud_translate_prompt
  from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, settings_error_key
 -from core.openai_client import request_translation
@@ -15408,12 +15509,10 @@
  
  from fastapi import APIRouter
  from pydantic import BaseModel
-@@ -49,6 +55,31 @@
-     success: bool
-     translation: str = ""
+@@ -51,6 +57,34 @@
      error: str = ""
-+
-+
+ 
+ 
 +class OfficialModelsRequest(BaseModel):
 +    base_url: str = ""
 +    api_key: str = ""
@@ -15432,24 +15531,52 @@
 +    model: str = ""
 +
 +
-+def _resolve_openai_official_key(request_key: str, config: dict) -> str:
-+    return resolve_secret(
++def _resolve_openai_official_key(request_key: str, config: dict, target_base_url: str = "") -> str:
++    stored_official = (config.get("translate") or {}).get("openai_official") or {}
++    return resolve_secret_for_url(
 +        request_key,
 +        read_secret(config, "translate.openai_official.api_key"),
++        provider_base_url("openai_official", {"base_url": target_base_url}),
++        provider_base_url("openai_official", stored_official),
 +    )
- 
- 
++
++
  @router.post("/models", response_model=ModelsResponse)
-@@ -142,7 +173,7 @@
+ async def fetch_openai_models(request: ModelsRequest):
+     """
+@@ -70,7 +104,13 @@
+         return ModelsResponse(success=False, error="missing_base_url")
  
      config = await asyncio.to_thread(load_config)
-     key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
+-    key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
++    stored_openai = (config.get("translate") or {}).get("openai") or {}
++    key = resolve_secret_for_url(
++        request.api_key,
++        read_secret(config, "translate.openai.api_key"),
++        request.base_url,
++        str(stored_openai.get("base_url") or ""),
++    )
+     key = (key or "").strip()
+ 
+     base_url = request.base_url.rstrip("/")
+@@ -141,8 +181,14 @@
+     test_title = "新人女優デビュー"
+ 
+     config = await asyncio.to_thread(load_config)
+-    key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
 -    locale = config.get("general", {}).get("locale", "zh-TW")
++    stored_openai = (config.get("translate") or {}).get("openai") or {}
++    key = resolve_secret_for_url(
++        request.api_key,
++        read_secret(config, "translate.openai.api_key"),
++        request.base_url,
++        str(stored_openai.get("base_url") or ""),
++    )
 +    locale = config.get("general", {}).get("locale", "zh-CN")
  
      # F2: ja short-circuit — 與 translate_service.py 的行為保持一致
      if locale == "ja":
-@@ -168,3 +199,94 @@
+@@ -168,3 +214,94 @@
          # 只記型別名：例外字串可能含金鑰
          logger.error("[OpenAI] 測試翻譯失敗: %s", type(e).__name__)
          return TestTranslateResponse(success=False, error="translate_failed")
@@ -15459,7 +15586,7 @@
 +async def fetch_openai_official_models(request: OfficialModelsRequest):
 +    """Return chat-capable models from the fixed official OpenAI endpoint."""
 +    config = await asyncio.to_thread(load_config)
-+    key = (_resolve_openai_official_key(request.api_key, config) or "").strip()
++    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
 +    if not key and requires_api_key("openai_official", request.base_url):
 +        return OfficialModelsResponse(success=False, error="missing_key")
 +
@@ -15514,7 +15641,7 @@
 +        return TestTranslateResponse(success=False, error="missing_model")
 +
 +    config = await asyncio.to_thread(load_config)
-+    key = (_resolve_openai_official_key(request.api_key, config) or "").strip()
++    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
 +    if not key and requires_api_key("openai_official", request.base_url):
 +        return TestTranslateResponse(success=False, error="missing_key")
 +
@@ -29246,7 +29373,7 @@ HcmV?d00001
  
 --- /dev/null
 +++ b/web/static/js/components/mobile-back.js
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,250 @@
 +/**
 + * Android hardware-back bridge for the embedded WebView.
 + *
@@ -29385,8 +29512,8 @@ HcmV?d00001
 +        // Close dialogs and media before the page's sorting menu and toolbar.
 +        return closeFlag(page, 'displayOpen', null)
 +            || closeFlag(page, '_maskVisible', 'cancelMask')
-+            || closeFlag(page, '_pillEditor', '_cancelPillEditor')
-+            || closeFlag(page, '_releaseEditor', '_cancelReleaseEditor')
++            || closeNonNull(page, '_pillEditor', '_cancelPillEditor')
++            || closeNonNull(page, '_releaseEditor', '_cancelReleaseEditor')
 +            || closeFlag(page, 'similarModeMobileOpen', 'closeMobilePanel')
 +            || closeFlag(page, 'similarModeOpen', 'closeSimilarMode')
 +            || closeFlag(page, 'removeActressModalOpen', 'cancelRemoveActressModal')
@@ -29444,6 +29571,8 @@ HcmV?d00001
 +        if (!page) return false;
 +        var overlayHandled = closeFlag(page, 'dirtyCheckModalOpen', 'dirtyCheckCancel')
 +            || closeFlag(page, 'maintenanceSourceModalOpen', 'closeMaintenanceSourcePicker')
++            || closeFlag(page, 'plotTranslationConfirmOpen', 'keepOriginalPlots')
++            || closeFlag(page, 'renamePreviewOpen', 'closeRenamePreview')
 +            || closeFlag(page, 'missingConfirmModalOpen', 'cancelLargeMissingEnrich')
 +            || closeFlag(page, 'nfoUpdateConfirmModalOpen', 'cancelNfoUpdate')
 +            || closeFlag(page, 'deleteAliasGroupModalOpen', 'cancelDeleteAliasGroupModal')
@@ -30671,7 +30800,7 @@ HcmV?d00001
          },
  
          get isBusy() {
-@@ -119,6 +229,67 @@
+@@ -119,6 +229,68 @@
  
          get doneActionsVisible() {
              return this.state === 'done' && this.outputPath !== '';
@@ -30703,10 +30832,11 @@ HcmV?d00001
 +                    id: source.id,
 +                    display_name: source.display_name_raw || source.display_name_key || source.id,
 +                    disabled: false,
++                    requires_cf: Boolean(source.requires_cf),
 +                });
 +            }
 +            for (const [id, display_name] of reserved) {
-+                options.push({ id, display_name, disabled: false });
++                options.push({ id, display_name, disabled: false, requires_cf: true });
 +            }
 +            return options;
 +        },
@@ -30739,7 +30869,7 @@ HcmV?d00001
          },
  
          get generateButtonText() {
-@@ -173,14 +344,6 @@
+@@ -173,14 +345,6 @@
  
          // ===== Lifecycle =====
          async init() {
@@ -30754,7 +30884,7 @@ HcmV?d00001
              // T5.1: 接入統一 page lifecycle
              // 提前到所有 await 之前註冊：closure 讀的都是 this.* runtime state，
              // 提前註冊不改變行為；但避免 loadConfig fetch 卡住時離頁 dirty-guard /
-@@ -212,13 +375,18 @@
+@@ -212,13 +376,18 @@
                      },
                      onBeforeUnload: () => {
                          const guard = this.shouldWarnBeforeLeave();
@@ -30774,7 +30904,7 @@ HcmV?d00001
                          // T2(40c): abort jellyfin check fetch
                          if (this._jellyfinCheckController) {
                              this._jellyfinCheckController.abort();
-@@ -233,6 +401,10 @@
+@@ -233,6 +402,10 @@
                              this._enrichAbortController.abort();
                              this._enrichAbortController = null;
                          }
@@ -30785,7 +30915,7 @@ HcmV?d00001
                          // TASK-94 Codex P1：離頁時清最後一片 flush dwell timer，避免 timer 事後
                          // 觸發 finalize（checkMissing fetch / state 變更）clobber 已離頁狀態。
                          if (this._flushTimer) {
-@@ -246,6 +418,7 @@
+@@ -246,6 +419,7 @@
              // 初始載入
              await this.loadConfig();
              this.loadStats();
@@ -30793,7 +30923,7 @@ HcmV?d00001
  
              // T7b: 恢復日誌（logOutput 為 scanner.html 靜態 x-ref 元素，
              // init 時早已 mount，直接同步還原、無需等 $nextTick）
-@@ -260,7 +433,7 @@
+@@ -260,7 +434,7 @@
                  try {
                      const items = JSON.parse(pending);
                      if (Array.isArray(items) && items.length > 0) {
@@ -30802,7 +30932,7 @@ HcmV?d00001
                          this.resumePillVisible = true;
                      }
                  } catch { localStorage.removeItem('avlist_enrich_pending'); }
-@@ -305,6 +478,14 @@
+@@ -305,6 +479,14 @@
                  if (result.success) {
                      this.config = result.data;
                      this.directories = this.config.gallery?.directories || [];
@@ -30817,7 +30947,7 @@ HcmV?d00001
                      // response-only：後端解析出的實際輸出路徑，供「輸出到」顯示
                      this.resolvedGalleryOutputPath = result.resolved?.gallery_output_path || '';
  
-@@ -358,7 +539,8 @@
+@@ -358,7 +540,8 @@
  
                          if (stats.last_run) {
                              const lastRun = new Date(stats.last_run);
@@ -30827,7 +30957,7 @@ HcmV?d00001
                                  month: 'numeric',
                                  day: 'numeric',
                                  hour: '2-digit',
-@@ -377,6 +559,25 @@
+@@ -377,6 +560,25 @@
              }
          },
  
@@ -30853,7 +30983,7 @@ HcmV?d00001
          async clearCache() {
              this.clearCacheLoading = true;
              try {
-@@ -387,6 +588,10 @@
+@@ -387,14 +589,32 @@
                      this.statTotal = 0;
                      this.statsVisible = false;
                      this.nfoUpdateVisible = false;
@@ -30864,16 +30994,30 @@ HcmV?d00001
                      this.jellyfinImageVisible = false;
                      this.jellyfinCheckState = 'idle';
                      this.clearCacheModalOpen = false;
-@@ -394,6 +599,8 @@
+-                    // T10: reset missing pill state
++                    // T10: reset missing pill & element backfill counts/queues
                      this.missingPillVisible = false;
                      this.resumePillVisible = false;
++                    this.missingBothCount = 0;
++                    this.missingNfoCount = 0;
++                    this.missingCoverCount = 0;
++                    this.untranslatedTitleCount = 0;
++                    this.missingSampleCount = 0;
++                    this.missingPlotCount = 0;
++                    this.untranslatedTitleItems = [];
++                    this.missingSampleItems = [];
++                    this.missingPlotItems = [];
++                    this.pendingPlotTranslation = null;
++                    this.pendingPlotTranslations = [];
                      this.missingItems = [];
 +                    this.missingCoverItems = [];
 +                    this.pendingEnrichItems = [];
                      localStorage.removeItem('avlist_enrich_pending');
++                    localStorage.removeItem('avlist_plot_translation_pending');
                  } else {
                      this.showToast(window.t('scanner.toast.clear_failed', { error: result.error || window.t('common.unknown_error') }), 'error');
-@@ -455,27 +662,7 @@
+                 }
+@@ -455,27 +675,7 @@
  
          // ===== Folder Management =====
          async selectFolder() {
@@ -30902,7 +31046,7 @@ HcmV?d00001
          },
  
          addFolderPath(folderPath) {
-@@ -536,8 +723,6 @@
+@@ -536,8 +736,6 @@
              clearTimeout(_dragTimeoutHandle);
              _dragTimeoutHandle = null;
              if (this.showDragOverlay) this.showDragOverlay = false;
@@ -30911,7 +31055,7 @@ HcmV?d00001
              this.showToast(window.t('scanner.toast.browse_dir_fallback'), 'info');
              this.openBrowseDir('scanner', (path) => { this.addFolderPath(path); });
          },
-@@ -636,6 +821,9 @@
+@@ -636,6 +834,9 @@
          addLog(level, message) {
              // T7d: 加入結構化陣列
              this.logEntries.push({ level, message, timestamp: Date.now() });
@@ -30921,7 +31065,7 @@ HcmV?d00001
  
              const cls = level === 'error' ? 'log-error' :
                          level === 'warn' ? 'log-warn' : 'log-info';
-@@ -662,13 +850,30 @@
+@@ -662,13 +863,30 @@
  
              // 儲存到 localStorage
              localStorage.setItem('avlist_logs', this.logHtml);
@@ -30952,7 +31096,7 @@ HcmV?d00001
              const wasGenerating = localStorage.getItem('avlist_generating') === 'true';
  
              if (savedLogs) {
-@@ -709,14 +914,27 @@
+@@ -709,14 +927,27 @@
  
          clearLogs() {
              localStorage.removeItem('avlist_logs');
@@ -30980,7 +31124,7 @@ HcmV?d00001
          clearLogsDisplay() {
              this.logHtml = '';
              this.logEntries = [];
-@@ -758,7 +976,11 @@
+@@ -758,7 +989,11 @@
          },
  
          confirmClearAll() {
@@ -30993,7 +31137,7 @@ HcmV?d00001
              if (!hasLogs) {
                  this.showToast(window.t('scanner.toast.no_logs'), 'info');
                  return;
-@@ -768,6 +990,155 @@
+@@ -768,6 +1003,155 @@
              if (confirm(window.t('scanner.toast.confirm_clear_logs'))) {
                  this.clearLogs();
                  this.showToast(window.t('scanner.toast.logs_cleared'), 'success');
@@ -31149,7 +31293,7 @@ HcmV?d00001
              }
          },
  
-@@ -792,9 +1163,7 @@
+@@ -792,9 +1176,7 @@
  
              // 重置狀態
              this.state = 'generating';
@@ -31160,7 +31304,7 @@ HcmV?d00001
              this.outputPath = '';
              this.nfoUpdateVisible = false;
              this.clearLogs();
-@@ -812,19 +1181,24 @@
+@@ -812,19 +1194,24 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -31188,7 +31332,7 @@ HcmV?d00001
                          localStorage.removeItem('avlist_state');  // 清除 viewer 狀態
  
                          // 處理 NFO 更新提示
-@@ -868,6 +1242,15 @@
+@@ -868,6 +1255,15 @@
                              this.showToast(window.t('scanner.toast.generate_success', { count: data.video_count }), 'success');
                          }
  
@@ -31204,7 +31348,7 @@ HcmV?d00001
                          // a5: Windows 長路徑警告
                          if (data.long_paths && data.long_paths.length > 0) {
                              this.showToast(
-@@ -890,24 +1273,24 @@
+@@ -890,24 +1286,24 @@
                      } else if (data.type === 'error') {
                          this.eventSource.close();
                          this.eventSource = null;
@@ -31233,7 +31377,7 @@ HcmV?d00001
                  localStorage.setItem('avlist_generating', 'false');
                  console.error('[Scanner] generate error:', e);
                  this.showToast(window.t('scanner.toast.generate_error'), 'error', 4000);
-@@ -915,26 +1298,64 @@
+@@ -915,26 +1311,64 @@
          },
  
          // ===== T7b: NFO Update Flow =====
@@ -31305,7 +31449,7 @@ HcmV?d00001
  
                  this.eventSource.onmessage = (event) => {
                      const data = JSON.parse(event.data);
-@@ -943,55 +1364,162 @@
+@@ -943,55 +1377,162 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -31480,7 +31624,7 @@ HcmV?d00001
          // ===== T6d: Jellyfin Image Update Flow =====
          async runJellyfinImageUpdate() {
              if (this.isGenerating) return;
-@@ -1002,9 +1530,7 @@
+@@ -1002,9 +1543,7 @@
              }
  
              this.state = 'jellyfinUpdating';
@@ -31491,7 +31635,7 @@ HcmV?d00001
              this.clearLogs();
  
              localStorage.setItem('avlist_generating', 'true');
-@@ -1019,14 +1545,13 @@
+@@ -1019,14 +1558,13 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -31508,7 +31652,7 @@ HcmV?d00001
                          // TASK-111 P2-b 後續（codex delta review）：done 不再必然代表「全數完成」——
                          // 批次跑到一半若把 external_manager 切成 off，後端會在下一部片 break 並送
                          // done(updated=已完成筆數)。這裡若無條件補滿 progressTotal，UI 會顯示 3/3
-@@ -1035,9 +1560,14 @@
+@@ -1035,9 +1573,14 @@
                          this.progressCurrent = (typeof data.updated === 'number')
                              ? data.updated
                              : this.progressTotal;
@@ -31524,7 +31668,7 @@ HcmV?d00001
  
                          // T3(40c) Codex fix: update 完成後重設 jellyfin check 狀態，讓觸發列重新出現
                          this.jellyfinImageVisible = false;
-@@ -1045,7 +1575,13 @@
+@@ -1045,7 +1588,13 @@
                          this.jellyfinItems = [];
                          this.jellyfinCheckState = 'idle';
  
@@ -31539,7 +31683,7 @@ HcmV?d00001
                          if (data.message) {
                              this.addLog('info', data.message);
                          }
-@@ -1053,24 +1589,24 @@
+@@ -1053,24 +1602,24 @@
                      } else if (data.type === 'error') {
                          this.eventSource.close();
                          this.eventSource = null;
@@ -31568,7 +31712,7 @@ HcmV?d00001
                  localStorage.setItem('avlist_generating', 'false');
                  console.error('[Scanner] runJellyfinImageUpdate error:', e);
                  this.showToast(window.t('scanner.toast.jellyfin_update_error'), 'error', 4000);
-@@ -1078,6 +1614,21 @@
+@@ -1078,6 +1627,21 @@
          },
  
          // ===== T7b: Utility =====
@@ -31590,7 +31734,7 @@ HcmV?d00001
          copyOutputPath() {
              if (!this.outputPath) return;
  
-@@ -1097,5 +1648,6 @@
+@@ -1097,5 +1661,6 @@
                  }
              });
          },
@@ -31781,7 +31925,7 @@ HcmV?d00001
                      number: i.number,
                      path: i.file_path,
                      note: window.t('scanner.stats.missing_cover_tag'),
-@@ -66,38 +214,646 @@
+@@ -66,38 +214,651 @@
          get missingCoverDrilldownPayload() {
              return { title: window.t('scanner.stats.missing_cover_prefix'), items: this.missingCoverDrilldownItems, footnote: window.t('scanner.stats.missing_list_footnote') };
          },
@@ -32156,6 +32300,11 @@ HcmV?d00001
 +                if (Array.isArray(d.pending_plot_translations)) {
 +                    this.pendingPlotTranslations = d.pending_plot_translations;
 +                    this._savePendingPlotTranslations();
++                    const activeId = this.pendingPlotTranslation?.batch_id;
++                    const matched = activeId
++                        ? this.pendingPlotTranslations.find(b => b.batch_id === activeId)
++                        : null;
++                    this.pendingPlotTranslation = matched || this.pendingPlotTranslations[0] || null;
 +                }
 +                this.untranslatedTitleItems = Array.isArray(d.untranslated_title_items)
 +                    ? d.untranslated_title_items
@@ -32438,7 +32587,7 @@ HcmV?d00001
  
              // TASK-13: 大批量 confirm gate — > 500 筆彈 modal，等用戶按確認才繼續
              if (!skipConfirm && this.missingItems.length > 500) {
-@@ -109,14 +865,17 @@
+@@ -109,14 +870,17 @@
              this.missingEnrichOffset = 0;
              this.missingEnrichSuccess = 0;
              this.missingEnrichFailed = 0;
@@ -32459,7 +32608,7 @@ HcmV?d00001
              this.clearLogs();
  
              const controller = new AbortController();
-@@ -136,7 +895,10 @@
+@@ -136,7 +900,10 @@
                          resp = await fetch('/api/batch-enrich', {
                              method: 'POST',
                              headers: { 'Content-Type': 'application/json' },
@@ -32471,7 +32620,7 @@ HcmV?d00001
                              signal: controller.signal,
                          });
                      } catch (fetchErr) {
-@@ -146,7 +908,7 @@
+@@ -146,7 +913,7 @@
                          }
                          this.addLog('error', window.t('scanner.stats.missing_enrich_connection_failed', { message: fetchErr.message }));
                          this.flushLogs();
@@ -32480,7 +32629,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          // Save remaining
-@@ -159,7 +921,7 @@
+@@ -159,7 +926,7 @@
                          const errText = await resp.text().catch(() => '');
                          this.addLog('error', window.t('scanner.stats.missing_enrich_batch_fail', { status: resp.status, error: errText }));
                          this.flushLogs();
@@ -32489,7 +32638,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -200,6 +962,12 @@
+@@ -200,6 +967,12 @@
                                  this.progressCurrent = this.missingEnrichOffset + (event.current || 0);
                                  this.progressTotal = items.length;
                                  this.currentCard = { number: event.number, status: 'searching', source: '', reason: '', coverSrc: '' };
@@ -32502,7 +32651,7 @@ HcmV?d00001
                              } else if (event.type === 'result-item') {
                                  // badge 在 handler 本體算，與動畫（T5 playInboundFly）解耦（G-5）
                                  // pre-merge SA-pre-9 P3-4：改用與成功數同一個判準。147b-T3 把成功數
-@@ -234,7 +1002,18 @@
+@@ -234,7 +1007,18 @@
                                      this.missingEnrichSuccess++;
                                  } else {
                                      this.missingEnrichFailed++;
@@ -32521,7 +32670,7 @@ HcmV?d00001
                                  // log reason-gate（U-2）：only error 記詳情，not_found 安靜不記
                                  if (event.reason === 'error') {
                                      this.addLog('error', window.t('scanner.stats.missing_enrich_item_failed', { number: event.number || '', error: event.error || '' }));
-@@ -246,7 +1025,7 @@
+@@ -246,7 +1030,7 @@
                              } else if (event.type === 'error') {
                                  this.addLog('error', window.t('scanner.stats.missing_enrich_error_prefix', { message: event.message || '' }));
                                  this.flushLogs();
@@ -32530,7 +32679,7 @@ HcmV?d00001
                                  this.currentCard = null;
                                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -258,7 +1037,7 @@
+@@ -258,7 +1042,7 @@
  
                      // P1 fix: only advance offset if batch actually completed (got 'done' SSE event)
                      if (!batchDone) {
@@ -32539,7 +32688,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -284,11 +1063,19 @@
+@@ -284,11 +1068,19 @@
                      if (lastCover) {
                          this._flyCover(lastCover);  // 待命格容器恆渲染（state 仍 'enriching'）→ rect 有效
                      }
@@ -32561,7 +32710,7 @@ HcmV?d00001
                      const summary = this.missingEnrichFailed > 0
                          ? window.t('scanner.stats.missing_enrich_toast_mixed', { success: this.missingEnrichSuccess, failed: this.missingEnrichFailed })
                          : window.t('scanner.stats.missing_enrich_toast_success', { success: this.missingEnrichSuccess });
-@@ -312,7 +1099,7 @@
+@@ -312,7 +1104,7 @@
                  if (e.name === 'AbortError') return;
                  console.error('runMissingEnrich error:', e);
                  this._clearFlushTimer();  // TASK-94 Codex P1：防禦性清 flush timer（正常路徑 timer 只在 try 尾排程）
@@ -32570,7 +32719,7 @@ HcmV?d00001
                  this.currentCard = null;
                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -380,6 +1167,8 @@
+@@ -380,6 +1172,8 @@
              // TASK-13: 不在此清 localStorage；交由 runMissingEnrich 成功完成時統一清除。
              // 若補完途中失敗或用戶取消，pending 保留、下次 reload 仍可恢復。
              // skipConfirm:true — 用戶前一次已明確按過「一鍵補完」，resume 視為延續既有意圖。
@@ -32579,7 +32728,7 @@ HcmV?d00001
              this.resumePillVisible = false;
              this.runMissingEnrich({ skipConfirm: true });
          },
-@@ -396,6 +1185,7 @@
+@@ -396,6 +1190,7 @@
          },
  
          dismissResume() {
@@ -34697,7 +34846,7 @@ HcmV?d00001
 +}
 --- a/web/static/js/pages/settings/state-providers.js
 +++ b/web/static/js/pages/settings/state-providers.js
-@@ -1,4 +1,11 @@
+@@ -1,4 +1,19 @@
  import { pickClaudeModel } from './claude-model-pick.js';
 +
 +const KEY_REQUIRED_URLS = {gemini: 'https://generativelanguage.googleapis.com/v1beta',
@@ -34706,10 +34855,18 @@ HcmV?d00001
 +    const value = (url || '').trim().replace(/\/+$/, '');
 +    return !value || value === KEY_REQUIRED_URLS[provider];
 +}
++function escapeHtml(text) {
++    return String(text ?? '')
++        .replaceAll('&', '&amp;')
++        .replaceAll('<', '&lt;')
++        .replaceAll('>', '&gt;')
++        .replaceAll('"', '&quot;')
++        .replaceAll("'", '&#39;');
++}
  
  export function stateProviders() {
      return {
-@@ -15,6 +22,11 @@
+@@ -15,6 +30,11 @@
          openaiUseCustomModel: false,
          fetchingOpenaiModels: false,
          testingOpenaiTranslate: false,
@@ -34721,7 +34878,7 @@ HcmV?d00001
          claudeStatus: '',
          claudeModelStatus: '',
          claudeModels: [],
-@@ -28,23 +40,25 @@
+@@ -28,28 +48,30 @@
          testGeminiTranslateLoading: false,
  
          // ===== Methods =====
@@ -34754,7 +34911,13 @@ HcmV?d00001
                      }
  
                      this.ollamaStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${window.t('settings.status.n_models', {count: result.models.length})}</span>`;
-@@ -68,7 +82,7 @@
+                 } else {
+-                    this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${result.error || window.t('settings.status.connection_failed')}</span>`;
++                    this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${escapeHtml(result.error || window.t('settings.status.connection_failed'))}</span>`;
+                 }
+             } catch (e) {
+                 this.ollamaStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${window.t('settings.status.connection_failed')}</span>`;
+@@ -68,7 +90,7 @@
              this.ollamaStatus = `<span class="text-base-content/50">${window.t('settings.status.connecting')}</span>`;
  
              try {
@@ -34763,7 +34926,21 @@ HcmV?d00001
                  const result = await resp.json();
  
                  if (result.success && result.models && result.models.length > 0) {
-@@ -106,7 +120,7 @@
+@@ -79,11 +101,11 @@
+ 
+                     this.ollamaStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${window.t('settings.status.connected_n_models', {count: result.models.length})}</span>`;
+                 } else {
+-                    this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${result.error || window.t('settings.status.no_models')}</span>`;
++                    this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(result.error || window.t('settings.status.no_models'))}</span>`;
+                     this.ollamaModels = [];
+                 }
+             } catch (e) {
+-                this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${e.message}</span>`;
++                this.ollamaStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(e.message)}</span>`;
+                 this.ollamaModels = [];
+             } finally {
+                 this.testOllamaLoading = false;
+@@ -106,26 +128,21 @@
                  const resp = await fetch('/api/ollama/test', {
                      method: 'POST',
                      headers: { 'Content-Type': 'application/json' },
@@ -34772,7 +34949,28 @@ HcmV?d00001
                  });
                  const result = await resp.json();
  
-@@ -134,7 +148,7 @@
+                 if (result.success) {
+-                    const escapeHtml = (text) => {
+-                        const div = document.createElement('div');
+-                        div.textContent = text;
+-                        return div.innerHTML;
+-                    };
+                     if (result.result === 'ja_skip') {
+                         this.modelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
+                     } else {
+                         this.modelStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${escapeHtml(result.result)}</span>`;
+                     }
+                 } else {
+-                    this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${result.error}</span>`;
++                    this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(result.error)}</span>`;
+                 }
+             } catch (e) {
+-                this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${e.message}</span>`;
++                this.modelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(e.message)}</span>`;
+             } finally {
+                 this.testModelLoading = false;
+             }
+@@ -134,7 +151,7 @@
          async testGeminiConnection() {
              const apiKey = this.form.geminiApiKey;
  
@@ -34781,7 +34979,7 @@ HcmV?d00001
                  this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.enter_api_key')}</span>`;
                  return;
              }
-@@ -146,7 +160,7 @@
+@@ -146,7 +163,7 @@
                  const response = await fetch('/api/gemini/test', {
                      method: 'POST',
                      headers: { 'Content-Type': 'application/json' },
@@ -34790,7 +34988,7 @@ HcmV?d00001
                  });
  
                  const data = await response.json();
-@@ -157,7 +171,7 @@
+@@ -157,18 +174,18 @@
  
                      // 如果當前 model 不在 allowlist，自動選第一個
                      const modelNames = data.models.map(m => m.name);
@@ -34799,7 +34997,20 @@ HcmV?d00001
                          this.form.geminiModel = data.models[0].name;
                          // auto-fallback 不算用戶修改，同步快照避免 isDirty 誤判
                          if (this.savedState) this.savedState.geminiModel = this.form.geminiModel;
-@@ -178,7 +192,7 @@
+                     }
+                 } else {
+-                    this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${data.error || window.t('settings.status.connect_failed')}</span>`;
++                    this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(data.error || window.t('settings.status.connect_failed'))}</span>`;
+                     this.geminiModels = [];
+                     this.geminiModelStatus = '';
+                 }
+             } catch (error) {
+-                this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${error.message}</span>`;
++                this.geminiStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${escapeHtml(error.message)}</span>`;
+             } finally {
+                 this.testGeminiLoading = false;
+             }
+@@ -178,7 +195,7 @@
              const apiKey = this.form.geminiApiKey;
              const model = this.form.geminiModel;
  
@@ -34808,7 +35019,7 @@ HcmV?d00001
                  this.geminiModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.enter_api_key_first')}</span>`;
                  return;
              }
-@@ -197,6 +211,7 @@
+@@ -197,6 +214,7 @@
                      headers: { 'Content-Type': 'application/json' },
                      body: JSON.stringify({
                          api_key: apiKey,
@@ -34816,10 +35027,62 @@ HcmV?d00001
                          model: model
                      })
                  });
-@@ -331,10 +346,91 @@
-             }
-         },
+@@ -204,11 +222,6 @@
+                 const data = await response.json();
  
+                 if (data.success) {
+-                    const escapeHtml = (text) => {
+-                        const div = document.createElement('div');
+-                        div.textContent = text;
+-                        return div.innerHTML;
+-                    };
+                     if (data.translation === 'ja_skip') {
+                         this.geminiModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
+                     } else {
+@@ -216,7 +229,7 @@
+                     }
+                 } else {
+                     const errorKey = `settings.status.gemini_${data.error || 'translate_failed'}`;
+-                    this.geminiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
++                    this.geminiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
+                 }
+             } catch (error) {
+                 this.geminiModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.gemini_translate_failed')}</span>`;
+@@ -269,7 +282,7 @@
+                 } else {
+                     // 不清空 openaiModels — 保留舊清單
+                     const errorKey = `settings.status.openai_${data.error || 'connection_failed'}`;
+-                    this.openaiStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${window.t(errorKey)}</span>`;
++                    this.openaiStatus = `<span class="text-warning"><i class="bi bi-exclamation-circle"></i> ${escapeHtml(window.t(errorKey))}</span>`;
+                 }
+             } catch (error) {
+                 // 不清空 openaiModels — 保留舊清單
+@@ -310,11 +323,6 @@
+                 const data = await response.json();
+ 
+                 if (data.success) {
+-                    const escapeHtml = (text) => {
+-                        const div = document.createElement('div');
+-                        div.textContent = text;
+-                        return div.innerHTML;
+-                    };
+                     if (data.translation === 'ja_skip') {
+                         this.openaiModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
+                     } else {
+@@ -322,19 +330,95 @@
+                     }
+                 } else {
+                     const errorKey = `settings.status.openai_${data.error || 'translate_failed'}`;
+-                    this.openaiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
++                    this.openaiModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
+                 }
+             } catch (error) {
+                 this.openaiModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_translate_failed')}</span>`;
+             } finally {
+                 this.testingOpenaiTranslate = false;
++            }
++        },
++
 +        async fetchOpenAIOfficialModels({ source = 'manual' } = {}) {
 +            const apiKey = this.form.openaiOfficialApiKey;
 +            if (!apiKey && requiresProviderKey('openaiOfficial', this.form.openaiOfficialBaseUrl)) {
@@ -34849,7 +35112,7 @@ HcmV?d00001
 +                    const failClass = source === 'manual' ? 'text-error' : 'text-warning';
 +                    const failIcon = source === 'manual' ? 'bi-x-circle' : 'bi-exclamation-circle';
 +                    const errorKey = `settings.status.openai_official_${data.error || 'connection_failed'}`;
-+                    this.openaiOfficialStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${window.t(errorKey)}</span>`;
++                    this.openaiOfficialStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${escapeHtml(window.t(errorKey))}</span>`;
 +                }
 +            } catch (error) {
 +                this.openaiOfficialStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_official_connection_failed')}</span>`;
@@ -34880,11 +35143,6 @@ HcmV?d00001
 +                });
 +                const data = await response.json();
 +                if (data.success) {
-+                    const escapeHtml = (text) => {
-+                        const div = document.createElement('div');
-+                        div.textContent = text;
-+                        return div.innerHTML;
-+                    };
 +                    if (data.translation === 'ja_skip') {
 +                        this.openaiOfficialModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
 +                    } else {
@@ -34892,15 +35150,15 @@ HcmV?d00001
 +                    }
 +                } else {
 +                    const errorKey = `settings.status.openai_official_${data.error || 'translate_failed'}`;
-+                    this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
++                    this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
 +                }
 +            } catch (error) {
 +                this.openaiOfficialModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.openai_official_translate_failed')}</span>`;
 +            } finally {
 +                this.testingOpenaiOfficialTranslate = false;
-+            }
-+        },
-+
+             }
+         },
+ 
          async fetchClaudeModels({ source = 'manual' } = {}) {
              const apiKey = this.form.claudeApiKey;
  
@@ -34909,7 +35167,7 @@ HcmV?d00001
                  this.claudeStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.enter_api_key')}</span>`;
                  return;
              }
-@@ -346,7 +442,7 @@
+@@ -346,7 +430,7 @@
                  const response = await fetch('/api/claude/models', {
                      method: 'POST',
                      headers: { 'Content-Type': 'application/json' },
@@ -34918,7 +35176,7 @@ HcmV?d00001
                  });
  
                  const data = await response.json();
-@@ -355,7 +451,7 @@
+@@ -355,7 +439,7 @@
                      this.claudeModels = data.models;
                      this.claudeStatus = `<span class="text-success"><i class="bi bi-check-circle"></i> ${window.t('settings.status.connected_n_models', {count: data.models.length})}</span>`;
  
@@ -34927,7 +35185,16 @@ HcmV?d00001
                          this.form.claudeModel,
                          data.models,
                          data.latest_haiku,
-@@ -385,7 +481,7 @@
+@@ -371,7 +455,7 @@
+                     const failClass = source === 'manual' ? 'text-error' : 'text-warning';
+                     const failIcon = source === 'manual' ? 'bi-x-circle' : 'bi-exclamation-circle';
+                     const errorKey = `settings.status.claude_${data.error || 'connection_failed'}`;
+-                    this.claudeStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${window.t(errorKey)}</span>`;
++                    this.claudeStatus = `<span class="${failClass}"><i class="bi ${failIcon}"></i> ${escapeHtml(window.t(errorKey))}</span>`;
+                 }
+             } catch (error) {
+                 // 不清空 claudeModels — 保留舊清單
+@@ -385,7 +469,7 @@
              const apiKey = this.form.claudeApiKey;
              const model = this.form.claudeModel;
  
@@ -34936,7 +35203,7 @@ HcmV?d00001
                  this.claudeModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.enter_api_key_first')}</span>`;
                  return;
              }
-@@ -404,6 +500,7 @@
+@@ -404,6 +488,7 @@
                      headers: { 'Content-Type': 'application/json' },
                      body: JSON.stringify({
                          api_key: apiKey,
@@ -34944,7 +35211,28 @@ HcmV?d00001
                          model: model
                      })
                  });
-@@ -431,5 +528,6 @@
+@@ -411,11 +496,6 @@
+                 const data = await response.json();
+ 
+                 if (data.success) {
+-                    const escapeHtml = (text) => {
+-                        const div = document.createElement('div');
+-                        div.textContent = text;
+-                        return div.innerHTML;
+-                    };
+                     if (data.translation === 'ja_skip') {
+                         this.claudeModelStatus = `<span class="text-info"><i class="bi bi-info-circle"></i> ${window.t('settings.status.ja_skip')}</span>`;
+                     } else {
+@@ -423,7 +503,7 @@
+                     }
+                 } else {
+                     const errorKey = `settings.status.claude_${data.error || 'translate_failed'}`;
+-                    this.claudeModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${window.t(errorKey)}</span>`;
++                    this.claudeModelStatus = `<span class="text-error"><i class="bi bi-exclamation-triangle-fill"></i> ${escapeHtml(window.t(errorKey))}</span>`;
+                 }
+             } catch (error) {
+                 this.claudeModelStatus = `<span class="text-error"><i class="bi bi-x-circle"></i> ${window.t('settings.status.claude_translate_failed')}</span>`;
+@@ -431,5 +511,6 @@
                  this.testingClaudeTranslate = false;
              }
          },
@@ -35091,7 +35379,31 @@ HcmV?d00001
              this.actressLightboxIndex = idx;
              this.currentLightboxActress = (idx >= 0 && idx < _filteredActresses.length)
                  ? _filteredActresses[idx] : null;
-@@ -365,6 +370,12 @@
+@@ -237,9 +242,11 @@
+             if (!this._isExpectedHeroCardTerm(capturedTerm, source)) return;
+             this._heroCardImageError = false;
+             this._heroCardImageLoaded = false;   // 67-A3: 換命中對象要重現 skeleton
++            var capturedLower = capturedTerm.toLowerCase();
+             var found = _actresses.find(function(a) {
+-                var group = _nameToGroup[a.name] || [a.name];
+-                return group.indexOf(capturedTerm) !== -1;
++                var key = (a.name || '').toLowerCase();
++                var group = _nameToGroup[key] || [a.name];
++                return group.some(function(n) { return n && n.toLowerCase() === capturedLower; });
+             });
+             if (found) {
+                 this._isPreciseActressMatch = true;
+@@ -353,7 +360,8 @@
+             if (q) {
+                 var ql = q.toLowerCase();
+                 filtered = base.filter(function (a) {
+-                    var group = _nameToGroup[a.name] || [a.name];
++                    var key = (a.name || '').toLowerCase();
++                    var group = _nameToGroup[key] || [a.name];
+                     return group.some(function(n) { return n && n.toLowerCase().includes(ql); });
+                 });
+             }
+@@ -365,6 +373,12 @@
                  if (sort === 'name') {
                      var cmp = a.name.localeCompare(b.name, 'ja');
                      return order === 'asc' ? cmp : -cmp;
@@ -35104,7 +35416,7 @@ HcmV?d00001
                  }
                  var va, vb;
                  if (sort === 'video_count') {
-@@ -972,13 +983,11 @@
+@@ -972,13 +986,11 @@
          },
  
          _visibleVideoTags() {
@@ -35120,7 +35432,7 @@ HcmV?d00001
          },
  
          // --- 117-T3/T4: Actress add panel（T5 queue stubs 仍在） ---
-@@ -1413,6 +1422,10 @@
+@@ -1413,6 +1425,10 @@
              var wasActressMode = this.showFavoriteActresses;
  
              try {
@@ -35131,7 +35443,7 @@ HcmV?d00001
                  // 捕獲來源 rect / coverSrc（必須在 closeLightbox / state 變更前）
                  var fromRect = null;
                  var coverSrc = null;
-@@ -1437,11 +1450,16 @@
+@@ -1437,11 +1453,16 @@
                      this.showFavoriteActresses = false;
                      this.actressSearch = '';
                  }
@@ -36483,6 +36795,15 @@ HcmV?d00001
              // 116b：浮層開啟時最高優先（必須在 INPUT early-return 之前——區間的 number input
              // 取得焦點時 e.target.tagName === 'INPUT'，放在後面 ESC 永遠到不了這裡）。
              // TASK-124a-T2：新增 _releaseEditor 分支（兩個 slot 依 §3.5 不變式恆不同時非
+@@ -978,7 +1097,7 @@
+                 return;                       // 第二段：鎖其餘鍵。不得 preventDefault
+             }
+             // 1. 輸入框中不處理快捷鍵
+-            if (e.target.tagName === 'INPUT') return;
++            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+ 
+             // 56c-T4 (codex P1-1)：similar mode 最高優先（高於 sample-gallery / lightbox）
+             // ESC → closeSimilarMode；其他鍵在 similar mode 期間獨佔（不傳給 lightbox），
 @@ -1049,7 +1168,7 @@
                  e.stopPropagation();
                  return;
@@ -36897,7 +37218,7 @@ HcmV?d00001
 +                }
 +            }
 +
-+            if (!this._fullVideosLoaded && !this._serverActressFilter) {
++            if (!this.showFavoriteActresses && !this._fullVideosLoaded && !this._serverActressFilter) {
 +                var loaded = await this._ensureFullVideos();
 +                if (!loaded) {
 +                    if (grid) grid.classList.remove('flip-guard');
@@ -36924,7 +37245,7 @@ HcmV?d00001
 +            // The first filter/search may start from a server-paged subset.
 +            // Capture the current DOM first, then load the complete collection
 +            // so local filtering and sorting keep their existing semantics.
-+            if (!this._fullVideosLoaded && !this._serverActressFilter) {
++            if (!this.showFavoriteActresses && !this._fullVideosLoaded && !this._serverActressFilter) {
 +                var loaded = await this._ensureFullVideos();
 +                if (!loaded) {
 +                    if (grid) grid.classList.remove('flip-guard');
@@ -37344,12 +37665,9 @@ HcmV?d00001
 +}
 --- a/web/static/js/pages/showcase/main.js
 +++ b/web/static/js/pages/showcase/main.js
-@@ -10,14 +10,18 @@
-  * plain spread 會丟失 getter descriptor，必須用 Object.defineProperties。
-  */
+@@ -12,12 +12,16 @@
  
--import { stateBase }     from '@/showcase/state-base.js';
-+import { stateBase }     from '@/showcase/state-base.js?v=17035-2';
+ import { stateBase }     from '@/showcase/state-base.js';
  import { stateVideos }   from '@/showcase/state-videos.js';
 +import { stateDisplay } from '@/showcase/state-display.js';
  import { stateActress }  from '@/showcase/state-actress.js';

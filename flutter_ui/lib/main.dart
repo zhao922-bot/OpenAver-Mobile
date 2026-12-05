@@ -147,7 +147,7 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
       final defaultPage = (general['default_page'] ?? '').toString();
       final targetTab = switch (defaultPage) {
         'search' => 1,
-        'gallery' => 2,
+        'scanner' || 'gallery' => 2,
         'showcase' => 0,
         _ => null,
       };

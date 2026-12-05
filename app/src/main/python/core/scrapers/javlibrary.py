@@ -321,7 +321,7 @@ def _extract_all_detail_urls(html: str, num: str, base_lang_url: str) -> list[st
 def _raise_if_cf(html: str) -> None:
     """CF challenge 偵測 helper。偵測到 CF challenge 則拋 CfChallengeRequired。"""
     soup_title_tag = BeautifulSoup(html, "html.parser").title
-    page_title = soup_title_tag.string if soup_title_tag else ""
+    page_title = (soup_title_tag.get_text() if soup_title_tag else "") or ""
     if _is_cf_challenge(page_title, html):
         raise CfChallengeRequired("CF challenge detected")
 

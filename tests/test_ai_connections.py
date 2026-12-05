@@ -88,8 +88,11 @@ def test_tags_test_overrides_and_mask_resolve_only_against_tags(monkeypatch):
     monkeypatch.setattr(ai_tags, "_tags_sample_uri", lambda: "data:image/jpeg;base64,YQ==")
     masked_key = render_config_secrets(cfg)["ai_services"]["tags"]["api_key"]
     conn, *_ = ai_tags._prepare_tags_test(ai_tags.TagsTestRequest(
+        base_url="https://saved.test/v2", api_key=masked_key, model="unsaved-model"))
+    assert (conn.base_url, conn.api_key, conn.model) == ("https://saved.test/v2", "saved-tags-key", "unsaved-model")
+    blocked_conn, *_ = ai_tags._prepare_tags_test(ai_tags.TagsTestRequest(
         base_url="https://unsaved.test/v1", api_key=masked_key, model="unsaved-model"))
-    assert (conn.base_url, conn.api_key, conn.model) == ("https://unsaved.test/v1", "saved-tags-key", "unsaved-model")
+    assert (blocked_conn.base_url, blocked_conn.api_key, blocked_conn.model) == ("https://unsaved.test/v1", "", "unsaved-model")
     assert cfg["ai_services"]["tags"]["model"] == "saved-model"
 
 

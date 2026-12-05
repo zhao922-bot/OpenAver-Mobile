@@ -17,6 +17,7 @@ Scanner API 路由 - 影片列表生成
 
 import asyncio
 import base64
+import contextvars
 import json
 import os
 import queue
@@ -63,7 +64,13 @@ from core.organizer import (
     generate_jellyfin_images,
     HEADERS as _EMBED_HEADERS,
 )
-from core.config import load_config, iter_gallery_sources, get_gallery_source_paths, STEM_IMAGE_MODES
+from core.config import (
+    load_config,
+    iter_gallery_sources,
+    get_gallery_source_paths,
+    STEM_IMAGE_MODES,
+    validate_gallery_output_filename,
+)
 from core.data_root import resolve_gallery_output_path
 from core.readonly_producer import produce_source
 from core.rename_normalizer import (
@@ -802,11 +809,30 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
         logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
 
         # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
+        try:
+            safe_filename = validate_gallery_output_filename(output_filename)
+        except ValueError:
+            yield _sse_event({
+                "type": "error",
+                "message": _runtime_text("scanner", "invalid_output_filename", locale)
+                if False
+                else "Invalid output filename",
+            })
+            return
+
         output_path = resolve_gallery_output_path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
+        resolved_out = output_path.resolve()
 
-        html_path = output_path / output_filename
-        cache_path = output_path / output_filename.replace('.html', '_cache.json')
+        html_path = (output_path / safe_filename).resolve()
+        cache_stem = safe_filename[:-5] + "_cache.json" if safe_filename.endswith(".html") else safe_filename + "_cache.json"
+        cache_path = (output_path / cache_stem).resolve()
+        if html_path.parent != resolved_out or cache_path.parent != resolved_out:
+            yield _sse_event({
+                "type": "error",
+                "message": "Invalid output filename",
+            })
+            return
         db_path = get_db_path()
 
         yield _sse_event({
@@ -3406,8 +3432,9 @@ def _sample_backfill_generator(
             max_workers=_SAMPLE_BACKFILL_CONCURRENCY,
             thread_name_prefix="sample-backfill",
         )
+        base_ctx = contextvars.copy_context()
         futures = {
-            executor.submit(fetch_one, video): video
+            executor.submit(base_ctx.copy().run, fetch_one, video): video
             for video in candidates
         }
         processed_count = 0
@@ -3870,8 +3897,9 @@ def _plot_backfill_generator(
             max_workers=_PLOT_BACKFILL_CONCURRENCY,
             thread_name_prefix="plot-backfill",
         )
+        base_ctx = contextvars.copy_context()
         futures = {
-            executor.submit(process_one, candidate): (index, candidate)
+            executor.submit(base_ctx.copy().run, process_one, candidate): (index, candidate)
             for index, candidate in enumerate(candidates)
         }
         processed_count = 0
@@ -5312,6 +5340,13 @@ def _check_jellyfin_needed() -> dict | None:
     _jellyfin_cache_time = time.time()
 
     return result
+
+
+def invalidate_jellyfin_cache() -> None:
+    """Clear the cached Jellyfin check result."""
+    global _jellyfin_cache_result, _jellyfin_cache_time
+    _jellyfin_cache_result = None
+    _jellyfin_cache_time = 0.0
 
 
 @router.get("/jellyfin-check")

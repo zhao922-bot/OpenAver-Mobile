@@ -198,7 +198,8 @@ def _locate_nfo(video, config: dict, path_mappings: dict):
 def _target_nfo_path(video, config: dict, path_mappings: dict):
     owning = resolve_owning_output_root(video.path, config)
     if owning is not None:
-        if not video.output_dir:
+        output_uri = owning[2]
+        if not video.output_dir or not output_uri or not is_path_under_dir(video.output_dir, output_uri):
             return None
         output_dir = Path(
             uri_to_local_fs_path(video.output_dir, path_mappings)

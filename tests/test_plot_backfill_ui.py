@@ -75,6 +75,22 @@ vm._runBackfillStream = async options => {
     assert.deepEqual(calls[2].body, {batch_id: ids[1]});
     assert.equal(vm.pendingPlotTranslation, null);
     assert.equal(vm.pendingPlotTranslations[0].batch_id, ids[0]);
+
+    // H17: checkMissing() syncs active pendingPlotTranslation from pending_plot_translations
+    global.fetch = async (url) => {
+        if (url === '/api/gallery/missing-check') {
+            return {
+                json: async () => ({
+                    success: true,
+                    data: {pending_plot_translations: [{batch_id: 'server-b2', count: 4}]},
+                }),
+            };
+        }
+        return {};
+    };
+    await vm.checkMissing();
+    assert.equal(vm.pendingPlotTranslation?.batch_id, 'server-b2');
+    assert.equal(vm.pendingPlotTranslation?.count, 4);
 })().catch(error => {console.error(error); process.exitCode = 1});
 '''
     result = subprocess.run(

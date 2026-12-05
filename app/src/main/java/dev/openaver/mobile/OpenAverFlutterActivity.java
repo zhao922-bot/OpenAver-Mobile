@@ -26,9 +26,12 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -63,6 +66,8 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
     private static final long PICKED_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+    private final Set<MethodChannel.Result> inFlightIoResults =
+            Collections.newSetFromMap(new IdentityHashMap<>());
     private MethodChannel bridgeChannel;
     private MethodChannel.Result pendingTreeResult;
     private MethodChannel.Result pendingPickFileResult;
@@ -75,6 +80,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         taskCenterRequested = savedInstanceState == null ? fromNotification
                 : savedInstanceState.getBoolean(STATE_TASK_CENTER_REQUESTED);
         super.onCreate(savedInstanceState);
+        NativeUiTheme.applyStored(this);
         boolean classicSelected = "web".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(PREF_UI_MODE, "flutter"));
         // MainActivity owns the runtime and receives the UI switch and exit results.
@@ -119,13 +125,29 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         }
         AndroidCfTransport cfTransport = MobileRuntimeSession.getCfTransport();
         FrameLayout contentRoot = findViewById(android.R.id.content);
-        if (cfTransport != null && contentRoot != null) {
-            cfTransport.setHost(this, contentRoot);
+        if (cfTransport != null) {
+            if (contentRoot != null) {
+                cfTransport.setHost(this, contentRoot);
+            }
+            cfTransport.onResume();
         }
     }
 
     @Override
+    protected void onPause() {
+        AndroidCfTransport cfTransport = MobileRuntimeSession.getCfTransport();
+        if (cfTransport != null) {
+            cfTransport.onPause();
+        }
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        AndroidCfTransport cfTransport = MobileRuntimeSession.getCfTransport();
+        if (cfTransport != null) {
+            cfTransport.detachHost(this);
+        }
         if (pendingTreeResult != null) {
             pendingTreeResult.success(null);
             pendingTreeResult = null;
@@ -137,6 +159,14 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         if (pendingPermissionResult != null) {
             pendingPermissionResult.success(false);
             pendingPermissionResult = null;
+        }
+        List<MethodChannel.Result> orphanedIoResults;
+        synchronized (inFlightIoResults) {
+            orphanedIoResults = new ArrayList<>(inFlightIoResults);
+            inFlightIoResults.clear();
+        }
+        for (MethodChannel.Result pendingIo : orphanedIoResults) {
+            pendingIo.success(null);
         }
         ioExecutor.shutdownNow();
         super.onDestroy();
@@ -202,11 +232,10 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             case "openExternalPlayer": {
                 String path = call.argument("path");
                 String parts = call.argument("parts");
-                boolean handled = ExternalPlayer.openExternalDirect(
-                        this,
-                        path,
-                        parts,
-                        (selectedPath, partNumber, parsedParts) -> runOnUiThread(() -> {
+                Boolean allowFallbackArg = call.argument("allowFallback");
+                boolean allowFallback = allowFallbackArg == null || allowFallbackArg;
+                ExternalPlayer.BuiltInMultipartFallback fallback = allowFallback
+                        ? (selectedPath, partNumber, parsedParts) -> runOnUiThread(() -> {
                             if (bridgeChannel != null) {
                                 List<Map<String, String>> serializedParts = new ArrayList<>();
                                 for (VideoPartParser.Part item : parsedParts) {
@@ -222,6 +251,12 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                                 bridgeChannel.invokeMethod("openBuiltInPlayer", payload);
                             }
                         })
+                        : null;
+                boolean handled = ExternalPlayer.openExternalDirect(
+                        this,
+                        path,
+                        parts,
+                        fallback
                 );
                 result.success(handled);
                 break;
@@ -279,21 +314,37 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 String tempPath = call.argument("tempPath");
                 String filename = call.argument("filename");
                 String mimeType = call.argument("mimeType");
-                ioExecutor.execute(() -> {
-                    String saved = saveToDownloads(tempPath, filename, mimeType);
-                    runOnUiThread(() -> {
-                        if (!isDestroyed()) {
-                            result.success(saved);
-                        }
+                synchronized (inFlightIoResults) {
+                    inFlightIoResults.add(result);
+                }
+                try {
+                    ioExecutor.execute(() -> {
+                        String saved = saveToDownloads(tempPath, filename, mimeType);
+                        runOnUiThread(() -> {
+                            boolean active;
+                            synchronized (inFlightIoResults) {
+                                active = inFlightIoResults.remove(result);
+                            }
+                            if (active && !isDestroyed()) {
+                                result.success(saved);
+                            }
+                        });
                     });
-                });
+                } catch (RuntimeException error) {
+                    boolean active;
+                    synchronized (inFlightIoResults) {
+                        active = inFlightIoResults.remove(result);
+                    }
+                    if (active) {
+                        result.success(null);
+                    }
+                }
                 break;
             }
             case "syncNativeTheme": {
                 String theme = call.argument("theme");
                 if (theme != null) {
-                    String mapped = "dark".equals(theme) ? "dim" : theme;
-                    NativeUiTheme.apply(this, mapped);
+                    NativeUiTheme.apply(this, theme);
                 }
                 result.success(null);
                 break;
@@ -371,12 +422,17 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             if (hasStorageAccess()) {
-                Intent appSettings = new Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName())
-                );
-                startActivity(appSettings);
-                result.success(true);
+                pendingPermissionResult = result;
+                try {
+                    Intent appSettings = new Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName())
+                    );
+                    startActivityForResult(appSettings, REQUEST_ALL_FILES_ACCESS);
+                } catch (Exception error) {
+                    pendingPermissionResult = null;
+                    result.success(hasStorageAccess());
+                }
                 return;
             }
             pendingPermissionResult = result;
@@ -550,6 +606,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             try (InputStream in = new FileInputStream(source);
                  OutputStream out = resolver.openOutputStream(item)) {
                 if (out == null) {
+                    resolver.delete(item, null, null);
                     return null;
                 }
                 byte[] buf = new byte[65536];
@@ -621,14 +678,31 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             if (callback != null) {
                 if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                     Uri pickedUri = data.getData();
-                    ioExecutor.execute(() -> {
-                        Map<String, Object> copied = copyPickedUriToCache(pickedUri);
-                        runOnUiThread(() -> {
-                            if (!isDestroyed()) {
-                                callback.success(copied);
-                            }
+                    synchronized (inFlightIoResults) {
+                        inFlightIoResults.add(callback);
+                    }
+                    try {
+                        ioExecutor.execute(() -> {
+                            Map<String, Object> copied = copyPickedUriToCache(pickedUri);
+                            runOnUiThread(() -> {
+                                boolean active;
+                                synchronized (inFlightIoResults) {
+                                    active = inFlightIoResults.remove(callback);
+                                }
+                                if (active && !isDestroyed()) {
+                                    callback.success(copied);
+                                }
+                            });
                         });
-                    });
+                    } catch (RuntimeException error) {
+                        boolean active;
+                        synchronized (inFlightIoResults) {
+                            active = inFlightIoResults.remove(callback);
+                        }
+                        if (active) {
+                            callback.success(null);
+                        }
+                    }
                 } else {
                     callback.success(null);
                 }

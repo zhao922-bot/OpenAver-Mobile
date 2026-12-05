@@ -58,4 +58,14 @@ public final class VideoPartParserTest {
 
         assertEquals(80, parts.get(0).label.length());
     }
+
+    @Test
+    public void acceptsAdditionalVideoFormats() {
+        for (String ext : new String[]{".asf", ".divx", ".iso", ".rm", ".vob"}) {
+            String path = "file:///movies/ABC-123" + ext;
+            List<VideoPartParser.Part> parts = VideoPartParser.parse(path, null);
+            assertEquals("Expected support for " + ext, 1, parts.size());
+            assertEquals(path, parts.get(0).path);
+        }
+    }
 }

@@ -340,20 +340,27 @@ def to_file_uri(fs_path: str, path_mappings: dict = None) -> str:
 
     # Windows 路徑：C:/... 格式
     if len(abs_path) >= 2 and abs_path[1] == ':':
-        return f"file:///{abs_path}"
+        return f"file:///{abs_path.replace('%', '%25')}"
 
-    # WSL mount 路徑：/mnt/c/... → C:/...
-    if abs_path.startswith('/mnt/') and len(abs_path) > 5:
+    # WSL mount 路徑：僅在 WSL 環境將單字母磁碟機 /mnt/c/... → C:/...
+    if (
+        CURRENT_ENV == 'wsl'
+        and abs_path.startswith('/mnt/')
+        and len(abs_path) > 5
+        and abs_path[5].isascii()
+        and abs_path[5].isalpha()
+        and (len(abs_path) == 6 or abs_path[6] == '/')
+    ):
         drive = abs_path[5].upper()
         rest = abs_path[6:] if len(abs_path) > 6 else ''
-        return f"file:///{drive}:{rest}"
+        return f"file:///{drive}:{rest.replace('%', '%25')}"
 
     # UNC 路徑：//server/share/... → file://///server/share/...
     # 需要使用 file:/// + //path 格式，與 scan_file() 產生的格式一致
     # 正規化：移除多餘的前導斜線，確保恆定 2 個（避免 //// 變成 7 斜線）
     if abs_path.startswith('//'):
         abs_path = '//' + abs_path.lstrip('/')
-        return f"file:///{abs_path}"
+        return f"file:///{abs_path.replace('%', '%25')}"
 
     # 其他 Unix 路徑：使用 path_mappings 轉換
     if path_mappings and CURRENT_ENV == 'wsl':
@@ -373,10 +380,10 @@ def to_file_uri(fs_path: str, path_mappings: dict = None) -> str:
 
             win_path = win_clean + tail
             win_path = win_path.replace(chr(92), '/')
-            return f"file:///{win_path}"
+            return f"file:///{win_path.replace('%', '%25')}"
 
     # Fallback：直接用原路徑
-    return f"file:///{abs_path}"
+    return f"file:///{abs_path.replace('%', '%25')}"
 
 
 def reverse_path_mapping(fs_path: str, path_mappings: dict) -> Optional[str]:
@@ -482,7 +489,7 @@ def uri_to_fs_path(uri: str) -> str:
         # 非 Windows drive-letter 且非 UNC → 還原前導 /
         if not (len(path) >= 2 and path[1] == ':') and not path.startswith('/'):
             path = '/' + path
-    path = unquote(path)
+        path = unquote(path)
     try:
         return normalize_path(path)
     except ValueError:

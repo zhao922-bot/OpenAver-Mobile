@@ -178,7 +178,8 @@ public final class StorageBridge {
     public static String move(String sourcePath, String targetPath) {
         synchronized (LOCK) {
             try {
-                if (findDocument(sourcePath) == null) {
+                Uri sourceDoc = findDocument(sourcePath);
+                if (sourceDoc == null) {
                     return "source_not_found";
                 }
                 if (findDocument(targetPath) != null) {
@@ -203,12 +204,28 @@ public final class StorageBridge {
                 if (targetParentDoc == null) {
                     return "target_parent_not_found";
                 }
-                Uri moved = DocumentsContract.moveDocument(
-                        resolver(),
-                        findDocument(sourcePath),
-                        sourceParentDoc,
-                        targetParentDoc
-                );
+                String targetName = expectedName(targetPath);
+                String sourceName = expectedName(sourcePath);
+                Uri moved;
+                if (sourceParentDoc.equals(targetParentDoc)) {
+                    moved = targetName.equals(sourceName)
+                            ? sourceDoc
+                            : DocumentsContract.renameDocument(resolver(), sourceDoc, targetName);
+                } else {
+                    moved = DocumentsContract.moveDocument(
+                            resolver(),
+                            sourceDoc,
+                            sourceParentDoc,
+                            targetParentDoc
+                    );
+                    if (moved != null && !targetName.isEmpty()) {
+                        String actualName = displayName(moved);
+                        if ((actualName.isEmpty() && !targetName.equals(sourceName))
+                                || (!actualName.isEmpty() && !targetName.equals(actualName))) {
+                            moved = DocumentsContract.renameDocument(resolver(), moved, targetName);
+                        }
+                    }
+                }
                 return moved == null ? "move_failed" : null;
             } catch (Exception error) {
                 return errorText(error);
@@ -315,8 +332,16 @@ public final class StorageBridge {
         if (tree == null || absolutePath == null || absolutePath.isEmpty()) {
             return null;
         }
-
         String treeId = DocumentsContract.getTreeDocumentId(tree);
+        String normalized = new File(absolutePath).getAbsolutePath().replace('\\', '/');
+        return relativePathForTreeId(treeId, normalized);
+    }
+
+    static String relativePathForTreeId(String treeId, String rawPath) {
+        if (treeId == null || treeId.isEmpty() || rawPath == null || rawPath.isEmpty()) {
+            return null;
+        }
+
         int colon = treeId.indexOf(':');
         if (colon < 0) {
             return null;
@@ -324,7 +349,7 @@ public final class StorageBridge {
         String treeVolume = treeId.substring(0, colon);
         String treePath = trimSlashes(treeId.substring(colon + 1));
 
-        String normalized = new File(absolutePath).getAbsolutePath().replace('\\', '/');
+        String normalized = rawPath.replace('\\', '/');
         String volume;
         String relative;
         if (normalized.equals("/storage/emulated/0")
@@ -335,6 +360,14 @@ public final class StorageBridge {
                 || normalized.startsWith("/storage/self/primary/")) {
             volume = "primary";
             relative = normalized.substring("/storage/self/primary".length());
+        } else if (normalized.equals("/sdcard")
+                || normalized.startsWith("/sdcard/")) {
+            volume = "primary";
+            relative = normalized.substring("/sdcard".length());
+        } else if (normalized.equals("/mnt/sdcard")
+                || normalized.startsWith("/mnt/sdcard/")) {
+            volume = "primary";
+            relative = normalized.substring("/mnt/sdcard".length());
         } else if (normalized.startsWith("/storage/")) {
             String rest = normalized.substring("/storage/".length());
             int slash = rest.indexOf('/');
@@ -349,15 +382,17 @@ public final class StorageBridge {
             return null;
         }
 
-        if (!treeVolume.equals(volume)) {
+        if (!treeVolume.equalsIgnoreCase(volume)) {
             return null;
         }
         relative = trimSlashes(relative);
         if (!treePath.isEmpty()) {
-            if (relative.equals(treePath)) {
+            if (relative.equalsIgnoreCase(treePath)) {
                 return "";
             }
-            if (!relative.startsWith(treePath + "/")) {
+            if (relative.length() <= treePath.length()
+                    || !relative.regionMatches(true, 0, treePath, 0, treePath.length())
+                    || relative.charAt(treePath.length()) != '/') {
                 return null;
             }
             relative = relative.substring(treePath.length() + 1);

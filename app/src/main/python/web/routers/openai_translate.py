@@ -9,7 +9,7 @@ OpenAI Compatible API 路由 - 提供模型查詢和翻譯測試功能
 from core.ai_services.connections import provider_base_url, requires_api_key
 from core.logger import get_logger
 from core.config import load_config
-from core.secret_fields import read_secret, resolve_secret
+from core.secret_fields import read_secret, resolve_secret_for_url
 from core.translate_service import build_cloud_translate_prompt
 from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, settings_error_key
 from core.openai_client import (
@@ -75,10 +75,13 @@ class OfficialTestTranslateRequest(BaseModel):
     model: str = ""
 
 
-def _resolve_openai_official_key(request_key: str, config: dict) -> str:
-    return resolve_secret(
+def _resolve_openai_official_key(request_key: str, config: dict, target_base_url: str = "") -> str:
+    stored_official = (config.get("translate") or {}).get("openai_official") or {}
+    return resolve_secret_for_url(
         request_key,
         read_secret(config, "translate.openai_official.api_key"),
+        provider_base_url("openai_official", {"base_url": target_base_url}),
+        provider_base_url("openai_official", stored_official),
     )
 
 
@@ -101,7 +104,13 @@ async def fetch_openai_models(request: ModelsRequest):
         return ModelsResponse(success=False, error="missing_base_url")
 
     config = await asyncio.to_thread(load_config)
-    key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
+    stored_openai = (config.get("translate") or {}).get("openai") or {}
+    key = resolve_secret_for_url(
+        request.api_key,
+        read_secret(config, "translate.openai.api_key"),
+        request.base_url,
+        str(stored_openai.get("base_url") or ""),
+    )
     key = (key or "").strip()
 
     base_url = request.base_url.rstrip("/")
@@ -172,7 +181,13 @@ async def test_openai_translate(request: TestTranslateRequest):
     test_title = "新人女優デビュー"
 
     config = await asyncio.to_thread(load_config)
-    key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
+    stored_openai = (config.get("translate") or {}).get("openai") or {}
+    key = resolve_secret_for_url(
+        request.api_key,
+        read_secret(config, "translate.openai.api_key"),
+        request.base_url,
+        str(stored_openai.get("base_url") or ""),
+    )
     locale = config.get("general", {}).get("locale", "zh-CN")
 
     # F2: ja short-circuit — 與 translate_service.py 的行為保持一致
@@ -205,7 +220,7 @@ async def test_openai_translate(request: TestTranslateRequest):
 async def fetch_openai_official_models(request: OfficialModelsRequest):
     """Return chat-capable models from the fixed official OpenAI endpoint."""
     config = await asyncio.to_thread(load_config)
-    key = (_resolve_openai_official_key(request.api_key, config) or "").strip()
+    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
     if not key and requires_api_key("openai_official", request.base_url):
         return OfficialModelsResponse(success=False, error="missing_key")
 
@@ -260,7 +275,7 @@ async def test_openai_official_translate(request: OfficialTestTranslateRequest):
         return TestTranslateResponse(success=False, error="missing_model")
 
     config = await asyncio.to_thread(load_config)
-    key = (_resolve_openai_official_key(request.api_key, config) or "").strip()
+    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
     if not key and requires_api_key("openai_official", request.base_url):
         return TestTranslateResponse(success=False, error="missing_key")
 

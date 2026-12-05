@@ -1097,7 +1097,7 @@ export function stateLightbox() {
                 return;                       // 第二段：鎖其餘鍵。不得 preventDefault
             }
             // 1. 輸入框中不處理快捷鍵
-            if (e.target.tagName === 'INPUT') return;
+            if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
 
             // 56c-T4 (codex P1-1)：similar mode 最高優先（高於 sample-gallery / lightbox）
             // ESC → closeSimilarMode；其他鍵在 similar mode 期間獨佔（不傳給 lightbox），

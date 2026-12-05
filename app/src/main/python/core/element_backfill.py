@@ -3,7 +3,7 @@ from collections import Counter
 from pathlib import Path
 from threading import RLock
 
-from core import enricher
+from core import enricher, thumbnail_cache
 from core.android_storage import AndroidStoragePermissionError
 from core.config import get_configured_gallery_dirs
 from core.cover_layout import resolve_cover_target
@@ -98,6 +98,7 @@ class _Movie:
         self.cancel = cancel
         self.cards = {}
         self.plot_targets = {}
+        self.updated_plot_nfos = set()
         self.source_plot = ''
 
     def require_value(self, row, element, card):
@@ -181,12 +182,15 @@ class _Movie:
             if root is not None and (root.findtext('plot') or '').strip():
                 if str(nfo) in self.plot_targets:
                     self.plot_targets[str(nfo)].append(row.path)
+                if str(nfo) in self.updated_plot_nfos or str(nfo) in self.plot_targets:
                     self.sync_mtime(row, nfo)
                 return False
             plot = _card_value(card, '_summary', 'plots.error_no_summary')
             original = (root.findtext('originalplot') or '').strip() if root is not None else ''
             self.ensure_nfo(row, nfo)
             changed = fill_empty_nfo_plot(nfo, new_plot=plot, new_original=original or plot)
+            if changed:
+                self.updated_plot_nfos.add(str(nfo))
             if changed and (not original or original == plot):
                 self.source_plot = plot
                 self.plot_targets[str(nfo)] = [row.path]
@@ -234,8 +238,12 @@ class _Movie:
                     external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', '')):
                 raise _FieldError('api.cover_not_found')
         uri = to_file_uri(cover, self.mappings)
-        if not self.repo.update_cover_path_preserve_focal(row.path, uri, row.cover_path):
+        if not self.repo.update_cover_path_and_reset_focal(row.path, uri, row.cover_path):
             raise _FieldError('plots.error_db_write_failed')
+        try:
+            thumbnail_cache.invalidate(row.path)
+        except OSError:
+            logger.warning('Thumbnail cache invalidation failed for %s', row.path, exc_info=True)
         return True
 
     def fill_samples(self, row, nfo, readonly, card):

@@ -134,15 +134,24 @@ def atomic_write(
             if not android_storage.is_access_error(replace_error):
                 raise
             if not android_storage.has_access(str(dest)):
-                raise
+                raise android_storage.AndroidStoragePermissionError(
+                    "storage_tree_not_authorized"
+                ) from replace_error
             android_storage.write_bytes(str(dest), tmp.read_bytes())
             # The destination is already verified by the SAF bridge. A stale
             # temp file on the same restricted mount must not turn a successful
             # NFO write into a reported failure.
             try:
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as unlink_error:
+                if (
+                    android_storage.is_access_error(unlink_error)
+                    and android_storage.has_access(str(tmp))
+                ):
+                    try:
+                        android_storage.delete(str(tmp))
+                    except Exception:
+                        pass
     except BaseException:
         # 路徑 1：區塊內使用者程式碼拋例外；路徑 2：os.replace 自己拋例外
         # （BE-ENV-01：Windows 防毒/縮圖快取會擋，不是必成功）。
@@ -211,10 +220,49 @@ def atomic_move(src: Union[Path, str], dest: Union[Path, str]) -> None:
     `BE-ENV-01`（Windows 防毒／檔案總管持有 handle 讓 `os.replace` 拋
     `PermissionError`）走的也是這條路：原樣往外拋，由呼叫端的既有 except 處理。
     """
+    def _move_with_mobile_fallback(
+        src_path: Path, dest_path: Path, move_error: OSError
+    ) -> None:
+        from core import android_storage
+
+        if not android_storage.is_access_error(move_error):
+            raise move_error
+        src_str = str(src_path)
+        dest_str = str(dest_path)
+        if android_storage.has_access(src_str) and android_storage.has_access(dest_str):
+            android_storage.move(src_str, dest_str)
+            return
+        if android_storage.has_access(dest_str):
+            android_storage.write_bytes(dest_str, src_path.read_bytes())
+            try:
+                os.unlink(src_path)
+            except OSError as unlink_error:
+                if isinstance(unlink_error, FileNotFoundError):
+                    return
+                if android_storage.is_access_error(unlink_error):
+                    if android_storage.has_access(src_str):
+                        android_storage.delete(src_str)
+                        return
+                    raise android_storage.AndroidStoragePermissionError(
+                        "storage_tree_not_authorized"
+                    ) from unlink_error
+                raise
+            return
+        if android_storage._bridge() is not None:
+            raise android_storage.AndroidStoragePermissionError(
+                "storage_tree_not_authorized"
+            ) from move_error
+        raise move_error
+
     try:
         os.replace(src, dest)
     except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
-        shutil.copy2(src, dest)
-        os.unlink(src)
+        if e.errno == errno.EXDEV:
+            try:
+                shutil.copy2(src, dest)
+                os.unlink(src)
+                return
+            except OSError as copy_err:
+                _move_with_mobile_fallback(Path(src), Path(dest), copy_err)
+                return
+        _move_with_mobile_fallback(Path(src), Path(dest), e)

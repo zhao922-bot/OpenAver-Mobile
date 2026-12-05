@@ -100,7 +100,19 @@ def _find_nfo_for_video(video_path: str, number: str) -> Path | None:
         if len(numbered) == 1:
             return numbered[0]
     if len(entries) == 1:
-        return entries[0]
+        try:
+            extensions = get_video_extensions({})
+            video_files = [
+                entry.path
+                for entry in os.scandir(entries[0].parent)
+                if entry.is_file(follow_symlinks=False)
+                and Path(entry.name).suffix.lower() in extensions
+            ]
+        except OSError:
+            return None
+        groups = group_rows(video_files, fs_path_of=str)
+        if len(groups) <= 1:
+            return entries[0]
     return None
 
 

@@ -10,7 +10,7 @@
  * plain spread 會丟失 getter descriptor，必須用 Object.defineProperties。
  */
 
-import { stateBase }     from '@/showcase/state-base.js?v=17035-2';
+import { stateBase }     from '@/showcase/state-base.js';
 import { stateVideos }   from '@/showcase/state-videos.js';
 import { stateDisplay } from '@/showcase/state-display.js';
 import { stateActress }  from '@/showcase/state-actress.js';

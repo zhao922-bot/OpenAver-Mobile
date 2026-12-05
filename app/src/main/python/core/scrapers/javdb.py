@@ -326,14 +326,15 @@ class JavDBScraper(BaseScraper):
             )
             text = resp.text
             if resp.status_code == 200:
-                lower = text.lower()
-                if (
-                    "cf-browser-verification" in lower
-                    or "just a moment" in lower
-                    or "challenge-platform" in lower
-                ):
-                    logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
-                    raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
+                if len(text) < 20000:
+                    lower = text.lower()
+                    if (
+                        "cf-browser-verification" in lower
+                        or "just a moment" in lower
+                        or "challenge-platform" in lower
+                    ):
+                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
+                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
                 return text
             if resp.status_code in (403, 429, 503):
                 logger.warning("JavDB blocked (%s) for %s", resp.status_code, url)

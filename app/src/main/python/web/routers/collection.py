@@ -32,6 +32,28 @@ router = APIRouter(prefix="/api/collection", tags=["collection"])
 
 # 允許的表名白名單
 ALLOWED_TABLES = {"videos", "actress_aliases"}
+ALLOWED_TVFS = frozenset({"json_each", "json_tree"})
+_FORBIDDEN_SQL_IDENTIFIERS = frozenset({
+    "access_auth",
+    "access_tickets",
+    "sqlite_master",
+    "sqlite_schema",
+    "sqlite_temp_master",
+    "sqlite_temp_schema",
+})
+_FROM_CLAUSE_STOP_KEYWORDS = frozenset({
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "WINDOW",
+    "OFFSET",
+    "FETCH",
+})
 
 # ── Analysis 常數 ─────────────────────────────────────────────────────────────
 
@@ -128,6 +150,81 @@ def _strip_string_literals(sql: str) -> str:
     return re.sub(r"'(?:''|[^'])*'", "''", sql)
 
 
+def _scan_sql_outside_strings(sql: str) -> tuple[str, bool]:
+    """Strip single-quoted string literals and detect SQL comments or unclosed quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    in_string = False
+    while i < n:
+        ch = sql[i]
+        if in_string:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_string = False
+                out.append("'")
+            i += 1
+            continue
+        if ch == "'":
+            in_string = True
+            out.append("'")
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            return "", True
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            return "", True
+        out.append(ch)
+        i += 1
+    if in_string:
+        return "", True
+    return "".join(out), False
+
+
+def _extract_comma_tables(sql_no_strings: str, start_pos: int) -> list[tuple[str, bool]]:
+    """Scan comma-separated table references after a FROM item while respecting parens."""
+    refs: list[tuple[str, bool]] = []
+    pos = start_pos
+    n = len(sql_no_strings)
+    depth = 0
+    while pos < n:
+        ch = sql_no_strings[pos]
+        if ch == "(":
+            depth += 1
+            pos += 1
+            continue
+        if ch == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            pos += 1
+            continue
+        if depth > 0:
+            pos += 1
+            continue
+        if ch == ",":
+            m_next = re.match(r"\s*([a-zA-Z_][a-zA-Z0-9_]*)", sql_no_strings[pos + 1 :])
+            if m_next:
+                name_end = pos + 1 + m_next.end()
+                is_call = bool(re.match(r"\s*\(", sql_no_strings[name_end:]))
+                refs.append((m_next.group(1), is_call))
+                pos = name_end
+            else:
+                # Non-identifier after comma (e.g. subquery or malformed) — advance past comma
+                pos += 1
+            continue
+        m_word = re.match(r"[a-zA-Z_][a-zA-Z0-9_]*", sql_no_strings[pos:])
+        if m_word:
+            if m_word.group(0).upper() in _FROM_CLAUSE_STOP_KEYWORDS:
+                break
+            pos += m_word.end()
+            continue
+        pos += 1
+    return refs
+
+
 def validate_sql(sql: str) -> Optional[str]:
     """
     驗證 SQL 字串是否符合安全規範（層 1–7）。
@@ -136,66 +233,82 @@ def validate_sql(sql: str) -> Optional[str]:
         None  — 通過所有檢查
         str   — 錯誤訊息（應回傳給 client）
     """
+    sql_no_strings, unsafe_syntax = _scan_sql_outside_strings(sql)
+    if unsafe_syntax:
+        return "SQL 語句不合法"
+
     # 層 1：只允許 SELECT 開頭
-    if not sql.strip().upper().startswith("SELECT"):
+    if not sql_no_strings.strip().upper().startswith("SELECT"):
         return "只允許 SELECT 語句"
 
     # 層 2：禁止 ; （多語句攻擊）
-    if ";" in sql:
+    if ";" in sql_no_strings:
         return "SQL 語句不合法"
 
     # 層 3：禁止 PRAGMA（case-insensitive）
-    if re.search(r"\bPRAGMA\b", sql, re.IGNORECASE):
+    if re.search(r"\bPRAGMA\b", sql_no_strings, re.IGNORECASE):
         return "SQL 語句不合法"
 
     # 層 4：禁止 ATTACH / DETACH
-    if re.search(r"\b(ATTACH|DETACH)\b", sql, re.IGNORECASE):
+    if re.search(r"\b(ATTACH|DETACH)\b", sql_no_strings, re.IGNORECASE):
         return "SQL 語句不合法"
 
-    # 層 5：禁止 sqlite_master / sqlite_schema
-    if re.search(r"\bsqlite_(master|schema)\b", sql, re.IGNORECASE):
+    # 層 5：禁止系統結構表
+    if re.search(r"\bsqlite_[a-zA-Z0-9_]*\b", sql_no_strings, re.IGNORECASE):
         return "SQL 語句不合法"
 
     # 層 6：禁止 load_extension
-    if re.search(r"\bload_extension\b", sql, re.IGNORECASE):
+    if re.search(r"\bload_extension\b", sql_no_strings, re.IGNORECASE):
         return "SQL 語句不合法"
 
-    # 層 6.5：禁止引號包裹的識別符（防繞過表白名單）
-    sql_no_strings = _strip_string_literals(sql)
-    if re.search(r'"[^"]+"|`[^`]+`|\[[^\]]+\]', sql_no_strings):
+    # 層 6.5：禁止引號/括號包裹的識別符（防繞過表白名單）
+    if re.search(r'["`\[\]]', sql_no_strings):
         return "SQL 語句不合法"
 
-    # 層 7：表白名單
-    # 提取所有表名：FROM/JOIN 後的第一個識別符，以及 FROM 子句中逗號分隔的後續表名。
-    # 逗號掃描從每個 FROM 關鍵字位置往後進行，避免誤抓 SELECT 欄位列表中的逗號。
-    identifiers: list = []
-    for m in re.finditer(r"\b(FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)", sql, re.IGNORECASE):
+    # Explicit identifier ban outside strings (defense against grammar tricks)
+    for token in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", sql_no_strings):
+        if token.lower() in _FORBIDDEN_SQL_IDENTIFIERS:
+            return "查詢包含不允許的資料表"
+
+    # 層 7：表白名單（僅掃描剝除字串與註解後的 SQL）
+    table_refs: list[tuple[str, bool]] = []
+    for m in re.finditer(r"\b(FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)", sql_no_strings, re.IGNORECASE):
         keyword = m.group(1).upper()
-        identifiers.append(m.group(2))
-
+        ident = m.group(2)
+        is_call = bool(re.match(r"\s*\(", sql_no_strings[m.end():]))
+        table_refs.append((ident, is_call))
         if keyword == "FROM":
-            # 掃描 FROM 子句中逗號分隔的後續表名（跳過可選 alias）
-            pos = m.end()
-            while True:
-                comma_match = re.match(
-                    r"\s*(?:[a-zA-Z_][a-zA-Z0-9_]*)?\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*)",
-                    sql[pos:],
-                    re.IGNORECASE,
-                )
-                if not comma_match:
-                    break
-                identifiers.append(comma_match.group(1))
-                pos += comma_match.end()
+            table_refs.extend(_extract_comma_tables(sql_no_strings, m.end()))
 
-    for ident in identifiers:
-        # 判斷識別符後是否緊跟 `(`（含可能的空格）→ TVF，略過
-        if re.search(r"\b" + re.escape(ident) + r"\s*\(", sql, re.IGNORECASE):
-            continue  # TVF，略過
-        # 否則必須在白名單
-        if ident.lower() not in ALLOWED_TABLES:
+    for ident, is_call in table_refs:
+        lower = ident.lower()
+        if is_call:
+            if lower not in ALLOWED_TVFS:
+                return "查詢包含不允許的資料表"
+        elif lower not in ALLOWED_TABLES:
             return "查詢包含不允許的資料表"
 
     return None  # 全部通過
+
+
+def _collection_sql_authorizer(
+    action: int,
+    arg1: Optional[str],
+    arg2: Optional[str],
+    _db_name: Optional[str],
+    _trigger_name: Optional[str],
+) -> int:
+    if action == sqlite3.SQLITE_SELECT:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_FUNCTION:
+        if (arg2 or "").lower() in {"load_extension", "fts3_tokenizer", "edit"}:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        if not arg1 or arg1.lower() in (ALLOWED_TABLES | ALLOWED_TVFS):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
 
 
 # ── 端點實作 ──────────────────────────────────────────────────────────────────
@@ -240,6 +353,7 @@ def collection_sql(request: SqlRequest) -> dict:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         conn.execute("PRAGMA query_only = ON")    # belt-and-suspenders
         conn.execute("PRAGMA busy_timeout = 5000")  # 5 秒 timeout
+        conn.set_authorizer(_collection_sql_authorizer)
 
         cursor = conn.cursor()
         cursor.execute(request.sql)

@@ -29,6 +29,7 @@ from core.image_codec import looks_like_image
 from core.i18n import get_config_locale, t as i18n_t
 from core.logger import get_logger
 from core.media_io import copy_file, delete_file, ensure_directory
+from core.nfo_utils import find_sidecar_nfos
 from core.nfo_read import (
     nfo_actor_names,
     nfo_first_text,
@@ -58,6 +59,14 @@ from core.scraper import search_jav
 from core.scrapers.utils import check_subtitle
 
 logger = get_logger(__name__)
+
+
+def _resolve_sidecar_nfo(fs_path: str) -> Path:
+    """Return existing case-insensitive sidecar NFO, or default lowercase `.nfo`."""
+    matches = find_sidecar_nfos(fs_path)
+    if matches:
+        return matches[0]
+    return Path(fs_path).with_suffix(".nfo")
 
 VALID_MODES = {"fill_missing", "db_to_sidecar", "refresh_full"}
 
@@ -301,7 +310,7 @@ def _write_nfo(
     if not write_nfo:
         return False
 
-    nfo_path = str(Path(fs_path).with_suffix(".nfo"))
+    nfo_path = str(_resolve_sidecar_nfo(fs_path))
 
     if os.path.exists(nfo_path) and not overwrite_existing:
         return False
@@ -633,7 +642,7 @@ def _preserve_nfo_only_fields(meta: dict, scraper_data: dict, fs_path: str) -> N
     原地修改 meta，無回傳值。"""
     if "_summary" in scraper_data and "_rating" in scraper_data and "url" in scraper_data:
         return
-    nfo_p = Path(fs_path).with_suffix(".nfo")
+    nfo_p = _resolve_sidecar_nfo(fs_path)
     if not nfo_p.exists():
         return
     _, root = parse_nfo(str(nfo_p))
@@ -677,7 +686,7 @@ def _preserved_body_override_from_sidecar(fs_path, existing, preserve_title, nfo
     if not preserve_title:
         return None
     try:
-        nfo_p = Path(fs_path).with_suffix(".nfo")
+        nfo_p = _resolve_sidecar_nfo(fs_path)
         if nfo_p.exists():
             _, root = parse_nfo(str(nfo_p))
             if root is not None:
@@ -780,7 +789,7 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
             meta = _video_to_meta(_pick_row_for_path(videos, path_uri))
             source_used = "db"
         else:
-            nfo_p = Path(fs_path).with_suffix(".nfo")
+            nfo_p = _resolve_sidecar_nfo(fs_path)
             if nfo_p.exists():
                 _, root = parse_nfo(str(nfo_p))
                 if root is not None:
@@ -932,7 +941,7 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
     # db_to_sidecar 不打 scraper 也不更新 DB（metadata 不變）
     if mode in ("refresh_full", "fill_missing") and source_used not in ("db", "nfo", ""):
         local_cover = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager) if cover_written else ""
-        nfo_path = Path(fs_path).with_suffix(".nfo")
+        nfo_path = _resolve_sidecar_nfo(fs_path)
         # TASK-113b-T1: TOCTOU 對齊 S4 既有失敗語意——.exists() 判定後檔案在 .stat()
         # 前消失（OSError）視為「沒有值」，記 warning，不讓整個 enrich_single 炸掉。
         _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
@@ -1000,7 +1009,7 @@ def _sync_nfo_mtime(  # ranker-invalidate-ok: (SET 的是 nfo_mtime，不是 cor
        249 → 237 行）——本 task 在 enrich_single 內新增 S3 的例外保護會讓它長大到
        263，而豁免基準只准減不准增。baseline 維持 249 不下修，把餘裕留給 T2。
     """
-    nfo_path = Path(fs_path).with_suffix(".nfo")
+    nfo_path = _resolve_sidecar_nfo(fs_path)
     _NFO_MTIME_POLICY = NFO_MTIME_FILL_MISSING
     if not nfo_path.exists():
         return
@@ -1328,6 +1337,6 @@ def resolve_nfo_cover_paths(file_path: str, path_mappings: dict = None, external
         fs_path = uri_to_local_fs_path(file_path, path_mappings)
     except Exception:
         fs_path = file_path
-    nfo_path = str(Path(fs_path).with_suffix(".nfo"))
+    nfo_path = str(_resolve_sidecar_nfo(fs_path))
     cover_path = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager)
     return nfo_path, cover_path

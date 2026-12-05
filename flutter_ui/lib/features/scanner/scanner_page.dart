@@ -578,17 +578,21 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                       child: FilledButton(
                         onPressed: () async {
                           Navigator.of(ctx).pop();
-                          final execResp = await api.postJson('/api/gallery/rename-execute', data: {
-                            'plan_id': planId,
-                            'scope': 'files',
-                          });
-                          if (mounted) {
+                          try {
+                            final execResp = await api.postJson('/api/gallery/rename-execute', data: {
+                              'plan_id': planId,
+                              'scope': 'files',
+                            });
+                            if (!mounted) return;
                             if (execResp['success'] == true) {
                               ref.read(libraryRevisionProvider.notifier).bump();
                             }
                             _toast(execResp['success'] == true
                                 ? strings.renameCompleted
-                                : (execResp['error'] ?? strings.taskFailed).toString());
+                                : (execResp['error'] ?? execResp['detail'] ?? strings.taskFailed).toString());
+                          } catch (e) {
+                            debugPrint('renameExecute error: $e');
+                            if (mounted) _toast(strings.requestFailed('$e'));
                           }
                         },
                         child: Text(strings.renameExecute),
@@ -697,69 +701,86 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                     width: double.infinity,
                     child: FilledButton.tonal(
                       onPressed: () async {
-                        final preview = await api.postJson(
-                          '/api/collection/fix-numbers/preview',
-                          data: {'rules': <String>[]},
-                        );
-                        if (!ctx.mounted) return;
-                        final affected = ((preview['affected'] ?? preview['items']) as List?)
-                                ?.whereType<Map>()
-                                .map((e) => Map<String, dynamic>.from(e))
-                                .toList() ??
-                            const <Map<String, dynamic>>[];
-                        if (affected.isEmpty) {
-                          Navigator.of(ctx).pop();
-                          _toast(strings.renameAllClean);
-                          return;
-                        }
-                        final confirm = await showDialog<bool>(
-                          context: ctx,
-                          builder: (dCtx) => AlertDialog(
-                            title: Text(strings.fixNumbersPreviewTitle(affected.length)),
-                            content: SizedBox(
-                              width: double.maxFinite,
-                              child: ListView.builder(
-                                shrinkWrap: true,
-                                itemCount: affected.length > 30 ? 30 : affected.length,
-                                itemBuilder: (_, i) {
-                                  final row = affected[i];
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 2),
-                                    child: Text(
-                                      '${row['old_number']} -> ${row['new_number']}',
-                                      style: const TextStyle(fontSize: 12.5),
-                                    ),
-                                  );
-                                },
+                        try {
+                          final preview = await api.postJson(
+                            '/api/collection/fix-numbers/preview',
+                            data: {'rules': <String>[]},
+                          );
+                          if (!ctx.mounted) return;
+                          if (preview['success'] == false) {
+                            _toast((preview['error'] ?? preview['detail'] ?? strings.taskFailed).toString());
+                            return;
+                          }
+                          final affected = ((preview['affected'] ?? preview['items']) as List?)
+                                  ?.whereType<Map>()
+                                  .map((e) => Map<String, dynamic>.from(e))
+                                  .toList() ??
+                              const <Map<String, dynamic>>[];
+                          if (affected.isEmpty) {
+                            Navigator.of(ctx).pop();
+                            _toast(strings.renameAllClean);
+                            return;
+                          }
+                          final confirm = await showDialog<bool>(
+                            context: ctx,
+                            builder: (dCtx) => AlertDialog(
+                              title: Text(strings.fixNumbersPreviewTitle(affected.length)),
+                              content: SizedBox(
+                                width: double.maxFinite,
+                                child: ListView.builder(
+                                  shrinkWrap: true,
+                                  itemCount: affected.length > 30 ? 30 : affected.length,
+                                  itemBuilder: (_, i) {
+                                    final row = affected[i];
+                                    return Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 2),
+                                      child: Text(
+                                        '${row['old_number']} -> ${row['new_number']}',
+                                        style: const TextStyle(fontSize: 12.5),
+                                      ),
+                                    );
+                                  },
+                                ),
                               ),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.of(dCtx).pop(false),
+                                  child: Text(strings.cancel),
+                                ),
+                                FilledButton(
+                                  onPressed: () => Navigator.of(dCtx).pop(true),
+                                  child: Text(strings.apply),
+                                ),
+                              ],
                             ),
-                            actions: [
-                              TextButton(
-                                onPressed: () => Navigator.of(dCtx).pop(false),
-                                child: Text(strings.cancel),
-                              ),
-                              FilledButton(
-                                onPressed: () => Navigator.of(dCtx).pop(true),
-                                child: Text(strings.apply),
-                              ),
-                            ],
-                          ),
-                        );
-                        if (confirm != true || !ctx.mounted) return;
-                        final ids = affected
-                            .map((e) => (e['id'] as num?)?.toInt())
-                            .whereType<int>()
-                            .toList();
-                        final applied = await api.postJson(
-                          '/api/collection/fix-numbers/apply',
-                          data: {'ids': ids},
-                        );
-                        if (ctx.mounted) Navigator.of(ctx).pop();
-                        final updated = (applied['updated'] as num?)?.toInt() ?? ids.length;
-                        final failed = (applied['failed'] as num?)?.toInt() ?? 0;
-                        _toast(strings.fixNumbersApplied(updated, failed));
-                        _loadStats();
-                        ref.read(libraryRevisionProvider.notifier).bump();
+                          );
+                          if (confirm != true || !ctx.mounted) return;
+                          final ids = affected
+                              .map((e) => (e['id'] as num?)?.toInt())
+                              .whereType<int>()
+                              .toList();
+                          final applied = await api.postJson(
+                            '/api/collection/fix-numbers/apply',
+                            data: {'ids': ids},
+                          );
+                          final rawUpdated = applied['updated'];
+                          final isOk = applied['success'] != false && rawUpdated is num;
+                          if (ctx.mounted) Navigator.of(ctx).pop();
+                          if (!mounted) return;
+                          if (!isOk) {
+                            _toast((applied['error'] ?? applied['detail'] ?? strings.taskFailed).toString());
+                            return;
+                          }
+                          final updated = rawUpdated.toInt();
+                          final failed = (applied['failed'] as num?)?.toInt() ?? 0;
+                          _toast(strings.fixNumbersApplied(updated, failed));
+                          _loadStats();
+                          ref.read(libraryRevisionProvider.notifier).bump();
+                        } catch (e) {
+                          debugPrint('fixNumbers error: $e');
+                          if (ctx.mounted) Navigator.of(ctx).pop();
+                          if (mounted) _toast(strings.requestFailed('$e'));
+                        }
                       },
                       child: Text(strings.fixNumbersBtn),
                     ),
@@ -1204,10 +1225,15 @@ class _AliasManagerSheetState extends State<_AliasManagerSheet> {
 
   Future<void> _removeAlias(String primaryName, String alias) async {
     try {
-      await widget.api.deleteJson(
+      final resp = await widget.api.deleteJson(
         '$_baseEndpoint/${Uri.encodeComponent(primaryName)}/alias/${Uri.encodeComponent(alias)}',
       );
-      if (mounted) await _loadGroups();
+      if (!mounted) return;
+      if (resp['success'] == true) {
+        await _loadGroups();
+      } else {
+        setState(() => _error = (resp['error'] ?? resp['detail'] ?? widget.strings.taskFailed).toString());
+      }
     } catch (e) {
       if (mounted) setState(() => _error = widget.strings.requestFailed('$e'));
     }
@@ -1215,8 +1241,13 @@ class _AliasManagerSheetState extends State<_AliasManagerSheet> {
 
   Future<void> _deleteGroup(String primaryName) async {
     try {
-      await widget.api.deleteJson('$_baseEndpoint/${Uri.encodeComponent(primaryName)}');
-      if (mounted) await _loadGroups();
+      final resp = await widget.api.deleteJson('$_baseEndpoint/${Uri.encodeComponent(primaryName)}');
+      if (!mounted) return;
+      if (resp['success'] == true) {
+        await _loadGroups();
+      } else {
+        setState(() => _error = (resp['error'] ?? resp['detail'] ?? widget.strings.taskFailed).toString());
+      }
     } catch (e) {
       if (mounted) setState(() => _error = widget.strings.requestFailed('$e'));
     }

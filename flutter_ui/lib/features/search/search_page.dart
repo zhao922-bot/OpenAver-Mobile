@@ -25,6 +25,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
   bool _searching = false;
   bool _loadingMore = false;
   bool _hasMore = false;
+  int _makerPageOffset = 0;
   String? _nextCursor;
   String? _activeQuery;
   String? _activeMakerKey;
@@ -82,6 +83,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _searching = false;
       _loadingMore = false;
       _hasMore = false;
+      _makerPageOffset = 0;
       _nextCursor = null;
       _activeQuery = null;
       _activeMakerKey = null;
@@ -110,6 +112,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _searching = true;
       _loadingMore = false;
       _hasMore = false;
+      _makerPageOffset = 0;
       _nextCursor = null;
       _activeQuery = query;
       _activeMakerKey = makerKey;
@@ -176,8 +179,16 @@ class SearchPageState extends ConsumerState<SearchPage> {
       final list = (resp['files'] as List?) ?? (resp['data'] as List?) ?? const [];
       setState(() {
         _favoriteFiles = list
-            .whereType<Map>()
-            .map((e) => FavoriteFileItem.fromJson(Map<String, dynamic>.from(e)))
+            .map<FavoriteFileItem?>((e) {
+              if (e is Map) {
+                return FavoriteFileItem.fromJson(Map<String, dynamic>.from(e));
+              }
+              if (e is String && e.trim().isNotEmpty) {
+                return FavoriteFileItem.fromPath(e);
+              }
+              return null;
+            })
+            .whereType<FavoriteFileItem>()
             .toList();
         _loadingFavorites = false;
       });
@@ -257,6 +268,9 @@ class SearchPageState extends ConsumerState<SearchPage> {
               _results = parsed;
               _hasMore = event.data['has_more'] == true;
               _nextCursor = (cursor != null && cursor.isNotEmpty) ? cursor : null;
+              if (makerKey != null) {
+                _makerPageOffset = 30;
+              }
             });
             unawaited(_checkLocalStatus(parsed, cancel));
             break;
@@ -290,7 +304,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
           'maker': ?_activeMakerName,
           if (_activeMakerKey == null) 'q': _activeQuery,
           'limit': 24,
-          'offset': _results.length,
+          'offset': _activeMakerKey != null ? _makerPageOffset : _results.length,
           if (_nextCursor != null && _nextCursor!.isNotEmpty) 'cursor': _nextCursor,
         },
         cancelToken: cancel,
@@ -309,6 +323,9 @@ class SearchPageState extends ConsumerState<SearchPage> {
             _results = [..._results, ...appended];
             _hasMore = event.data['has_more'] == true && appended.isNotEmpty;
             _nextCursor = (cursor != null && cursor.isNotEmpty) ? cursor : null;
+            if (_activeMakerKey != null && appended.isNotEmpty) {
+              _makerPageOffset += 30;
+            }
           });
           unawaited(_checkLocalStatus(appended, cancel));
         } else if (event.type == 'error') {
@@ -405,6 +422,13 @@ class SearchPageState extends ConsumerState<SearchPage> {
     final api = ref.read(apiClientProvider);
 
     if (!mounted) return;
+    var loadingDialogOpen = true;
+    void closeLoadingDialog() {
+      if (loadingDialogOpen && mounted) {
+        loadingDialogOpen = false;
+        Navigator.of(context).pop();
+      }
+    }
     showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -437,7 +461,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
         ),
       });
       final resp = await api.dio.post<dynamic>('/api/image-search', data: form);
-      if (mounted) Navigator.of(context).pop();
+      closeLoadingDialog();
       final body = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : const <String, dynamic>{};
       if (body['success'] != true) {
         _toast((body['message'] ?? body['error'] ?? strings.taskFailed).toString());
@@ -467,7 +491,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                 ),
                 ...candidates.map((c) {
                   final candidateNumber = (c['number'] ?? c['code'] ?? '').toString();
-                  final sim = ((c['similarity'] as num?)?.toDouble() ?? 0.0) * 100;
+                  final sim = (c['similarity'] as num?)?.toDouble() ?? 0.0;
                   final inLib = c['in_library'] == true;
                   return ListTile(
                     title: Text(candidateNumber, style: const TextStyle(fontWeight: FontWeight.w700)),
@@ -486,7 +510,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       );
     } catch (e) {
       debugPrint('imageSearch error: $e');
-      if (mounted) Navigator.of(context).pop();
+      closeLoadingDialog();
       String msg = strings.requestFailed('$e');
       if (e is DioException && e.response?.data is Map) {
         final errBody = e.response!.data as Map;
@@ -608,11 +632,22 @@ class SearchPageState extends ConsumerState<SearchPage> {
                               trailing: IconButton(
                                 icon: const Icon(Icons.delete_outline_rounded),
                                 onPressed: () async {
-                                  await api.deleteJson('/api/wishlist/${Uri.encodeComponent(num)}');
-                                  setSheetState(() {
-                                    items.removeWhere((e) => (e['number'] ?? '').toString() == num);
-                                  });
-                                  _refreshWishlistMembership();
+                                  try {
+                                    final resp = await api.deleteJson(
+                                      '/api/wishlist/${Uri.encodeComponent(num)}',
+                                    );
+                                    if (!sheetCtx.mounted) return;
+                                    if (resp['success'] == true) {
+                                      setSheetState(() {
+                                        items.removeWhere((e) => (e['number'] ?? '').toString() == num);
+                                      });
+                                      _refreshWishlistMembership();
+                                    } else {
+                                      _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+                                    }
+                                  } catch (e) {
+                                    if (mounted) _toast(strings.requestFailed('$e'));
+                                  }
                                 },
                               ),
                               onTap: () {
@@ -675,6 +710,13 @@ class SearchPageState extends ConsumerState<SearchPage> {
           wishlistedNumbers: _wishlisted,
           onToggleWishlist: _toggleWishlist,
           onSearchActor: (actor) => _startSearch(overrideQuery: actor),
+          onLocalVideoDeleted: (deletedPath) {
+            if (!mounted) return;
+            setState(() {
+              _localStatus = Map<String, LocalStatusInfo>.from(_localStatus)
+                ..removeWhere((_, info) => info.primaryPath == deletedPath);
+            });
+          },
         ),
       ),
     );

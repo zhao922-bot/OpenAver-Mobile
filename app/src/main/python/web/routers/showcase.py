@@ -450,6 +450,7 @@ def get_videos(
             "directories": sorted(get_gallery_source_paths(gallery_config)),
             "path_mappings": path_mappings,
             "thumbnail_cache_enabled": thumb_enabled,
+            "locale": locale,
             "page": page if use_pagination else 1,
             "per_page": per_page if use_pagination else 0,
             "sort": requested_sort if use_pagination else 'client',

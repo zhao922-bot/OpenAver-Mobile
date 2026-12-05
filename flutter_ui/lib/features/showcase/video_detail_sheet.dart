@@ -874,11 +874,17 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     if (ok != true) return;
     final api = ref.read(apiClientProvider);
     try {
-      await api.deleteJson('/api/showcase/video', queryParameters: {'path': widget.video.path});
-      widget.onDeleted(widget.video.path);
+      final resp = await api.deleteJson('/api/showcase/video', queryParameters: {'path': widget.video.path});
+      if (!mounted) return;
+      final isOk = resp['success'] == true || (resp['success'] != false && resp['deleted'] is num);
+      if (isOk) {
+        widget.onDeleted(widget.video.path);
+      } else {
+        _showToast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+      }
     } catch (e) {
       debugPrint('deleteVideo error: $e');
-      _showToast(strings.requestFailed('$e'));
+      if (mounted) _showToast(strings.requestFailed('$e'));
     }
   }
 

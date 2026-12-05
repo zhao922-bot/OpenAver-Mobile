@@ -8,7 +8,7 @@ Gemini API 路由 - 提供測試和模型查詢功能
 from core.ai_services.connections import provider_base_url, requires_api_key
 from core.logger import get_logger
 from core.config import load_config
-from core.secret_fields import read_secret, resolve_secret
+from core.secret_fields import read_secret, resolve_secret_for_url
 from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, settings_error_key
 from core.gemini_client import request_translation
 from core.translate_service import build_cloud_translate_prompt
@@ -86,7 +86,15 @@ async def test_gemini_connection(request: TestRequest):
         raise HTTPException(status_code=400, detail="API Key is required")
 
     config = await asyncio.to_thread(load_config)
-    key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key")).strip()
+    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
+    target_url = provider_base_url("gemini", {"base_url": request.base_url})
+    stored_url = provider_base_url("gemini", stored_gemini)
+    key = resolve_secret_for_url(
+        request.api_key,
+        read_secret(config, "translate.gemini.api_key"),
+        target_url,
+        stored_url,
+    ).strip()
 
     try:
         # 調用 Gemini API 獲取模型列表
@@ -164,7 +172,15 @@ async def test_gemini_connection(request: TestRequest):
 async def test_gemini_translate(request: TestTranslateRequest):
     """測試 Gemini 翻譯；與搜尋頁真翻譯共用 request_translation 路徑。"""
     config = await asyncio.to_thread(load_config)
-    key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key"))
+    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
+    target_url = provider_base_url("gemini", {"base_url": request.base_url})
+    stored_url = provider_base_url("gemini", stored_gemini)
+    key = resolve_secret_for_url(
+        request.api_key,
+        read_secret(config, "translate.gemini.api_key"),
+        target_url,
+        stored_url,
+    )
 
     if not key and requires_api_key("gemini", request.base_url):
         return TestTranslateResponse(success=False, error="missing_key")

@@ -1,6 +1,7 @@
 """
 actress_photo.py — 女優照片下載 / 儲存 / 讀取 / 刪除 / 影片封面 crop
 """
+import glob
 import io
 import os
 import threading
@@ -165,7 +166,7 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
         # 修掉（見該處 :538-547 註解），此處是被漏掉的雙胞胎。
         # 成功路徑行為不變（最終同樣只留 final_path 一個檔），兩個 caller
         # （add_favorite / set_actress_photo）皆不受影響。
-        for old in GFRIENDS_DIR.glob(f"{safe_name}.*"):
+        for old in GFRIENDS_DIR.glob(f"{glob.escape(safe_name)}.*"):
             if old == final_path:
                 continue
             try:
@@ -216,7 +217,7 @@ def get_local_photo_path(name: str) -> Optional[Path]:
         找到回 Path，不存在回 None
     """
     safe_name = sanitize_filename(name)
-    matches = list(GFRIENDS_DIR.glob(f"{safe_name}.*"))
+    matches = list(GFRIENDS_DIR.glob(f"{glob.escape(safe_name)}.*"))
     if len(matches) <= 1:
         return matches[0] if matches else None
 
@@ -241,7 +242,7 @@ def delete_local_photo(name: str) -> bool:
     try:
         safe_name = sanitize_filename(name)
         deleted_any = False
-        for file in GFRIENDS_DIR.glob(f"{safe_name}.*"):
+        for file in GFRIENDS_DIR.glob(f"{glob.escape(safe_name)}.*"):
             file.unlink()
             deleted_any = True
         if deleted_any:

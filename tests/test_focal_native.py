@@ -56,7 +56,7 @@ def test_detect_focal_exposes_timeout_status(monkeypatch, tmp_path):
     monkeypatch.setattr(
         detector,
         "_native_detect_focal_status",
-        lambda _image, _timeout_ms: (None, "timeout"),
+        lambda _image, _timeout_ms, ratio=0.71: (None, "timeout"),
     )
 
     focal, status = detector.detect_focal_with_status(

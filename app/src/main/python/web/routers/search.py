@@ -20,6 +20,7 @@ import re
 import requests
 import json
 import asyncio
+import contextvars
 from collections import Counter
 from pathlib import Path
 from queue import Queue
@@ -829,6 +830,7 @@ def batch_search(body: BatchSearchRequest) -> dict:
 
 @router.get("/search/stream")
 async def search_stream(
+    request: Request,
     q: Optional[str] = Query(None, description="番號、局部番號、或女優名"),
     limit: int = Query(20, description="每頁結果數", ge=1, le=50),
     offset: int = Query(0, description="跳過前 N 個結果（用於分頁）", ge=0),
@@ -896,12 +898,16 @@ async def search_stream(
         yield f"data: {json.dumps({'type': 'mode', 'mode': mode})}\n\n"
 
         # 啟動搜尋線程
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(run_search)
-
+        disconnected = False
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="search-stream")
+        ctx = contextvars.copy_context()
+        future = executor.submit(ctx.run, run_search)
+        try:
             # 持續讀取狀態更新
             while not future.done():
+                if await request.is_disconnected():
+                    disconnected = True
+                    break
                 try:
                     # 非阻塞讀取：drain queue，依 type 分支處理
                     while not status_queue.empty():
@@ -916,6 +922,9 @@ async def search_stream(
                     await asyncio.sleep(0.1)
                 except Exception:
                     break
+
+            if disconnected:
+                return
 
             # 讀取剩餘佇列（搜尋完成後可能還有 result-item）
             while not status_queue.empty():
@@ -986,6 +995,8 @@ async def search_stream(
             except Exception as e:
                 logger.error("串流搜尋失敗: %s", e)
                 yield f"data: {json.dumps({'type': 'error', 'message': _search_text('failed', locale), 'actress_profile': None})}\n\n"
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

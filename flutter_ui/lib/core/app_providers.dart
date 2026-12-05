@@ -128,3 +128,15 @@ final showcaseTagFilterProvider =
     NotifierProvider<ShowcaseTagFilterNotifier, String?>(
   ShowcaseTagFilterNotifier.new,
 );
+
+class ShowcaseSearchTextFilterNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+
+  void setText(String? text) => state = text;
+}
+
+final showcaseSearchTextFilterProvider =
+    NotifierProvider<ShowcaseSearchTextFilterNotifier, String?>(
+  ShowcaseSearchTextFilterNotifier.new,
+);

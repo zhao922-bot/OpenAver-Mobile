@@ -1,6 +1,6 @@
 --- a/core/focal/detector.py
 +++ b/core/focal/detector.py
-@@ -7,8 +7,10 @@
+@@ -7,8 +7,11 @@
  projected onto the cropped axis, grouped within 0.05 distance, and the
  strongest group's weighted-average position is returned.
  """
@@ -8,40 +8,54 @@
  import math
  import os
 +import sys
++import threading
  
  from PIL import Image
  
-@@ -43,6 +45,40 @@
+@@ -43,6 +46,53 @@
  _CASCADE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'facefinder')
  
  _classifier = None
 +
 +
 +_lib = None
++_lib_lock = threading.Lock()
 +
 +
 +def _get_lib():
 +    """Load the Android NDK pigo accelerator on demand."""
 +    global _lib
-+    if _lib is None:
-+        lib_path = os.environ.get('OPENAVER_NATIVE_LIB') or os.path.join(
-+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-+                os.path.abspath(__file__)
-+            )))),
-+            'lib', 'libopenaver_mobile.so',
-+        )
-+        _lib = ctypes.CDLL(lib_path)
-+        _lib.openaver_focal_detect.argtypes = [
-+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-+            ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
-+        ]
-+        _lib.openaver_focal_detect.restype = ctypes.c_int
-+        _lib.openaver_focal_detect_timed.argtypes = [
-+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-+            ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
-+        ]
-+        _lib.openaver_focal_detect_timed.restype = ctypes.c_int
-+    return _lib
++    lib = _lib
++    if lib is not None:
++        return lib
++    with _lib_lock:
++        if _lib is None:
++            lib_path = os.environ.get('OPENAVER_NATIVE_LIB') or os.path.join(
++                os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
++                    os.path.abspath(__file__)
++                )))),
++                'lib', 'libopenaver_mobile.so',
++            )
++            loaded = ctypes.CDLL(lib_path)
++            loaded.openaver_focal_detect.argtypes = [
++                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
++                ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
++            ]
++            loaded.openaver_focal_detect.restype = ctypes.c_int
++            loaded.openaver_focal_detect_timed.argtypes = [
++                ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
++                ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
++            ]
++            loaded.openaver_focal_detect_timed.restype = ctypes.c_int
++            if hasattr(loaded, 'openaver_focal_detect_timed_ratio'):
++                loaded.openaver_focal_detect_timed_ratio.argtypes = [
++                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
++                    ctypes.c_char_p, ctypes.c_int, ctypes.c_float,
++                    ctypes.POINTER(ctypes.c_float),
++                ]
++                loaded.openaver_focal_detect_timed_ratio.restype = ctypes.c_int
++            _lib = loaded
++        return _lib
 +
 +
 +def _cascade_path():
@@ -52,13 +66,13 @@
  
  
  def _get_classifier():
-@@ -72,6 +108,69 @@
+@@ -72,6 +122,82 @@
      for a in angles:
          faces.extend(pg.run_cascade(cp, a))
      return faces
 +
 +
-+def _native_detect_focal_status(img, timeout_ms=0):
++def _native_detect_focal_status(img, timeout_ms=0, ratio=0.71):
 +    """Return (focal, status) for an already-resized RGB image."""
 +    rgb = img.convert('RGB')
 +    width, height = rgb.size
@@ -66,25 +80,38 @@
 +    pixel_buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
 +    out = (ctypes.c_float * 2)()
 +    lib = _get_lib()
++    effective_ratio = float(ratio) if ratio is not None and math.isfinite(ratio) and ratio > 0 else 0.71
 +    try:
-+        found = lib.openaver_focal_detect_timed(
++        found = lib.openaver_focal_detect_timed_ratio(
 +            pixel_buffer,
 +            width,
 +            height,
 +            MIN_FACE_SIZE,
 +            os.fsencode(_cascade_path()),
 +            max(0, int(timeout_ms)),
++            effective_ratio,
 +            out,
 +        )
 +    except AttributeError:
-+        found = lib.openaver_focal_detect(
-+            pixel_buffer,
-+            width,
-+            height,
-+            MIN_FACE_SIZE,
-+            os.fsencode(_cascade_path()),
-+            out,
-+        )
++        try:
++            found = lib.openaver_focal_detect_timed(
++                pixel_buffer,
++                width,
++                height,
++                MIN_FACE_SIZE,
++                os.fsencode(_cascade_path()),
++                max(0, int(timeout_ms)),
++                out,
++            )
++        except AttributeError:
++            found = lib.openaver_focal_detect(
++                pixel_buffer,
++                width,
++                height,
++                MIN_FACE_SIZE,
++                os.fsencode(_cascade_path()),
++                out,
++            )
 +    if found == -2:
 +        return None, "timeout"
 +    if found <= 0:
@@ -112,17 +139,17 @@
 +            return "cascade_missing"
 +        out = (ctypes.c_float * 2)()
 +        probe = (ctypes.c_ubyte * 3)(0, 0, 0)
-+        lib.openaver_focal_detect(
++        res = lib.openaver_focal_detect(
 +            probe, 1, 1, MIN_FACE_SIZE, os.fsencode(path), out
 +        )
-+        return "loaded"
++        return "unavailable" if isinstance(res, int) and res < 0 else "loaded"
 +    except Exception:
 +        logger.warning("native focal health check failed", exc_info=True)
 +        return "unavailable"
  
  
  def _rotate_point(x, y, width, height, angle_deg):
-@@ -254,6 +353,20 @@
+@@ -254,6 +380,20 @@
      return x_ratio, y_ratio
  
  
@@ -143,7 +170,7 @@
  def find_primary_face_axis_ratio(img, ratio, advanced, work_width=MAX_IMAGE_WIDTH):
      """detector.go FindPrimaryFaceAxisRatio.
  
-@@ -277,17 +390,9 @@
+@@ -277,17 +417,9 @@
      return pos, found, faces, (ww, wh), axis
  
  
@@ -164,13 +191,13 @@
      try:
          img = Image.open(fs_path)
          w, h = img.size
-@@ -298,13 +403,37 @@
+@@ -298,13 +430,37 @@
              work = img
          ww, wh = work.size
  
 +        if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
 +            timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
-+            return _native_detect_focal_status(work, timeout_ms)
++            return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
 +
          faces = detect_faces(work)  # single-angle only (CD-98a-2)
  
@@ -204,7 +231,7 @@
  
  
  # --- serde (CD-98a-3: canonical "x,y" 4-decimal string) --------------------
-@@ -366,3 +495,4 @@
+@@ -366,3 +522,4 @@
      right = min(x + w, width)
      bottom = min(y + h, height)
      return img.crop((x, y, right, bottom))
@@ -320,7 +347,7 @@
      logger.debug("run_detection job_key=%s path=%s", job_key, fs_path)
      if _breaker_streak >= _BREAKER_THRESHOLD:
          outcome = _abandoned("circuit_open")
-@@ -351,3 +363,120 @@
+@@ -351,3 +363,142 @@
              except Exception:
                  logger.exception("focal on_outcome callback raised")
          _slot_lock.release()
@@ -410,35 +437,57 @@
 +    on_outcome: Callable[[RunnerOutcome], None] | None,
 +) -> RunnerOutcome:
 +    """Android cannot spawn the Chaquopy interpreter as a child process."""
-+    if pre_spawn_check is not None:
-+        try:
-+            if pre_spawn_check():
-+                return _abandoned("skipped_disabled")
-+        except Exception:
-+            logger.warning("focal pre_spawn_check raised; failing open", exc_info=True)
++    if _breaker_streak >= _BREAKER_THRESHOLD:
++        outcome = _abandoned("circuit_open")
++        _log_abandoned(outcome, fs_path, just_tripped=False)
++        return outcome
 +
-+    outcome = _abandoned("crashed")
++    outcome_for_callback: RunnerOutcome | None = None
++    _slot_lock.acquire()
 +    try:
-+        from core.focal.detector import WORK_WIDTH, detect_focal_with_status
++        if _breaker_streak >= _BREAKER_THRESHOLD:
++            outcome = _abandoned("circuit_open")
++            _log_abandoned(outcome, fs_path, just_tripped=False)
++            outcome_for_callback = outcome
++            return outcome
 +
-+        focal, status = detect_focal_with_status(
-+            fs_path, ratio, WORK_WIDTH, timeout_s
-+        )
-+        if status == "timeout":
-+            outcome = _abandoned("detect_timeout")
-+        elif status == "failed":
-+            outcome = _abandoned("crashed")
-+        else:
-+            outcome = _found(*focal) if focal is not None else _no_face()
-+    except Exception:
-+        logger.exception("in-process focal detection failed")
++        if pre_spawn_check is not None:
++            try:
++                disabled = pre_spawn_check()
++            except Exception:
++                logger.warning("focal pre_spawn_check raised; failing open", exc_info=True)
++                disabled = False
++            if disabled:
++                return _abandoned("skipped_disabled")
 +
-+    if on_outcome is not None:
++        outcome = _abandoned("crashed")
 +        try:
-+            on_outcome(outcome)
++            from core.focal.detector import WORK_WIDTH, detect_focal_with_status
++
++            focal, status = detect_focal_with_status(
++                fs_path, ratio, WORK_WIDTH, timeout_s
++            )
++            if status == "timeout":
++                outcome = _abandoned("detect_timeout")
++            elif status == "failed":
++                outcome = _abandoned("crashed")
++            else:
++                outcome = _found(*focal) if focal is not None else _no_face()
 +        except Exception:
-+            logger.exception("focal on_outcome callback raised")
-+    return outcome
++            logger.exception("in-process focal detection failed")
++
++        just_tripped = _apply_breaker(outcome)
++        if outcome.kind == "ABANDONED":
++            _log_abandoned(outcome, fs_path, just_tripped)
++        outcome_for_callback = outcome
++        return outcome
++    finally:
++        if on_outcome is not None and outcome_for_callback is not None:
++            try:
++                on_outcome(outcome_for_callback)
++            except Exception:
++                logger.exception("focal on_outcome callback raised")
++        _slot_lock.release()
 +
 +
 --- a/core/focal/pigo.py

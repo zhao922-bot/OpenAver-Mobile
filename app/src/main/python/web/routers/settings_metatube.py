@@ -20,7 +20,7 @@ from core.metatube.errors import MetatubeAuthError, MetatubeError
 from core.metatube.probe import METATUBE_PROBE_CANARIES, probe_all
 from core.metatube.state import metatube_state as state
 from core.metatube.validation import redact_metatube_url, validate_metatube_url
-from core.secret_fields import read_secret, resolve_secret
+from core.secret_fields import read_secret, resolve_secret_for_url
 from core.source_config import build_metatube_sources
 
 logger = get_logger(__name__)
@@ -377,7 +377,13 @@ async def connect(req: ConnectRequest):
     # Resolve mask sentinel after SSRF (illegal URL early-returns without
     # loading config) and before Step 2 dedup (first real use of token).
     cfg = await asyncio.to_thread(load_config)
-    token = resolve_secret(req.token, read_secret(cfg, "metatube.token"))
+    stored_url = str((cfg.get("metatube") or {}).get("url") or "")
+    token = resolve_secret_for_url(
+        req.token,
+        read_secret(cfg, "metatube.token"),
+        req.url,
+        stored_url,
+    )
 
     # Step 2: dedup — already connected to same URL and token.
     # Even on dedup hit we still need to persist allow_lan in case the user

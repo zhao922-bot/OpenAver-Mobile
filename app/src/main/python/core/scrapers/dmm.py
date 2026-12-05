@@ -255,8 +255,8 @@ class DMMScraper(BaseScraper):
             # 判定 3：正常回應 → schema 支援（即使此片 tags 為空）
             _genres_supported = True
             genres = item.get('genres') or []
-            tags = [g['name'] for g in genres if g.get('name')]
-            label = (item.get('label') or {}).get('name', '')
+            tags = [g['name'] for g in genres if isinstance(g, dict) and g.get('name')]
+            label = (item.get('label') or {}).get('name') or ''
             return tags, label
 
         except Exception:
@@ -652,7 +652,8 @@ class DMMScraper(BaseScraper):
 
             actresses = [
                 Actress(name=_actress_main_name(a['name']))
-                for a in item.get('actresses', [])
+                for a in (item.get('actresses') or [])
+                if isinstance(a, dict) and a.get('name')
             ]
 
             release_date = item.get('makerReleasedAt') or ''
@@ -669,13 +670,17 @@ class DMMScraper(BaseScraper):
             rating = self._probe_review(content_id)
 
             # 新欄位提取
-            directors_list = item.get('directors') or []
+            directors_list = [
+                d
+                for d in (item.get('directors') or [])
+                if isinstance(d, dict) and d.get('name')
+            ]
             director = directors_list[0]['name'] if directors_list else ''
 
             raw_duration = item.get('duration')
             duration = raw_duration // 60 if raw_duration is not None else None
 
-            series = (item.get('series') or {}).get('name', '')
+            series = (item.get('series') or {}).get('name') or ''
 
             # null 防護：amateur 等內容的 largeUrl/makerReleasedAt 可能為 null，
             # 直接傳 None 給 pydantic str 欄位會 ValidationError（被 except 吞掉→整片失敗）。
@@ -689,11 +694,11 @@ class DMMScraper(BaseScraper):
                              f"{content_id}/{content_id}jp.jpg")
 
             video = Video(
-                number=item.get('makerContentId', ''),
-                title=item.get('title', ''),
+                number=item.get('makerContentId') or '',
+                title=item.get('title') or '',
                 actresses=actresses,
                 date=release_date,
-                maker=item.get('maker', {}).get('name', ''),
+                maker=(item.get('maker') or {}).get('name') or '',
                 cover_url=cover_url,
                 tags=tags,
                 source=self.source_name,
@@ -935,14 +940,14 @@ class DMMScraper(BaseScraper):
                     actresses = [
                         Actress(name=_actress_main_name(a['name']))
                         for a in (item.get('actresses') or [])
-                        if a.get('name')
+                        if isinstance(a, dict) and a.get('name')
                     ]
                     video = Video(
                         number=self._content_id_to_number(content_id),
-                        title=item.get('title', ''),
+                        title=item.get('title') or '',
                         actresses=actresses,
-                        maker=(item.get('maker') or {}).get('name', ''),
-                        cover_url=(item.get('packageImage') or {}).get('largeUrl', ''),
+                        maker=(item.get('maker') or {}).get('name') or '',
+                        cover_url=(item.get('packageImage') or {}).get('largeUrl') or '',
                         source=self.source_name,
                         detail_url=f"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid={content_id}/",
                     )

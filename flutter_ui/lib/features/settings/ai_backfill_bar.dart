@@ -92,24 +92,23 @@ class AiBackfillTask extends ChangeNotifier {
     }
   }
 
-  Future<void> _readStatus({bool afterAction = false}) async {
+  Future<bool> _readStatus({bool afterAction = false}) async {
     try {
       final response = await api.getJson(statusEndpoint);
       final running = response['running'];
-      if (running is! bool) return;
+      if (running is! bool) return false;
       status = response;
       if (running) {
         _startObserving();
       } else if (!busy || afterAction) {
-        _pollTimer?.cancel();
-        _pollTimer = null;
-        _keepAlive?.release();
-        _keepAlive = null;
+        _stopObserving();
       }
       _updateJob(response, running: running, terminal: !busy || afterAction);
       notifyListeners();
+      return true;
     } catch (e) {
       debugPrint('AI backfill status $statusEndpoint error: ${e.runtimeType}');
+      return false;
     }
   }
 
@@ -118,6 +117,13 @@ class AiBackfillTask extends ChangeNotifier {
     _pollTimer ??= Timer.periodic(const Duration(seconds: 3), (_) {
       unawaited(refresh());
     });
+  }
+
+  void _stopObserving() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _keepAlive?.release();
+    _keepAlive = null;
   }
 
   void _beginJob(TaskStatus status) {
@@ -194,8 +200,8 @@ class AiBackfillTask extends ChangeNotifier {
   }) async {
     if (busy || (!mayStart && _stopRequested)) return const {};
     busy = true;
-    // Keep the worker observed even if the panel closes during the POST.
-    if (mayStart) _startObserving();
+    final wasRunning = status?['running'] == true;
+    var startRejected = false;
     _actionsChanged();
     try {
       await _refreshing;
@@ -205,15 +211,24 @@ class AiBackfillTask extends ChangeNotifier {
       if (!mayStart && failure == null) {
         _stopRequested = true;
         _job?.report(status: TaskStatus.cancelling);
+      } else if (mayStart && (failure == null || failure == 'already_running')) {
+        _startObserving();
       } else if (mayStart && failure != null && failure != 'already_running') {
+        startRejected = true;
         _failStart(failure);
       }
       return response;
     } catch (_) {
-      if (mayStart) _failStart('request_failed');
+      if (mayStart) {
+        startRejected = true;
+        _failStart('request_failed');
+      }
       rethrow;
     } finally {
-      await _readStatus(afterAction: true);
+      final synced = await _readStatus(afterAction: true);
+      if (!synced && startRejected && !wasRunning) {
+        _stopObserving();
+      }
       busy = false;
       _actionsChanged();
     }

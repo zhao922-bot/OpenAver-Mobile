@@ -259,10 +259,15 @@ class NativeBridge {
     }
   }
 
-  Future<bool> openExternalPlayer({required String path, String? partsJson}) async {
+  Future<bool> openExternalPlayer({
+    required String path,
+    String? partsJson,
+    bool allowFallback = true,
+  }) async {
     final result = await _channel.invokeMethod<bool>('openExternalPlayer', {
       'path': path,
       'parts': ?partsJson,
+      'allowFallback': allowFallback,
     });
     return result ?? false;
   }
