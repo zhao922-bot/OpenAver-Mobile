@@ -276,6 +276,20 @@ class AppStrings {
   String get addTag => tr(zhCn: '添加标签', zhTw: '新增標籤', ja: 'タグ追加', en: 'Add tag', ko: '태그 추가');
   String get addUserTagTitle => tr(zhCn: '添加个人标签', zhTw: '新增個人標籤', ja: 'カスタムタグを追加', en: 'Add Personal Tag', ko: '개인 태그 추가');
   String get tagNameHint => tr(zhCn: '输入标签名称', zhTw: '輸入標籤名稱', ja: 'タグ名を入力', en: 'Enter tag name', ko: '태그 이름 입력');
+  String get tagsSavedReadOnlyNfo => tr(
+        zhCn: '标签已保存到片库数据库。只读来源的 NFO 未更新。',
+        zhTw: '標籤已儲存到片庫資料庫。唯讀來源的 NFO 未更新。',
+        ja: 'タグをライブラリのデータベースに保存しました。読み取り専用ソースの NFO は更新できませんでした。',
+        en: 'Tags were saved to the library database. The NFO for this read-only source could not be updated.',
+        ko: '태그를 라이브러리 데이터베이스에 저장했습니다. 읽기 전용 소스의 NFO를 업데이트하지 못했습니다.',
+      );
+  String get tagsSavedNfoWriteBlocked => tr(
+        zhCn: '标签已保存到片库数据库。NFO 写入失败。',
+        zhTw: '標籤已儲存到片庫資料庫。NFO 寫入失敗。',
+        ja: 'タグをライブラリのデータベースに保存しました。NFO への書き込みに失敗しました。',
+        en: 'Tags were saved to the library database. Writing the NFO failed.',
+        ko: '태그를 라이브러리 데이터베이스에 저장했습니다. NFO 쓰기에 실패했습니다.',
+      );
   String get removeFromDb => tr(zhCn: '移出片库索引', zhTw: '移出片庫索引', ja: 'ライブラリから削除', en: 'Remove from library', ko: '라이브러리에서 제거');
   String get removeFromDbConfirm => tr(
         zhCn: '仅从本地索引数据库中移除此记录，不会删除视频和封面文件。',
@@ -378,6 +392,7 @@ class AppStrings {
   String get renameNormalize => tr(zhCn: '文件命名整理', zhTw: '檔案命名整理', ja: 'リネーム整理', en: 'Normalize Names', ko: '파일명 정리');
   String get renameNormalizeDesc => tr(zhCn: '预览并规范化视频文件命名', zhTw: '預覽並規範化影片檔案命名', ja: 'ファイル名を一括正規化', en: 'Preview and standardize filenames', ko: '파일명 일괄 정규화');
   String renamePreviewTitle(int n) => tr(zhCn: '文件名整理预览 ($n 项待修改)', zhTw: '檔名整理預覽 ($n 項待修改)', ja: 'リネームプレビュー ($n 件)', en: 'Rename Preview ($n items)', ko: '이름 변경 미리보기 ($n건)');
+  String renameConflictsBlocked(int n) => tr(zhCn: '发现 $n 项冲突，请先解决冲突后再执行', zhTw: '發現 $n 項衝突，請先解決衝突後再執行', ja: '$n 件の競合があります。解決してから実行してください', en: '$n conflicts found; resolve them before executing', ko: '$n건의 충돌이 있어 해결 후 실행할 수 있습니다');
   String get renameAllClean => tr(zhCn: '所有文件命名均已规范', zhTw: '所有檔案命名均已規範', ja: 'すべて正規化されています', en: 'All filenames are already normalized', ko: '모든 파일명이 정규화되어 있습니다');
   String get renameExecute => tr(zhCn: '确认执行重命名', zhTw: '確認執行重新命名', ja: 'リネームを実行', en: 'Execute Rename', ko: '이름 변경 실행');
   String get renameCompleted => tr(zhCn: '批量命名整理完成', zhTw: '批次命名整理完成', ja: 'リネーム完了', en: 'Batch rename completed', ko: '일괄 이름 변경 완료');

@@ -11,11 +11,12 @@
 - GET  /api/search/local-status      — 批次查詢番號在本地庫的存在狀態
 """
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse, JSONResponse
 from typing import Annotated, Optional, List, Dict
 import calendar
 import datetime
+from io import BytesIO
 import re
 import requests
 import json
@@ -293,6 +294,16 @@ def _is_allowed_image_url(url: str) -> bool:
     return _image_verdict(url).allowed
 
 
+_PROXY_MAX_BYTES = 20 * 1024 * 1024
+
+
+class _ImageProxySession(requests.Session):
+    def get_redirect_target(self, resp):
+        # Requests otherwise consumes the redirect body to build Response.next,
+        # even with stream=True and allow_redirects=False.
+        return None
+
+
 @router.get("/proxy-image")
 def proxy_image(url: str = Query(..., description="圖片 URL")):
     """
@@ -318,32 +329,43 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
 
         # SSRF guard: 不跟隨 redirect（CD-113c-7）。白名單只驗原始 URL，
         # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
-        resp = requests.get(url, headers=headers, timeout=10, allow_redirects=False, **proxy_kwargs('image', url=url))
-        if 300 <= resp.status_code < 400:
-            location = resp.headers.get("Location", "")
-            try:
-                loc_host = urlparse(location).hostname or "<unparseable>"
-            except Exception:
-                loc_host = "<unparseable>"
-            req_host = urlparse(url).hostname or ""
-            logger.warning(
-                "proxy_image 拒絕 3xx: host=%s status=%s location_host=%s",
-                req_host, resp.status_code, loc_host,
-            )
-        elif resp.status_code == 200:
-            host = (urlparse(url).hostname or "").lower()
-            payload = decode_image_payload(host, resp.content)
-            if not looks_like_image(payload):
-                # 所有 host 同一條內容閘：不信上游 Content-Type，只看解碼後的檔頭魔數。
-                logger.warning("proxy_image 拒絕: host=%s 原因=內容不是圖片", host)
-                if codec_for_host(host) is None:
-                    return Response(status_code=403)
-            else:
-                return Response(
-                    content=payload,
-                    media_type=image_media_type(payload) or "image/jpeg",
-                    headers={"Cache-Control": "public, max-age=86400"},
+        with _ImageProxySession() as session, session.get(
+            url, headers=headers, timeout=10, stream=True,
+            allow_redirects=False, **proxy_kwargs('image', url=url),
+        ) as resp:
+            if 300 <= resp.status_code < 400:
+                location = resp.headers.get("Location", "")
+                try:
+                    loc_host = urlparse(location).hostname or "<unparseable>"
+                except Exception:
+                    loc_host = "<unparseable>"
+                req_host = urlparse(url).hostname or ""
+                logger.warning(
+                    "proxy_image 拒絕 3xx: host=%s status=%s location_host=%s",
+                    req_host, resp.status_code, loc_host,
                 )
+            elif resp.status_code == 200:
+                host = (urlparse(url).hostname or "").lower()
+                length = resp.headers.get("Content-Length", "")
+                if length.isdecimal() and int(length) > _PROXY_MAX_BYTES:
+                    return Response(status_code=413)
+                with BytesIO() as body:
+                    for chunk in resp.iter_content(chunk_size=64 * 1024):
+                        if body.tell() + len(chunk) > _PROXY_MAX_BYTES:
+                            return Response(status_code=413)
+                        body.write(chunk)
+                    payload = decode_image_payload(host, body.getvalue())
+                if not looks_like_image(payload):
+                    # 所有 host 同一條內容閘：不信上游 Content-Type，只看解碼後的檔頭魔數。
+                    logger.warning("proxy_image 拒絕: host=%s 原因=內容不是圖片", host)
+                    if codec_for_host(host) is None:
+                        return Response(status_code=403)
+                else:
+                    return Response(
+                        content=payload,
+                        media_type=image_media_type(payload) or "image/jpeg",
+                        headers={"Cache-Control": "public, max-age=86400"},
+                    )
     except Exception:
         # CD-113c-8 的同一條原則（圖片 URL 常帶簽名／token，不記完整 URL）套用到
         # 例外路徑：原本這行記的是**完整 url**——含 query 的 token，以及 T3b 之後
@@ -898,103 +920,86 @@ async def search_stream(
         yield f"data: {json.dumps({'type': 'mode', 'mode': mode})}\n\n"
 
         # 啟動搜尋線程
-        disconnected = False
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="search-stream")
         ctx = contextvars.copy_context()
         future = executor.submit(ctx.run, run_search)
+        progress_failed = False
         try:
-            # 持續讀取狀態更新
-            while not future.done():
+            while True:
                 if await request.is_disconnected():
-                    disconnected = True
-                    break
+                    return
+                # Snapshot completion first so the worker's last events are drained.
+                finished = future.done()
                 try:
-                    # 非阻塞讀取：drain queue，依 type 分支處理
-                    while not status_queue.empty():
+                    while not progress_failed and not status_queue.empty():
                         item = status_queue.get_nowait()
-                        event_type = item.get('type')
-                        if event_type == 'status':
-                            yield f"data: {json.dumps({'type': 'status', 'source': item['source'], 'status': item['status']})}\n\n"
-                        elif event_type == 'seed':
-                            yield f"data: {json.dumps({'type': 'seed', 'mode': mode, 'total': len(item['slots']), 'slots': item['slots']})}\n\n"
-                        elif event_type == 'result-item':
-                            yield f"data: {json.dumps({'type': 'result-item', 'slot': item['slot'], 'data': item['data']})}\n\n"
-                    await asyncio.sleep(0.1)
+                        if item['type'] == 'seed':
+                            item = {**item, 'mode': mode, 'total': len(item['slots'])}
+                        yield f"data: {json.dumps(item)}\n\n"
                 except Exception:
+                    # The final result is still usable if an intermediate event failed.
+                    logger.warning("search progress event failed", exc_info=True)
+                    progress_failed = True
+                if finished:
                     break
+                await asyncio.sleep(0.1)
 
-            if disconnected:
-                return
+            results = await asyncio.wrap_future(future)
 
-            # 讀取剩餘佇列（搜尋完成後可能還有 result-item）
-            while not status_queue.empty():
-                item = status_queue.get_nowait()
-                event_type = item.get('type')
-                if event_type == 'status':
-                    yield f"data: {json.dumps({'type': 'status', 'source': item['source'], 'status': item['status']})}\n\n"
-                elif event_type == 'seed':
-                    yield f"data: {json.dumps({'type': 'seed', 'mode': mode, 'total': len(item['slots']), 'slots': item['slots']})}\n\n"
-                elif event_type == 'result-item':
-                    yield f"data: {json.dumps({'type': 'result-item', 'slot': item['slot'], 'data': item['data']})}\n\n"
+            # 從實際結果更新 mode（smart_search 內部可能 fallback，
+            # 例如 prefix→actress 或 actress→keyword）
+            if results and results[0].get('_mode') and not is_maker:
+                mode = results[0]['_mode']
 
-            # 取得結果
-            try:
-                results = future.result()
+            # Consistency check（與 REST 相同邏輯）
+            actress_profile = None
+            if mode in ('actress', 'prefix'):
+                top_actor = _analyze_top_actor(results, threshold=0.8, min_samples=3, query=q)
+                if top_actor:
+                    logger.info(f"[Actress Profile] Fetching profile for: {top_actor}")
+                    # 66 Codex P1：event_generator 是 async generator、跑在 event loop 上，
+                    # 此 helper 做 init_db/repo + DB-miss 時同步 scraper HTTP → 必須 to_thread
+                    actress_profile = await asyncio.to_thread(
+                        _fetch_actress_profile_with_db, top_actor, _extract_top_makers(results)
+                    )
+                    if not actress_profile:
+                        logger.info(f"[Actress Profile] Not found for: {top_actor}")
 
-                # 從實際結果更新 mode（smart_search 內部可能 fallback，
-                # 例如 prefix→actress 或 actress→keyword）
-                if results and results[0].get('_mode') and not is_maker:
-                    mode = results[0]['_mode']
+            # 判斷是否還有更多結果
+            has_more = _maker_has_more(maker_out[0]) if is_maker else (
+                mode in ('prefix', 'actress') and len(results) >= limit
+                or (mode == 'maker' and _maker_aware_has_more(True, results, limit, meta)))
 
-                # Consistency check（與 REST 相同邏輯）
-                actress_profile = None
-                if mode in ('actress', 'prefix'):
-                    top_actor = _analyze_top_actor(results, threshold=0.8, min_samples=3, query=q)
-                    if top_actor:
-                        logger.info(f"[Actress Profile] Fetching profile for: {top_actor}")
-                        # 66 Codex P1：event_generator 是 async generator、跑在 event loop 上，
-                        # 此 helper 做 init_db/repo + DB-miss 時同步 scraper HTTP → 必須 to_thread
-                        actress_profile = await asyncio.to_thread(
-                            _fetch_actress_profile_with_db, top_actor, _extract_top_makers(results)
-                        )
-                        if not actress_profile:
-                            logger.info(f"[Actress Profile] Not found for: {top_actor}")
-
-                # 判斷是否還有更多結果
-                has_more = _maker_has_more(maker_out[0]) if is_maker else (
-                    mode in ('prefix', 'actress') and len(results) >= limit
-                    or (mode == 'maker' and _maker_aware_has_more(True, results, limit, meta)))
-
-                # 若漸進路徑被使用，先送 result-complete（供 T4 消費者用）
-                if sent_seed:
-                    complete_response = {
-                        'type': 'result-complete',
-                        'total': len(results),
-                        'has_more': has_more,
-                        'actress_profile': actress_profile
-                    }
-                    complete_response.update(_cursor_fields(meta))
-                    yield f"data: {json.dumps(complete_response)}\n\n"
-
-                # 永遠送傳統 result event（向後相容，前端的 source of truth）
-                response = {
-                    'type': 'result',
-                    'success': bool(results),
-                    'data': results,
+            # 若漸進路徑被使用，先送 result-complete（供 T4 消費者用）
+            if sent_seed:
+                complete_response = {
+                    'type': 'result-complete',
                     'total': len(results),
-                    'mode': mode,
-                    'offset': offset,
                     'has_more': has_more,
                     'actress_profile': actress_profile
                 }
-                if is_maker:
-                    response.update(_maker_result_extras(maker_key, results, maker_out[0]))
-                response.update(_cursor_fields(meta))
-                yield f"data: {json.dumps(response)}\n\n"
+                complete_response.update(_cursor_fields(meta))
+                yield f"data: {json.dumps(complete_response)}\n\n"
 
-            except Exception as e:
-                logger.error("串流搜尋失敗: %s", e)
-                yield f"data: {json.dumps({'type': 'error', 'message': _search_text('failed', locale), 'actress_profile': None})}\n\n"
+            # 永遠送傳統 result event（向後相容，前端的 source of truth）
+            response = {
+                'type': 'result',
+                'success': bool(results),
+                'data': results,
+                'total': len(results),
+                'mode': mode,
+                'offset': offset,
+                'has_more': has_more,
+                'actress_profile': actress_profile
+            }
+            if is_maker:
+                response.update(_maker_result_extras(maker_key, results, maker_out[0]))
+            response.update(_cursor_fields(meta))
+            yield f"data: {json.dumps(response)}\n\n"
+
+        except Exception as e:
+            logger.error("串流搜尋失敗: %s", e)
+            yield f"data: {json.dumps({'type': 'error', 'message': _search_text('failed', locale), 'actress_profile': None})}\n\n"
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
@@ -1002,7 +1007,7 @@ async def search_stream(
 
 
 @router.get("/search/sources")
-async def get_sources() -> dict:
+def get_sources() -> dict:
     """取得可用的搜尋來源"""
     locale = get_config_locale()
     # 來源描述（保留向後相容）
@@ -1248,8 +1253,13 @@ async def filter_files(request: Request) -> dict:
             "total_rejected": 0
         }
     """
-    data = await request.json()
-    paths = data.get("paths", [])
+    try:
+        data = await request.json()
+    except (ValueError, RecursionError):
+        raise HTTPException(400, detail="Invalid JSON") from None
+    paths = data.get("paths") if isinstance(data, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise HTTPException(400, detail="paths must be an array of strings")
     return await asyncio.to_thread(_filter_files_sync, paths)
 
 

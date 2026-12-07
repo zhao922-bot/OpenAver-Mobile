@@ -26,9 +26,8 @@ export function stateUI() {
 
         // Dirty check modal — 儲存更改後離開
         async dirtyCheckSave() {
-            await this.saveConfig();
-            // saveConfig 成功會更新 savedState，isDirty 變 false
-            if (!this.isDirty) {
+            const saved = await this.saveConfig();
+            if (saved && !this.isDirty && this.pendingNavigationUrl) {
                 // 儲存成功，透過 lifecycle API 執行 cleanup 再跳轉
                 this.dirtyCheckModalOpen = false;
                 if (window.__leavePage) {

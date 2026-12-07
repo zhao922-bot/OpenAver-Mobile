@@ -21,7 +21,7 @@ ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5"
 MAX_TOKENS = 1024
-_ILLEGAL_KEY_MESSAGE = "API Key contains illegal characters (whitespace/newline)"
+_ILLEGAL_KEY_MESSAGE = "API Key contains illegal characters (invalid header value)"
 
 
 class AnthropicError(TranslateError):
@@ -118,7 +118,8 @@ def extract_text(data: dict) -> str:
             "response missing content list",
         )
 
-    parts = [b.get("text", "") for b in content if b.get("type") == "text"]
+    parts = [b["text"] for b in content
+             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
     text = "".join(parts).strip()
     if not text:
         raise _log_and_build_error("empty_response", None, "", "empty text content")
@@ -198,7 +199,7 @@ async def request_translation(
         max_tokens=max_tokens,
     )
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             resp = await client.post(
                 f"{base_url.rstrip('/')}/v1/messages",
                 headers=headers,
@@ -211,7 +212,7 @@ async def request_translation(
             "",
             str(e),
         ) from e
-    except httpx.LocalProtocolError:
+    except (httpx.LocalProtocolError, UnicodeEncodeError):
         # 金鑰含空白／換行 → h11 拒送；str(e) 內含金鑰，絕不可進 message／log
         raise _log_and_build_error(
             "auth_failed",
@@ -265,7 +266,7 @@ async def request_vision(
     headers = build_headers(api_key)
     payload = build_vision_payload(model, system, user_text, image_data_uri)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             resp = await client.post(
                 f"{base_url.rstrip('/')}/v1/messages",
                 headers=headers,
@@ -275,7 +276,7 @@ async def request_vision(
         raise _log_and_build_error(
             "connection_timeout", None, "", str(e)
         ) from e
-    except httpx.LocalProtocolError:
+    except (httpx.LocalProtocolError, UnicodeEncodeError):
         raise _log_and_build_error(
             "auth_failed",
             None,
@@ -306,7 +307,7 @@ async def list_models(api_key: str, *, timeout: float, base_url: str = ANTHROPIC
     """GET /v1/models?limit=1000；回原始 dict；has_more 只 warning 不翻頁。"""
     headers = build_headers(api_key)
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             resp = await client.get(
                 f"{base_url.rstrip('/')}/v1/models",
                 headers=headers,
@@ -319,7 +320,7 @@ async def list_models(api_key: str, *, timeout: float, base_url: str = ANTHROPIC
             "",
             str(e),
         ) from e
-    except httpx.LocalProtocolError:
+    except (httpx.LocalProtocolError, UnicodeEncodeError):
         # 金鑰含空白／換行 → h11 拒送；str(e) 內含金鑰，絕不可進 message／log
         raise _log_and_build_error(
             "auth_failed",

@@ -123,18 +123,20 @@ class AVSOXScraper(BaseScraper):
         搜尋番號，遍歷 data 用 _number_match 比對，回首個命中 movieId 或 None。
         """
         result = self._api_post("/javu/data/api/search", [{"search": number, "lang": "cn"}, 60, 1])
-        for d in result.get("data", []):
-            fan_hao = d.get("movieFanHao", "")
+        for d in result.get("data") or []:
+            if not isinstance(d, dict):
+                continue
+            fan_hao = d.get("movieFanHao") or ""
             if self._number_match(fan_hao, number):
                 return d.get("movieId")
         return None
 
-    def _get_movie(self, movie_id: str) -> dict:
+    def _get_movie(self, movie_id: str) -> Optional[dict]:
         """
         呼叫 getMovie API，回 data dict。
         """
         result = self._api_post("/javu/data/api/getMovie", [movie_id, "cn"])
-        return result["data"]
+        return result.get("data")
 
     def _build_video(self, number: str, base: str, data: dict) -> Video:
         """
@@ -146,19 +148,20 @@ class AVSOXScraper(BaseScraper):
         series = (data.get("series") or {}).get("seriesName", "") or ""
         actresses = [
             Actress(name=s["starName"])
-            for s in data.get("star", [])
-            if s.get("starName")
+            for s in (data.get("star") or [])
+            if isinstance(s, dict) and s.get("starName")
         ]
-        tags = [g["genreName"] for g in data.get("genre", []) if g.get("genreName")]
+        tags = [g["genreName"] for g in (data.get("genre") or [])
+                if isinstance(g, dict) and g.get("genreName")]
         detail_url = f"{base}/cn/movies/{data['movieId']}"
 
         return Video(
             number=number,
-            title=data.get("title_ja", ""),
+            title=data.get("title_ja") or "",
             actresses=actresses,
-            date=data.get("releaseDate", ""),
+            date=data.get("releaseDate") or "",
             maker=maker,
-            cover_url=data.get("posterLarge", ""),
+            cover_url=data.get("posterLarge") or "",
             tags=tags,
             source=self.source_name,
             detail_url=detail_url,
@@ -181,7 +184,10 @@ class AVSOXScraper(BaseScraper):
         movie_id = self._search_movie_id(number)
         if not movie_id:
             return None  # 查無此番號（個別下架/未收；None 或空字串皆視為未命中）
-        return self._build_video(number, base, self._get_movie(movie_id))
+        data = self._get_movie(movie_id)
+        if not data or not data.get("movieId"):
+            return None
+        return self._build_video(number, base, data)
 
     def search(self, raw: str) -> Optional[Video]:
         """

@@ -518,6 +518,26 @@ def build_rename_plan(
         if item is not None:
             items.append(item)
 
+    cover_rename_targets: dict[str, str] = {}
+    for item in items:
+        for op in item["operations"]:
+            if op.get("kind") == "cover":
+                cover_rename_targets.setdefault(
+                    _path_key(op["old_path"]),
+                    op["new_path"],
+                )
+    if cover_rename_targets:
+        for item in items:
+            old_cover = item.get("cover_path_old") or ""
+            new_cover = item.get("cover_path_new") or ""
+            if old_cover and new_cover == old_cover:
+                old_cover_key = _path_key(uri_to_fs_path(old_cover))
+                if old_cover_key in cover_rename_targets:
+                    item["cover_path_new"] = to_file_uri(
+                        cover_rename_targets[old_cover_key],
+                        path_mappings,
+                    )
+
     _mark_rename_conflicts(items, directory_cache)
     return {
         "plan_id": _plan_id(items),

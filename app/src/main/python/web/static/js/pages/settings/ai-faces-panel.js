@@ -24,6 +24,16 @@ const FACES_HOOKS = {
         if (kind === 'start') {
             if (failed || !ok) {
                 vm.showToast(window.t('settings.ai.faces.recompute_http_error'), 'error');
+            } else if (data && data.started === false && data.reason === 'test_failed') {
+                vm.aiFacesTestPassed = false;
+                vm.aiFacesTestResultHtml = vm._formatTestResult({
+                    ok: false,
+                    kind: data.kind,
+                    check: data.check,
+                });
+                vm.showToast(window.t('settings.ai.faces.test_failed_generic'), 'error');
+            } else if (data && data.started === false) {
+                vm.showToast(window.t('settings.ai.faces.recompute_http_error'), 'error');
             }
             return;
         }

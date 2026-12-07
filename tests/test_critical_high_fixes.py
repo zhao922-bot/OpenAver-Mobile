@@ -233,7 +233,7 @@ def test_h11_find_nfo_for_video_refuses_other_videos_nfo_in_multi_video_dir(tmp_
     assert _find_nfo_for_video(str(p1), "") == mp_nfo
 
 
-def test_h12_uppercase_nfo_sidecar_handling(tmp_path, monkeypatch):
+def test_h12_uppercase_nfo_sidecar_handling(tmp_path):
     video = tmp_path / "ABC-123.mp4"
     nfo_upper = tmp_path / "ABC-123.NFO"
     video.write_bytes(b"video")
@@ -253,18 +253,13 @@ def test_h12_uppercase_nfo_sidecar_handling(tmp_path, monkeypatch):
     # apply_user_tags updates ABC-123.NFO without creating duplicate .nfo
     video_uri = path_utils.to_file_uri(str(video))
 
-    class FakeRepo:
-        def __init__(self, record):
-            self.record = record
-
-        def get_by_path(self, _path):
-            return self.record
-
-        def update_user_tags(self, _path, _merged, ai_tagged=False):
-            return True
+    db_path = tmp_path / "library.db"
+    connection.init_db(db_path)
+    repo = VideoRepository(db_path)
+    repo.upsert(Video(path=video_uri, number="ABC-123"))
 
     res = apply_user_tags(
-        FakeRepo(Video(path=video_uri, number="ABC-123", user_tags=[])),
+        repo,
         video_uri,
         str(video),
         {"gallery": {"path_mappings": {}}},
@@ -291,15 +286,9 @@ def test_h12_uppercase_nfo_sidecar_handling(tmp_path, monkeypatch):
     ro_upper = ro_out / "ABC-123.NFO"
     ro_upper.write_text("<movie />", encoding="utf-8")
     ro_uri = path_utils.to_file_uri(str(ro_video))
+    repo.upsert(Video(path=ro_uri, number="ABC-123", output_dir=path_utils.to_file_uri(str(ro_out))))
     ro_res = apply_user_tags(
-        FakeRepo(
-            Video(
-                path=ro_uri,
-                number="ABC-123",
-                output_dir=path_utils.to_file_uri(str(ro_out)),
-                user_tags=[],
-            )
-        ),
+        repo,
         ro_uri,
         str(ro_video),
         {
@@ -308,7 +297,8 @@ def test_h12_uppercase_nfo_sidecar_handling(tmp_path, monkeypatch):
                     {"path": str(ro_src), "readonly": True, "output_path": str(ro_out)}
                 ],
                 "path_mappings": {},
-            }
+            },
+            "scraper": {"external_manager": "jellyfin"},
         },
         add=["ro-tag"],
         remove=[],

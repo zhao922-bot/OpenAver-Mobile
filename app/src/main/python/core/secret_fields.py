@@ -84,6 +84,59 @@ def resolve_secret_for_url(
     return incoming
 
 
+def resolve_config_secret_for_url(
+    incoming: str,
+    stored: str,
+    target_url: str,
+    stored_url: str,
+) -> str:
+    """Resolve an opaque secret in config persistence (empty string clears)."""
+    if not incoming:
+        return ""
+    if is_masked_placeholder(incoming) or (stored and incoming == mask_secret(stored)):
+        target_origin = secret_origin(target_url)
+        stored_origin = secret_origin(stored_url)
+        if stored and target_origin is not None and target_origin == stored_origin:
+            return stored
+        return ""
+    return incoming
+
+
+def secret_effective_url(cfg: dict, dotted: str) -> str:
+    """Return the effective service base URL associated with a secret field."""
+    from core.ai_services.connections import provider_base_url
+
+    if not isinstance(cfg, dict):
+        return ""
+    translate = cfg.get("translate") or {}
+    ai_services = cfg.get("ai_services") or {}
+    if dotted == "translate.ollama.api_key":
+        return provider_base_url("ollama", translate.get("ollama") or {})
+    if dotted == "translate.gemini.api_key":
+        return provider_base_url("gemini", translate.get("gemini") or {})
+    if dotted == "translate.openai.api_key":
+        return provider_base_url("openai", translate.get("openai") or {})
+    if dotted == "translate.openai_official.api_key":
+        return provider_base_url("openai_official", translate.get("openai_official") or {})
+    if dotted == "translate.claude.api_key":
+        return provider_base_url("claude", translate.get("claude") or {})
+    if dotted == "metatube.token":
+        return str((cfg.get("metatube") or {}).get("url") or "").strip().rstrip("/")
+    if dotted == "ai_services.image_similar.api_key":
+        return str((ai_services.get("image_similar") or {}).get("url") or "").strip().rstrip("/")
+    if dotted == "ai_services.faces.api_key":
+        return str((ai_services.get("faces") or {}).get("url") or "").strip().rstrip("/")
+    if dotted == "ai_services.tags.api_key":
+        tags = ai_services.get("tags") or {}
+        provider = str(tags.get("provider") or "").strip()
+        raw_base = str(tags.get("base_url") or tags.get("url") or "")
+        return provider_base_url(
+            provider,
+            {"url": raw_base, "base_url": raw_base},
+        )
+    return ""
+
+
 def resolve_secret(incoming: str, stored: str) -> str:
     """Browser may re-submit mask_secret(stored) when the user did not edit.
 

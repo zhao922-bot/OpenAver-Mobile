@@ -202,19 +202,23 @@ def _fit_filename_stem(
     *,
     max_name_bytes: int = MAX_COMPONENT_BYTES,
 ) -> str | None:
-    """Fit a shared stem while keeping the number and a visible ellipsis."""
+    """Fit a shared stem while keeping the number, multipart suffix, and ellipsis."""
     budget = max_name_bytes - suffix_bytes
     if _utf8_len(stem) <= budget:
         return stem
-    prefix_match = re.match(r"^([A-Z0-9]+(?:-[A-Z0-9]+)* )", stem, re.IGNORECASE)
+    token = multipart_token(stem)
+    base_stem = _strip_multipart_token(stem) if token else stem
+    token_part = f"-{token}" if token else ""
+    token_bytes = _utf8_len(token_part)
+    prefix_match = re.match(r"^([A-Z0-9]+(?:-[A-Z0-9]+)* )", base_stem, re.IGNORECASE)
     prefix = prefix_match.group(1) if prefix_match else ""
-    body = stem[len(prefix):]
+    body = base_stem[len(prefix):]
     marker_bytes = _utf8_len(TRUNCATION_MARKER)
-    body_budget = budget - _utf8_len(prefix) - marker_bytes
+    body_budget = budget - _utf8_len(prefix) - marker_bytes - token_bytes
     if body_budget < 0:
         return None
     body = _truncate_utf8(body, body_budget).rstrip(" .-_")
-    return f"{prefix}{body}{TRUNCATION_MARKER}"
+    return f"{prefix}{body}{TRUNCATION_MARKER}{token_part}"
 
 
 def _sidecar_suffix(name: str, stems: list[str]) -> str | None:

@@ -47,15 +47,23 @@ def _fetch_image_bytes(url: str, timeout: float = 30) -> bytes | None:
     """下載封面 bytes；失敗回 None（不拋）。"""
     if not url:
         return None
+    from core.image_host_policy import SafeImageFetchError, fetch_safe_image
+
     headers = build_download_headers(url)
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout, **proxy_kwargs('image', url=url))
-    except requests.RequestException:
+        payload, _content_type, _final_url = fetch_safe_image(
+            url,
+            headers=headers,
+            timeout=timeout,
+            min_bytes=1001,
+            req_mod=requests,
+            request_kwargs=proxy_kwargs('image', url=url),
+            require_magic=True,
+        )
+        return payload
+    except (requests.RequestException, SafeImageFetchError):
         logger.warning("wishlist cover fetch failed: url=%s", url)
         return None
-    if resp.status_code == 200 and len(resp.content) > 1000:
-        return resp.content
-    return None
 
 
 def _save_as_webp(number: str, data: bytes, dest: Path) -> bool:

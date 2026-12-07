@@ -1,5 +1,6 @@
 """自訂來源解譯器：照 Spec 找一個番號並跑 YAML 驗收案例；節流與逐跳守衛都在 fetch_page。"""
 import re
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from urllib.parse import quote, urldefrag, urljoin, urlparse, urlsplit
 
@@ -221,8 +222,10 @@ def _guarded(spec, number, config, transport, work, budget_s=None):
         return ScrapeResult("skipped")
     canon = normalize_number_impl(number)
     try:
-        tr = transport or make_transport(spec.fetch, f"custom:{spec.id}", config)
-        return work(canon, tr if budget_s is None else DeadlineTransport(tr, budget_s))
+        scope = (nullcontext(transport) if transport is not None
+                 else closing(make_transport(spec.fetch, f"custom:{spec.id}", config)))
+        with scope as tr:
+            return work(canon, tr if budget_s is None else DeadlineTransport(tr, budget_s))
     except FetchError as exc:
         return ScrapeResult("error", reason=exc.reason, http_status=exc.http_status)
     except Exception:

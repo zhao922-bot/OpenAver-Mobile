@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/models/search_models.dart';
@@ -36,7 +37,8 @@ class SearchPageState extends ConsumerState<SearchPage> {
   String _searchMode = '';
   final Map<String, String> _sourceStatuses = {};
   List<SearchResultItem> _results = const [];
-  Map<String, LocalStatusInfo> _localStatus = const {};
+  final _localStatus = ValueNotifier<Map<String, LocalStatusInfo>>(const {});
+  final _localStatusRequests = <String, Object>{};
   Set<String> _wishlisted = const {};
   List<Map<String, dynamic>> _makerCapsules = const [];
   bool _recentActressesAvailable = false;
@@ -58,6 +60,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
   @override
   void dispose() {
     _cancelSearch();
+    _localStatus.dispose();
     _queryCtrl.dispose();
     super.dispose();
   }
@@ -65,6 +68,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
   void _cancelSearch() {
     final cancel = _searchCancel;
     _searchCancel = null;
+    _localStatusRequests.clear();
     cancel?.cancel();
   }
 
@@ -94,7 +98,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _searchMode = '';
       _sourceStatuses.clear();
       _results = const [];
-      _localStatus = const {};
+      _localStatus.value = const {};
     });
   }
 
@@ -123,7 +127,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _searchMode = mode;
       _sourceStatuses.clear();
       _results = const [];
-      _localStatus = const {};
+      _localStatus.value = const {};
     });
     return cancel;
   }
@@ -272,7 +276,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                 _makerPageOffset = 30;
               }
             });
-            unawaited(_checkLocalStatus(parsed, cancel));
+            unawaited(_checkLocalStatus(parsed.map((item) => item.number), cancel, api));
             break;
           case 'error':
             setState(() {
@@ -327,7 +331,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
               _makerPageOffset += 30;
             }
           });
-          unawaited(_checkLocalStatus(appended, cancel));
+          unawaited(_checkLocalStatus(appended.map((item) => item.number), cancel, api));
         } else if (event.type == 'error') {
           _toast((event.data['message'] ?? strings.taskFailed).toString());
         }
@@ -343,6 +347,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
 
   Future<void> _openBatchSearchDialog() async {
     final strings = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
     final submitted = await showPromptTextDialog(
       context: context,
       title: strings.batchSearch,
@@ -352,7 +357,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
       cancelLabel: strings.cancel,
       confirmLabel: strings.startBatchSearch,
     );
-    if (!mounted || submitted == null || submitted.trim().isEmpty) return;
+    if (!mounted || ref.read(apiClientProvider) != api || submitted == null || submitted.trim().isEmpty) return;
 
     final numbers = submitted
         .split(RegExp(r'[\s,;\n\r]+'))
@@ -367,13 +372,17 @@ class SearchPageState extends ConsumerState<SearchPage> {
     );
 
     try {
-      final resp = await ref.read(apiClientProvider).postJson(
+      final resp = await api.postJson(
         '/api/batch-search',
         data: {'numbers': numbers, 'include_covers': true},
         cancelToken: cancel,
       );
-      if (!_ownsSearch(cancel)) return;
-      final rawResults = (resp['results'] as Map?) ?? const {};
+      if (!_ownsSearch(cancel) || ref.read(apiClientProvider) != api) return;
+      final rawResults = resp['results'];
+      if (resp['success'] == false || rawResults is! Map) {
+        setState(() => _searchError = (resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+        return;
+      }
       final items = <SearchResultItem>[];
       rawResults.forEach((_, val) {
         if (val is Map && val['found'] == true) {
@@ -381,7 +390,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
         }
       });
       setState(() => _results = items);
-      unawaited(_checkLocalStatus(items, cancel));
+      unawaited(_checkLocalStatus(items.map((item) => item.number), cancel, api));
     } catch (e) {
       if (!_ownsSearch(cancel)) return;
       debugPrint('batchSearch error: $e');
@@ -391,26 +400,61 @@ class SearchPageState extends ConsumerState<SearchPage> {
     }
   }
 
-  Future<void> _checkLocalStatus(List<SearchResultItem> items, CancelToken cancel) async {
-    final numbers = items.map((e) => e.number).where((n) => n.isNotEmpty).toSet().toList();
-    if (numbers.isEmpty) return;
+  Future<void> _checkLocalStatus(
+    Iterable<String> numbers,
+    CancelToken? cancel,
+    ApiClient api,
+  ) async {
+    bool ownsLookup() => mounted && (cancel == null || _ownsSearch(cancel)) &&
+        ref.read(apiClientProvider) == api;
+    final keys = numbers.map((n) => n.trim().toUpperCase()).where((n) => n.isNotEmpty).toSet();
+    if (keys.isEmpty) return;
+    final request = Object();
+    for (final key in keys) {
+      _localStatusRequests[key] = request;
+    }
     try {
-      final resp = await ref.read(apiClientProvider).getJson(
+      final resp = await api.getJson(
         '/api/search/local-status',
-        queryParameters: {'numbers': numbers.join(',')},
+        queryParameters: {'numbers': keys.join(',')},
         cancelToken: cancel,
       );
-      if (!_ownsSearch(cancel)) return;
-      final parsed = <String, LocalStatusInfo>{..._localStatus};
-      resp.forEach((k, v) {
-        if (v is Map) {
-          parsed[k.toUpperCase()] = LocalStatusInfo.fromJson(Map<String, dynamic>.from(v));
+      if (!ownsLookup()) return;
+      final parsed = <String, LocalStatusInfo>{};
+      resp.forEach((number, raw) {
+        final key = number.toUpperCase();
+        if (_localStatusRequests[key] == request && raw is Map && raw['exists'] is bool) {
+          parsed[key] = LocalStatusInfo.fromJson(Map<String, dynamic>.from(raw));
         }
       });
-      setState(() => _localStatus = parsed);
+      if (parsed.isNotEmpty) {
+        setState(() => _localStatus.value = {..._localStatus.value, ...parsed});
+      }
     } catch (e) {
-      if (_ownsSearch(cancel)) debugPrint('checkLocalStatus error: $e');
+      if (ownsLookup()) debugPrint('checkLocalStatus error: $e');
+    } finally {
+      _localStatusRequests.removeWhere((_, owner) => owner == request);
     }
+  }
+
+  void _refreshLocalStatusAfterDelete(String path, String? number, ApiClient api) {
+    if (!mounted || !_inResultsMode || ref.read(apiClientProvider) != api) return;
+    final statuses = {..._localStatus.value};
+    final affected = <String>{};
+    for (final entry in _localStatus.value.entries) {
+      final updated = entry.value.withoutEditionContaining(path);
+      if (identical(updated, entry.value)) continue;
+      statuses[entry.key] = updated;
+      affected.add(entry.key);
+    }
+    final key = number?.trim().toUpperCase();
+    if (key != null && key.isNotEmpty &&
+        _results.any((item) => item.number.trim().toUpperCase() == key)) {
+      affected.add(key);
+    }
+    if (affected.isEmpty) return;
+    setState(() => _localStatus.value = statuses);
+    unawaited(_checkLocalStatus(affected, null, api));
   }
 
   Future<void> _pickAndImageSearch() async {
@@ -418,10 +462,9 @@ class SearchPageState extends ConsumerState<SearchPage> {
     final picked = await NativeBridge.instance.pickFile(
       mimeTypes: const ['image/jpeg', 'image/png', 'image/webp'],
     );
-    if (picked == null || picked.path.isEmpty) return;
+    if (!mounted || picked == null || picked.path.isEmpty) return;
     final api = ref.read(apiClientProvider);
 
-    if (!mounted) return;
     var loadingDialogOpen = true;
     void closeLoadingDialog() {
       if (loadingDialogOpen && mounted) {
@@ -671,6 +714,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
 
   Future<void> _scrapeFavoriteFile(FavoriteFileItem file) async {
     final strings = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
     final number = await showPromptTextDialog(
       context: context,
       title: strings.scrapeOrganizeTitle,
@@ -680,43 +724,44 @@ class SearchPageState extends ConsumerState<SearchPage> {
       cancelLabel: strings.cancel,
       confirmLabel: strings.startOrganize,
     );
-    if (number == null || number.trim().isEmpty) return;
+    if (!mounted || ref.read(apiClientProvider) != api || number == null || number.trim().isEmpty) return;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     _toast('${strings.startOrganize}: ${number.trim()}…');
     try {
-      final resp = await ref.read(apiClientProvider).postJson('/api/scrape-single', data: {
+      final resp = await api.postJson('/api/scrape-single', data: {
         'file_path': file.path,
         'number': number.trim(),
       });
-      if (!mounted) return;
+      if (resp['success'] == true) refresh();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
       if (resp['success'] == true) {
         _toast(strings.organizeCompleted);
-        _loadFavoriteFiles();
+        await _loadFavoriteFiles();
       } else {
-        _toast((resp['error'] ?? strings.taskFailed).toString());
+        _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
       }
     } catch (e) {
-      debugPrint('scrapeFavoriteFile error: $e');
-      _toast(strings.requestFailed('$e'));
+      if (mounted && ref.read(apiClientProvider) == api) _toast(strings.requestFailed('$e'));
     }
   }
 
   void _openResultDetail(int index) {
+    final api = ref.read(apiClientProvider);
+    final results = _results;
+    final wishlisted = _wishlisted;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => SearchResultDetailPage(
-          results: _results,
-          initialIndex: index,
-          localStatus: _localStatus,
-          wishlistedNumbers: _wishlisted,
-          onToggleWishlist: _toggleWishlist,
-          onSearchActor: (actor) => _startSearch(overrideQuery: actor),
-          onLocalVideoDeleted: (deletedPath) {
-            if (!mounted) return;
-            setState(() {
-              _localStatus = Map<String, LocalStatusInfo>.from(_localStatus)
-                ..removeWhere((_, info) => info.primaryPath == deletedPath);
-            });
-          },
+        builder: (_) => ValueListenableBuilder(
+          valueListenable: _localStatus,
+          builder: (_, localStatus, _) => SearchResultDetailPage(
+            results: results,
+            initialIndex: index,
+            localStatus: localStatus,
+            wishlistedNumbers: wishlisted,
+            onToggleWishlist: _toggleWishlist,
+            onSearchActor: (actor) => _startSearch(overrideQuery: actor),
+            onLocalVideoDeleted: (path, number) => _refreshLocalStatusAfterDelete(path, number, api),
+          ),
         ),
       ),
     );
@@ -730,6 +775,9 @@ class SearchPageState extends ConsumerState<SearchPage> {
   @override
   Widget build(BuildContext context) {
     final api = ref.watch(apiClientProvider);
+    ref.listen(apiClientProvider, (_, _) {
+      if (_inResultsMode) _returnToHome();
+    });
     final strings = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
 
@@ -856,7 +904,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
 
             Expanded(
               child: _inResultsMode
-                  ? (_results.isEmpty && !_searching
+                  ? (_results.isEmpty && !_searching && _searchError == null
                       ? Center(
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -895,7 +943,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                               );
                             }
                             final r = _results[index];
-                            final local = _localStatus[r.number.toUpperCase()];
+                            final local = _localStatus.value[r.number.trim().toUpperCase()];
                             final saved = _wishlisted.contains(r.number.toUpperCase());
                             final coverProxy = r.cover.isNotEmpty
                                 ? (r.cover.startsWith('/api/')

@@ -184,8 +184,8 @@ def _load_video(file_path: str):
     return repo, video, (config, path_mappings, locale), None
 
 
-def _locate_nfo(video, config: dict, path_mappings: dict):
-    return locate_nfo_for_video(video, config, path_mappings)
+def _locate_nfo(video, config: dict, path_mappings: dict, repo):
+    return locate_nfo_for_video(video, config, path_mappings, repo=repo)
 
 
 def _read_plots(nfo_path: str, locale: str):
@@ -221,7 +221,7 @@ def get_video_plot(file_path: str = Query(...)):
         if error is not None:
             return error
         config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings)
+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
         if nfo_path is None:
             return _fail(locate_error, locale)
         plot, original, error = _read_plots(nfo_path, locale)
@@ -251,7 +251,7 @@ def write_video_plot(req: PlotWritebackRequest):
         if error is not None:
             return error
         config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings)
+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
         if nfo_path is None:
             return _fail(locate_error, locale)
 
@@ -305,7 +305,7 @@ def refetch_video_plot(req: PlotRefetchRequest):
         if error is not None:
             return error
         config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings)
+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
         if nfo_path is None:
             return _fail(locate_error, locale)
 

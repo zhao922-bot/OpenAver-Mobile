@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple, Generator
 
 from core.atomic_write import atomic_write
+from core.database import VideoRepository
 from core.logger import get_logger
 from core.nfo_utils import find_sidecar_nfos, sanitize_nfo_bytes
 from core.path_utils import uri_to_local_fs_path
 from core.scraper import search_jav
+from core.user_tags_write import hold_nfo_write
 
 logger = get_logger(__name__)
 
@@ -29,6 +31,13 @@ def _write_nfo_tree(tree: ET.ElementTree, nfo_path: str) -> None:
         mobile_fallback=True,
     ) as handle:
         handle.write(payload.getvalue())
+
+
+def _replace_user_tags(root: ET.Element, tags: List[str]) -> None:
+    for element in root.findall("user_tag"):
+        root.remove(element)
+    for tag in tags:
+        ET.SubElement(root, "user_tag").text = tag
 
 
 def update_nfo_user_tags(nfo_path: str, user_tags: List[str]) -> bool:
@@ -52,13 +61,7 @@ def update_nfo_user_tags(nfo_path: str, user_tags: List[str]) -> bool:
         raw = Path(nfo_path).read_bytes()
         raw = sanitize_nfo_bytes(raw)
         root = ET.fromstring(raw)
-        # 移除所有現有 <user_tag>
-        for old in list(root.findall("user_tag")):
-            root.remove(old)
-        # 新增 <user_tag>
-        for tag in user_tags:
-            elem = ET.SubElement(root, "user_tag")
-            elem.text = tag
+        _replace_user_tags(root, user_tags)
         tree = ET.ElementTree(root)
         _write_nfo_tree(tree, nfo_path)
         return True
@@ -288,7 +291,9 @@ def indent_xml(elem: ET.Element, level: int = 0):
             elem.tail = i
 
 
-def update_nfo_file(nfo_path: str, metadata: dict, info: dict) -> Tuple[bool, str]:
+def update_nfo_file(
+    nfo_path: str, metadata: dict, info: dict, *, user_tags: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
     """更新單個 NFO 檔案
 
     只補全空欄位，不覆蓋已有資料
@@ -401,6 +406,10 @@ def update_nfo_file(nfo_path: str, metadata: dict, info: dict) -> Tuple[bool, st
         changes.append('mpaa')
 
     if modified:
+        if user_tags is not None:
+            existing_tags = [(element.text or '').strip() for element in root.findall("user_tag")]
+            if existing_tags != user_tags:
+                _replace_user_tags(root, user_tags)
         indent_xml(root)
         _write_nfo_tree(tree, nfo_path)
         return True, ','.join(changes)
@@ -450,6 +459,8 @@ def update_videos_generator(
     path_mappings: dict = None,
     should_abort: Optional[Callable[[], bool]] = None,
     source: str = "auto",
+    *,
+    repo: Optional[VideoRepository] = None,
 ) -> Generator[dict, None, dict]:
     """更新影片的生成器（用於 SSE 串流）
 
@@ -543,9 +554,19 @@ def update_videos_generator(
             stats['skipped'] += 1
             continue
 
-        # 更新 NFO
+        # Refresh known sidecar tags from SQLite when publishing the metadata.
+        # A version the application has not seen can contain external tag edits.
         try:
-            updated, msg = update_nfo_file(nfo_path, metadata, info)
+            with hold_nfo_write():
+                options = {}
+                current = repo.get_by_path(path) if repo is not None else None
+                if current is not None:
+                    observed = current.nfo_user_tags_mtime
+                    if observed is None:
+                        observed = current.nfo_mtime
+                    if Path(nfo_path).stat().st_mtime == observed:
+                        options['user_tags'] = current.user_tags
+                updated, msg = update_nfo_file(nfo_path, metadata, info, **options)
             if updated:
                 stats['updated_paths'].append(path)
                 yield {

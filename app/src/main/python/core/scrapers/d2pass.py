@@ -156,7 +156,7 @@ class D2PassScraper(BaseScraper):
         Returns:
             Video 物件，解析失敗返回 None
         """
-        if not data.get('Status', False):
+        if not data or not data.get('Status', False):
             return None
 
         title = data.get('Title') or data.get('TitleEn') or ''
@@ -174,7 +174,7 @@ class D2PassScraper(BaseScraper):
             actress_names = [
                 v.get('NameJa') or v.get('NameEn', '')
                 for v in actress_list.values()
-                if v.get('NameJa') or v.get('NameEn')
+                if isinstance(v, dict) and (v.get('NameJa') or v.get('NameEn'))
             ]
 
         actresses = [Actress(name=name) for name in actress_names if name]
@@ -189,7 +189,7 @@ class D2PassScraper(BaseScraper):
         # 標籤（日文名優先）
         tags = data.get('UCNAME') or data.get('UCNAMEEn') or []
         # 過濾解析度標籤（如 "720p", "1080p"）
-        tags = [t for t in tags if not re.match(r'^\d+p$', t)]
+        tags = [t for t in tags if isinstance(t, str) and t and not re.match(r'^\d+p$', t)]
 
         # 詳情頁 URL
         detail_url = self.SITE_DETAIL_URL[site].format(id=movie_id)
@@ -217,13 +217,13 @@ class D2PassScraper(BaseScraper):
                 pass
 
         # SampleImages
-        sample_images: list = data.get('SampleImages') or []
+        sample_images: list = [u for u in (data.get('SampleImages') or []) if isinstance(u, str) and u]
 
         return Video(
             number=movie_id,
             title=title,
             actresses=actresses,
-            date=data.get('Release', ''),
+            date=data.get('Release') or '',
             maker='',  # D2Pass JSON 無片商欄位
             cover_url=cover_url,
             tags=tags,
@@ -315,7 +315,7 @@ class D2PassScraper(BaseScraper):
                 block = m.group(1)
                 tags = [t.strip() for t in re.findall(r'<a[^>]*>([^<]+)</a>', block) if t.strip()]
                 # 過濾解析度標籤
-                tags = [t for t in tags if not re.match(r'^\d+p$', t)]
+                tags = [t for t in tags if isinstance(t, str) and t and not re.match(r'^\d+p$', t)]
 
             # Gallery — images/l/NNN.jpg pattern（去重保序）
             nums = re.findall(r'images/l/(\d{3})\.jpg', html_text)

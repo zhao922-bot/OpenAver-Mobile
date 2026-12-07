@@ -19,6 +19,8 @@ import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 import dev.openaver.mobile.ColdTaskNotification;
+import dev.openaver.mobile.R;
+import dev.openaver.mobile.VideoShareSmoke;
 
 import java.io.File;
 import java.io.IOException;
@@ -66,7 +68,10 @@ public final class EmulatorSmoke extends Instrumentation {
                 enableTaskNotifications();
                 installFixture();
                 configureLibrary();
-                scanAndPlay();
+                boolean hasExternalPlayer = VideoShareSmoke.verify(getTargetContext(),
+                        new File(fixtureDirectory(), MOVIE + "-CD1.mp4"));
+                stage("Android read the unindexed library video through the fallback content provider");
+                scanAndPlay(hasExternalPlayer);
                 cancelScan();
                 verifyBackgroundNotification();
                 result.putString("stream", "\nOpenAver emulator smoke passed\n");
@@ -127,6 +132,7 @@ public final class EmulatorSmoke extends Instrumentation {
     private void installFixture() throws IOException {
         File folder = fixtureDirectory();
         Files.createDirectories(folder.toPath());
+        Files.write(folder.toPath().resolve(".nomedia"), new byte[0]);
         for (int part = 1; part <= 2; part++) {
             File target = new File(folder, MOVIE + "-CD" + part + ".mp4");
             try (InputStream clip = getContext().getAssets().open("smoke.mp4")) {
@@ -158,7 +164,7 @@ public final class EmulatorSmoke extends Instrumentation {
         awaitNode("folder path " + folder, node -> labelled(node, folder.getPath()), UI_TIMEOUT_MS);
     }
 
-    private void scanAndPlay() {
+    private void scanAndPlay(boolean hasExternalPlayer) {
         click("Scanner", "片库");
         click("Scan Library", "扫描片库");
         awaitNode("successful scan completion", node -> label(node).contains("100%"), 45_000);
@@ -167,6 +173,7 @@ public final class EmulatorSmoke extends Instrumentation {
         awaitNode("video details", node -> labelled(node, "Built-in Player", "内置播放器"),
                 UI_TIMEOUT_MS);
         openPart("CD1");
+        verifyExternalPlaybackResumes(hasExternalPlayer);
         awaitPlaybackTime(18, 45_000);
         leavePlayer();
         openPart("CD2");
@@ -202,6 +209,19 @@ public final class EmulatorSmoke extends Instrumentation {
         }
         click("Back");
         stage("Continue Watching reopened CD1 at " + continued + "s");
+    }
+
+    private void verifyExternalPlaybackResumes(boolean hasExternalPlayer) {
+        int before = awaitPlaybackTime(1, 10_000);
+        click("External Player", "外部播放器");
+        if (hasExternalPlayer) {
+            String title = getTargetContext().getString(R.string.choose_video_player);
+            awaitNode("external player selection", node -> labelled(node, title), UI_TIMEOUT_MS);
+            back();
+        }
+        awaitPlaybackTime(before + 5, 20_000);
+        stage(hasExternalPlayer ? "Built-in playback resumed after canceling the external player selection"
+                : "Built-in playback resumed when no external player was installed");
     }
 
     private int savedFirstPartSeconds() {

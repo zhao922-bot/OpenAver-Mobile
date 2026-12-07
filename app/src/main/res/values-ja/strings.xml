@@ -61,6 +61,7 @@
     <string name="storage_tree_authorized">書き込み可能なフォルダーを許可しました</string>
     <string name="storage_tree_authorize_failed">そのフォルダーを許可できませんでした</string>
     <string name="storage_tree_open_failed">フォルダー選択画面を開けませんでした</string>
+    <string name="storage_tree_unlink_failed">許可したフォルダーの連携を解除できませんでした</string>
     <string name="menu_about">このビルドについて</string>
     <string name="menu_exit">終了</string>
     <string name="menu_open">メニューを開く</string>

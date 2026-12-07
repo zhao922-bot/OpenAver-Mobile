@@ -78,6 +78,9 @@ class PlainTransport:
         self._headers.update(_BROWSER_HEADERS)
         self._timeout = config.timeout
 
+    def close(self):
+        self._session.close()
+
     def request(self, url):
         resp = None
         try:
@@ -112,6 +115,9 @@ class TlsTransport:
         self._timeout_exc = cffi_requests.exceptions.Timeout
         self._timeout = config.timeout
         self._proxy_kw = proxy_kwargs("source_query", source_id=source_id, settings=config.proxy_settings)
+
+    def close(self):
+        self._session.close()
 
     def request(self, url):
         try:

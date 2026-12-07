@@ -2956,7 +2956,9 @@
     "database": {
       "missing": "資料庫不存在，請先產生列表",
       "export_failed": "資料庫匯出失敗",
-      "import_too_large": "備份檔超過 256 MB，無法匯入",
+      "import_too_large": "備份 ZIP 超過 {size} MiB",
+      "unpacked_too_large": "備份解壓縮後的大小超過 {size} MiB",
+      "rollback_no_space": "請釋出儲存空間，以便在還原前備份目前的資料庫",
       "import_invalid_zip": "備份 ZIP 格式無效或包含不安全的檔案",
       "import_invalid_manifest": "備份清單無效或與資料庫檔案不一致",
       "import_version_unsupported": "目前 App 不支援此備份版本",
@@ -3164,6 +3166,7 @@
     "translate": {
       "disabled": "翻譯功能未啟用",
       "empty_result": "翻譯結果為空",
+      "truncated": "翻譯結果遭截斷，請重試。",
       "config_invalid": "翻譯設定無效，請檢查 API Key 設定",
       "failed": "翻譯失敗",
       "ollama_timeout": "Ollama 連線逾時",

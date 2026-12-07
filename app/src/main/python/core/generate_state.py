@@ -52,13 +52,9 @@ def mark_generate_active(token) -> None:
 
 
 def try_mark_generate_active(token) -> bool:
-    """Atomically register a generate UNLESS a switch is currently in progress.
-
-    Returns False (caller must refuse to start) when `switch_external_manager` holds
-    the window — prevents the producer re-inserting rows the switch is purging (P1).
-    """
+    """Atomically register a generate/mutating job UNLESS a switch or another job is active."""
     with _lock:
-        if _switch_active:
+        if _switch_active or _active_tokens:
             return False
         _active_tokens.add(token)
         return True

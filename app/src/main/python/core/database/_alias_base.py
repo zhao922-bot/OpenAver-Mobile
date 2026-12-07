@@ -129,6 +129,8 @@ class _AliasRepositoryBase(Generic[T]):
                 raise ValueError(msg)
 
             # 全域唯一檢查每個 alias
+            if primary_name in aliases:
+                raise ValueError(f"'{primary_name}' 已是 primary_name")
             for alias in aliases:
                 ok, msg = self._check_global_uniqueness_cursor(cursor, alias)
                 if not ok:
@@ -140,14 +142,17 @@ class _AliasRepositoryBase(Generic[T]):
                    VALUES (?, ?, ?)""",
                 (primary_name, aliases_json, source),
             )
+            row = cursor.execute(
+                f"SELECT * FROM {self._table} WHERE primary_name = ?", (primary_name,)
+            ).fetchone()
+            record = self._record_cls.from_row(row, self._get_columns())
             conn.commit()
+            return record
         except Exception:
             conn.rollback()
             raise
         finally:
             conn.close()
-
-        return self.get_by_primary(primary_name)
 
     def add_alias(self, primary_name: str, alias: str) -> tuple:
         """
@@ -170,6 +175,9 @@ class _AliasRepositoryBase(Generic[T]):
             row = cursor.fetchone()
             if row is None:
                 return False, f"'{primary_name}' 不存在"
+
+            if alias == primary_name:
+                return False, f"'{primary_name}' 已是 primary_name"
 
             # 全域唯一檢查（排除自己的 group）
             ok, msg = self._check_global_uniqueness_cursor(

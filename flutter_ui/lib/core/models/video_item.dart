@@ -61,6 +61,7 @@ class VideoItem {
 
   bool get isFavorite => userRating > 0;
   bool get isMultipart => partPaths.length > 1;
+  List<String> get playbackPaths => partPaths.isEmpty ? [path] : partPaths;
 
   Alignment get focalAlignment {
     if (cropMode == 'default' || autoFocal.isEmpty) {

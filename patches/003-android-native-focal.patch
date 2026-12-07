@@ -1,18 +1,19 @@
 --- a/core/focal/detector.py
 +++ b/core/focal/detector.py
-@@ -7,8 +7,11 @@
+@@ -7,8 +7,12 @@
  projected onto the cropped axis, grouped within 0.05 distance, and the
  strongest group's weighted-average position is returned.
  """
 +import ctypes
  import math
++from contextlib import ExitStack
  import os
 +import sys
 +import threading
  
  from PIL import Image
  
-@@ -43,6 +46,53 @@
+@@ -43,6 +47,53 @@
  _CASCADE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'facefinder')
  
  _classifier = None
@@ -66,7 +67,7 @@
  
  
  def _get_classifier():
-@@ -72,6 +122,82 @@
+@@ -72,6 +123,82 @@
      for a in angles:
          faces.extend(pg.run_cascade(cp, a))
      return faces
@@ -149,7 +150,7 @@
  
  
  def _rotate_point(x, y, width, height, angle_deg):
-@@ -254,6 +380,20 @@
+@@ -254,6 +381,20 @@
      return x_ratio, y_ratio
  
  
@@ -170,58 +171,65 @@
  def find_primary_face_axis_ratio(img, ratio, advanced, work_width=MAX_IMAGE_WIDTH):
      """detector.go FindPrimaryFaceAxisRatio.
  
-@@ -277,17 +417,9 @@
+@@ -277,7 +418,36 @@
      return pos, found, faces, (ww, wh), axis
  
  
 -def detect_focal(fs_path, ratio, work_width=MAX_IMAGE_WIDTH):
--    """Product entry point (CD-98a-1/-2/-4): single-angle face detection ->
--    2D focal centroid.
--
--    fs_path is a caller-resolved filesystem path (callers own the
--    URI -> fs path resolution via core.path_utils; this function never
--    touches file:// URIs). Returns (x_ratio, y_ratio) in [0,1]x[0,1], or
--    None when no face is found. Never raises — on image-open failure or a
--    missing/corrupt cascade it logs a warning and returns None so callers
--    fall back to the existing right-crop behavior (load-bearing wall).
--    """
 +def detect_focal_with_status(fs_path, ratio, work_width=MAX_IMAGE_WIDTH,
 +                             timeout_s=0):
 +    """Return (focal, status) where status is found/no_face/timeout/failed."""
-     try:
-         img = Image.open(fs_path)
-         w, h = img.size
-@@ -298,13 +430,37 @@
-             work = img
-         ww, wh = work.size
- 
-+        if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
-+            timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
-+            return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
++    try:
++        with ExitStack() as stack:
++            img = stack.enter_context(Image.open(fs_path))
++            w, h = img.size
++            if w > work_width:
++                nh = max(1, int(round(work_width * h / w)))
++                work = img.resize((work_width, nh), Image.NEAREST)
++                stack.callback(work.close)
++            else:
++                work = img
++            ww, wh = work.size
 +
-         faces = detect_faces(work)  # single-angle only (CD-98a-2)
- 
-         axis = _dominant_axis_by_ratio(ww, wh, ratio)
--        return _cluster_and_select_2d(ww, wh, faces, axis)
-+        focal = _cluster_and_select_2d(ww, wh, faces, axis)
-+        return focal, "found" if focal is not None else "no_face"
-     except Exception as e:
-         logger.warning(f"detect_focal failed for {fs_path}: {e}")
--        return None
++            if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
++                timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
++                return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
++
++            faces = detect_faces(work)  # single-angle only (CD-98a-2)
++
++            axis = _dominant_axis_by_ratio(ww, wh, ratio)
++            focal = _cluster_and_select_2d(ww, wh, faces, axis)
++            return focal, "found" if focal is not None else "no_face"
++    except Exception as e:
++        logger.warning(f"detect_focal failed for {fs_path}: {e}")
 +        return None, "failed"
 +
 +
 +def detect_focal(fs_path, ratio, work_width=MAX_IMAGE_WIDTH, timeout_s=0):
-+    """Product entry point (CD-98a-1/-2/-4): single-angle face detection ->
-+    2D focal centroid.
-+
-+    fs_path is a caller-resolved filesystem path (callers own the
-+    URI -> fs path resolution via core.path_utils; this function never
-+    touches file:// URIs). Returns (x_ratio, y_ratio) in [0,1]x[0,1], or
-+    None when no face is found. Never raises — on image-open failure or a
-+    missing/corrupt cascade it logs a warning and returns None so callers
-+    fall back to the existing right-crop behavior (load-bearing wall).
-+    """
+     """Product entry point (CD-98a-1/-2/-4): single-angle face detection ->
+     2D focal centroid.
+ 
+@@ -288,23 +458,12 @@
+     missing/corrupt cascade it logs a warning and returns None so callers
+     fall back to the existing right-crop behavior (load-bearing wall).
+     """
+-    try:
+-        img = Image.open(fs_path)
+-        w, h = img.size
+-        if w > work_width:
+-            nh = max(1, int(round(work_width * h / w)))
+-            work = img.resize((work_width, nh), Image.NEAREST)
+-        else:
+-            work = img
+-        ww, wh = work.size
+-
+-        faces = detect_faces(work)  # single-angle only (CD-98a-2)
+-
+-        axis = _dominant_axis_by_ratio(ww, wh, ratio)
+-        return _cluster_and_select_2d(ww, wh, faces, axis)
+-    except Exception as e:
+-        logger.warning(f"detect_focal failed for {fs_path}: {e}")
+-        return None
 +    focal, _status = detect_focal_with_status(
 +        fs_path, ratio, work_width, timeout_s
 +    )
@@ -231,7 +239,7 @@
  
  
  # --- serde (CD-98a-3: canonical "x,y" 4-decimal string) --------------------
-@@ -366,3 +522,4 @@
+@@ -366,3 +525,4 @@
      right = min(x + w, width)
      bottom = min(y + h, height)
      return img.crop((x, y, right, bottom))

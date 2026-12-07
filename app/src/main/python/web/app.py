@@ -2,6 +2,7 @@
 OpenAver Web GUI - FastAPI Application
 """
 from contextlib import asynccontextmanager
+from functools import wraps
 from pathlib import Path
 import asyncio
 import contextlib
@@ -382,17 +383,9 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 # ============ LAN 存取閘門 ============
 
-# loopback 主機集合 —— 單一真理，middleware 短路與決策核心共用（避免兩處定義漂移）。
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
-
-
 def _lan_access_allowed(client_host, server_mode):
-    """LAN access gate decision-core (testable, no I/O)。
-
-    這是 middleware 實際委派的決策函式（非平行複製）——middleware 在非 loopback
-    分支呼叫本函式，loopback 短路同樣比對 `_LOOPBACK_HOSTS`，故測得即所跑。
-    """
-    if client_host in _LOOPBACK_HOSTS:
+    """Use the TCP peer and the configured LAN mode to decide access."""
+    if _is_loopback_host(client_host):
         return True
     return bool(server_mode)
 
@@ -474,8 +467,7 @@ async def access_gate(request: Request, call_next):
     單機模式下的所有非 loopback 流量，本 middleware 只處理「已經被放行
     進來」的 LAN 流量要不要認證。
 
-    本機判斷一律委派 `_is_loopback_host()`（CD-114a-5，比 `_LOOPBACK_HOSTS`
-    寬的判斷），不得自行解析位址／比對字串。
+    本機判斷一律委派 `_is_loopback_host()`。
     """
     client_host = request.client.host if request.client else None
     if _is_loopback_host(client_host):
@@ -505,7 +497,7 @@ async def access_gate(request: Request, call_next):
                 "access_gate: cold-load ensure_schema() failed, "
                 "fail-closed to masked page"
             )
-            return render_access_gate_page(request)
+            return await asyncio.to_thread(render_access_gate_page, request)
 
     if not snap.enabled:
         return await call_next(request)
@@ -528,7 +520,7 @@ async def access_gate(request: Request, call_next):
         # 持票但請求是「別的網站帶過來的、打向 /api/ 的」——一律當未認證處理
         # （Codex PR#129 round-2 P3 的替代修法，見 `_is_cross_site_api_request`）。
         # 回應與未認證完全同形，不新增可辨識的第四種形狀。
-        return render_access_gate_page(request)
+        return await asyncio.to_thread(render_access_gate_page, request)
 
     if authed:
         return await call_next(request)
@@ -539,23 +531,24 @@ async def access_gate(request: Request, call_next):
             {"success": False, "reason": "unauthorized"}, status_code=401
         )
 
-    return render_access_gate_page(request)
+    return await asyncio.to_thread(render_access_gate_page, request)
 
 
 @app.middleware("http")
 async def lan_access_gate(request: Request, call_next):
     """
     非 loopback 流量依 general.server_mode 決定放行或 403。
-    Loopback 短路：不讀 config，零成本（與 _lan_access_allowed 共用 _LOOPBACK_HOSTS）。
+    Loopback 短路，不讀 config。
     不信任 X-Forwarded-For（無反向 proxy；只用 TCP 對端 request.client.host）。
     """
     client = request.client
     client_host = client.host if client else None
     # loopback 短路：移動端 App 自連，零 config I/O
-    if client_host in _LOOPBACK_HOSTS:
+    if _is_loopback_host(client_host):
         return await call_next(request)
     # 非 loopback：讀 config 後委派決策核心（測得即所跑）
-    server_mode = load_config().get("general", {}).get("server_mode", False)
+    config = await asyncio.to_thread(load_config)
+    server_mode = config.get("general", {}).get("server_mode", False)
     if _lan_access_allowed(client_host, server_mode):
         return await call_next(request)
     return PlainTextResponse("Forbidden", status_code=403)
@@ -609,7 +602,7 @@ def get_common_context(request: Request) -> dict:
             if 'general' not in config:
                 config['general'] = {}
             config['general']['locale'] = locale  # 本地副本供 template context 用
-            # 66b（Codex P2）：get_common_context 跑在 event loop thread，舊裸 RMW
+            # 裸 RMW
             # （load_config→mutate→save_config）跨兩次 lock，會與 threadpool 上的
             # config/metatube 寫入交錯 → lost-update。改 mutate_config 在單一
             # critical section 內「只設 locale」於 fresh-load 的 cfg，不蓋他人欄位。
@@ -680,10 +673,19 @@ def get_common_context(request: Request) -> dict:
 
 # ============ 頁面路由 ============
 
+def _page_worker(render):
+    """Run synchronous config, filesystem and template work off the event loop."""
+    @wraps(render)
+    async def endpoint(request: Request):
+        return await asyncio.get_running_loop().run_in_executor(None, render, request)
+
+    return endpoint
+
+
 @app.get("/")
-async def index(request: Request):
+@_page_worker
+def index(request: Request):
     """首頁 - 重定向到預設頁面"""
-    from core.config import load_config
     config = load_config()
     default_page = config.get('general', {}).get('default_page', 'search')
 
@@ -700,7 +702,8 @@ async def index(request: Request):
 
 
 @app.get("/search")
-async def search_page(request: Request):
+@_page_worker
+def search_page(request: Request):
     """搜尋頁面"""
     context = get_common_context(request)
     context["page"] = "search"
@@ -715,7 +718,8 @@ async def search_page(request: Request):
 
 
 @app.get("/scanner")
-async def scanner_page(request: Request):
+@_page_worker
+def scanner_page(request: Request):
     """Scanner 頁面"""
     context = get_common_context(request)
     context["page"] = "scanner"
@@ -729,7 +733,8 @@ async def gallery_redirect():
 
 
 @app.get("/showcase")
-async def showcase_page(request: Request):
+@_page_worker
+def showcase_page(request: Request):
     """Showcase 頁面"""
     context = get_common_context(request)
     context["page"] = "showcase"
@@ -737,7 +742,8 @@ async def showcase_page(request: Request):
 
 
 @app.get("/insights")
-async def insights_page(request: Request):
+@_page_worker
+def insights_page(request: Request):
     """片庫分析頁面"""
     context = get_common_context(request)
     context["page"] = "insights"
@@ -745,7 +751,8 @@ async def insights_page(request: Request):
 
 
 @app.get("/settings")
-async def settings_page(request: Request):
+@_page_worker
+def settings_page(request: Request):
     """設定頁面"""
     context = get_common_context(request)
     context["page"] = "settings"
@@ -757,7 +764,8 @@ async def settings_page(request: Request):
 
 
 @app.get("/help")
-async def help_page(request: Request):
+@_page_worker
+def help_page(request: Request):
     """使用說明頁面"""
     context = get_common_context(request)
     context["page"] = "help"
@@ -768,16 +776,14 @@ async def help_page(request: Request):
     lan_ip = context.get("lan_ip") or get_lan_ip()
     lan_port = lan_listener.lan_port
     client_host = request.client.host if request.client else None  # 純 TCP 對端，不信任 XFF（同 80a 閘門）
-    if client_host in _LOOPBACK_HOSTS and lan_ip and lan_port:
+    if _is_loopback_host(client_host) and lan_ip and lan_port:
         context["base_url"] = f"http://{lan_ip}:{lan_port}"
     else:
         context["base_url"] = str(request.base_url).rstrip("/")
 
-    # TASK-114b-T4（CD-114b-7）：agent 區塊渲染條件，與上面 base_url 用的
-    # `client_host in _LOOPBACK_HOSTS`（窄）是不同判斷，不合併（plan §1.5）。
     snap = snapshot()
     if snap is None:
-        snap = await asyncio.to_thread(load_snapshot)
+        snap = load_snapshot()
     # 兩個旗標刻意分開（Codex PR review P2）：
     #   `show_agent_auth` 守的是**祕密**（token 面板）→ 密碼開啟時，
     #       只有本機或已用密碼登入的瀏覽器（cookie）可看到 token 真值。

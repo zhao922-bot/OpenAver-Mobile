@@ -163,7 +163,7 @@ def normalize_translation_text(text: str) -> str:
     for _ in range(3):
         previous = cleaned
         cleaned = cleaned.strip()
-        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'", "“", "”", "「", "」"}:
+        if len(cleaned) >= 2 and cleaned[0] + cleaned[-1] in {'""', "''", "“”", "「」", "‘’"}:
             cleaned = cleaned[1:-1].strip()
         cleaned = _TRANSLATION_LABEL_RE.sub("", cleaned).strip()
         if cleaned == previous:

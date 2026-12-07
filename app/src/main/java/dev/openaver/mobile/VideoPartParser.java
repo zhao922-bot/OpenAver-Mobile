@@ -58,9 +58,21 @@ final class VideoPartParser {
         if (path == null) {
             return false;
         }
-        String lower = path.trim().toLowerCase(Locale.ROOT);
+        String trimmed = path.trim();
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("content://")) {
+            return lower.length() > "content://".length();
+        }
+        int lastSlash = Math.max(lower.lastIndexOf('/'), lower.lastIndexOf('\\'));
+        String basename = lastSlash >= 0 ? lower.substring(lastSlash + 1) : lower;
+        if (basename.isEmpty()) {
+            return false;
+        }
         for (String extension : VIDEO_EXTENSIONS) {
-            if (lower.endsWith(extension)) {
+            if (basename.endsWith(extension) && basename.length() > extension.length()) {
                 return true;
             }
         }

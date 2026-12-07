@@ -269,10 +269,33 @@ class HTMLGenerator:
         pass
 
     def escape_js_string(self, s: str) -> str:
-        """轉義 JavaScript 字串"""
+        """轉義 JavaScript 字串（安全內嵌至 HTML <script> 區塊）"""
         if not s:
             return ""
-        return s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r')
+        encoded = json.dumps(str(s), ensure_ascii=False)[1:-1]
+        return (
+            encoded.replace("</", "<\\/")
+            .replace("<!--", "<\\!--")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+
+    @staticmethod
+    def _safe_js_number(value) -> int | float:
+        if isinstance(value, bool) or value is None:
+            return 0
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            return value if value == value and value not in (float("inf"), float("-inf")) else 0
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            try:
+                f = float(value)
+                return f if f == f and f not in (float("inf"), float("-inf")) else 0
+            except (TypeError, ValueError):
+                return 0
 
     def generate(self, videos: List[VideoInfo], output_path: str,
                  title: str = "OpenAver Gallery",
@@ -313,8 +336,8 @@ class HTMLGenerator:
                 f'date:"{self.escape_js_string(v.date)}", '
                 f'genre:"{self.escape_js_string(v.genre)}", '
                 f'utags:"{self.escape_js_string(",".join(v.user_tags or []))}", '
-                f'size:{v.size}, '
-                f'mdate:{v.mtime}, '
+                f'size:{self._safe_js_number(v.size)}, '
+                f'mdate:{self._safe_js_number(v.mtime)}, '
                 f'img:"{self.escape_js_string(v.img)}" }}'
             )
 
@@ -348,10 +371,16 @@ class HTMLGenerator:
 
         videos_js = '\n'.join([f'\t\tvideos[{i}] = {v};' for i, v in enumerate(js_videos)])
         labels = _GALLERY_LABELS.get(locale, _GALLERY_LABELS["zh-CN"])
-        labels_json = json.dumps(labels, ensure_ascii=False).replace("</", "<\\/")
+        labels_json = (
+            json.dumps(labels, ensure_ascii=False)
+            .replace("</", "<\\/")
+            .replace("<!--", "<\\!--")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
 
         return f'''<!DOCTYPE html>
-<html lang="{html.escape(locale)}" data-theme="{theme}">
+<html lang="{html.escape(str(locale), quote=True)}" data-theme="{html.escape(str(theme), quote=True)}">
 <head>
 \t<meta charset="utf-8">
 \t<meta name="viewport" content="width=device-width, initial-scale=1">
@@ -422,13 +451,13 @@ class HTMLGenerator:
 \t<script>
 \t\tvar videos = [];
 {videos_js}
-\t\tvar user_mode = {user_mode};
-\t\tvar user_order = {user_order};
-\t\tvar user_sort = "{user_sort}";
-\t\tvar user_items_per_page = {user_items};
-\t\tvar default_theme = "{theme}";
-\t\tvar click_action = "{click_action}";
-\t\tvar has_more = {str(has_more).lower()};
+\t\tvar user_mode = {int(user_mode)};
+\t\tvar user_order = {int(user_order)};
+\t\tvar user_sort = "{self.escape_js_string(str(user_sort))}";
+\t\tvar user_items_per_page = {int(user_items)};
+\t\tvar default_theme = "{self.escape_js_string(str(theme))}";
+\t\tvar click_action = "{self.escape_js_string(str(click_action))}";
+\t\tvar has_more = {str(bool(has_more)).lower()};
 \t\tvar galleryI18n = {labels_json};
 {self._get_javascript()}
 \t\t// Load More function (postMessage mode)
@@ -646,7 +675,7 @@ class HTMLGenerator:
 \t\t\t\t\t// Hover 時滑出的按鈕區（在縮圖內部）
 \t\t\t\t\t\thtml += '<div class="card-actions">';
 \t\t\t\t\t\thtml += '<a class="action-btn" href="javascript:void(0);" onclick="event.stopPropagation(); playVideo(' + i + ')">' + galleryI18n.open + '</a>';
-\t\t\t\t\t\thtml += '<a class="action-btn" href="javascript:void(0);" onclick="event.stopPropagation(); copyPath(\\'' + escapeHtml(v.path) + '\\')">' + galleryI18n.copy + '</a>';
+\t\t\t\t\t\thtml += '<a class="action-btn" href="javascript:void(0);" onclick="event.stopPropagation(); copyVideoPath(' + i + ')">' + galleryI18n.copy + '</a>';
 \t\t\t\t\t\thtml += '</div>';
 \t\t\t\t\t\thtml += '</div>';
 \t\t\t\t\t// Footer - 預設：番號+女優，Hover：片名
@@ -860,6 +889,11 @@ class HTMLGenerator:
 \t\t\t}
 \t\t}
 
+\t\tfunction copyVideoPath(index) {
+\t\t\tvar v = filtered_videos[index];
+\t\t\tif (v) copyPath(v.path || '');
+\t\t}
+
 \t\tfunction copyPath(path) {
 \t\t\tvar lastSlash = path.lastIndexOf('/');
 \t\t\tif (lastSlash < 0) lastSlash = path.lastIndexOf('\\\\');
@@ -941,7 +975,7 @@ class HTMLGenerator:
 \t\t\thtml += '<div class="lb-footer">';
 \t\t\thtml += '<div class="lb-actions">';
 \t\t\thtml += '<a class="lb-btn" href="javascript:void(0);" onclick="event.stopPropagation(); playVideo(' + idx + ')">' + galleryI18n.open + '</a>';
-\t\t\thtml += '<a class="lb-btn" href="javascript:void(0);" onclick="event.stopPropagation(); copyPath(\\'' + escapeHtml(v.path) + '\\')">' + galleryI18n.copy + '</a>';
+\t\t\thtml += '<a class="lb-btn" href="javascript:void(0);" onclick="event.stopPropagation(); copyVideoPath(' + idx + ')">' + galleryI18n.copy + '</a>';
 \t\t\thtml += '</div>';
 \t\t\thtml += '<span class="lb-size">' + formatSize(v.size) + '</span>';
 \t\t\thtml += '</div>';
@@ -1035,8 +1069,8 @@ class HTMLGenerator:
 \t\t});
 
 \t\tfunction escapeHtml(str) {
-\t\t\tif (!str) return '';
-\t\t\treturn str.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+\t\t\tif (str === null || str === undefined) return '';
+\t\t\treturn String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 \t\t}
 
 \t\tfunction stripNumPrefix(title) {
@@ -1047,35 +1081,48 @@ class HTMLGenerator:
 \t\tfunction formatActor(actor) {
 \t\t\tif (!actor) return '';
 \t\t\treturn actor.split(',').map(function(a) {
-\t\t\t\treturn '<a href="javascript:goToLinkWithParameters(\\'' + a.trim() + '\\',1)">' + escapeHtml(a.trim()) + '</a>';
+\t\t\t\tvar val = escapeHtml(a.trim());
+\t\t\t\treturn '<a href="#" class="search-link" data-search="' + val + '">' + val + '</a>';
 \t\t\t}).join(', ');
 \t\t}
 
 \t\tfunction formatActorOverlay(actor) {
 \t\t\tif (!actor) return '';
 \t\t\treturn actor.split(',').map(function(a) {
-\t\t\t\treturn '<a href="javascript:goToLinkWithParameters(\\'' + a.trim() + '\\',1)" onclick="event.stopPropagation();">' + escapeHtml(a.trim()) + '</a>';
+\t\t\t\tvar val = escapeHtml(a.trim());
+\t\t\t\treturn '<a href="#" class="search-link" data-search="' + val + '">' + val + '</a>';
 \t\t\t}).join(', ');
 \t\t}
 
 \t\tfunction formatMaker(maker) {
 \t\t\tif (!maker) return '';
-\t\t\treturn '<a href="javascript:goToLinkWithParameters(\\'' + escapeHtml(maker) + '\\',1)">' + escapeHtml(maker) + '</a>';
+\t\t\tvar val = escapeHtml(maker);
+\t\t\treturn '<a href="#" class="search-link" data-search="' + val + '">' + val + '</a>';
 \t\t}
 
 \t\tfunction formatGenre(genre) {
 \t\t\tif (!genre) return '';
 \t\t\treturn genre.split(',').map(function(g) {
-\t\t\t\treturn '<span class="tag"><a href="javascript:goToLinkWithParameters(\\'' + g.trim() + '\\',1)">' + escapeHtml(g.trim()) + '</a></span>';
+\t\t\t\tvar val = escapeHtml(g.trim());
+\t\t\t\treturn '<span class="tag"><a href="#" class="search-link" data-search="' + val + '">' + val + '</a></span>';
 \t\t\t}).join('');
 \t\t}
 
 \t\tfunction formatGenrePills(genre) {
 \t\t\tif (!genre) return '';
 \t\t\treturn genre.split(',').map(function(g) {
-\t\t\t\treturn '<span class="lb-tag"><a href="javascript:goToLinkWithParameters(\\'' + g.trim() + '\\',1)">' + escapeHtml(g.trim()) + '</a></span>';
+\t\t\t\tvar val = escapeHtml(g.trim());
+\t\t\t\treturn '<span class="lb-tag"><a href="#" class="search-link" data-search="' + val + '">' + val + '</a></span>';
 \t\t\t}).join('');
 \t\t}
+
+\t\tdocument.addEventListener('click', function(e) {
+\t\t\tvar link = e.target && e.target.closest ? e.target.closest('a.search-link[data-search]') : null;
+\t\t\tif (!link) return;
+\t\t\te.preventDefault();
+\t\t\te.stopPropagation();
+\t\t\tgoToLinkWithParameters(link.getAttribute('data-search') || '', 1);
+\t\t});
 
 \t\tfunction formatSize(bytes) {
 \t\t\tif (bytes == 0) return '';

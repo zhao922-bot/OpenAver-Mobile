@@ -217,7 +217,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
         ],
       ),
     );
-    if (confirm != true) return;
+    if (!mounted || confirm != true) return;
 
     setState(() => _togglingFavorite = true);
     try {
@@ -257,11 +257,12 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
           ],
         ),
       );
-      if (ok != true) return;
+      if (!mounted || ref.read(apiClientProvider) != api || ok != true) return;
       final added = await _favoriteActress();
-      if (!added || !mounted) return;
+      if (!added || !mounted || ref.read(apiClientProvider) != api) return;
     }
 
+    final profile = _profile;
     final result = await showModalBottomSheet<ActressProfile>(
       context: context,
       isScrollControlled: true,
@@ -269,19 +270,21 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
       builder: (_) => _ActressPhotoPickerSheet(
         api: api,
         strings: strings,
-        profile: _profile,
+        profile: profile,
+        ownsProfile: () => mounted && ref.read(apiClientProvider) == api && _profile.name == profile.name,
       ),
     );
 
-    if (result != null && mounted) {
-      await OpenAverNetworkImage.evictUrl(api, _profile.photoUrl);
+    if (result != null && mounted && ref.read(apiClientProvider) == api) {
+      await OpenAverNetworkImage.evictUrl(api, profile.photoUrl);
       await OpenAverNetworkImage.evictUrl(api, result.photoUrl);
-      final oldCanonical = '/api/actresses/photo/${Uri.encodeComponent(_profile.name)}';
+      final oldCanonical = '/api/actresses/photo/${Uri.encodeComponent(profile.name)}';
       await OpenAverNetworkImage.evictUrl(api, oldCanonical);
-      if (result.name != _profile.name) {
+      if (result.name != profile.name) {
         final newCanonical = '/api/actresses/photo/${Uri.encodeComponent(result.name)}';
         await OpenAverNetworkImage.evictUrl(api, newCanonical);
       }
+      if (!mounted || ref.read(apiClientProvider) != api || _profile.name != profile.name) return;
       setState(() => _profile = result);
       widget.onUpdated(result);
     }
@@ -539,11 +542,13 @@ class _ActressPhotoPickerSheet extends StatefulWidget {
     required this.api,
     required this.strings,
     required this.profile,
+    required this.ownsProfile,
   });
 
   final ApiClient api;
   final AppStrings strings;
   final ActressProfile profile;
+  final bool Function() ownsProfile;
 
   @override
   State<_ActressPhotoPickerSheet> createState() => _ActressPhotoPickerSheetState();
@@ -574,6 +579,7 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
     _cancel?.cancel();
     final cancel = CancelToken();
     _cancel = cancel;
+    bool ownsBatch() => mounted && widget.ownsProfile() && _cancel == cancel && !cancel.isCancelled;
     if (nextBatch) _attempt += 1;
 
     setState(() {
@@ -591,27 +597,32 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
         },
         cancelToken: cancel,
       )) {
-        if (!mounted) break;
+        if (!ownsBatch()) break;
+        if (event.type == 'error' || event.data['error'] != null) {
+          setState(() {
+            _loading = false;
+            _error = (event.data['message'] ?? event.data['error'] ?? widget.strings.taskFailed).toString();
+          });
+          break;
+        }
         if (event.data.containsKey('full_url')) {
           final cand = PhotoCandidate.fromJson(event.data);
           if (cand.id.isNotEmpty) _seenIds.add(cand.id);
           setState(() => _candidates.add(cand));
-        } else if (event.data['error'] != null) {
-          setState(() => _error = event.data['error'].toString());
         }
       }
     } catch (e) {
-      if (!cancel.isCancelled && mounted) {
+      if (ownsBatch()) {
         debugPrint('photo candidates SSE error: $e');
         setState(() => _error = e.toString());
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (ownsBatch()) setState(() => _loading = false);
     }
   }
 
   Future<void> _selectCandidate(PhotoCandidate cand) async {
-    if (_applying) return;
+    if (_applying || !widget.ownsProfile()) return;
     setState(() => _applying = true);
     try {
       final resp = await widget.api.postJson(
@@ -623,8 +634,8 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
           'crop_spec': 'v1',
         },
       );
-      if (!mounted) return;
-      if (resp['photo_url'] != null) {
+      if (!mounted || !widget.ownsProfile() || ModalRoute.of(context)?.isCurrent != true) return;
+      if (resp['photo_url'] is String && (resp['photo_url'] as String).isNotEmpty) {
         final updated = widget.profile.copyWith(
           photoUrl: resp['photo_url'].toString(),
           photoSource: (resp['photo_source'] as String?) ?? cand.source,
@@ -635,7 +646,7 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
       } else {
         setState(() {
           _applying = false;
-          _error = (resp['error'] ?? widget.strings.saveFailed).toString();
+          _error = (resp['error'] ?? resp['detail'] ?? widget.strings.saveFailed).toString();
         });
       }
     } catch (e) {
@@ -663,16 +674,16 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
   }
 
   Future<void> _uploadLocal() async {
-    if (_applying) return;
-    final picked = await NativeBridge.instance.pickFile(
-      mimeTypes: const ['image/jpeg', 'image/png', 'image/webp'],
-    );
-    if (picked == null || picked.path.isEmpty) return;
+    if (_applying || !widget.ownsProfile()) return;
     setState(() {
       _applying = true;
       _error = null;
     });
     try {
+      final picked = await NativeBridge.instance.pickFile(
+        mimeTypes: const ['image/jpeg', 'image/png', 'image/webp'],
+      );
+      if (!mounted || !widget.ownsProfile() || ModalRoute.of(context)?.isCurrent != true || picked == null || picked.path.isEmpty) return;
       final form = FormData.fromMap({
         'file': await MultipartFile.fromFile(
           picked.path,
@@ -680,6 +691,7 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
           contentType: _imageMediaType(picked.name, picked.mimeType),
         ),
       });
+      if (!mounted || !widget.ownsProfile() || ModalRoute.of(context)?.isCurrent != true) return;
       final resp = await widget.api.dio.post<dynamic>(
         '/api/actresses/${Uri.encodeComponent(widget.profile.name)}/photo/upload',
         data: form,
@@ -687,8 +699,8 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
       final body = resp.data is Map
           ? Map<String, dynamic>.from(resp.data as Map)
           : const <String, dynamic>{};
-      if (!mounted) return;
-      if (resp.statusCode == 200 && body['photo_url'] != null) {
+      if (!mounted || !widget.ownsProfile() || ModalRoute.of(context)?.isCurrent != true) return;
+      if (resp.statusCode == 200 && body['photo_url'] is String && (body['photo_url'] as String).isNotEmpty) {
         final updated = widget.profile.copyWith(
           photoUrl: body['photo_url'].toString(),
           photoSource: (body['photo_source'] as String?) ?? 'upload',
@@ -697,17 +709,13 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
         );
         Navigator.of(context).pop(updated);
       } else {
-        setState(() {
-          _applying = false;
-          _error = (body['error'] ?? widget.strings.saveFailed).toString();
-        });
+        setState(() => _error = (body['error'] ?? body['detail'] ?? widget.strings.saveFailed).toString());
       }
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _applying = false;
-        _error = e.toString();
-      });
+      setState(() => _error = e.toString());
+    } finally {
+      if (mounted) setState(() => _applying = false);
     }
   }
 
@@ -747,7 +755,7 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
               child: Text(_error!, style: TextStyle(color: palette.danger, fontSize: 12.5)),
             ),
           Expanded(
-            child: _candidates.isEmpty && !_loading
+            child: _candidates.isEmpty && !_loading && _error == null
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(24),

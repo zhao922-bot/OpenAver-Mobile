@@ -17,7 +17,7 @@ from typing import List, Optional
 from urllib.parse import quote
 
 import requests
-from fastapi import Query
+from fastapi import HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -27,14 +27,16 @@ from core.database import VideoRepository, get_db_path
 from core.gallery_generator import HTMLGenerator
 from core.gallery_scanner import VideoInfo, is_nas_system_dir_name
 from core.i18n import get_config_locale, t as i18n_t
+from core.image_host_policy import SafeImageFetchError, fetch_safe_image
 from core.logger import get_logger
+from core.loopback import is_loopback_host
 from core.organizer import HEADERS as _EMBED_HEADERS
-from core.path_utils import uri_to_local_fs_path
+from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
 from core.proxy_policy import proxy_kwargs
 from core.scraper import smart_search
 from core.source_settings import is_uncensored_mode_effective
 from core.video_extensions import get_video_extensions
-from web.routers.gallery_media import safe_realpath
+from web.routers.gallery_media import _dir_candidate_forms, _image_whitelist_dirs, safe_realpath
 
 logger = get_logger(__name__)
 
@@ -52,6 +54,8 @@ _REFERER_MAP = {
 }
 
 _MIN_IMAGE_SIZE = 1000  # bytes — 小於此視為無效（防空白/錯誤頁）
+_MAX_EMBED_IMAGE_SIZE = 10 * 1024 * 1024  # bytes — 匯出封面單張大小上限
+_ALLOWED_EMBED_EXTS = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tbn'})
 
 _VALID_MODES = {"image", "detail", "text"}
 _VALID_SORTS = {"date", "num", "title"}
@@ -149,10 +153,31 @@ def _embed_cover(img_ref: str, path_mappings: dict = None) -> str:
 
     req_mod = _scanner_attr("requests", requests)
     proxy_fn = _scanner_attr("proxy_kwargs", proxy_kwargs)
+    load_cfg = _scanner_attr("load_config", load_config)
     try:
+        mime = 'image/jpeg'
         if img_ref.startswith('file:///'):
-            local_path = uri_to_local_fs_path(img_ref, path_mappings)
-            data = Path(local_path).read_bytes()
+            local_path = safe_realpath(uri_to_local_fs_path(img_ref, path_mappings), "_embed_cover")
+            ext = os.path.splitext(local_path)[1].lower()
+            if ext not in _ALLOWED_EMBED_EXTS:
+                logger.warning('封面嵌入拒絕非圖片副檔名: ext=%s', ext)
+                return img_ref
+            cfg = load_cfg() or {}
+            cfg_mappings = (cfg.get('gallery') or {}).get('path_mappings', {}) if isinstance(cfg, dict) else {}
+            eff_mappings = path_mappings if path_mappings is not None else cfg_mappings
+            request_uri = to_file_uri(local_path, eff_mappings)
+            allowed = any(
+                is_path_under_dir(request_uri, form)
+                for p in _image_whitelist_dirs(cfg)
+                for form in _dir_candidate_forms(p, eff_mappings)
+            )
+            if not allowed:
+                logger.warning('封面嵌入拒絕白名單外路徑: uri=%s', request_uri)
+                return img_ref
+            target_file = Path(local_path)
+            if not target_file.is_file() or target_file.stat().st_size > _MAX_EMBED_IMAGE_SIZE:
+                return img_ref
+            data = target_file.read_bytes()
         elif img_ref.startswith(('http://', 'https://')):
             headers = _EMBED_HEADERS.copy()
             for domain, referer in _REFERER_MAP.items():
@@ -160,28 +185,30 @@ def _embed_cover(img_ref: str, path_mappings: dict = None) -> str:
                     headers['Referer'] = referer
                     break
 
-            resp = req_mod.get(img_ref, headers=headers, timeout=15, **proxy_fn('image', url=img_ref))
-            if resp.status_code != 200:
-                logger.warning('封面嵌入失敗 [HTTP %s] %s', resp.status_code, img_ref[:100])
-                return img_ref
-            if len(resp.content) < _MIN_IMAGE_SIZE:
-                logger.warning('封面嵌入失敗 [內容過小 %d bytes] %s', len(resp.content), img_ref[:100])
-                return img_ref
-            data = resp.content
+            data, ct, _final_url = fetch_safe_image(
+                img_ref,
+                headers=headers,
+                timeout=15,
+                max_bytes=_MAX_EMBED_IMAGE_SIZE,
+                min_bytes=_MIN_IMAGE_SIZE,
+                req_mod=req_mod,
+                request_kwargs=proxy_fn('image', url=img_ref),
+                require_magic=True,
+            )
+            if ct.startswith('image/'):
+                mime = ct.split(';')[0].strip()
         else:
             return img_ref
 
-        mime = 'image/jpeg'
-        if img_ref.startswith(('http://', 'https://')):
-            ct = resp.headers.get('Content-Type', '')
-            if ct.startswith('image/'):
-                mime = ct.split(';')[0].strip()
         if mime == 'image/jpeg':
             ext = Path(img_ref.split('?')[0]).suffix.lower()
             mime = _MIME_MAP.get(ext, 'image/jpeg')
 
         b64 = base64.b64encode(data).decode('ascii')
         return f'data:{mime};base64,{b64}'
+    except SafeImageFetchError as e:
+        logger.warning('封面嵌入失敗 [%s] %s', e.reason, img_ref[:100])
+        return img_ref
     except Exception as e:
         logger.warning('封面嵌入失敗 [%s] %s', type(e).__name__, img_ref[:100])
         return img_ref
@@ -413,6 +440,11 @@ def _browse_start_dir(config: dict) -> str:
             except OSError:
                 logger.warning("browse-dir: 起點列舉失敗，退回平台根 path=%s", resolved)
     return "" if is_win() else "/"
+
+
+async def require_local_browser(request: Request) -> None:
+    if not is_loopback_host(request.client.host if request.client else None):
+        raise HTTPException(status_code=403, detail="local_only")
 
 
 def browse_dir(path: Optional[str] = Query(None), expand: Optional[str] = Query(None)):

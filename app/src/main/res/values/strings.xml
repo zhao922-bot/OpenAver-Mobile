@@ -61,6 +61,7 @@
     <string name="storage_tree_authorized">Writable folder authorized</string>
     <string name="storage_tree_authorize_failed">Could not authorize that folder</string>
     <string name="storage_tree_open_failed">Could not open the folder picker</string>
+    <string name="storage_tree_unlink_failed">Could not unlink the authorized folder</string>
     <string name="menu_about">About this build</string>
     <string name="menu_exit">Exit</string>
     <string name="menu_open">Open menu</string>

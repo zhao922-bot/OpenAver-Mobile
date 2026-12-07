@@ -76,20 +76,30 @@ class TagsTestRequest(BaseModel):
     base_url: Optional[str] = None
 
 
+def _tags_conn_url(provider: str, tags: dict) -> str:
+    from core.ai_services.connections import provider_base_url
+
+    raw = str(tags.get("base_url") or tags.get("url") or "")
+    return provider_base_url(provider, {"url": raw, "base_url": raw})
+
+
 def _tags_connection_config(body: TagsTestRequest):
-    from core.ai_services.connections import migrate_tags_connection, provider_base_url
+    from core.ai_services.connections import migrate_tags_connection
+
     config = copy.deepcopy(load_config())
     migrate_tags_connection(config)
     tags = config["ai_services"]["tags"]
     stored_provider = str(tags.get("provider") or "")
-    stored_url = provider_base_url(stored_provider, tags)
+    stored_url = _tags_conn_url(stored_provider, tags)
     stored_key = str(tags.get("api_key") or "")
     for name in ("provider", "model", "base_url"):
         value = getattr(body, name)
         if value is not None:
             tags[name] = value
     target_provider = str(tags.get("provider") or "")
-    target_url = provider_base_url(target_provider, tags)
+    target_url = _tags_conn_url(target_provider, tags)
+    if target_url:
+        tags["base_url"] = target_url
     tags["api_key"] = resolve_secret_for_url(
         "" if body.api_key is None else body.api_key,
         stored_key,
@@ -106,13 +116,15 @@ def _prepare_tags_test(body: TagsTestRequest):
 
 @router.post("/tags/models")
 async def tags_models(body: TagsTestRequest):
-    from core.ai_services.connections import fetch_provider_models
+    from core.ai_services.connections import fetch_provider_models, validate_ai_base_url
     from core.cloud_translate import TranslateError, settings_error_key
     import httpx
     try:
         config = _tags_connection_config(body)
         config["ai_services"]["tags"]["model"] = "__model_list__"
         conn = resolve_vision_conn(config)
+        if validate_ai_base_url(conn.base_url) is not None:
+            return {"success": False, "error": "connection_failed"}
         models = await fetch_provider_models(conn.provider, conn.base_url, conn.api_key)
         return {"success": True, "models": models}
     except TaggingFailure:
@@ -268,6 +280,8 @@ def sample_tags():
 @router.post("/tags/test")
 async def post_tags_test(body: TagsTestRequest | None = None):
     """Probe vision with current (or overridden) settings; no config/DB writes."""
+    from core.ai_services.connections import validate_ai_base_url
+
     req = body or TagsTestRequest()
     try:
         conn, vocab, sample_uri = await asyncio.to_thread(_prepare_tags_test, req)
@@ -279,6 +293,8 @@ async def post_tags_test(body: TagsTestRequest | None = None):
                 "detail": exc.detail,
             }
         raise
+    if validate_ai_base_url(conn.base_url) is not None:
+        return {"ok": False, "outcome": "connection_failed", "detail": "invalid_url"}
     return await run_vision_test(conn, vocab, sample_uri)
 
 

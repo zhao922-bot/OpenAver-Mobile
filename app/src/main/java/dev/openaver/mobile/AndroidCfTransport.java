@@ -32,8 +32,10 @@ import android.widget.TextView;
 import org.json.JSONObject;
 import org.json.JSONTokener;
 
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -41,7 +43,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -72,13 +76,21 @@ public final class AndroidCfTransport {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, SiteView> sites = new ConcurrentHashMap<>();
     private final Object siteCreateLock = new Object();
-    private final Map<String, CompletableFuture<String>> pendingFetches =
-            new ConcurrentHashMap<>();
+    // A view belongs to its creation request until a waiting caller adopts it
+    // into sites. Timeout, interruption and shutdown can each relinquish it.
+    private static final class Creation {
+        final CompletableFuture<SiteView> result = new CompletableFuture<>();
+        SiteView unclaimed;
+        int waiters;
+    }
+
+    private final Map<String, Creation> pendingCreates = new HashMap<>();
+    private volatile boolean closed;
 
     private FrameLayout overlay;
     private FrameLayout webHost;
     private TextView statusText;
-    private String activeSite;
+    private SiteView activeSite;
 
     public AndroidCfTransport(Activity activity, FrameLayout root) {
         this.appContext = activity.getApplicationContext();
@@ -98,6 +110,9 @@ public final class AndroidCfTransport {
             return;
         }
         Runnable attach = () -> {
+            if (closed) {
+                return;
+            }
             this.activity = newActivity;
             this.root = newRoot;
             this.webViewContext.setBaseContext(newActivity);
@@ -154,7 +169,7 @@ public final class AndroidCfTransport {
     }
 
     public boolean isOverlayVisible() {
-        return overlay != null && overlay.getVisibility() == View.VISIBLE;
+        return !closed && overlay != null && overlay.getVisibility() == View.VISIBLE;
     }
 
     public void hideOverlay() {
@@ -168,7 +183,9 @@ public final class AndroidCfTransport {
     public void onPause() {
         Runnable pauseTask = () -> {
             for (SiteView site : sites.values()) {
-                site.webView.onPause();
+                if (!site.isDestroyed()) {
+                    site.webView.onPause();
+                }
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -181,7 +198,9 @@ public final class AndroidCfTransport {
     public void onResume() {
         Runnable resumeTask = () -> {
             for (SiteView site : sites.values()) {
-                site.webView.onResume();
+                if (!site.isDestroyed()) {
+                    site.webView.onResume();
+                }
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -192,65 +211,67 @@ public final class AndroidCfTransport {
     }
 
     public void destroy() {
-        hideOverlay();
-        failPendingFetches("CF transport destroyed");
-        for (SiteView site : new ArrayList<>(sites.values())) {
-            destroySite(site, false);
-        }
-        sites.clear();
-        pendingFetches.clear();
-        if (overlay != null && overlay.getParent() instanceof ViewGroup) {
-            ((ViewGroup) overlay.getParent()).removeView(overlay);
-        }
-        this.activity = null;
-        this.root = null;
-        this.webViewContext.setBaseContext(appContext);
-    }
-
-    private void destroySite(SiteView site, boolean removeFromMap) {
-        if (site == null) {
-            return;
-        }
-        synchronized (site.lock) {
-            if (site.destroyed) {
+        List<SiteView> owned;
+        synchronized (siteCreateLock) {
+            if (closed) {
                 return;
             }
-            site.destroyed = true;
-            site.error = "CF WebView was destroyed";
-            site.finished = true;
-            site.currentUrl = "";
-            site.lock.notifyAll();
+            closed = true;
+            owned = new ArrayList<>(sites.values());
+            for (Creation creation : pendingCreates.values()) {
+                creation.result.completeExceptionally(new TransportException("CF transport destroyed"));
+                if (creation.unclaimed != null) {
+                    owned.add(creation.unclaimed);
+                }
+            }
+            pendingCreates.clear();
         }
-        site.releaseEvalLatches();
-        if (removeFromMap) {
-            sites.remove(site.key, site);
+        for (SiteView site : owned) {
+            site.close("CF transport destroyed");
         }
-        failPendingFetches("CF WebView was destroyed");
+        Runnable detach = () -> {
+            hideOverlayNow();
+            if (overlay.getParent() instanceof ViewGroup) {
+                ((ViewGroup) overlay.getParent()).removeView(overlay);
+            }
+            activity = null;
+            root = null;
+            webViewContext.setBaseContext(appContext);
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detach.run();
+        } else {
+            mainHandler.post(detach);
+        }
+    }
+
+    // WebView callbacks and queued disposal both run on the UI thread.
+    private void destroySite(SiteView site, boolean rendererGone) {
+        if (site.viewDisposed) {
+            return;
+        }
+        site.viewDisposed = true;
         ViewGroup parent = site.webView.getParent() instanceof ViewGroup
                 ? (ViewGroup) site.webView.getParent()
                 : null;
         if (parent != null) {
             parent.removeView(site.webView);
         }
-        site.webView.stopLoading();
-        site.webView.setWebChromeClient(null);
-        site.webView.setWebViewClient(null);
+        if (!rendererGone) {
+            site.webView.removeJavascriptInterface("OpenAverNative");
+            site.webView.stopLoading();
+            site.webView.setWebChromeClient(null);
+            site.webView.setWebViewClient(null);
+        }
         site.webView.destroy();
-        if (site.key.equals(activeSite)) {
+        if (site == activeSite) {
             activeSite = null;
             hideOverlayNow();
         }
     }
 
-    private void failPendingFetches(String message) {
-        String payload = "{\"finalUrl\":\"\",\"status\":0,\"html\":\"\",\"error\":"
-                + JSONObject.quote(message) + "}";
-        for (CompletableFuture<String> future : pendingFetches.values()) {
-            future.complete(payload);
-        }
-    }
-
     public void beginSolve(String originUrl, String cacheKey) throws TransportException {
+        requireAllowedUrl(cacheKey, originUrl);
         SiteView site = requireSite(cacheKey);
         mainHandler.post(() -> {
             if (site.isDestroyed()) {
@@ -274,7 +295,7 @@ public final class AndroidCfTransport {
         boolean ready = evaluateReady(site);
         if (ready) {
             mainHandler.post(() -> {
-                if (cacheKey.equals(activeSite)) {
+                if (site == activeSite) {
                     activeSite = null;
                     hideOverlayNow();
                 }
@@ -284,9 +305,13 @@ public final class AndroidCfTransport {
     }
 
     public String fetch(String url, String cacheKey) throws TransportException {
+        requireAllowedUrl(cacheKey, url);
         SiteView site = requireSite(cacheKey);
         ensurePageForUrl(site, url);
         if (!evaluateReady(site)) {
+            if (site.isDestroyed()) {
+                throw new TransportException("CF WebView was closed");
+            }
             throw new ChallengeRequiredException("Cloudflare verification is not complete");
         }
         if (SITE_JAVLIBRARY.equals(cacheKey)) {
@@ -296,6 +321,7 @@ public final class AndroidCfTransport {
     }
 
     public String navigateAndSettle(String url, String cacheKey) throws TransportException {
+        requireAllowedUrl(cacheKey, url);
         SiteView site = requireSite(cacheKey);
         long generation = site.load(url);
         site.awaitPage(generation, PAGE_TIMEOUT_MS);
@@ -303,7 +329,14 @@ public final class AndroidCfTransport {
         long deadline = System.currentTimeMillis() + READY_TIMEOUT_MS;
         while (System.currentTimeMillis() < deadline) {
             if (evaluateReady(site)) {
-                return site.evaluateString("location.href", 5_000L);
+                String document = site.evaluateString("location.href", 5_000L);
+                if (site.checkDocument(document)) {
+                    return document;
+                }
+                throw new TransportException("Unexpected WebView document");
+            }
+            if (site.isDestroyed()) {
+                throw new TransportException("CF WebView was closed");
             }
             sleepQuietly(100L);
         }
@@ -315,57 +348,81 @@ public final class AndroidCfTransport {
             throw new TransportException("unknown CF site: " + key);
         }
 
-        SiteView existing = sites.get(key);
-        if (existing != null) {
-            return existing;
-        }
-
-        // Site WebViews are intentionally created only when the server first
-        // needs this source. The constructor runs on the main thread, while CF
-        // jobs run on the poller thread, so marshal creation back to the UI
-        // thread and wait for the result.
+        final Creation creation;
         synchronized (siteCreateLock) {
-            existing = sites.get(key);
-            if (existing != null) {
+            if (closed) {
+                throw new TransportException("CF transport destroyed");
+            }
+            SiteView existing = sites.get(key);
+            if (existing != null && !existing.isDestroyed()) {
                 return existing;
             }
-
-            CountDownLatch latch = new CountDownLatch(1);
-            AtomicReference<SiteView> created = new AtomicReference<>();
-            AtomicReference<RuntimeException> failure = new AtomicReference<>();
-            mainHandler.post(() -> {
-                try {
-                    SiteView site = createSiteView(key);
+            Creation pending = pendingCreates.get(key);
+            if (pending == null) {
+                creation = new Creation();
+                pendingCreates.put(key, creation);
+                if (!mainHandler.post(() -> createForWaiters(key, creation))) {
+                    pendingCreates.remove(key);
+                    throw new TransportException("CF WebView creation unavailable");
+                }
+            } else {
+                creation = pending;
+            }
+            creation.waiters++;
+        }
+        try {
+            SiteView site = creation.result.get(SITE_CREATE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            synchronized (siteCreateLock) {
+                if (closed || site.isDestroyed()) {
+                    throw new TransportException("CF WebView was closed");
+                }
+                if (pendingCreates.remove(key, creation)) {
                     sites.put(key, site);
-                    created.set(site);
-                } catch (RuntimeException exc) {
-                    failure.set(exc);
-                } finally {
-                    latch.countDown();
+                    creation.unclaimed = null;
                 }
-            });
-
-            try {
-                if (!latch.await(SITE_CREATE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-                    throw new TransportTimeoutException(
-                            "CF WebView creation timed out"
-                    );
+                return site;
+            }
+        } catch (InterruptedException exc) {
+            Thread.currentThread().interrupt();
+            throw new TransportException("CF WebView creation interrupted");
+        } catch (TimeoutException exc) {
+            throw new TransportTimeoutException("CF WebView creation timed out");
+        } catch (ExecutionException exc) {
+            throw new TransportException("CF WebView creation failed: " + exc.getCause().getMessage());
+        } finally {
+            synchronized (siteCreateLock) {
+                if (--creation.waiters == 0 && pendingCreates.remove(key, creation)
+                        && creation.unclaimed != null) {
+                    creation.unclaimed.close("CF WebView creation abandoned");
                 }
-            } catch (InterruptedException exc) {
-                Thread.currentThread().interrupt();
-                throw new TransportException("CF WebView creation interrupted");
             }
+        }
+    }
 
-            if (failure.get() != null) {
-                throw new TransportException(
-                        "CF WebView creation failed: " + failure.get().getMessage()
-                );
+    private void createForWaiters(String key, Creation creation) {
+        synchronized (siteCreateLock) {
+            if (pendingCreates.get(key) != creation) {
+                return;
             }
-            SiteView site = created.get();
-            if (site == null) {
-                throw new TransportException("CF WebView creation returned null");
+        }
+        try {
+            SiteView site = createSiteView(key);
+            synchronized (siteCreateLock) {
+                if (pendingCreates.get(key) == creation) {
+                    creation.unclaimed = site;
+                    creation.result.complete(site);
+                    return;
+                }
             }
-            return site;
+            site.close("CF WebView creation abandoned");
+        } catch (RuntimeException exc) {
+            creation.result.completeExceptionally(exc);
+        }
+    }
+
+    private static void requireAllowedUrl(String key, String url) throws TransportException {
+        if (!MobileSecurityPolicy.isAllowedSiteUrl(key, url)) {
+            throw new TransportException("URL outside the configured site");
         }
     }
 
@@ -379,24 +436,32 @@ public final class AndroidCfTransport {
 
     private void setJavLibraryCookie(SiteView site) {
         mainHandler.post(() -> {
+            if (!site.hasLiveDocument()) {
+                return;
+            }
             String origin = "https://www.javlibrary.com/";
             CookieManager.getInstance().setCookie(origin, "over18=18; path=/");
             site.webView.evaluateJavascript(
-                    "document.cookie='over18=18; path=/';", null);
+                    "if(location.origin==='https://www.javlibrary.com'){document.cookie='over18=18; path=/';}", null);
         });
     }
 
     private String fetchHtml(SiteView site, String url) throws TransportException {
         String requestId = UUID.randomUUID().toString();
         CompletableFuture<String> future = new CompletableFuture<>();
-        pendingFetches.put(requestId, future);
+        synchronized (site.lock) {
+            if (site.isDestroyed()) {
+                throw new TransportException("CF WebView was closed");
+            }
+            site.pendingFetches.put(requestId, future);
+        }
 
         String id = JSONObject.quote(requestId);
         String target = JSONObject.quote(url);
         String script =
                 "(function(){var id=" + id + ";var u=" + target + ";" +
                 "(async function(){try{" +
-                "var r=await fetch(u,{credentials:'include',cache:'no-store'});" +
+                "var r=await fetch(u,{mode:'same-origin',credentials:'include',cache:'no-store'});" +
                 "var h=await r.text();" +
                 "window.OpenAverNative.onFetchResult(id,JSON.stringify(" +
                 "{finalUrl:r.url,status:r.status,html:h}));" +
@@ -406,21 +471,28 @@ public final class AndroidCfTransport {
                 "}})();return true;})()";
 
         mainHandler.post(() -> {
-            if (!site.isDestroyed()) {
+            if (site.pendingFetches.get(requestId) != future) {
+                return;
+            }
+            if (site.hasLiveDocument() && sameOrigin(site.webView.getUrl(), url)) {
                 site.webView.evaluateJavascript(script, null);
             } else {
-                pendingFetches.remove(requestId);
-                future.complete("{\"finalUrl\":\"\",\"status\":0,\"html\":\"\",\"error\":\"WebView destroyed\"}");
+                future.completeExceptionally(new TransportException("Unexpected WebView document"));
             }
         });
 
         String raw;
         try {
             raw = future.get(FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-        } catch (Exception exc) {
+        } catch (ExecutionException exc) {
+            throw new TransportException(exc.getCause().getMessage());
+        } catch (InterruptedException exc) {
+            Thread.currentThread().interrupt();
+            throw new TransportException("WebView fetch interrupted");
+        } catch (TimeoutException exc) {
             throw new TransportTimeoutException("WebView fetch timed out");
         } finally {
-            pendingFetches.remove(requestId);
+            site.pendingFetches.remove(requestId);
         }
 
         JSONObject result;
@@ -433,6 +505,11 @@ public final class AndroidCfTransport {
         String error = result.optString("error", "");
         if (!error.isEmpty()) {
             throw new TransportException("WebView fetch failed: " + error);
+        }
+        String finalUrl = result.optString("finalUrl", "");
+        requireAllowedUrl(site.key, finalUrl);
+        if (!sameOrigin(url, finalUrl) || site.isDestroyed()) {
+            throw new TransportException("Unexpected WebView fetch result");
         }
         int status = result.optInt("status", 0);
         String html = result.optString("html", "");
@@ -450,9 +527,21 @@ public final class AndroidCfTransport {
         return html;
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private SiteView createSiteView(String key) {
         WebView webView = new WebView(webViewContext);
+        SiteView site = new SiteView(key, webView);
+        try {
+            configureSiteView(site);
+        } catch (RuntimeException exc) {
+            site.close("WebView configuration failed");
+            throw exc;
+        }
+        return site;
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configureSiteView(SiteView site) {
+        WebView webView = site.webView;
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -462,9 +551,11 @@ public final class AndroidCfTransport {
         settings.setSupportZoom(true);
         settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
-        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setAllowFileAccess(false);
-        settings.setAllowContentAccess(true);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setSupportMultipleWindows(false);
         settings.setMediaPlaybackRequiresUserGesture(false);
@@ -474,17 +565,15 @@ public final class AndroidCfTransport {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(webView, true);
 
-        SiteView site = new SiteView(key, webView);
         webView.setBackgroundColor(Color.WHITE);
         webView.setWebViewClient(site);
         webView.setWebChromeClient(new WebChromeClient());
-        webView.addJavascriptInterface(new NativeBridge(), "OpenAverNative");
+        webView.addJavascriptInterface(new NativeBridge(site), "OpenAverNative");
         webHost.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
         ));
         webView.setVisibility(View.GONE);
-        return site;
     }
 
     private void createOverlay() {
@@ -572,7 +661,7 @@ public final class AndroidCfTransport {
     }
 
     private void showSite(SiteView site) {
-        activeSite = site.key;
+        activeSite = site;
         for (SiteView candidate : sites.values()) {
             candidate.webView.setVisibility(candidate == site ? View.VISIBLE : View.GONE);
         }
@@ -590,11 +679,11 @@ public final class AndroidCfTransport {
     private boolean evaluateReady(SiteView site) {
         try {
             JSONObject data = site.evaluateJson(
-                    "(function(){return {title:(document.title||'')," +
+                    "(function(){return {url:location.href,title:(document.title||'')," +
                     "html:(document.documentElement?document.documentElement.outerHTML:'').slice(0,300000)};})()",
                     5_000L
             );
-            if (data == null) {
+            if (data == null || !site.checkDocument(data.optString("url", ""))) {
                 return false;
             }
             String title = data.optString("title", "").trim();
@@ -623,6 +712,26 @@ public final class AndroidCfTransport {
         return lower.contains("just a moment")
                 || lower.contains("challenge-form")
                 || lower.contains("cf-turnstile-response");
+    }
+
+    private static boolean allowsResource(String url) {
+        if (MobileSecurityPolicy.isBlockedLocalTarget(url)) {
+            return false;
+        }
+        // Only HTTPS DNS names for remote assets. Exclude local names and IP
+        // literals without resolving a hostname on a WebView callback thread.
+        URI uri = URI.create(url.trim());
+        String host = uri.getHost().toLowerCase(Locale.ROOT);
+        if (host.endsWith(".")) {
+            host = host.substring(0, host.length() - 1);
+        }
+        int dot = host.lastIndexOf('.');
+        return "https".equalsIgnoreCase(uri.getScheme()) && uri.getRawUserInfo() == null
+                && dot > 0 && !host.startsWith("[")
+                && Character.isLetter(host.charAt(dot + 1))
+                && !host.endsWith(".localhost") && !host.endsWith(".local")
+                && !host.endsWith(".lan") && !host.endsWith(".internal")
+                && !host.equals("home.arpa") && !host.endsWith(".home.arpa");
     }
 
     private static boolean sameOrigin(String left, String right) {
@@ -659,11 +768,17 @@ public final class AndroidCfTransport {
         return Math.round(value * webViewContext.getResources().getDisplayMetrics().density);
     }
 
-    private final class NativeBridge {
+    private static final class NativeBridge {
+        private final SiteView owner;
+
+        NativeBridge(SiteView owner) {
+            this.owner = owner;
+        }
+
         @JavascriptInterface
         public void onFetchResult(String requestId, String json) {
-            CompletableFuture<String> future = pendingFetches.get(requestId);
-            if (future != null) {
+            CompletableFuture<String> future = owner.pendingFetches.get(requestId);
+            if (future != null && !owner.isDestroyed()) {
                 future.complete(json);
             }
         }
@@ -674,11 +789,14 @@ public final class AndroidCfTransport {
         final WebView webView;
         final Object lock = new Object();
         final java.util.Set<CountDownLatch> evalLatches = ConcurrentHashMap.newKeySet();
+        final Map<String, CompletableFuture<String>> pendingFetches = new ConcurrentHashMap<>();
 
         long generation;
+        long documentVersion;
+        String startedUrl = "";
         boolean started;
         boolean finished;
-        boolean renderGone;
+        boolean viewDisposed; // UI thread only
         boolean destroyed;
         String error;
         String currentUrl = "";
@@ -690,14 +808,58 @@ public final class AndroidCfTransport {
 
         boolean isDestroyed() {
             synchronized (lock) {
-                return destroyed || renderGone;
+                return closed || destroyed;
             }
         }
 
-        void releaseEvalLatches() {
-            for (CountDownLatch latch : evalLatches) {
-                latch.countDown();
+        void close(String reason) {
+            if (markClosed(reason)) {
+                mainHandler.post(() -> destroySite(this, false));
             }
+        }
+
+        boolean markClosed(String message) {
+            synchronized (lock) {
+                if (destroyed) {
+                    return false;
+                }
+                destroyed = true;
+                error = message;
+                finished = true;
+                currentUrl = "";
+                lock.notifyAll();
+                for (CountDownLatch latch : evalLatches) {
+                    latch.countDown();
+                }
+                failPendingFetches(message);
+            }
+            sites.remove(key, this);
+            return true;
+        }
+
+        private void failPendingFetches(String message) {
+            for (CompletableFuture<String> fetch : pendingFetches.values()) {
+                fetch.completeExceptionally(new TransportException(message));
+            }
+        }
+
+        boolean checkDocument(String url) {
+            if (!MobileSecurityPolicy.isAllowedSiteUrl(key, url)) {
+                close("Unexpected WebView document");
+                return false;
+            }
+            return !isDestroyed();
+        }
+
+        // Called on the UI thread just before using the current document.
+        boolean hasLiveDocument() {
+            synchronized (lock) {
+                if (isDestroyed() || !finished || error != null || currentUrl.isEmpty()) {
+                    return false;
+                }
+            }
+            String url = webView.getUrl();
+            return checkDocument(url) && url.equals(currentUrl());
         }
 
         String currentUrl() {
@@ -707,9 +869,10 @@ public final class AndroidCfTransport {
         }
 
         long load(String url) throws TransportException {
+            requireAllowedUrl(key, url);
             long generation;
             synchronized (lock) {
-                if (destroyed) {
+                if (isDestroyed()) {
                     throw new TransportException("CF WebView was destroyed");
                 }
                 generation = ++this.generation;
@@ -719,9 +882,12 @@ public final class AndroidCfTransport {
                 currentUrl = "";
             }
             mainHandler.post(() -> {
-                if (!isDestroyed()) {
-                    webView.loadUrl(url);
+                synchronized (lock) {
+                    if (isDestroyed() || this.generation != generation) {
+                        return;
+                    }
                 }
+                webView.loadUrl(url);
             });
             return generation;
         }
@@ -729,7 +895,7 @@ public final class AndroidCfTransport {
         void awaitPage(long generation, long timeoutMs) throws TransportException {
             long deadline = System.currentTimeMillis() + timeoutMs;
             synchronized (lock) {
-                while (this.generation == generation && !finished && !destroyed && !renderGone) {
+                while (this.generation == generation && !finished && !isDestroyed()) {
                     long remaining = deadline - System.currentTimeMillis();
                     if (remaining <= 0) {
                         currentUrl = "";
@@ -742,11 +908,11 @@ public final class AndroidCfTransport {
                         throw new TransportException("page load interrupted");
                     }
                 }
-                if (destroyed || renderGone) {
+                if (isDestroyed()) {
                     throw new TransportException(error != null && !error.isEmpty() ? error : "CF WebView was destroyed");
                 }
                 if (this.generation != generation) {
-                    return;
+                    throw new TransportException("WebView navigation was superseded");
                 }
                 if (error != null && !error.isEmpty()) {
                     throw new TransportException("page load failed: " + error);
@@ -780,20 +946,26 @@ public final class AndroidCfTransport {
         }
 
         private String evaluateRaw(String script, long timeoutMs) throws TransportException {
-            if (isDestroyed()) {
-                throw new TransportException("CF WebView was destroyed");
-            }
             CountDownLatch latch = new CountDownLatch(1);
             AtomicReference<String> value = new AtomicReference<>();
-            evalLatches.add(latch);
+            final long expectedDocument;
+            synchronized (lock) {
+                if (isDestroyed()) {
+                    throw new TransportException("CF WebView was destroyed");
+                }
+                expectedDocument = documentVersion;
+                evalLatches.add(latch);
+            }
             try {
                 mainHandler.post(() -> {
-                    if (isDestroyed()) {
+                    if (!evalLatches.contains(latch) || documentVersion != expectedDocument || !hasLiveDocument()) {
                         latch.countDown();
                         return;
                     }
                     webView.evaluateJavascript(script, result -> {
-                        value.set(result);
+                        if (documentVersion == expectedDocument && hasLiveDocument()) {
+                            value.set(result);
+                        }
                         latch.countDown();
                     });
                 });
@@ -814,28 +986,52 @@ public final class AndroidCfTransport {
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            String scheme = request.getUrl().getScheme();
-            return scheme == null || (!"http".equalsIgnoreCase(scheme)
-                    && !"https".equalsIgnoreCase(scheme));
+            return !allowsRequest(request);
         }
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, String url) {
-            return false;
+            return isDestroyed() || !MobileSecurityPolicy.isAllowedSiteUrl(key, url);
+        }
+
+        private boolean allowsRequest(WebResourceRequest request) {
+            if (isDestroyed() || request == null || request.getUrl() == null) {
+                return false;
+            }
+            String url = request.getUrl().toString();
+            return request.isForMainFrame() ? MobileSecurityPolicy.isAllowedSiteUrl(key, url)
+                    : allowsResource(url);
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            return allowsRequest(request) ? null : new WebResourceResponse(
+                    "text/plain", "UTF-8", 403, "Forbidden", null, null);
         }
 
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            if (!checkDocument(url)) {
+                return;
+            }
             synchronized (lock) {
+                documentVersion++;
+                startedUrl = url;
                 started = true;
+                finished = false;
+                currentUrl = "";
+                error = null;
             }
         }
 
         @Override
         public void onPageFinished(WebView view, String url) {
+            if (!checkDocument(url) || !checkDocument(view.getUrl())) {
+                return;
+            }
             synchronized (lock) {
-                if (started && !destroyed) {
-                    currentUrl = url != null ? url : "";
+                if (started && !destroyed && error == null && url.equals(startedUrl) && url.equals(view.getUrl())) {
+                    currentUrl = url;
                     finished = true;
                     lock.notifyAll();
                 }
@@ -860,7 +1056,9 @@ public final class AndroidCfTransport {
         @Override
         public void onReceivedHttpError(WebView view, WebResourceRequest request,
                                         WebResourceResponse errorResponse) {
-            // A 403 can be a Cloudflare page that still needs to be displayed.
+            if (request.isForMainFrame()) {
+                close("Main document returned an HTTP error");
+            }
         }
 
         @Override
@@ -868,17 +1066,8 @@ public final class AndroidCfTransport {
             String message = detail != null && detail.didCrash()
                     ? "WebView renderer crashed"
                     : "WebView renderer stopped to reclaim memory";
-            synchronized (lock) {
-                currentUrl = "";
-                error = message;
-                finished = true;
-                renderGone = true;
-                lock.notifyAll();
-            }
-            sites.remove(this.key, this);
-            releaseEvalLatches();
-            failPendingFetches(message);
-            mainHandler.post(() -> destroySite(this, true));
+            markClosed(message);
+            destroySite(this, true);
             return true;
         }
     }

@@ -57,6 +57,7 @@ from core.path_utils import (
 )
 from core.scraper import search_jav
 from core.scrapers.utils import check_subtitle
+from core.user_tags_write import hold_nfo_write
 
 logger = get_logger(__name__)
 
@@ -162,24 +163,6 @@ def _resolve_subtitle_and_tags(fs_path: str, meta: dict) -> tuple:
     if has_subtitle:
         base_tags.append('中文字幕')
     return has_subtitle, effective_tags(basename, base_tags)
-
-
-def _sync_tags_to_db(repo, path_uri: str, tags: list, number: str) -> None:
-    """把合併後的 tags 同步進 DB（CD-9 延伸）。
-
-    `source_used` 為 "db"/"nfo"/"" 時 `enrich_single()` 裡那個 `_db_upsert()` 的 if
-    不會跑，DB 的 tags 就永遠不會同步——**這裡是那三種來源唯一的 DB 同步點**。
-    `source_used == "scraper"` 時 `_db_upsert()` 已寫過同一份 tags，這裡比對相同、
-    no-op（`update_tags_if_changed` 內建「不變不寫」）。
-
-    錯誤隔離比照 `_db_upsert()`：呼叫到這裡時 NFO／封面／其他 DB 欄位都已寫成功，
-    不能讓 sqlite 例外（busy/locked）穿透出去把「部分成功」誤報成「整體失敗」
-    ——使用者會看到「補齊資料失敗」而重按，實際上檔案早就寫好了。
-    """
-    try:
-        repo.update_tags_if_changed(path_uri, tags)
-    except Exception as e:
-        logger.warning("tags 同步失敗 (%s): %s", number, e)
 
 
 def _pick_row_for_path(videos: list, path_uri: str) -> Video:
@@ -306,53 +289,48 @@ def _write_nfo(
     has_fanart: bool = False,
     fs_path_for_db: str = None,
     nfo_title_format: str = '[{num}]{title}',
+    *,
+    repo: Optional[VideoRepository] = None,
 ) -> bool:
     if not write_nfo:
         return False
 
-    nfo_path = str(_resolve_sidecar_nfo(fs_path))
+    with hold_nfo_write():
+        nfo_path = str(_resolve_sidecar_nfo(fs_path))
+        if os.path.exists(nfo_path) and not overwrite_existing:
+            return False
 
-    if os.path.exists(nfo_path) and not overwrite_existing:
-        return False
+        if user_tags is None:
+            if repo is None:
+                repo = VideoRepository()
+            # db-ns-ok: fs_path_for_db is DB round-trip value, no reverse mapping applied
+            path_uri = to_file_uri(fs_path_for_db if fs_path_for_db is not None else fs_path)
+            existing = repo.get_by_path(path_uri)
+            user_tags = existing.user_tags if existing else []
 
-    # 若未傳入 user_tags，從 DB 讀取現有值（確保不被覆蓋）
-    if user_tags is None:
-        repo = VideoRepository()
-        # TASK-91b-T1 `_for_db` 式 — fs_path_for_db 來自 caller（enrich_single 已在其內
-        # 算好、DB 命名空間值）；None-fallback 用 fs_path 僅供 legacy 直呼（未傳
-        # fs_path_for_db）相容，production 恆傳，accepted residual。
-        # db-ns-ok: fs_path_for_db is DB round-trip value, no reverse mapping applied
-        path_uri = to_file_uri(fs_path_for_db if fs_path_for_db is not None else fs_path)
-        existing = repo.get_by_path(path_uri)
-        user_tags = existing.user_tags if existing else []
-
-    return generate_nfo(
-        number=number,
-        title=meta.get("title", ""),
-        original_title=meta.get("original_title", ""),
-        actors=meta.get("actresses", []),
-        tags=meta.get("tags", []),
-        date=meta.get("release_date", ""),
-        maker=meta.get("maker", ""),
-        url=meta.get("url", ""),
-        has_subtitle=has_subtitle,
-        output_path=nfo_path,
-        director=meta.get("director", ""),
-        duration=meta.get("duration"),
-        series=meta.get("series", ""),
-        label=meta.get("label", ""),
-        user_tags=user_tags,
-        # 63c-5：canonical key（無 _ 前綴，已於 _scraper_to_meta crossing 去前綴）。
-        # DB/NFO base meta 無此欄 → default 空 plot / 無 rating tag。
-        summary=meta.get("summary", ""),
-        rating=meta.get("rating"),
-        # 72b-T6：外部媒體管理器模式 F3 欄位 + poster/fanart tag 切換。
-        # off 模式：三者皆用 default，generate_nfo 行為 byte-identical。
-        external_manager=external_manager,
-        has_poster=has_poster,
-        has_fanart=has_fanart,
-        nfo_title_format=nfo_title_format,
-    )
+        return generate_nfo(
+            number=number,
+            title=meta.get("title", ""),
+            original_title=meta.get("original_title", ""),
+            actors=meta.get("actresses", []),
+            tags=meta.get("tags", []),
+            date=meta.get("release_date", ""),
+            maker=meta.get("maker", ""),
+            url=meta.get("url", ""),
+            has_subtitle=has_subtitle,
+            output_path=nfo_path,
+            director=meta.get("director", ""),
+            duration=meta.get("duration"),
+            series=meta.get("series", ""),
+            label=meta.get("label", ""),
+            user_tags=user_tags,
+            summary=meta.get("summary", ""),
+            rating=meta.get("rating"),
+            external_manager=external_manager,
+            has_poster=has_poster,
+            has_fanart=has_fanart,
+            nfo_title_format=nfo_title_format,
+        )
 
 
 def _write_cover(
@@ -849,9 +827,7 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
 
     has_subtitle, meta['tags'] = _resolve_subtitle_and_tags(fs_path, meta)
 
-    # 讀取 DB 現有 user_tags，在 NFO 寫出和 DB upsert 時保留（path_uri 已於函式開頭算好）
     existing_record = repo.get_by_path(path_uri)
-    preserved_user_tags = existing_record.user_tags if existing_record else []
 
     # Bug 2 (feature/105): synthesize the EFFECTIVE original_title ONCE, before any
     # write branch, so both _write_nfo (<originaltitle>) and _db_upsert consume the
@@ -865,25 +841,25 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
     nfo_written = False
     cover_written = False
 
-    if external_manager != "off":
-        # 72b-T6 外部媒體管理器寫序：cover → external images → NFO
-        # NFO 必須在圖片後寫入，才能取得 has_poster/has_fanart 真值。
-        # jellyfin / emby 與 kodi 均使用 stem 長格式（無 per-folder 切換邏輯）。
-        cover_written = _write_cover(
-            fs_path=fs_path,
-            cover_url=cover_url,
-            write_cover=write_cover,
-            preview_cover_url=meta.get("preview_cover_url", ""),
-            overwrite_existing=overwrite_existing, external_manager=external_manager,  # 兩個 kwarg 刻意併行：enrich_single 的規模閘 baseline(249) 零頭寸，拆成兩行會直接超標（CD-112-13）
-        )
-        imgs = _write_external_images(
-            fs_path=fs_path,
-            external_manager=external_manager,
-            overwrite_existing=overwrite_existing, write_cover=write_cover,
-            number=number,
-            maker=meta.get("maker", ""),
-        )
-        try:
+    try:
+        if external_manager != "off":
+            # 72b-T6 外部媒體管理器寫序：cover → external images → NFO
+            # NFO 必須在圖片後寫入，才能取得 has_poster/has_fanart 真值。
+            # jellyfin / emby 與 kodi 均使用 stem 長格式（無 per-folder 切換邏輯）。
+            cover_written = _write_cover(
+                fs_path=fs_path,
+                cover_url=cover_url,
+                write_cover=write_cover,
+                preview_cover_url=meta.get("preview_cover_url", ""),
+                overwrite_existing=overwrite_existing, external_manager=external_manager,  # 兩個 kwarg 刻意併行：enrich_single 的規模閘 baseline(249) 零頭寸，拆成兩行會直接超標（CD-112-13）
+            )
+            imgs = _write_external_images(
+                fs_path=fs_path,
+                external_manager=external_manager,
+                overwrite_existing=overwrite_existing, write_cover=write_cover,
+                number=number,
+                maker=meta.get("maker", ""),
+            )
             nfo_written = _write_nfo(
                 fs_path=fs_path,
                 number=number,
@@ -891,19 +867,14 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
                 write_nfo=write_nfo,
                 overwrite_existing=overwrite_existing,
                 has_subtitle=has_subtitle,
-                user_tags=preserved_user_tags,
+                repo=repo,
                 external_manager=external_manager,
                 has_poster=imgs["poster"],
                 has_fanart=imgs["fanart"],
                 fs_path_for_db=fs_path_for_db, nfo_title_format=nfo_title_format,
             )
-        except PermissionError:
-            _empty.error = _api_text(locale, "enrich_failed")
-            _empty.reason = "error"
-            return _empty
-    else:
-        # off 模式：維持原寫序（NFO 先、cover 後），行為 byte-identical
-        try:
+        else:
+            # off 模式：維持原寫序（NFO 先、cover 後），行為 byte-identical
             nfo_written = _write_nfo(
                 fs_path=fs_path,
                 number=number,
@@ -911,83 +882,86 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
                 write_nfo=write_nfo,
                 overwrite_existing=overwrite_existing,
                 has_subtitle=has_subtitle,
-                user_tags=preserved_user_tags,
+                repo=repo,
                 fs_path_for_db=fs_path_for_db, nfo_title_format=nfo_title_format,
             )
-        except PermissionError:
-            _empty.error = _api_text(locale, "enrich_failed")
-            _empty.reason = "error"
-            return _empty
 
-        cover_written = _write_cover(
-            fs_path=fs_path,
-            cover_url=cover_url,
-            write_cover=write_cover,
-            overwrite_existing=overwrite_existing,
-            preview_cover_url=meta.get("preview_cover_url", ""),
-        )
-
-    extrafanart_res = _write_extrafanart(
-        fs_path=fs_path,
-        sample_images=meta.get("sample_images", []),
-        write_extrafanart=write_extrafanart,
-        path_mappings=path_mappings,
-        preview_sample_images=meta.get("preview_sample_images", []),
-        base_url=meta.get("url", ""),
-    )
-    extrafanart_written = extrafanart_res.downloaded
-
-    # DB upsert 在寫檔後執行，才能知道本地封面路徑
-    # db_to_sidecar 不打 scraper 也不更新 DB（metadata 不變）
-    if mode in ("refresh_full", "fill_missing") and source_used not in ("db", "nfo", ""):
-        local_cover = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager) if cover_written else ""
-        nfo_path = _resolve_sidecar_nfo(fs_path)
-        # TASK-113b-T1: TOCTOU 對齊 S4 既有失敗語意——.exists() 判定後檔案在 .stat()
-        # 前消失（OSError）視為「沒有值」，記 warning，不讓整個 enrich_single 炸掉。
-        _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
-        try:
-            _mt = nfo_mtime_or_none(nfo_path, on_error=_reraise_nfo_stat_error) if nfo_path.exists() else None
-        except OSError as e:
-            logger.warning("nfo_mtime stat 失敗 (%s): %s", number, e)
-            _mt = None
-        nfo_mtime = _mt if _mt is not None else 0.0
-        # wrapper callsite decision point; helper itself: enforced at callsites
-        # db-ns-ok: fs_path_for_db passed through to _db_upsert's internal primitive sink
-        _db_upsert(repo, number, fs_path_for_db, meta, local_cover_path=local_cover,
-                   nfo_mtime=nfo_mtime, written_uris=extrafanart_res.uris,
-                   path_mappings=path_mappings)
-
-        # 重刮 focal trigger（TASK-98b-T2 + 99a-T1b CD-4）：只在「實際寫入新封面內容」
-        # （cover_written=True）時才作廢舊手動焦點、再排新的背景偵測；reset 必須在
-        # submit 之前（先清舊值、再讓 gate 判斷是否排 worker，避免有碼片極端時序下
-        # 短暫殘留 manual）。cover_written=False（只重寫 NFO，未覆蓋既有封面）→ 完全
-        # 不進此塊，manual 值原樣保留。video_path_uri 須與 _db_upsert 寫入的 key 一致
-        # （:190 / :594 to_file_uri(fs_path_for_db)），複用上方已算過的 path_uri。
-        if cover_written:
-            # TASK-105-T6: reset+submit 收斂至共用 helper（video_uri=path_uri，
-            # 與 reset 現用值同源、byte-identical，見 TASK-105-T6.md 等值證明）。
-            schedule_focal_after_cover_write(
-                repo, path_uri, number, meta.get("maker"), local_cover, path_mappings
+            cover_written = _write_cover(
+                fs_path=fs_path,
+                cover_url=cover_url,
+                write_cover=write_cover,
+                overwrite_existing=overwrite_existing,
+                preview_cover_url=meta.get("preview_cover_url", ""),
             )
 
-    _sync_tags_to_db(repo, path_uri, meta.get('tags', []), number)
+        extrafanart_res = _write_extrafanart(
+            fs_path=fs_path,
+            sample_images=meta.get("sample_images", []),
+            write_extrafanart=write_extrafanart,
+            path_mappings=path_mappings,
+            preview_sample_images=meta.get("preview_sample_images", []),
+            base_url=meta.get("url", ""),
+        )
+    except OSError as exc:
+        logger.warning("Sidecar write failed for %s (%s)", number, type(exc).__name__)
+        _empty.nfo_written = nfo_written
+        _empty.cover_written = cover_written
+        _empty.source_used = source_used
+        _empty.error = _api_text(locale, "enrich_failed")
+        _empty.reason = "error"
+        return _empty
+    fields_saved = []
+    try:
+        # Upsert scraped metadata after the writes identify the local sidecars.
+        if mode in ("refresh_full", "fill_missing") and source_used not in ("db", "nfo", ""):
+            local_cover = (
+                resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager)
+                if cover_written else ""
+            )
+            nfo_path = _resolve_sidecar_nfo(fs_path)
+            _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
+            try:
+                nfo_mtime = nfo_mtime_or_none(nfo_path, on_error=_reraise_nfo_stat_error) if nfo_path.exists() else None
+            except OSError as e:
+                logger.warning("nfo_mtime stat 失敗 (%s): %s", number, e)
+                nfo_mtime = None
+            # db-ns-ok: fs_path_for_db passed through to _db_upsert's internal primitive sink
+            _db_upsert(
+                repo, number, fs_path_for_db, meta, local_cover_path=local_cover,
+                nfo_mtime=nfo_mtime if nfo_mtime is not None else 0.0,
+                written_uris=extrafanart_res.uris, path_mappings=path_mappings,
+                local_video_path=fs_path,
+            )
+            fields_saved = fields_filled
 
-    _sync_nfo_mtime(repo, fs_path, fs_path_for_db, number)
+            # Reset the old focal point after the replacement cover is recorded.
+            if cover_written:
+                schedule_focal_after_cover_write(
+                    repo, path_uri, number, meta.get("maker"), local_cover, path_mappings
+                )
 
-    # reason=hit 的「/thumb 兩道 gate + 磁碟複驗 + false-negative 取捨」完整理由已
-    # 遷入 core.enrich_contract.compute_has_servable_cover 的 docstring（feature/105，
-    # 三呼叫點共用同一份磁碟真相）。此重讀在所有寫檔 + _db_upsert + nfo_mtime UPDATE
-    # 之後（同步、已 commit），故看到的是最終 DB 狀態。
-    # db-ns-ok: fs_path_for_db, DB round-trip key（同 :437 path_uri）
-    has_servable_cover = compute_has_servable_cover(
-        repo, to_file_uri(fs_path_for_db), path_mappings
-    )
+        # DB/NFO-sourced metadata still needs the derived tags synchronized.
+        repo.update_tags_if_changed(path_uri, meta.get('tags', []))
+        _sync_nfo_mtime(repo, fs_path, fs_path_for_db, number)
+        has_servable_cover = compute_has_servable_cover(repo, path_uri, path_mappings)
+    except Exception as exc:
+        logger.warning("Enrichment database sync failed for %s (%s)", number, type(exc).__name__)
+        return EnrichResult(
+            success=False,
+            nfo_written=nfo_written,
+            cover_written=cover_written,
+            extrafanart_written=extrafanart_res.downloaded,
+            fields_filled=fields_saved,
+            source_used=source_used,
+            error=_api_text(locale, "enrich_failed"),
+            reason="error",
+        )
 
     return enrich_success(
         nfo_written=nfo_written,
         cover_written=cover_written,
-        extrafanart_written=extrafanart_written,
-        fields_filled=fields_filled,
+        extrafanart_written=extrafanart_res.downloaded,
+        fields_filled=fields_saved,
         source_used=source_used,
         has_servable_cover=has_servable_cover,
     )
@@ -1000,14 +974,7 @@ def _sync_nfo_mtime(  # ranker-invalidate-ok: (SET 的是 nfo_mtime，不是 cor
     永遠視為 missing_nfo。覆寫語意為 fill-missing（`WHERE … AND (nfo_mtime IS NULL OR
     nfo_mtime = 0)`），與 enrich_single 內 S3 的無條件覆寫刻意不同（plan-113b CD-113b-3）。
 
-    TASK-113b-T1 的兩件事：
-    ① stat 的失敗來源與 DB 的失敗來源分開——stat 失敗（TOCTOU：`.exists()` 判定後檔案
-       消失）視為「沒有值」，**整段跳過 UPDATE**（等同現況「NFO 不存在」的處置；
-       **不得折成 0.0 再寫**，那會把原本 NULL 的列改成 0.0）。DB 連線／寫入的例外面
-       （`except Exception` + warning + `finally: conn.close()`）原封不動保留。
-    ② 從 enrich_single 原地抽出：**純搬移、零行為變更**，換得規模閘淨負（實測
-       249 → 237 行）——本 task 在 enrich_single 內新增 S3 的例外保護會讓它長大到
-       263，而豁免基準只准減不准增。baseline 維持 249 不下修，把餘裕留給 T2。
+    Stat failures skip the update. Database failures propagate to the enrichment result.
     """
     nfo_path = _resolve_sidecar_nfo(fs_path)
     _NFO_MTIME_POLICY = NFO_MTIME_FILL_MISSING
@@ -1021,20 +988,16 @@ def _sync_nfo_mtime(  # ranker-invalidate-ok: (SET 的是 nfo_mtime，不是 cor
     if nfo_mt is None:
         return
 
-    conn = None
+    path_uri = to_file_uri(fs_path_for_db)  # db-ns-ok: DB round-trip value, no reverse mapping applied
+    conn = get_connection(repo.db_path)
     try:
-        path_uri = to_file_uri(fs_path_for_db)  # db-ns-ok: fs_path_for_db, DB round-trip value, no reverse mapping applied
-        conn = get_connection(repo.db_path)
         conn.execute(
             "UPDATE videos SET nfo_mtime = ? WHERE path = ? AND (nfo_mtime IS NULL OR nfo_mtime = 0)",
             (nfo_mt, path_uri),
         )
         conn.commit()
-    except Exception as e:
-        logger.warning("nfo_mtime 更新失敗 (%s): %s", number, e)
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
 
 def _db_upsert(
@@ -1043,74 +1006,78 @@ def _db_upsert(
     nfo_mtime: float = 0.0,
     written_uris: List[str] = None,
     path_mappings: dict = None,
+    *,
+    local_video_path: str,
 ) -> None:
     """更新 DB 記錄。fs_path 為 DB key 專用（不做反解），必須是「DB 儲存命名空間」的 FS 路徑。
 
     db-ns-ok: enforced at callsites — 本體內 to_file_uri(fs_path) primitive sink 命名空間
     正確性委派給呼叫端保證（TASK-91b-T1 wrapper sink 登記，callsite 各自標記）。
     """
-    try:
-        path_uri = to_file_uri(fs_path)
-
-        # 讀取現有記錄以保留 cover_path 和 user_tags
-        existing = repo.get_by_path(path_uri)
-
-        # cover_path 只存本地 file:/// URI
-        # 若有本地封面路徑則轉 URI；否則保留 DB 既有值（透過傳空字串讓 upsert 不覆蓋）
-        cover_uri = ""
-        if local_cover_path and os.path.exists(local_cover_path):
-            cover_uri = to_file_uri(local_cover_path, path_mappings)
-        elif existing and existing.cover_path:
-            cover_uri = existing.cover_path
-
-        # 保留 DB 既有 user_tags（不被 scraper 覆蓋）
-        preserved_user_tags = existing.user_tags if existing else []
-
-        # TASK-89a-T5 (CD-89a-5 / Codex C2): 保留 DB 既有 output_dir（enricher 從不
-        # 自己生成 output_dir，純粹讀出既有值原樣塞回，作為 T1 DB CASE-WHEN 之上的
-        # defense-in-depth，避免補完/重刮把 producer 寫入的 output_dir 洗掉）
-        preserved_output_dir = existing.output_dir if existing else ''
-
-        # §b1 / Codex P1: 只有磁碟真寫出 extrafanart 檔案才更新 DB sample_images；
-        # 使用 written_uris（local file:/// URIs），不寫 scraper 遠端 URL
-        if written_uris:
-            sample_imgs = written_uris
-        else:
-            sample_imgs = existing.sample_images if existing else []
-
-        video = Video(
-            path=path_uri,
-            number=number,
-            title=meta.get("title", ""),
-            original_title=meta.get("original_title", ""),
-            actresses=meta.get("actresses", []),
-            maker=meta.get("maker", ""),
-            director=meta.get("director", ""),
-            series=meta.get("series") or None,
-            label=meta.get("label", ""),
-            tags=meta.get("tags", []),
-            user_tags=preserved_user_tags,
-            sample_images=sample_imgs,
-            duration=meta.get("duration"),
-            cover_path=cover_uri,
-            release_date=meta.get("release_date", ""),
-            nfo_mtime=nfo_mtime,
-            output_dir=preserved_output_dir,
-            scrape_attempted_at=time.time(),
-        )
-        repo.upsert(video)
-    except Exception as e:
-        logger.warning("DB upsert 失敗: %s", e)
-
-
-def _db_upsert_samples_only(repo: VideoRepository, fs_path: str, sample_images: list) -> None:
-    """只更新 DB 的 sample_images 欄位（不觸碰其他欄位）。fs_path 為 DB key 專用（不做反解）。
-
-    db-ns-ok: enforced at callsites — 本體內 to_file_uri(fs_path) primitive sink 命名空間
-    正確性委派給呼叫端保證（TASK-91b-T1 wrapper sink 登記，callsite 各自標記）。
-    """
     path_uri = to_file_uri(fs_path)
-    repo.update_sample_images(path_uri, sample_images)
+
+    # Keep existing asset pointers when this run writes no replacement.
+    existing = repo.get_by_path(path_uri)
+    size_bytes = existing.size_bytes if existing else 0
+    mtime = existing.mtime if existing else 0.0
+    if not size_bytes or not mtime:
+        try:
+            file_stats = os.stat(local_video_path)
+        except OSError:
+            pass
+        else:
+            size_bytes = size_bytes or file_stats.st_size
+            mtime = mtime or file_stats.st_mtime
+
+    # cover_path 只存本地 file:/// URI
+    # 若有本地封面路徑則轉 URI；否則保留 DB 既有值（透過傳空字串讓 upsert 不覆蓋）
+    cover_uri = ""
+    if local_cover_path and os.path.exists(local_cover_path):
+        cover_uri = to_file_uri(local_cover_path, path_mappings)
+    elif existing and existing.cover_path:
+        cover_uri = existing.cover_path
+
+    # TASK-89a-T5 (CD-89a-5 / Codex C2): 保留 DB 既有 output_dir（enricher 從不
+    # 自己生成 output_dir，純粹讀出既有值原樣塞回，作為 T1 DB CASE-WHEN 之上的
+    # defense-in-depth，避免補完/重刮把 producer 寫入的 output_dir 洗掉）
+    preserved_output_dir = existing.output_dir if existing else ''
+
+    # §b1 / Codex P1: 只有磁碟真寫出 extrafanart 檔案才更新 DB sample_images；
+    # 使用 written_uris（local file:/// URIs），不寫 scraper 遠端 URL
+    if written_uris:
+        sample_imgs = written_uris
+    else:
+        sample_imgs = existing.sample_images if existing else []
+
+    # The default user_tags=[] preserves the live value in repo.upsert on conflict.
+    video = Video(
+        path=path_uri,
+        number=number,
+        title=meta.get("title", ""),
+        original_title=meta.get("original_title", ""),
+        actresses=meta.get("actresses", []),
+        maker=meta.get("maker", ""),
+        director=meta.get("director", ""),
+        series=meta.get("series") or None,
+        label=meta.get("label", ""),
+        tags=meta.get("tags", []),
+        sample_images=sample_imgs,
+        duration=meta.get("duration"),
+        cover_path=cover_uri,
+        release_date=meta.get("release_date", ""),
+        size_bytes=size_bytes,
+        mtime=mtime,
+        nfo_mtime=nfo_mtime,
+        output_dir=preserved_output_dir,
+        scrape_attempted_at=time.time(),
+    )
+    repo.upsert(video)
+
+
+def sync_sample_images(repo: VideoRepository, path_uri: str, sample_images: list) -> None:
+    """Store the local sample images on an existing video row."""
+    if not repo.update_sample_images(path_uri, sample_images):
+        raise RuntimeError("Sample image update matched no video row")
 
 
 def fetch_samples_only_detailed(
@@ -1248,28 +1215,28 @@ def fetch_samples_only_detailed(
         "download_errors": list(extrafanart_res.errors),
     })
 
-    if extrafanart_res.uris:                      # ← 既有 gate，語意不變（磁碟真相非空才寫 DB）
+    _empty.extrafanart_written = extrafanart_res.downloaded
+    _empty.source_used = source_used
+    if extrafanart_res.uris:
         try:
             _raise_if_cancelled(cancel_event)
             repo = VideoRepository()
-            # db-ns-ok: fs_path_for_db, DB round-trip value passed to wrapper sink
-            _db_upsert_samples_only(repo, fs_path_for_db, extrafanart_res.uris)
-            current_uri = coerce_to_file_uri(fs_path_for_db)
+            current_uri = to_file_uri(fs_path_for_db)  # db-ns-ok: DB round-trip value, no reverse mapping applied
+            sync_sample_images(repo, current_uri, extrafanart_res.uris)
             seen_uris = {current_uri}
             for related_path in related_db_paths or []:
                 related_uri = coerce_to_file_uri(related_path)
                 if not related_uri or related_uri in seen_uris:
                     continue
                 seen_uris.add(related_uri)
-                repo.update_sample_images(related_uri, extrafanart_res.uris)
+                sync_sample_images(repo, related_uri, extrafanart_res.uris)
         except SampleBackfillCancelled:
             _empty.error = _sample_text(locale, "cancelled")
             diagnostics["error_code"] = "cancelled"
             return _empty, diagnostics
         except Exception as exc:
-            logger.exception("[fetch_samples_only] DB 更新失敗: %s", exc)
+            logger.warning("Sample image database sync failed for %s (%s)", number, type(exc).__name__)
             _empty.error = _sample_text(locale, "error_db_write_failed")
-            _empty.source_used = source_used
             diagnostics["error_code"] = "db_write_failed"
             return _empty, diagnostics
 
@@ -1280,7 +1247,6 @@ def fetch_samples_only_detailed(
     )
     if not extrafanart_res.uris:
         _empty.error = _sample_text(locale, "error_sample_download_failed")
-        _empty.source_used = source_used
         diagnostics["error_code"] = "sample_download_failed"
         return _empty, diagnostics
 

@@ -5,7 +5,7 @@ Gemini API 路由 - 提供測試和模型查詢功能
 - POST /api/gemini/test - 測試 API Key 並獲取可用模型
 """
 
-from core.ai_services.connections import provider_base_url, requires_api_key
+from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
 from core.logger import get_logger
 from core.config import load_config
 from core.secret_fields import read_secret, resolve_secret_for_url
@@ -88,6 +88,8 @@ async def test_gemini_connection(request: TestRequest):
     config = await asyncio.to_thread(load_config)
     stored_gemini = (config.get("translate") or {}).get("gemini") or {}
     target_url = provider_base_url("gemini", {"base_url": request.base_url})
+    if validate_ai_base_url(target_url) is not None:
+        return TestResponse(success=False, error="Connection failed")
     stored_url = provider_base_url("gemini", stored_gemini)
     key = resolve_secret_for_url(
         request.api_key,
@@ -98,10 +100,10 @@ async def test_gemini_connection(request: TestRequest):
 
     try:
         # 調用 Gemini API 獲取模型列表
-        url = provider_base_url("gemini", {"base_url": request.base_url}) + "/models"
+        url = target_url + "/models"
         headers = {"x-goog-api-key": key} if key else {}
 
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             response = await client.get(url, headers=headers, timeout=30.0)
             response.raise_for_status()
 
@@ -160,7 +162,7 @@ async def test_gemini_connection(request: TestRequest):
         )
 
     except Exception as e:
-        logger.error("測試 Gemini 連線失敗: %s", e)
+        logger.error("測試 Gemini 連線失敗: %s", type(e).__name__)
         return TestResponse(
             success=False,
             error="測試 Gemini 連線失敗"
@@ -174,6 +176,8 @@ async def test_gemini_translate(request: TestTranslateRequest):
     config = await asyncio.to_thread(load_config)
     stored_gemini = (config.get("translate") or {}).get("gemini") or {}
     target_url = provider_base_url("gemini", {"base_url": request.base_url})
+    if validate_ai_base_url(target_url) is not None:
+        return TestTranslateResponse(success=False, error="translate_failed")
     stored_url = provider_base_url("gemini", stored_gemini)
     key = resolve_secret_for_url(
         request.api_key,

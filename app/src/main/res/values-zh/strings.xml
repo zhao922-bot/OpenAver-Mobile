@@ -61,6 +61,7 @@
     <string name="storage_tree_authorized">可写目录授权成功</string>
     <string name="storage_tree_authorize_failed">无法授权该目录</string>
     <string name="storage_tree_open_failed">无法打开目录选择器</string>
+    <string name="storage_tree_unlink_failed">无法解绑已授权的目录</string>
     <string name="menu_about">关于此版本</string>
     <string name="menu_exit">退出</string>
     <string name="menu_open">打开菜单</string>

@@ -63,6 +63,8 @@ export function searchStateSearchFlow() {
             this.activeEventSource = null;
         }
         this.requestId++;  // 使所有殘留的 async callback 失效
+        this.cancelAddTag?.();
+        this._cancelLoadMore?.();
         // 取消進行中的 REST fallback fetch
         if (this._fallbackAbortController) {
             this._fallbackAbortController.abort();
@@ -149,6 +151,7 @@ export function searchStateSearchFlow() {
 
         // 2. 取消現有搜尋
         this.cancelSearch();
+        this.cancelAddTag?.();
 
         // 3. 新搜尋請求
         this.requestId++;
@@ -482,7 +485,7 @@ export function searchStateSearchFlow() {
                         // ——currentIndex/searchResults 上面已改寫，persistence.js 的 $watch 會偵測到
                         // 候選改變並呼叫 _resetPendingEdits()（連 editingActors 一起清，舊版這裡漏了）。
                         this._resetCoverState();
-                        this.addingTag = false;
+                        this.cancelAddTag?.();
                     } else {
                         this._searchSnapshot = null; // Fix 2: 清空 snapshot（搜尋失敗）
                         if (this.activeMaker()) {
@@ -610,7 +613,7 @@ export function searchStateSearchFlow() {
                 // TASK-106 Option C: editingTitle/editingChineseTitle 不再在這裡手動歸零——
                 // 同上 doSearch SSE 成功分支註解，改由 persistence.js 的 $watch 統一處理。
                 this._resetCoverState();
-                this.addingTag = false;
+                this.cancelAddTag?.();
             } else {
                 this._searchSnapshot = null; // Fix 2: 清空 snapshot（搜尋失敗）
                 // A7-Prod Issue 2: fallback 失敗時也要清理 _heroSlotReserved
@@ -729,6 +732,7 @@ export function searchStateSearchFlow() {
             this.activeEventSource = null;
         }
         this.requestId++;
+        this._cancelLoadMore?.();
         // 取消進行中的 REST fallback fetch
         if (this._fallbackAbortController) {
             this._fallbackAbortController.abort();
@@ -974,7 +978,9 @@ export function searchStateSearchFlow() {
         this._clearAllTimers();
 
         // T4.3: 取消所有 fetch（loadMore / translateAll / setFileList / loadFavorite）
+        this._cancelLoadMore?.();
         this._abortAllFetches();
+        this.cancelAddTag?.();
 
         // T1(40b): 立即清除 batch/translate 暫停等待 interval（消除 100ms 競態窗口）
         if (this._batchCheckInterval) { clearInterval(this._batchCheckInterval); this._batchCheckInterval = null; }

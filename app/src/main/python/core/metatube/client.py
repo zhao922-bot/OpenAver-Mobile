@@ -78,6 +78,15 @@ class MetatubeHttpClient:
     # Public API methods
     # ------------------------------------------------------------------
 
+    def close(self) -> None:
+        self._session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
     def list_providers(self) -> dict:
         """
         GET /v1/providers
@@ -264,11 +273,12 @@ def pick_movie_result(results: list) -> dict | None:
     Returns:
         Best matching dict, or None for empty input.
     """
-    if not results:
-        return None
-
-    for r in results:
-        if "video.dmm.co.jp" in r.get("homepage", ""):
-            return r
-
-    return results[0]
+    first = None
+    for result in results:
+        if not isinstance(result, dict) or not result.get("id"):
+            continue
+        if first is None:
+            first = result
+        if "video.dmm.co.jp" in (result.get("homepage") or ""):
+            return result
+    return first

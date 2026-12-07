@@ -94,33 +94,74 @@ class SearchResultItem {
   }
 }
 
+typedef _PlaybackGroup = ({
+  String path,
+  List<String> partPaths,
+  List<String> partTokens,
+});
+
 class LocalStatusInfo {
-  const LocalStatusInfo({
-    required this.exists,
-    required this.count,
-    required this.primaryPath,
-    required this.partPaths,
-    required this.partTokens,
-  });
+  const LocalStatusInfo._(this.exists, this.count, this._playback, this._groups);
+
+  static const _noPlayback = (path: '', partPaths: <String>[], partTokens: <String>[]);
 
   final bool exists;
   final int count;
-  final String primaryPath;
-  final List<String> partPaths;
-  final List<String> partTokens;
+  final _PlaybackGroup _playback;
+  final List<_PlaybackGroup> _groups;
+
+  String get primaryPath => _playback.path;
+  List<String> get partPaths => _playback.partPaths;
+  List<String> get partTokens => _playback.partTokens;
 
   factory LocalStatusInfo.fromJson(Map<String, dynamic> json) {
-    final playback = (json['playback'] as Map?)?.cast<String, dynamic>();
-    final paths = (playback?['paths'] as List?)?.map((e) => e.toString()).toList() ??
-        ((json['paths'] as List?)?.map((e) => e.toString()).toList() ?? const []);
-    final tokens = (playback?['part_tokens'] as List?)?.map((e) => e.toString()).toList() ?? const [];
-    return LocalStatusInfo(
-      exists: json['exists'] == true,
-      count: (json['count'] as num?)?.toInt() ?? paths.length,
-      primaryPath: (playback?['path'] as String?) ?? (paths.isNotEmpty ? paths.first : ''),
-      partPaths: paths,
-      partTokens: tokens,
+    final rawPlayback = json['playback'];
+    final playback = _parseGroup(
+      rawPlayback is Map ? rawPlayback : const {},
+      fallbackPaths: json['paths'],
     );
+    final rawGroups = json['groups'];
+    final groups = rawGroups is List
+        ? rawGroups.whereType<Map>().map(_parseGroup).where((group) {
+            return group.path.isNotEmpty && group.partPaths.contains(group.path);
+          }).toList()
+        : const <_PlaybackGroup>[];
+    return LocalStatusInfo._(
+      json['exists'] == true,
+      (json['count'] as num?)?.toInt() ?? playback.partPaths.length,
+      playback,
+      groups,
+    );
+  }
+
+  static _PlaybackGroup _parseGroup(Map json, {Object? fallbackPaths}) {
+    List<String> strings(Object? raw) =>
+        raw is List ? raw.map((value) => value.toString()).toList() : const [];
+    final paths = strings(json['paths'] ?? fallbackPaths);
+    return (
+      path: (json['path'] as String?) ?? paths.firstOrNull ?? '',
+      partPaths: paths,
+      partTokens: strings(json['part_tokens']),
+    );
+  }
+
+  LocalStatusInfo withoutEditionContaining(String path) {
+    bool containsPath(_PlaybackGroup group) =>
+        group.path == path || group.partPaths.contains(path);
+
+    final removedPlayback = containsPath(_playback);
+    final survivors = _groups.where((group) => !containsPath(group)).toList();
+    if (!removedPlayback && survivors.length == _groups.length) return this;
+    if (survivors.isEmpty) return const LocalStatusInfo._(false, 0, _noPlayback, []);
+
+    // Match the server's preference for a multipart edition when choosing a fallback.
+    final playback = removedPlayback
+        ? survivors.firstWhere(
+            (group) => group.partPaths.length > 1,
+            orElse: () => survivors.first,
+          )
+        : _playback;
+    return LocalStatusInfo._(true, survivors.length, playback, survivors);
   }
 }
 

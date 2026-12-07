@@ -99,7 +99,11 @@ class _Movie:
         self.cards = {}
         self.plot_targets = {}
         self.updated_plot_nfos = set()
+        self.updated_tag_nfos = set()
         self.source_plot = ''
+
+    def _uri(self, file):
+        return to_file_uri(str(file), self.mappings)
 
     def require_value(self, row, element, card):
         if element == 'tags' and _strings(row.tags):
@@ -123,26 +127,22 @@ class _Movie:
                 self.require_value(row, element, card)
                 meta = dict(number=self.number, title=row.title, actors=row.actresses,
                             maker=row.maker, date=row.release_date)
-                folder, uri = _resolve_movie_dir(
+                folder, _ = _resolve_movie_dir(
                     self.repo, row.path, row, output_root, output_uri,
                     _format_data(meta, str(video), scraper), scraper, set(), self.mappings,
                 )
             if not folder.resolve().is_relative_to(Path(output_root).resolve()):
                 raise _FieldError('samples.error_output_root_missing')
-            if not defer_output and not folder.is_dir():
+            if row.output_dir and not defer_output and not folder.is_dir():
                 self.require_value(row, element, card)
                 ensure_directory(folder)
-            if not defer_output and not row.output_dir:
-                if not self.repo.set_output_dir_if_empty(row.path, uri):
-                    raise _FieldError('samples.error_db_write_failed')
-                row.output_dir = uri
         else:
             if not video.is_file():
                 raise _FieldError('samples.error_file_not_found')
             folder = video.parent
         nfo = folder / (stem + '.nfo')
         if element != 'samples':
-            located, error = locate_nfo_for_video(row, self.config, self.mappings)
+            located, error = locate_nfo_for_video(row, self.config, self.mappings, repo=self.repo)
             if error and error != 'no_nfo' and (defer_output or element != 'cover'):
                 raise _FieldError('plots.error_nfo_unreadable')
             if located:
@@ -200,12 +200,15 @@ class _Movie:
         disk_tags = nfo_merged_tags(root) if root is not None else []
         cached = _strings(row.tags)
         if disk_tags and cached:
+            if nfo in self.updated_tag_nfos:
+                self.sync_mtime(row, nfo)
             return False
         tags = disk_tags or cached or _card_value(card, 'tags', 'scanner.tag_source_no_tags')
         if not disk_tags:
             self.ensure_nfo(row, nfo)
             if not replace_nfo_tags(str(nfo), tags):
                 raise _FieldError('scanner.tag_source_nfo_failed')
+            self.updated_tag_nfos.add(nfo)
         if not cached and not self.repo.update_tags_if_changed(row.path, tags):
             raise _FieldError('scanner.tag_source_db_failed')
         self.sync_mtime(row, nfo)
@@ -303,6 +306,16 @@ class _Movie:
                     if (base / sample).is_file():
                         return False
             nfo, readonly = self.paths(row, element, card)
+            if readonly and not row.output_dir:
+                # The allocator selected an unused directory. Publish its first
+                # asset and the binding together, including partial sample sets.
+                from core.element_rescrape import publish_field
+                if element == 'tags' and _strings(row.tags):
+                    value = _strings(row.tags)
+                else:
+                    value = _card_value(card, *_FIELD_VALUES[element])
+                return publish_field(self, row, element, value, card, nfo,
+                                     to_file_uri(str(nfo.parent), self.mappings), backfill=True)
             if element == 'cover':
                 return self.fill_cover(row, nfo, readonly, card)
             if element == 'samples':

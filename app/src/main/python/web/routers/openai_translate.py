@@ -6,7 +6,7 @@ OpenAI Compatible API 路由 - 提供模型查詢和翻譯測試功能
 - POST /api/openai/test   - 翻譯測試
 """
 
-from core.ai_services.connections import provider_base_url, requires_api_key
+from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
 from core.logger import get_logger
 from core.config import load_config
 from core.secret_fields import read_secret, resolve_secret_for_url
@@ -102,6 +102,8 @@ async def fetch_openai_models(request: ModelsRequest):
     """
     if not request.base_url.strip():
         return ModelsResponse(success=False, error="missing_base_url")
+    if validate_ai_base_url(request.base_url) is not None:
+        return ModelsResponse(success=False, error="connection_failed")
 
     config = await asyncio.to_thread(load_config)
     stored_openai = (config.get("translate") or {}).get("openai") or {}
@@ -119,7 +121,7 @@ async def fetch_openai_models(request: ModelsRequest):
         headers["Authorization"] = f"Bearer {key}"
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             response = await client.get(f"{base_url}/models", headers=headers)
             response.raise_for_status()
 
@@ -154,7 +156,7 @@ async def fetch_openai_models(request: ModelsRequest):
         return ModelsResponse(success=False, error="auth_failed")
 
     except Exception as e:
-        logger.warning("[OpenAI] 查詢模型列表失敗: %s", e)
+        logger.warning("[OpenAI] 查詢模型列表失敗: %s", type(e).__name__)
         return ModelsResponse(success=False, error="connection_failed")
 
 
@@ -173,9 +175,14 @@ async def test_openai_translate(request: TestTranslateRequest):
     """
     if not request.base_url.strip():
         return TestTranslateResponse(success=False, error="missing_base_url")
+    if validate_ai_base_url(request.base_url) is not None:
+        return TestTranslateResponse(success=False, error="translate_failed")
 
     if not request.model.strip():
         return TestTranslateResponse(success=False, error="missing_model")
+    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
+    if validate_ai_base_url(target_base) is not None:
+        return TestTranslateResponse(success=False, error="translate_failed")
 
     # 使用安全的測試標題（與 gemini.py 行 191 相同）
     test_title = "新人女優デビュー"
@@ -219,6 +226,9 @@ async def test_openai_translate(request: TestTranslateRequest):
 @router.post("/official/models", response_model=OfficialModelsResponse)
 async def fetch_openai_official_models(request: OfficialModelsRequest):
     """Return chat-capable models from the fixed official OpenAI endpoint."""
+    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
+    if validate_ai_base_url(target_base) is not None:
+        return OfficialModelsResponse(success=False, error="connection_failed")
     config = await asyncio.to_thread(load_config)
     key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
     if not key and requires_api_key("openai_official", request.base_url):
@@ -226,9 +236,9 @@ async def fetch_openai_official_models(request: OfficialModelsRequest):
 
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             response = await client.get(
-                provider_base_url("openai_official", {"base_url": request.base_url}) + "/models",
+                target_base + "/models",
                 headers=headers,
             )
             response.raise_for_status()
@@ -273,6 +283,9 @@ async def test_openai_official_translate(request: OfficialTestTranslateRequest):
     """Test the same fixed official endpoint used by real translation."""
     if not request.model.strip():
         return TestTranslateResponse(success=False, error="missing_model")
+    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
+    if validate_ai_base_url(target_base) is not None:
+        return TestTranslateResponse(success=False, error="translate_failed")
 
     config = await asyncio.to_thread(load_config)
     key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()

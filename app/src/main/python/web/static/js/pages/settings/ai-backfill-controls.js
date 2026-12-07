@@ -6,7 +6,7 @@
  * 生命週期由面板自己掛：面板的初始化方法末行呼叫 bfOnInit()，銷毀方法呼叫 bfOnDestroy()
  *（mixin 本身不定義這兩個生命週期方法）。
  *
- * 外求（面板 this 上由父層提供）只有 aiTab、isDirty；功能獨有的讀取（開關、表單、toast）經 hooks 傳 vm。
+ * 外求（面板 this 上由父層提供）包括 settingsTab、aiTab、isDirty；功能獨有的讀取（開關、表單、toast）經 hooks 傳 vm。
  * hooks（皆收 vm＝面板 this）：enabled(vm)（缺省 true）、testPassed(vm)（缺省 false）、
  *   blocked(vm)（缺省 null）、afterPost(vm, kind, {ok, data, failed})（缺省不做事；kind ∈ 'start'|'rebuild'）。
  * 可選尾巴 hooks（缺省＝無尾巴／沿用 adapter，行為逐字不變）：progressSuffix(vm)（接在進度行尾，僅進度行非空時）、
@@ -100,26 +100,25 @@ export function aiBackfillControls(adapter, hooks = {}) {
         },
 
         bfOnInit() {
-            this.$watch('aiTab', (val) => {
-                if (this.bfDestroyed) return;
-                if (val === adapter.tab) {
-                    this.bfRefresh();
-                } else {
-                    this._bfStopPoll();
-                }
-            });
-            if (this.aiTab === adapter.tab) {
-                this.bfRefresh();
-            }
+            const refresh = () => this.bfRefresh();
+            this.$watch('aiTab', refresh);
+            this.$watch('settingsTab', refresh);
+            refresh();
+        },
+
+        _bfActive() {
+            return !this.bfDestroyed && this.aiTab === adapter.tab &&
+                (this.settingsTab === undefined || this.settingsTab === 'ai');
         },
 
         bfOnDestroy() {
             this._bfStopPoll();
             this.bfDestroyed = true;
-            this.bfGen++;
         },
 
         _bfStopPoll() {
+            this.bfGen++;
+            syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, false);
             if (this.bfPollTimer !== null) {
                 clearTimeout(this.bfPollTimer);
                 this.bfPollTimer = null;
@@ -131,17 +130,13 @@ export function aiBackfillControls(adapter, hooks = {}) {
             if (this.bfPollTimer !== null) return;
             this.bfPollTimer = setTimeout(() => {
                 this.bfPollTimer = null;
-                if (this.bfDestroyed || this.aiTab !== adapter.tab) {
-                    this._bfStopPoll();
-                    return;
-                }
                 this.bfRefresh();
             }, POLL_MS);
         },
 
         async bfRefresh() {
             if (this.bfDestroyed) return;
-            if (this.aiTab !== adapter.tab) {
+            if (!this._bfActive()) {
                 this._bfStopPoll();
                 return;
             }
@@ -153,10 +148,10 @@ export function aiBackfillControls(adapter, hooks = {}) {
             } catch {
                 data = null;
             }
-            if (gen !== this.bfGen || this.bfDestroyed) return;
+            if (gen !== this.bfGen || !this._bfActive()) return;
             if (!data) {
                 // 補完中短暫斷線：保留舊狀態，繼續排下一次；連續失敗滿 POLL_FAIL_MAX 才停
-                if (this.bfStatus?.running && this.aiTab === adapter.tab) {
+                if (this.bfStatus?.running) {
                     this.bfFailCount += 1;
                     if (this.bfFailCount < POLL_FAIL_MAX) {
                         this._bfEnsurePoll();
@@ -168,9 +163,8 @@ export function aiBackfillControls(adapter, hooks = {}) {
             }
             this.bfFailCount = 0;
             this.bfStatus = data;
-            syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, Boolean(data.running));
-            // 請求在途時離開分頁：只更新狀態，不再排下一次
-            if (data.running && this.aiTab === adapter.tab) {
+            if (data.running) {
+                syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, true);
                 this._bfEnsurePoll();
             } else {
                 this._bfStopPoll();
@@ -179,6 +173,7 @@ export function aiBackfillControls(adapter, hooks = {}) {
 
         /** start／rebuild 共用單一出口：POST → bfBusy 歸位 → afterPost hook → bfRefresh。 */
         async _bfPost(kind) {
+            const gen = this.bfGen;
             const url = kind === 'rebuild' ? adapter.urls.rebuild : adapter.urls.start;
             let result = { ok: false, data: null, failed: true };
             this.bfBusy = true;
@@ -192,7 +187,12 @@ export function aiBackfillControls(adapter, hooks = {}) {
             } finally {
                 this.bfBusy = false;
             }
-            if (result.ok && kind === 'start') {
+            if (!this._bfActive()) return;
+            const data = result.data;
+            if (kind === 'start' && gen === this.bfGen && result.ok &&
+                (data?.started === true || (data?.ok === true && data.status === 'started'))) {
+                this.bfStatus = { ...this.bfStatus, running: true };
+                this.bfFailCount = 0;
                 syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, true);
             }
             if (hooks && typeof hooks.afterPost === 'function') hooks.afterPost(this, kind, result);

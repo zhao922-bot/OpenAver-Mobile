@@ -72,9 +72,11 @@ def test_ai_config_is_loaded_saved_with_tags():
     assert "config.ai_services?.image_similar" in state
     assert "config.ai_services?.faces" in state
     assert "config.ai_services?.tags" in state
-    assert "enabled: this.form.aiTagsEnabled" in state
-    assert "provider: this.form.aiTagsProvider" in state
-    assert "model: this.form.aiTagsModel.trim()" in state
+    assert "form: copySettings(this.form)" in state
+    tags_payload = state.split("...(config.ai_services?.tags || {}),", 1)[1].split("},", 1)[0]
+    assert "enabled: form.aiTagsEnabled" in tags_payload
+    assert "provider: form.aiTagsProvider" in tags_payload
+    assert "model: form.aiTagsModel.trim()" in tags_payload
 
 
 def test_ai_locales_are_complete_with_tags():

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
-import os
 from pathlib import Path
 
 from core.android_storage import (
@@ -15,14 +14,23 @@ from core.android_storage import (
     AndroidStorageWriteError,
 )
 from core.atomic_write import atomic_write
+from core.nfo_locator import (
+    checked_nfo,
+    locate_output_nfo,
+    resolve_current_output_nfo_dir,
+    resolve_library_media,
+    writable_nfo,
+)
 from core.nfo_read import nfo_first_text
 from core.nfo_stat import nfo_mtime_or_none
 from core.nfo_title_format import build_display_title
 from core.nfo_updater import set_element_text
-from core.nfo_utils import find_sidecar_nfos, sanitize_nfo_bytes
+from core.nfo_utils import sanitize_nfo_bytes
 from core.organizer import _strip_illegal_xml_chars
-from core.path_utils import is_path_under_dir, uri_to_local_fs_path
+from core.path_utils import uri_to_local_fs_path
 from core.readonly_paths import resolve_owning_output_root
+from core.user_tags_write import hold_nfo_write
+from core.video_extensions import get_video_extensions
 
 # 公開別名：路由層寫 DB 前用同一支淨化函式（NFO 與 DB 同值）
 strip_illegal_xml_chars = _strip_illegal_xml_chars
@@ -153,62 +161,38 @@ def create_title_only_nfo(
     return out
 
 
-def _locate_readonly_nfo(video, path_mappings: dict, output_uri: str):
-    if not video.output_dir:
-        return None, "no_nfo"
-    if not output_uri or not is_path_under_dir(video.output_dir, output_uri):
-        return None, "no_nfo"
-    out_fs = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-    video_fs = Path(uri_to_local_fs_path(video.path, path_mappings))
+def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
+    """Return a checked existing path or a checked creation path with 'no_nfo'."""
+    path_mappings = path_mappings or {}
     try:
-        exact = find_sidecar_nfos(out_fs / video_fs.name)
-        if exact:
-            return str(exact[0]), None
-        with os.scandir(out_fs) as it:
-            nfo_files = sorted(
-                entry.path
-                for entry in it
-                if entry.name.lower().endswith(".nfo") and entry.is_file()
-            )
-    except FileNotFoundError:
-        return None, "no_nfo"
-    except OSError:
-        return None, "nfo_unreadable"
-    if len(nfo_files) > 1:
-        return None, "nfo_ambiguous"
-    if not nfo_files:
-        return None, "no_nfo"
-    return nfo_files[0], None
+        local_fs_path = uri_to_local_fs_path(video.path, path_mappings)
+        media, root, source = resolve_library_media(
+            local_fs_path, config, path_mappings, allow_unconfigured=True,
+        )
+        owning = resolve_owning_output_root(video.path, config)
+        if not (source and source.readonly):
+            if owning is not None:
+                return None, "invalid_path"
+            return writable_nfo(media, root, get_video_extensions(config))
 
-
-def _locate_nfo(video, config: dict, path_mappings: dict):
-    owning = resolve_owning_output_root(video.path, config)
-    if owning is not None:
-        return _locate_readonly_nfo(video, path_mappings, owning[2])
-    candidates = find_sidecar_nfos(
-        uri_to_local_fs_path(video.path, path_mappings)
-    )
-    if not candidates:
-        return None, "no_nfo"
-    if len(candidates) > 1:
-        return None, "nfo_ambiguous"
-    return str(candidates[0]), None
+        if not video.output_dir:
+            return None, "no_nfo"
+        if owning is None or owning[0] != source:
+            return None, "invalid_path"
+        folder, output_root = resolve_current_output_nfo_dir(video.output_dir, owning[2], path_mappings)
+        media_name = Path(local_fs_path).name
+        nfo_path, error = locate_output_nfo(video, media_name, folder, output_root, repo=repo, mappings=path_mappings)
+        if error == "no_nfo":
+            target = folder / Path(media_name).with_suffix(".nfo")
+            return checked_nfo(target, folder), error
+        return nfo_path, error
+    except (ValueError, OSError, RuntimeError):
+        return None, "invalid_path"
 
 
 def _target_nfo_path(video, config: dict, path_mappings: dict):
-    owning = resolve_owning_output_root(video.path, config)
-    if owning is not None:
-        output_uri = owning[2]
-        if not video.output_dir or not output_uri or not is_path_under_dir(video.output_dir, output_uri):
-            return None
-        output_dir = Path(
-            uri_to_local_fs_path(video.output_dir, path_mappings)
-        )
-        video_fs = Path(uri_to_local_fs_path(video.path, path_mappings))
-        return output_dir / f"{video_fs.stem}.nfo"
-    return Path(
-        uri_to_local_fs_path(video.path, path_mappings)
-    ).with_suffix(".nfo")
+    nfo_path, _ = _locate_title_nfo(video, config, path_mappings)
+    return nfo_path
 
 
 def apply_title_writeback(
@@ -218,93 +202,88 @@ def apply_title_writeback(
     original_title: str | None,
     config: dict,
     path_mappings: dict,
+    *,
+    create_nfo=None,
 ) -> dict:
-    """Write one translated title to the sidecar and DB.
+    """Write one title to its sidecar and DB, preserving other NFO fields.
 
-    The function is deliberately limited to title fields. It never replaces
-    existing plot, tags, artwork references, or user tags.
+    The Web caller supplies its existing full NFO writer for new files. The
+    post-ingest caller creates a title-only sidecar.
     """
-    fmt = (config.get("scraper") or {}).get(
-        "nfo_title_format", _DEFAULT_FORMAT
-    )
+    fmt = (config.get("scraper") or {}).get("nfo_title_format", _DEFAULT_FORMAT)
     clean_title = strip_illegal_xml_chars(title).strip()
     if not clean_title:
         return {"success": False, "error": "title_empty"}
-    display_title, body = build_display_title(
-        video.number or "",
-        clean_title,
-        "",
-        video.actresses,
-        video.maker,
-        video.release_date,
-        fmt,
-    )
-    if not body:
-        return {"success": False, "error": "title_empty"}
-    new_original = strip_illegal_xml_chars(
-        original_title
-        if original_title is not None
-        else (video.original_title or video.title)
-    )
-
-    nfo_path, locate_error = _locate_nfo(video, config, path_mappings)
-    try:
-        if nfo_path is None:
-            if locate_error not in ("no_nfo",):
-                return {"success": False, "error": locate_error}
-            target = _target_nfo_path(video, config, path_mappings)
-            if target is None:
-                return {"success": False, "error": "no_nfo"}
-            create_title_only_nfo(
-                target,
-                number=video.number or "",
-                title_body=body,
-                original_title=new_original,
-                actors=video.actresses,
-                maker=video.maker,
-                date=video.release_date,
-                nfo_title_format=fmt,
-            )
-            nfo_path = str(target)
-        else:
-            rewrite_nfo_titles(
-                nfo_path,
-                number=video.number or "",
-                title_body=body,
-                original_title=new_original,
-                actors=video.actresses,
-                maker=video.maker,
-                date=video.release_date,
-                nfo_title_format=fmt,
-            )
-    except NfoNotFoundError:
-        return {"success": False, "error": "no_nfo"}
-    except NfoParseError:
-        return {"success": False, "error": "nfo_unreadable"}
-    except FileExistsError:
-        return {"success": False, "error": "nfo_write_failed"}
-    except AndroidStoragePermissionError:
-        return {
-            "success": False,
-            "error": "storage_permission_required",
-        }
-    except (AndroidStorageWriteError, OSError):
-        return {"success": False, "error": "nfo_write_failed"}
-
-    new_mtime = nfo_mtime_or_none(Path(nfo_path))
-    if new_mtime is None:
-        new_mtime = video.nfo_mtime
-    try:
-        written = repo.update_titles(
-            video.path, body, new_original, new_mtime
+    with hold_nfo_write():
+        video = repo.get_by_path(video.path)
+        if video is None:
+            return {"success": False, "error": "not_found"}
+        _, body = build_display_title(
+            video.number or "", clean_title, "", video.actresses, video.maker,
+            video.release_date, fmt,
         )
-    except Exception:
-        return {"success": False, "error": "db_write_failed"}
-    if not written:
-        return {"success": False, "error": "not_found"}
-    return {
-        "success": True,
-        "title": body,
-        "original_title": new_original,
-        "nfo_updated": True,
-    }
+        if not body:
+            return {"success": False, "error": "title_empty"}
+        new_original = strip_illegal_xml_chars(
+            original_title
+            if original_title is not None
+            else (video.original_title or video.title)
+        )
+        title_fields = dict(
+            number=video.number or "",
+            title_body=body,
+            original_title=new_original,
+            actors=video.actresses,
+            maker=video.maker,
+            date=video.release_date,
+            nfo_title_format=fmt,
+        )
+        nfo_path, locate_error = _locate_title_nfo(video, config, path_mappings, repo)
+        if nfo_path is None:
+            return {"success": False, "error": locate_error}
+        try:
+            nfo_path = checked_nfo(nfo_path, nfo_path.parent)
+            created = locate_error == "no_nfo" and not nfo_path.exists()
+            if created:
+                try:
+                    if create_nfo is None:
+                        create_title_only_nfo(nfo_path, **title_fields)
+                    elif not create_nfo(nfo_path, video, body, new_original, config):
+                        return {"success": False, "error": "nfo_write_failed"}
+                except FileExistsError:
+                    # A sidecar that appeared after discovery still needs a surgical edit.
+                    nfo_path = checked_nfo(nfo_path, nfo_path.parent)
+                    created = False
+            if not created:
+                rewrite_nfo_titles(nfo_path, **title_fields)
+        except (ValueError, RuntimeError):
+            return {"success": False, "error": "invalid_path"}
+        except NfoNotFoundError:
+            return {"success": False, "error": "no_nfo"}
+        except NfoParseError:
+            return {"success": False, "error": "nfo_unreadable"}
+        except AndroidStoragePermissionError:
+            return {"success": False, "error": "storage_permission_required"}
+        except (AndroidStorageWriteError, OSError):
+            return {"success": False, "error": "nfo_write_failed"}
+
+        new_mtime = nfo_mtime_or_none(nfo_path)
+        if new_mtime is None:
+            new_mtime = video.nfo_mtime
+        try:
+            written = repo.update_titles(video.path, body, new_original, new_mtime)
+        except Exception:
+            return {"success": False, "error": "db_write_failed"}
+        if not written:
+            return {"success": False, "error": "not_found"}
+
+        result = {
+            "success": True,
+            "title": body,
+            "original_title": new_original,
+            "nfo_mtime": new_mtime,
+            "nfo_updated": True,
+        }
+        if created:
+            result["nfo_created"] = True
+        return result

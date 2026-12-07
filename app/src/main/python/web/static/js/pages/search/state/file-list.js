@@ -17,13 +17,11 @@ export function searchStateFileList() {
             this.fileList[this.currentFileIndex].selectedCandidateIndex = this.currentIndex;
         }
 
+        const file = this.fileList[index];
+        if (skipPersist || file !== this.fileList[this.currentFileIndex]) this.cancelAddTag?.();
         this.currentFileIndex = index;
 
-        // TASK-106 Option C：編輯 buffer 的 reset 不再由這裡主動呼叫，改由
-        // persistence.js setupAutoSave 的 `$watch` 在偵測到候選位置改變時觸發
-        // （見該檔案 + navigation.js _resetPendingEdits 註解）。
-
-        const file = this.fileList[index];
+        // The pending-edit watcher also handles candidate changes within the same file.
 
         if (!file.number) {
             this.searchResults = [];
@@ -440,6 +438,8 @@ export function searchStateFileList() {
             }
 
             // 構建 fileList
+            this.cancelAddTag?.();
+            this._cancelLoadMore?.();
             this.fileList = validIndices.map(i => {
                 const path = paths[i];
                 const filename = filenames[i];

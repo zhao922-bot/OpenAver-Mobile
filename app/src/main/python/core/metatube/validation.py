@@ -29,6 +29,7 @@ _ERR_LOCALHOST = "不允許連線至本機迴路位址。"
 _ERR_DOT_LOCAL = "不允許連線至 mDNS（.local）位址。"
 _ERR_LOOPBACK = "不允許連線至迴路位址。"
 _ERR_LINK_LOCAL = "不允許連線至鏈路本地位址。"
+_ERR_BLOCKED = "不允許連線至保留或無效的網路位址。"
 _ERR_PRIVATE = "不允許連線至私有網路位址（請開啟「允許區域網路」選項）。"
 _ERR_RESOLVE = "無法解析主機名稱，連線已拒絕。"
 
@@ -41,14 +42,18 @@ def _classify_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, allow_lan: b
     """
     Return an error string if the IP is blocked, or None if it passes.
 
-    Loopback and link-local are ALWAYS blocked regardless of allow_lan.
-    Private (RFC1918 / fc00::/7) is blocked only when allow_lan=False.
+    Loopback, link-local, unspecified, multicast, and reserved addresses are ALWAYS
+    blocked regardless of allow_lan. Non-global / private (RFC1918 / CGNAT / fc00::/7)
+    addresses are blocked when allow_lan=False.
     """
+    ip = getattr(ip, "ipv4_mapped", None) or ip
     if ip.is_loopback:
         return _ERR_LOOPBACK
     if ip.is_link_local:
         return _ERR_LINK_LOCAL
-    if ip.is_private:
+    if ip.is_unspecified or ip.is_multicast or ip.is_reserved:
+        return _ERR_BLOCKED
+    if ip.is_private or not ip.is_global:
         if not allow_lan:
             return _ERR_PRIVATE
     return None

@@ -13,6 +13,7 @@ import uvicorn
 from mobile_auth import AUTH_COOKIE, LoopbackAuth
 
 
+_start_lock = threading.Lock()
 _server = None
 _thread = None
 _server_socket = None
@@ -82,13 +83,20 @@ def _bind_server_socket(host: str, preferred_port: int):
     ) from last_error
 
 
-def _run_server(listener) -> None:
+def _run_server(server, listener) -> None:
     global _server_error
     try:
         set_startup_status("uvicorn_running")
-        _server.run(sockets=[listener])
+        server.run(sockets=[listener])
+        if not getattr(server, "started", False) and not _server_error:
+            _server_error = "uvicorn exited before becoming ready"
     except BaseException as exc:
         _server_error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
+    finally:
+        try:
+            listener.close()
+        except OSError:
+            pass
 
 
 def start_server(
@@ -100,80 +108,95 @@ def start_server(
     mobile_version: str = "",
 ) -> int:
     global _server, _thread, _server_socket, _server_port, _server_error
-    if _server is not None and _thread is not None and _thread.is_alive():
-        return _server_port or port
+    with _start_lock:
+        if _server is not None and _thread is not None and _thread.is_alive():
+            return _server_port or port
 
-    _auth.rotate()
-    os.makedirs(data_dir, exist_ok=True)
-    runtime_home = os.path.join(os.path.dirname(data_dir), "openaver_home")
-    os.makedirs(runtime_home, exist_ok=True)
-    os.environ["OPENAVER_DATA_DIR"] = data_dir
-    os.environ["HOME"] = runtime_home
-    os.environ["OPENAVER_MOBILE"] = "1"
-    if mobile_version:
-        os.environ["OPENAVER_MOBILE_VERSION"] = mobile_version
-    if native_lib_path:
-        os.environ["OPENAVER_NATIVE_LIB"] = native_lib_path
-    if cascade_path:
-        os.environ["OPENAVER_CASCADE_PATH"] = cascade_path
-    os.environ["OPENAVER_FOCAL_NATIVE"] = "1"
-    os.environ.pop("OPENAVER_STANDALONE", None)
+        _auth.rotate()
+        os.makedirs(data_dir, exist_ok=True)
+        runtime_home = os.path.join(os.path.dirname(data_dir), "openaver_home")
+        os.makedirs(runtime_home, exist_ok=True)
+        os.environ["OPENAVER_DATA_DIR"] = data_dir
+        os.environ["HOME"] = runtime_home
+        os.environ["OPENAVER_MOBILE"] = "1"
+        if mobile_version:
+            os.environ["OPENAVER_MOBILE_VERSION"] = mobile_version
+        if native_lib_path:
+            os.environ["OPENAVER_NATIVE_LIB"] = native_lib_path
+        if cascade_path:
+            os.environ["OPENAVER_CASCADE_PATH"] = cascade_path
+        os.environ["OPENAVER_FOCAL_NATIVE"] = "1"
+        os.environ.pop("OPENAVER_STANDALONE", None)
 
-    from pydantic_v1_compat import install as install_pydantic_v1_compat
+        from pydantic_v1_compat import install as install_pydantic_v1_compat
 
-    install_pydantic_v1_compat()
+        install_pydantic_v1_compat()
 
-    from fastapi.responses import JSONResponse
-    from core.version import VERSION
-    from web.app import app
+        from fastapi.responses import JSONResponse
+        from core.version import VERSION
+        from web.app import app
 
-    _auth.install(app)
+        _auth.install(app)
 
-    def _native_focal_status():
+        def _native_focal_status():
+            try:
+                from core.focal.detector import native_focal_status
+
+                return native_focal_status()
+            except Exception:
+                return "unavailable"
+
+        set_startup_status("app_imported")
+
+        existing_paths = {getattr(route, "path", None) for route in getattr(app, "routes", ())}
+        if "/api/mobile/health" not in existing_paths:
+            @app.get("/api/mobile/health")
+            def mobile_health():
+                return JSONResponse(
+                    {
+                        "status": "ok",
+                        "service": "OpenAver Mobile",
+                        "version": VERSION,
+                        "data_dir": data_dir,
+                        "native_focal": _native_focal_status(),
+                    }
+                )
+
+        listener, actual_port = _bind_server_socket(host, port)
         try:
-            from core.focal.detector import native_focal_status
+            _server_socket = listener
+            _server_port = actual_port
+            _server_error = ""
 
-            return native_focal_status()
-        except Exception:
-            return "unavailable"
-
-    set_startup_status("app_imported")
-
-    @app.get("/api/mobile/health")
-    def mobile_health():
-        return JSONResponse(
-            {
-                "status": "ok",
-                "service": "OpenAver Mobile",
-                "version": VERSION,
-                "data_dir": data_dir,
-                "native_focal": _native_focal_status(),
-            }
-        )
-
-    listener, actual_port = _bind_server_socket(host, port)
-    _server_socket = listener
-    _server_port = actual_port
-    _server_error = ""
-
-    config = uvicorn.Config(
-        app,
-        host=host,
-        port=actual_port,
-        log_level="info",
-        access_log=False,
-        lifespan="on",
-    )
-    _server = uvicorn.Server(config)
-    _server.install_signal_handlers = lambda: None
-    _thread = threading.Thread(
-        target=_run_server,
-        args=(listener,),
-        name="openaver-uvicorn",
-        daemon=True,
-    )
-    _thread.start()
-    return actual_port
+            config = uvicorn.Config(
+                app,
+                host=host,
+                port=actual_port,
+                log_level="info",
+                access_log=False,
+                lifespan="on",
+            )
+            server = uvicorn.Server(config)
+            server.install_signal_handlers = lambda: None
+            thread = threading.Thread(
+                target=_run_server,
+                args=(server, listener),
+                name="openaver-uvicorn",
+                daemon=True,
+            )
+            _server = server
+            _thread = thread
+            thread.start()
+        except BaseException:
+            _server = None
+            _thread = None
+            _server_socket = None
+            try:
+                listener.close()
+            except OSError:
+                pass
+            raise
+        return actual_port
 
 
 

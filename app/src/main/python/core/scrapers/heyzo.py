@@ -335,11 +335,11 @@ class HEYZOScraper(BaseScraper):
                 return None
 
             # 封面（image 格式：//www.heyzo.com/...）
-            image = json_ld.get('image', '')
+            image = json_ld.get('image') or ''
             cover_url = f"https:{image}" if image.startswith('//') else image
 
             # Rating
-            agg_rating = json_ld.get('aggregateRating', {})
+            agg_rating = json_ld.get('aggregateRating') or {}
             rating = float(agg_rating['ratingValue']) if agg_rating.get('ratingValue') else None
             votes = int(agg_rating['reviewCount']) if agg_rating.get('reviewCount') else None
 

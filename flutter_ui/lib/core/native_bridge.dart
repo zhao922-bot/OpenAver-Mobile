@@ -76,12 +76,25 @@ class TreeAccessInfo {
   const TreeAccessInfo({
     required this.granted,
     required this.description,
+    this.saved = false,
     this.error,
   });
 
   final bool granted;
   final String description;
+  final bool saved;
   final String? error;
+
+  factory TreeAccessInfo.fromMap(Map<Object?, Object?> raw) {
+    final granted = raw['granted'] == true;
+    final description = (raw['description'] as String?) ?? '';
+    return TreeAccessInfo(
+      granted: granted,
+      description: description,
+      saved: raw['saved'] as bool? ?? (granted || description.isNotEmpty),
+      error: raw['error'] as String?,
+    );
+  }
 }
 
 class BuiltInPlayerPart {
@@ -356,20 +369,12 @@ class NativeBridge {
 
   Future<TreeAccessInfo> getStorageTreeInfo() async {
     final raw = await _channel.invokeMapMethod<Object?, Object?>('getStorageTreeInfo');
-    return TreeAccessInfo(
-      granted: raw?['granted'] == true,
-      description: (raw?['description'] as String?) ?? '',
-    );
+    return TreeAccessInfo.fromMap(raw ?? const {});
   }
 
   Future<TreeAccessInfo?> openStorageTreePicker() async {
     final raw = await _channel.invokeMapMethod<Object?, Object?>('openStorageTreePicker');
-    if (raw == null) return null;
-    return TreeAccessInfo(
-      granted: raw['granted'] == true,
-      description: (raw['description'] as String?) ?? '',
-      error: raw['error'] as String?,
-    );
+    return raw == null ? null : TreeAccessInfo.fromMap(raw);
   }
 
   Future<void> clearStorageTree() async {

@@ -200,6 +200,37 @@ void main() {
     expect(library.queries, everyElement({'path': _disc2}));
   });
 
+  testWidgets('only the sole eligible part can resume playback', (tester) async {
+    final library = _Library()..lookup = () => {
+      'success': true,
+      'video': {
+        'path': _disc1,
+        'title': _title,
+        'part_paths': [_disc2],
+        'part_tokens': ['CD2'],
+      },
+    };
+    final playback = _Playback();
+    final routes = _Routes();
+    await _pump(tester, library, playback, observer: routes);
+    expect(find.text('CD2 · 1:05'), findsOneWidget);
+
+    await tester.tap(find.text(_heading));
+    await tester.idle();
+    final route = routes.pushed.single as MaterialPageRoute<void>;
+    final player =
+        route.builder(tester.element(find.byType(ShowcasePage)))
+            as BuiltInPlayerPage;
+    routes.navigator!.removeRoute(route);
+    expect(player.partPaths, [_disc2]);
+    expect(player.partTokens, ['CD2']);
+    expect(player.initialPartIndex, 0);
+
+    playback.latest = {..._latest, 'path': _disc1};
+    await tester.pumpAndSettle();
+    expect(find.text(_heading), findsNothing);
+  });
+
   testWidgets(
     'scope revoked before tap hides the card and keeps Showcase open',
     (tester) async {

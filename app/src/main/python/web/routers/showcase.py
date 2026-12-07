@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
@@ -27,7 +28,7 @@ from core.database.version_tracker import (
     etag_matches,
     get_showcase_revision,
 )
-from core.nfo_locator import _locate_output_nfo, locate_nfo_for_video
+from core.nfo_locator import _locate_output_nfo
 from core.path_utils import (
     is_path_under_dir,
     uri_to_local_fs_path,
@@ -35,19 +36,11 @@ from core.path_utils import (
 from core.logger import get_logger
 from core.platform_info import DSM_PERMISSION_HINT, is_synology
 from core.config import load_config, get_gallery_source_paths, get_configured_gallery_dirs
+from core.gallery_scanner import video_matches_scan_filters
+from core.video_extensions import get_video_extensions
 from core.title_language import title_needs_translation
-from core.nfo_stat import nfo_mtime_or_none
-from core.nfo_title_format import build_display_title
-from core.nfo_utils import find_sidecar_nfos
-from core.readonly_paths import resolve_owning_output_root
 from core.organizer import generate_nfo
-from core.title_writeback import (
-    NfoNotFoundError, NfoParseError, rewrite_nfo_titles, strip_illegal_xml_chars,
-)
-from core.android_storage import (
-    AndroidStoragePermissionError,
-    AndroidStorageWriteError,
-)
+from core.title_writeback import apply_title_writeback
 from core.focal import device_state, format_focal, parse_focal
 from core.focal.subprocess_runner import run_detection
 from core import thumbnail_cache
@@ -222,32 +215,43 @@ def _serialize_video(
     }
 
 
+@dataclass
+class _BrowseGroup(VideoGroup):
+    playable_indices: list[int]
+
+
+def _visible_group(group, extensions: set[str], min_size_bytes: int) -> Optional[_BrowseGroup]:
+    playable_indices = [
+        i for i, member in enumerate(group.members)
+        if video_matches_scan_filters(member, extensions, min_size_bytes)
+    ]
+    if playable_indices:
+        return _BrowseGroup(group.members, group.part_tokens, playable_indices)
+    return None
+
+
+def _playable_indices(group):
+    return group.playable_indices if isinstance(group, _BrowseGroup) else range(len(group.members))
+
+
 def _serialize_group(
     group,
     path_mappings: dict,
     enabled: bool = False,
     locale: str | None = None,
 ) -> dict:
-    """將 VideoGroup 序列化為前端 JSON dict（feature/122，CD-122-4）。
-
-    以 `group.members[0]`（part-1，group_rows 已依 part_number 升冪排序）的
-    `_serialize_video()` 結果為基底，只在**真的多段時**覆寫 `size`（各段 size_bytes 加總，`or 0`
-    是必要防禦——`Video.from_row()` 對 DB NULL 不做防禦，size_bytes 可能是 None）
-    與新增 `part_tokens` / `part_paths`。其餘欄位（含 `duration`）逐字取 part-1，
-    不做欄位級 merge。單檔片：members==[v]、part_tokens/part_paths==[]，輸出與
-    `_serialize_video(v, ...)` 相同，只多這兩個新鍵（AC-4）。
-    """
+    """Keep the representative's identity and metadata, with an eligible playlist."""
     base = _serialize_video(group.members[0], path_mappings, enabled, locale)
-    # 單檔片不碰 size：`_serialize_video()` 原樣傳 `v.size_bytes`（DB NULL → None），
-    # 套 `or 0` 會把 None 變 0，違反 AC-4「單檔片逐位元組不變」的字面契約。
-    # 只有真的多段時才加總，`or 0` 的 NULL 防禦留在那條路上（T2 review P3）。
+    indices = _playable_indices(group)
+    # A multipart group can have just one playable part. Emit its path so
+    # consumers select it even when it differs from the card's identity.
     if len(group.members) > 1:
-        base['size'] = sum(m.size_bytes or 0 for m in group.members)
-    base['part_tokens'] = group.part_tokens
-    base['part_paths'] = (
-        [member.path for member in group.members]
-        if len(group.members) > 1 else []
-    )
+        base['size'] = sum(group.members[i].size_bytes or 0 for i in indices)
+        base['part_tokens'] = [group.part_tokens[i] for i in indices]
+        base['part_paths'] = [group.members[i].path for i in indices]
+    else:
+        base['part_tokens'] = []
+        base['part_paths'] = []
     return base
 
 
@@ -255,7 +259,7 @@ def _group_sort_key(group, sort: str):
     """Return the same primary sort value the showcase client uses."""
     video = group.members[0]
     if sort == 'size':
-        return sum(member.size_bytes or 0 for member in group.members)
+        return sum(group.members[i].size_bytes or 0 for i in _playable_indices(group))
     if sort == 'mdate':
         return video.mtime or 0
     if sort == 'actor':
@@ -333,6 +337,8 @@ def _load_showcase_groups(
     path_mappings: dict,
     actress_names: Optional[list[str]],
     *,
+    video_extensions: set[str],
+    min_size_bytes: int,
     revision: int,
     db_fingerprint: tuple,
 ):
@@ -354,6 +360,8 @@ def _load_showcase_groups(
             tuple(sorted(configured_dir_uris)),
             tuple(sorted((str(k), str(v)) for k, v in (path_mappings or {}).items())),
             tuple(actress_names or ()),
+            tuple(sorted(video_extensions)),
+            min_size_bytes,
         )
         with _showcase_groups_cache_lock:
             if _showcase_groups_cache is not None and _showcase_groups_cache[0] == cache_key:
@@ -364,10 +372,13 @@ def _load_showcase_groups(
         v for v in repo.get_showcase_browse_rows(configured_dir_uris, actress_names)
         if any(is_path_under_dir(v.path, uri) for uri in configured_dir_uris)
     ]
-    groups = group_rows(
-        all_videos,
-        fs_path_of=lambda v: uri_to_local_fs_path(v.path, path_mappings),
-    )
+    groups = [
+        visible for group in group_rows(
+            all_videos,
+            fs_path_of=lambda v: uri_to_local_fs_path(v.path, path_mappings),
+        )
+        if (visible := _visible_group(group, video_extensions, min_size_bytes)) is not None
+    ]
     if can_cache and cache_key is not None:
         with _showcase_groups_cache_lock:
             _showcase_groups_cache = (cache_key, tuple(groups))
@@ -422,6 +433,8 @@ def get_videos(
         locale = _showcase_locale(config)
         gallery_config = config.get('gallery', {})
         configured_dir_uris, path_mappings = get_configured_gallery_dirs(config)
+        video_extensions = get_video_extensions(config)
+        min_size_bytes = gallery_config.get('min_size_mb', 0) * 1024 * 1024
         thumb_enabled = config.get('thumbnail_cache_enabled', False)
 
         requested_sort = sort if sort in {
@@ -449,6 +462,8 @@ def get_videos(
         projection = {
             "directories": sorted(get_gallery_source_paths(gallery_config)),
             "path_mappings": path_mappings,
+            "video_extensions": sorted(video_extensions),
+            "min_size_bytes": min_size_bytes,
             "thumbnail_cache_enabled": thumb_enabled,
             "locale": locale,
             "page": page if use_pagination else 1,
@@ -480,6 +495,8 @@ def get_videos(
             configured_dir_uris,
             path_mappings,
             actress_names,
+            video_extensions=video_extensions,
+            min_size_bytes=min_size_bytes,
             revision=revision,
             db_fingerprint=db_fingerprint,
         )
@@ -532,17 +549,26 @@ def get_videos(
         }, status_code=500)
 
 
-def _find_showcase_video(repo, in_scope, path, number, title):
+def _find_showcase_videos(repo, in_scope, path, number, title):
     if path and in_scope(path):
         video = repo.get_by_path(path)
         if video is not None:
-            return video
+            yield video
     for value, by_number in ((number, True), (title, False)):
         if value:
             for video in repo.get_showcase_lookup_rows(value, by_number=by_number):
                 if in_scope(video.path):
-                    return video
-    return None
+                    yield video
+
+
+def _resolve_browse_group(repo, video, in_scope, path_mappings, config):
+    group = None
+    if part_token(uri_to_local_fs_path(video.path, path_mappings)):
+        group = resolve_group(repo, video.path, path_mappings)
+    if group is None or not all(in_scope(member.path) for member in group.members):
+        group = VideoGroup(members=[video], part_tokens=[])
+    min_size_bytes = config.get('gallery', {}).get('min_size_mb', 0) * 1024 * 1024
+    return _visible_group(group, get_video_extensions(config), min_size_bytes)
 
 
 @router.get("/video/lookup")
@@ -565,15 +591,12 @@ def lookup_video(
             def in_scope(candidate):
                 return any(is_path_under_dir(candidate, uri) for uri in configured_dir_uris)
 
-            video = _find_showcase_video(
+            for video in _find_showcase_videos(
                 repo, in_scope, path, (number or '').strip(), (title or '').strip(),
-            )
-            if video is not None:
-                group = None
-                if part_token(uri_to_local_fs_path(video.path, path_mappings)):
-                    group = resolve_group(repo, video.path, path_mappings)
-                if group is None or not all(in_scope(member.path) for member in group.members):
-                    group = VideoGroup(members=[video], part_tokens=[])
+            ):
+                group = _resolve_browse_group(repo, video, in_scope, path_mappings, config)
+                if group is None:
+                    continue
                 return JSONResponse({
                     "success": True,
                     "video": _serialize_group(
@@ -614,17 +637,12 @@ def get_video(path: str = Query(..., description="file:/// URI")):
         locale = _showcase_locale(config)
         configured_dir_uris, path_mappings = get_configured_gallery_dirs(config)
 
-        if not any(is_path_under_dir(path, uri) for uri in configured_dir_uris):
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error": _showcase_text("video_not_found", locale),
-                },
-                status_code=404,
-            )
+        def in_scope(candidate):
+            return any(is_path_under_dir(candidate, uri) for uri in configured_dir_uris)
 
-        v = repo.get_by_path(path)
-        if v is None:
+        v = repo.get_by_path(path) if in_scope(path) else None
+        group = _resolve_browse_group(repo, v, in_scope, path_mappings, config) if v is not None else None
+        if group is None:
             return JSONResponse(
                 {
                     "success": False,
@@ -634,15 +652,6 @@ def get_video(path: str = Query(..., description="file:/// URI")):
             )
 
         thumb_enabled = config.get('thumbnail_cache_enabled', False)
-
-        # feature/122：用查到列的 v.path（而非使用者傳入的原始 path 字面，更可靠）
-        # 算同資料夾候選列，反解該 path 所屬的組。找不到組（極端狀況：part-1 被
-        # 刪但 part-2 還在、或路徑不再是任何組的代表）→ fail-safe 退回單檔序列化，
-        # 不 500（CD-122-6）。
-        group = resolve_group(repo, path, path_mappings, folder_source_uri=v.path)
-        if group is None:
-            return JSONResponse({"success": True,
-                                 "video": _serialize_video(v, path_mappings, thumb_enabled, locale)})
 
         return JSONResponse({"success": True,
                              "video": _serialize_group(group, path_mappings, thumb_enabled, locale)})
@@ -712,6 +721,7 @@ def delete_video(path: str = Query(..., description="file:/// URI")):
 _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
 _MANUAL_DETECT_WALL_BUDGET_S = 5.0
 _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
+_manual_detect_slot = threading.BoundedSemaphore(1)
 
 
 @router.post("/video/detect-focal")
@@ -826,17 +836,24 @@ def detect_video_focal(req: DetectFocalRequest):
         def _on_outcome(o):
             decision["just_disabled"] = device_state.record_manual_outcome(o)
 
-        future = _manual_detect_executor.submit(
-            run_detection,
-            cover_fs, 0.71, job_key=str(uuid.uuid4()), timeout_s=_MANUAL_DETECT_TIMEOUT_S,
-            pre_spawn_check=device_state.is_disabled, on_outcome=_on_outcome,
-        )
+        pending = {"success": True, "auto_focal": "", "cover_path": row.cover_path, "reason": "still_detecting"}
+        if not _manual_detect_slot.acquire(blocking=False):
+            return JSONResponse(pending)
+        try:
+            future = _manual_detect_executor.submit(
+                run_detection,
+                cover_fs, 0.71, job_key=str(uuid.uuid4()), timeout_s=_MANUAL_DETECT_TIMEOUT_S,
+                pre_spawn_check=device_state.is_disabled, on_outcome=_on_outcome,
+            )
+        except BaseException:
+            _manual_detect_slot.release()
+            raise
+        # A request timeout or disconnect can precede actual worker completion.
+        future.add_done_callback(lambda _: _manual_detect_slot.release())
         try:
             outcome = future.result(timeout=_MANUAL_DETECT_WALL_BUDGET_S)
         except TimeoutError:
-            return JSONResponse({
-                "success": True, "auto_focal": "", "cover_path": row.cover_path, "reason": "still_detecting",
-            })
+            return JSONResponse(pending)
         focal = outcome.focal if outcome.kind == "FOUND" else None
         auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
         reason = device_state.classify_manual_reason(
@@ -850,7 +867,7 @@ def detect_video_focal(req: DetectFocalRequest):
         })
 
     except Exception as e:
-        logger.error("偵測焦點失敗: %s", e)
+        logger.error("偵測焦點失敗: %s", type(e).__name__)
         return JSONResponse(
             {
                 "success": False,
@@ -976,70 +993,18 @@ def _title_fail(code: str, locale: str | None = None) -> dict:
     }
 
 
-def _new_original_title(req, video) -> str:
-    """original_title 三態：None＝沿用（現值也空就搬目前標題本體）；""＝清空；非空＝設定。"""
-    if req.original_title is not None:
-        return req.original_title
-    return video.original_title or video.title
-
-
 def _locate_readonly_nfo(video, path_mappings: dict, output_uri: str):
-    """唯讀來源：委派 core.nfo_locator._locate_output_nfo（單一真理來源）。"""
+    """Locate the existing readonly NFO under its current output root."""
     return _locate_output_nfo(video, output_uri, path_mappings)
 
 
-_DEFAULT_LOCATE_READONLY_NFO = _locate_readonly_nfo
-
-
-def _locate_title_nfo(video, config: dict, path_mappings: dict):
-    """回 (nfo_path, err)：委派 core.nfo_locator.locate_nfo_for_video。"""
-    if _locate_readonly_nfo is not _DEFAULT_LOCATE_READONLY_NFO:
-        owning = resolve_owning_output_root(video.path, config)
-        if owning is not None:
-            return _locate_readonly_nfo(video, path_mappings, owning[2])
-    return locate_nfo_for_video(video, config, path_mappings)
-
-
-def _write_title_nfo(nfo_path: str, video, body: str, new_original: str, fmt: str) -> Optional[str]:
-    """改寫 NFO 標題元素；成功回 None，失敗回錯誤碼（NFO 先、DB 後，無回滾）。"""
-    try:
-        rewrite_nfo_titles(
-            nfo_path, number=video.number or '', title_body=body, original_title=new_original,
-            actors=video.actresses, maker=video.maker, date=video.release_date,
-            nfo_title_format=fmt,
-        )
-    except NfoNotFoundError:
-        return "no_nfo"
-    except NfoParseError:
-        return "nfo_unreadable"
-    except AndroidStoragePermissionError:
-        return "storage_permission_required"
-    except AndroidStorageWriteError as e:
-        logger.error("[title-writeback] SAF NFO 寫入失敗: %s", e)
-        return "nfo_write_failed"
-    except Exception as e:
-        logger.error("[title-writeback] NFO 寫入失敗: %s", e)
-        return "nfo_write_failed"
-    return None
-
-
-def _create_title_nfo(video, body: str, new_original: str, config: dict, path_mappings: dict):
-    """Create the missing sidecar NFO and return ``(path, error)``."""
-    owning = resolve_owning_output_root(video.path, config)
-    if owning is not None:
-        if not video.output_dir:
-            return None, "no_nfo"
-        output_dir = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-        video_fs = Path(uri_to_local_fs_path(video.path, path_mappings))
-        nfo_path = output_dir / f"{video_fs.stem}.nfo"
-    else:
-        nfo_path = Path(
-            uri_to_local_fs_path(video.path, path_mappings)
-        ).with_suffix(".nfo")
-
+def _create_title_nfo(nfo_path: Path, video, body: str, new_original: str, config: dict) -> bool:
+    """Populate a new Web sidecar with available library metadata."""
+    if nfo_path.exists() or nfo_path.is_symlink():
+        raise FileExistsError(str(nfo_path))
     scraper_config = config.get("scraper", {})
     external_manager = scraper_config.get("external_manager", "off")
-    created = generate_nfo(
+    return generate_nfo(
         number=video.number or "",
         title=body,
         original_title=new_original,
@@ -1060,9 +1025,6 @@ def _create_title_nfo(video, body: str, new_original: str, config: dict, path_ma
             "nfo_title_format", "[{num}]{title}"
         ),
     )
-    if not created:
-        return None, "nfo_write_failed"
-    return str(nfo_path), None
 
 
 def _apply_title_writeback(
@@ -1074,78 +1036,23 @@ def _apply_title_writeback(
     locale: str | None = None,
 ) -> dict:
     locale = locale or _showcase_locale(config)
-    fmt = config.get("scraper", {}).get("nfo_title_format", '[{num}]{title}')
-    _display, body = build_display_title(
-        video.number or '', strip_illegal_xml_chars(req.title).strip(), '',
-        video.actresses, video.maker, video.release_date, fmt,
+    result = apply_title_writeback(
+        repo, video, req.title, req.original_title, config, path_mappings,
+        create_nfo=_create_title_nfo,
     )
-    if not body:
-        return _title_fail("title_empty", locale)
-    new_original = strip_illegal_xml_chars(_new_original_title(req, video))
+    if not result["success"]:
+        return _title_fail(result["error"], locale)
 
-    nfo_path, loc_err = _locate_title_nfo(video, config, path_mappings)
-    if nfo_path is None:
-        if loc_err == "no_nfo":
-            nfo_path, create_err = _create_title_nfo(
-                video, body, new_original, config, path_mappings
-            )
-            if create_err is not None:
-                return _title_fail(create_err, locale)
-            new_mtime = nfo_mtime_or_none(Path(nfo_path))
-            if new_mtime is None:
-                new_mtime = video.nfo_mtime
-            written = repo.update_titles(video.path, body, new_original, new_mtime)
-            if not written:
-                return _title_fail("not_found", locale)
-            return {
-                "success": True,
-                "title": body,
-                "original_title": new_original,
-                "needs_translate": _needs_translate(
-                    body,
-                    new_original,
-                    new_mtime,
-                    proper_terms=video.actresses,
-                ),
-                "can_translate": _can_manual_translate(
-                    body,
-                    new_original,
-                    new_mtime,
-                    proper_terms=video.actresses,
-                ),
-                "nfo_updated": True,
-                "nfo_created": True,
-            }
-        return _title_fail(loc_err, locale)
-    nfo_err = _write_title_nfo(nfo_path, video, body, new_original, fmt)
-    if nfo_err is not None:
-        return _title_fail(nfo_err, locale)
-
-    # 取實際寫入那份 NFO 的 mtime；取不到沿用舊值（下次掃描最多多讀一次）
-    new_mtime = nfo_mtime_or_none(Path(nfo_path))
-    if new_mtime is None:
-        new_mtime = video.nfo_mtime
-    try:
-        written = repo.update_titles(video.path, body, new_original, new_mtime)
-    except Exception as e:
-        logger.error("[title-writeback] DB 寫入失敗: %s", e)
-        return _title_fail("db_write_failed", locale)
-    if not written:
-        return _title_fail("not_found", locale)
-    return {"success": True, "title": body, "original_title": new_original,
-            "needs_translate": _needs_translate(
-                body,
-                new_original,
-                new_mtime,
-                proper_terms=video.actresses,
-            ),
-            "can_translate": _can_manual_translate(
-                body,
-                new_original,
-                new_mtime,
-                proper_terms=video.actresses,
-            ),
-            "nfo_updated": True}
+    new_mtime = result.pop("nfo_mtime")
+    body = result["title"]
+    new_original = result["original_title"]
+    result["needs_translate"] = _needs_translate(
+        body, new_original, new_mtime, proper_terms=video.actresses,
+    )
+    result["can_translate"] = _can_manual_translate(
+        body, new_original, new_mtime, proper_terms=video.actresses,
+    )
+    return result
 
 
 @router.post("/video/title")

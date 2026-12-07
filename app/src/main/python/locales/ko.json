@@ -2956,7 +2956,9 @@
     "database": {
       "missing": "데이터베이스를 찾을 수 없습니다. 먼저 목록을 생성하십시오",
       "export_failed": "데이터베이스 내보내기 실패",
-      "import_too_large": "백업이 256MB를 초과하여 가져올 수 없습니다.",
+      "import_too_large": "백업 ZIP이 {size} MiB를 초과합니다.",
+      "unpacked_too_large": "압축을 푼 백업이 {size} MiB를 초과합니다.",
+      "rollback_no_space": "복원하기 전에 현재 데이터베이스를 백업할 수 있도록 저장 공간을 확보하세요.",
       "import_invalid_zip": "백업 ZIP이 잘못되었거나 안전하지 않은 파일이 포함되어 있습니다.",
       "import_invalid_manifest": "백업 매니페스트가 잘못되었거나 데이터베이스 파일과 일치하지 않습니다.",
       "import_version_unsupported": "이 백업 버전은 현재 앱에서 지원되지 않습니다.",
@@ -3164,6 +3166,7 @@
     "translate": {
       "disabled": "번역이 활성화되지 않았습니다.",
       "empty_result": "번역 결과가 비어 있습니다.",
+      "truncated": "번역이 중간에 잘렸습니다. 다시 시도해 주세요.",
       "config_invalid": "번역 설정이 잘못되었습니다. API 키 구성을 확인하세요.",
       "failed": "번역 실패",
       "ollama_timeout": "Ollama 연결 시간이 초과되었습니다",

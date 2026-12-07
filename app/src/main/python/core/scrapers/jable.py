@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from typing import Optional
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -67,13 +68,9 @@ def _raise_if_cf(soup: BeautifulSoup, html: str) -> None:
         raise CfChallengeRequired("Jable Cloudflare verification is required")
 
 
-def _normalise_image_url(value: str) -> str:
+def _normalise_image_url(value: str, detail_url: str) -> str:
     value = (value or "").strip()
-    if value.startswith("//"):
-        return f"https:{value}"
-    if value.startswith("/"):
-        return f"{BASE_URL}{value}"
-    return value
+    return urljoin(detail_url, value) if value else ""
 
 
 def _extract_actresses(soup: BeautifulSoup) -> list[str]:
@@ -206,12 +203,13 @@ def parse_detail(html: str, number: str, detail_url: str) -> Optional[dict]:
     title = strip_number_prefix(_clean_text(raw_title), number)
 
     poster = soup.select_one("video[poster]")
-    cover_url = (
+    cover_url = _normalise_image_url(
         _meta_content(soup, property_name="og:image")
-        or _normalise_image_url(poster.get("poster", "") if poster else "")
+        or (poster.get("poster", "") if poster else ""),
+        detail_url,
     )
 
-    if not title and not cover_url:
+    if not title:
         return None
 
     description_node = soup.select_one(".description, .video-description")

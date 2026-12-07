@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -222,3 +223,123 @@ def test_database_import_rejects_when_disk_is_full(tmp_path, monkeypatch):
     assert "1 MB" in error.value.detail
     assert VideoRepository(live_db).get_by_path("file:///library/live.mp4") is not None
     assert VideoRepository(live_db).get_by_path("file:///library/source.mp4") is None
+
+
+def test_export_and_restore_compressible_database_larger_than_upload_limit(tmp_path, monkeypatch):
+    source_db = tmp_path / "source.db"
+    live_db = tmp_path / "openaver.db"
+    backup_zip = tmp_path / "large-compressible.zip"
+    _initialize_database(source_db, "file:///library/source.mp4")
+    _patch_live_database(monkeypatch, live_db)
+    limit = 64 * 1024
+    monkeypatch.setattr(database_backup, "_BACKUP_MAX_BYTES", limit)
+
+    _make_backup(source_db, backup_zip)
+
+    assert backup_zip.stat().st_size < limit
+    with zipfile.ZipFile(backup_zip) as archive:
+        assert sum(member.file_size for member in archive.infolist()) > limit
+    assert database_backup.import_database(_upload(backup_zip))["ok"] is True
+    assert VideoRepository(live_db).get_by_path("file:///library/source.mp4") is not None
+
+@pytest.mark.parametrize(
+    ("size_limit", "detail_fragment"),
+    [("_BACKUP_MAX_UNPACKED_BYTES", "unpacked"), ("_BACKUP_MAX_BYTES", "ZIP")],
+)
+def test_export_refuses_to_deliver_oversize_zip(tmp_path, monkeypatch, size_limit, detail_fragment):
+    live_db = tmp_path / "openaver.db"
+    _initialize_database(live_db, "file:///library/live.mp4")
+    _patch_live_database(monkeypatch, live_db)
+    monkeypatch.setattr(database_backup, "get_config_locale", lambda: "en")
+    monkeypatch.setattr(database_backup, size_limit, 1024)
+    monkeypatch.setattr(database_backup.tempfile, "tempdir", str(tmp_path))
+
+    with pytest.raises(HTTPException) as error:
+        database_backup.export_database()
+
+    assert error.value.status_code == 413
+    assert detail_fragment in error.value.detail
+    assert not list(tmp_path.glob("openaver-db-export-*"))
+
+
+def test_restore_space_check_only_reserves_extraction_before_snapshot(tmp_path, monkeypatch):
+    source_db = tmp_path / "source.db"
+    live_db = tmp_path / "openaver.db"
+    backup_zip = tmp_path / "backup.zip"
+    _initialize_database(source_db, "file:///library/source.mp4")
+    _initialize_database(live_db, "file:///library/live.mp4")
+    source = connection.get_connection(source_db)
+    try:
+        source.execute("CREATE TABLE fixture (payload BLOB)")
+        source.execute("INSERT INTO fixture VALUES (zeroblob(1048576))")
+        source.commit()
+    finally:
+        source.close()
+    _make_backup(source_db, backup_zip)
+    _patch_live_database(monkeypatch, live_db)
+    with zipfile.ZipFile(backup_zip) as archive:
+        unpacked = sum(member.file_size for member in archive.infolist())
+    live_size = live_db.stat().st_size
+    free_after_extracting = live_size + 4096
+    assert free_after_extracting < unpacked
+    monkeypatch.setattr(
+        database_backup.shutil, "disk_usage", lambda _: SimpleNamespace(free=unpacked + free_after_extracting)
+    )
+
+    restored = database_backup.import_database(_upload(backup_zip))
+
+    assert restored["ok"]
+    assert (tmp_path / restored["backup"]).exists()
+
+
+def test_restore_cleans_partial_rollback_snapshot_on_sqlite_full(tmp_path, monkeypatch):
+    source_db = tmp_path / "source.db"
+    live_db = tmp_path / "openaver.db"
+    backup_zip = tmp_path / "backup.zip"
+    _initialize_database(source_db, "file:///library/source.mp4")
+    _initialize_database(live_db, "file:///library/live.mp4")
+    _make_backup(source_db, backup_zip)
+    _patch_live_database(monkeypatch, live_db)
+    monkeypatch.setattr(database_backup, "get_config_locale", lambda: "en")
+
+    def partial_snapshot(_source, destination):
+        destination.write_bytes(b"partial snapshot")
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise error
+
+    with monkeypatch.context() as storage_full:
+        storage_full.setattr(database_backup, "create_database_snapshot", partial_snapshot)
+        with pytest.raises(HTTPException) as error:
+            database_backup.import_database(_upload(backup_zip))
+
+    assert error.value.status_code == 507
+    assert "back up the current database" in error.value.detail
+    assert not list(tmp_path.glob("openaver.db.bak-*"))
+    assert VideoRepository(live_db).get_by_path("file:///library/live.mp4") is not None
+    assert database_backup.import_database(_upload(backup_zip))["ok"] is True
+
+
+def test_restore_can_retry_after_temp_directory_creation_fails(tmp_path, monkeypatch):
+    source_db = tmp_path / "source.db"
+    live_db = tmp_path / "openaver.db"
+    backup_zip = tmp_path / "backup.zip"
+    _initialize_database(source_db, "file:///library/source.mp4")
+    _initialize_database(live_db, "file:///library/live.mp4")
+    _make_backup(source_db, backup_zip)
+    _patch_live_database(monkeypatch, live_db)
+    upload = _upload(backup_zip)
+
+    def fail_directory_creation(*args, **kwargs):
+        raise OSError("temporary storage unavailable")
+
+    with monkeypatch.context() as temporary_error:
+        temporary_error.setattr(database_backup.tempfile, "mkdtemp", fail_directory_creation)
+        with pytest.raises(HTTPException) as error:
+            database_backup.import_database(upload)
+
+    assert error.value.status_code == 500
+    assert upload.file.closed
+    assert VideoRepository(live_db).get_by_path("file:///library/live.mp4") is not None
+    assert database_backup.import_database(_upload(backup_zip))["ok"] is True
+    assert VideoRepository(live_db).get_by_path("file:///library/source.mp4") is not None

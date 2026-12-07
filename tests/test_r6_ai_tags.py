@@ -313,8 +313,12 @@ def test_ai_tag_ui_contracts_are_wired():
     assert 'id="aiTabTags"' in settings
     assert 'id="aiPanelTags"' in settings
     assert "aiTagsPanel" in settings_main
-    assert "this.form.aiTagsEnabled" in state_config
-    assert "enabled: this.form.aiTagsEnabled" in state_config
+    submission = state_config.split("const submission = {", 1)[1].split(
+        "const saved = await this._saveServerConfig(submission);", 1
+    )[0]
+    assert "form: copySettings(this.form)" in submission
+    tags_payload = state_config.split("...(config.ai_services?.tags || {}),", 1)[1].split("},", 1)[0]
+    assert "enabled: form.aiTagsEnabled" in tags_payload
     assert "window.__SHOWCASE_AI_TAGS__" in showcase
     assert "lbAiTag()" in showcase
     assert "stateLightboxAiTags" in showcase_main

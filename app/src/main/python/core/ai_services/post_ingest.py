@@ -274,6 +274,7 @@ def _job_translate(ctx: IngestContext) -> Optional[str]:
     if issue is not None:
         return issue
 
+    orig_by_path = {member.path: member for member in ctx.members}
     mappings = _path_mappings(ctx.cfg)
     with hold_nfo_write():
         repo = VideoRepository()
@@ -284,7 +285,8 @@ def _job_translate(ctx: IngestContext) -> Optional[str]:
             return "stale_group"
         for member in fresh_group:
             fresh = repo.get_by_path(member.path)
-            if _row_stale(fresh, member):
+            orig = orig_by_path.get(member.path)
+            if orig is None or _row_stale(fresh, orig):
                 return "stale_row"
             result = apply_title_writeback(
                 repo,

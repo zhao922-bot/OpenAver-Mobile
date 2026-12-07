@@ -106,6 +106,46 @@ def delete(path: str) -> None:
         raise AndroidStorageWriteError(str(error))
 
 
+def delete_empty_directory(path: str) -> None:
+    if not has_access(path):
+        raise AndroidStoragePermissionError(
+            "storage_tree_not_authorized"
+        )
+    bridge = _bridge()
+    try:
+        error = bridge.deleteEmptyDirectory(str(path))
+    except Exception as exc:
+        raise AndroidStorageWriteError(str(exc)) from exc
+    if error:
+        raise AndroidStorageWriteError(str(error))
+
+
+def copy_from_file(
+    source: str, target: str, *, create_parents: bool = True
+) -> None:
+    if not has_access(target):
+        raise AndroidStoragePermissionError(
+            "storage_tree_not_authorized"
+        )
+    bridge = _bridge()
+    if bridge is not None and hasattr(bridge, "copyFromFile"):
+        try:
+            error = bridge.copyFromFile(
+                str(source), str(target), bool(create_parents)
+            )
+        except Exception as exc:
+            raise AndroidStorageWriteError(str(exc)) from exc
+        if error:
+            raise AndroidStorageWriteError(str(error))
+        return
+    with open(source, "rb") as fh:
+        payload = fh.read()
+    if create_parents:
+        write_bytes(str(target), payload)
+    else:
+        write_bytes(str(target), payload, create_parents=False)
+
+
 def rename(source: str, target: str) -> None:
     """Rename within one directory, using SAF only after a direct rename fails."""
     try:

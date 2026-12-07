@@ -58,13 +58,13 @@ import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 
 import java.io.File;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
+import java.net.MalformedURLException;
 import java.net.URL;
 import java.util.Locale;
 import android.system.Os;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.LongConsumer;
 
 public final class MainActivity extends Activity {
     private static final String TAG = "OpenAverStartup";
@@ -129,8 +129,11 @@ public final class MainActivity extends Activity {
     private AndroidCfTransport cfTransport;
     private CfMobileAgent cfMobile;
 
+    private AlertDialog webDialog;
+    private volatile boolean destroying;
     private Runnable pageLoadTimeout;
     private ValueCallback<Uri[]> filePathCallback;
+    private boolean fileChooserInFlight;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private boolean webPageLoading;
@@ -175,10 +178,9 @@ public final class MainActivity extends Activity {
                 : savedInstanceState.getBoolean(OpenAverFlutterActivity.STATE_TASK_CENTER_REQUESTED));
         setContentView(R.layout.activity_main);
         StorageBridge.initialize(this);
-        SharedPreferences preferences = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
 
         pageLoadTimeout = () -> {
-            if (webPageLoading) {
+            if (isUiActive() && webPageLoading) {
                 showPageError();
             }
         };
@@ -190,7 +192,29 @@ public final class MainActivity extends Activity {
         configureWebView();
         updatePermissionUi();
 
-        if (hasStorageAccess()) {
+        if (MobileRuntimeSession.isReady()) {
+            runtimeReady = true;
+            runtimeStarting = false;
+            runtimeFailed = false;
+            localPort = MobileRuntimeSession.getPort();
+            localAuthToken = MobileRuntimeSession.getAuthToken();
+            localAuthCookieName = MobileRuntimeSession.getAuthCookieName();
+            cfTransport = MobileRuntimeSession.getCfTransport();
+            cfMobile = MobileRuntimeSession.getCfMobile();
+            hideLoading();
+            setupScroll.setVisibility(View.GONE);
+            if (shouldLaunchFlutterUi()) {
+                startCfMobile();
+                FlutterEngineManager.notifyRuntimeReady(this);
+                launchFlutterUi();
+            } else {
+                webContainer.setVisibility(View.VISIBLE);
+                applyLocalAuthCookie(() -> {
+                    openLocalPath("/scanner");
+                    startCfMobile();
+                });
+            }
+        } else if (hasStorageAccess()) {
             mainHandler.postDelayed(this::startEmbeddedRuntime, 250L);
         }
     }
@@ -354,7 +378,7 @@ public final class MainActivity extends Activity {
 
     private void openStoragePermission() {
         if (usesLegacyStorage()) {
-            if (hasStorageAccess()) {
+            if (LegacyStoragePermissions.shouldOpenSettings(this, getSharedPreferences(PREFS_NAME, MODE_PRIVATE))) {
                 openAppPermissionSettings();
                 return;
             }
@@ -420,7 +444,7 @@ public final class MainActivity extends Activity {
     }
 
     private void startEmbeddedRuntime() {
-        if (runtimeStarting || runtimeReady) {
+        if (!isUiActive() || runtimeStarting || runtimeReady) {
             return;
         }
         if (!hasStorageAccess()) {
@@ -453,6 +477,9 @@ public final class MainActivity extends Activity {
                 Os.setenv("OPENAVER_FOCAL_NATIVE", "1", true);
                 stage = getString(R.string.starting_local_server);
                 updateLoadingText(stage);
+                if (destroying || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
                 int serverPort = boot.callAttr(
                         "start_server", LOCAL_HOST, LOCAL_PORT, dataDir,
                         getApplicationInfo().nativeLibraryDir + "/libopenaver_mobile.so",
@@ -479,7 +506,7 @@ public final class MainActivity extends Activity {
                             serverError + "\nphase=" + startupPhase + "\n" + serverStack
                     );
                 }
-                mainHandler.post(() -> {
+                postWhileActive(() -> {
                     runtimeStarting = false;
                     runtimeReady = true;
                     runtimeFailed = false;
@@ -517,10 +544,12 @@ public final class MainActivity extends Activity {
                         });
                     }
                 });
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
             } catch (Throwable error) {
                 final String failureStage = stage;
                 Log.e(TAG, failureStage, error);
-                mainHandler.post(() -> {
+                postWhileActive(() -> {
                     runtimeStarting = false;
                     runtimeReady = false;
                     runtimeFailed = true;
@@ -537,12 +566,24 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private boolean waitForHealth(long timeoutMs, PyObject boot, int port) {
-        long startedAt = SystemClock.elapsedRealtime();
-        long deadline = startedAt + timeoutMs;
-        long lastElapsedSecond = -1L;
-        String lastPhase = "";
-        while (SystemClock.elapsedRealtime() < deadline) {
+    private boolean waitForHealth(long timeoutMs, PyObject boot, int port)
+            throws MalformedURLException, InterruptedException {
+        URL healthUrl = new URL(localBaseUrl(port) + "/api/mobile/health");
+        return LoopbackHealthProbe.await(healthUrl, timeoutMs, SystemClock::elapsedRealtime,
+                () -> destroying, () -> isServerAlive(boot), new StartupProgress(boot));
+    }
+
+    private final class StartupProgress implements LongConsumer {
+        private final PyObject boot;
+        private long lastElapsedSecond = -1L;
+        private String lastPhase = "";
+
+        StartupProgress(PyObject boot) {
+            this.boot = boot;
+        }
+
+        @Override
+        public void accept(long elapsedMs) {
             String phase = startupStatus(boot);
             if (!phase.equals(lastPhase)) {
                 lastPhase = phase;
@@ -551,48 +592,16 @@ public final class MainActivity extends Activity {
                     updateLoadingText(getString(phaseText));
                 }
             }
-            long elapsedMs = SystemClock.elapsedRealtime() - startedAt;
             long elapsedSecond = elapsedMs / 1000L;
             if (elapsedSecond >= 5L && elapsedSecond / 5L != lastElapsedSecond / 5L) {
                 lastElapsedSecond = elapsedSecond;
                 final long statusSecond = elapsedSecond;
-                mainHandler.post(() -> loadingText.setText(getString(
+                postWhileActive(() -> loadingText.setText(getString(
                         R.string.waiting_local_server_elapsed,
                         statusSecond
                 )));
             }
-            HttpURLConnection connection = null;
-            try {
-                URL url = new URL(localBaseUrl(port) + "/api/mobile/health");
-                connection = (HttpURLConnection) url.openConnection();
-                connection.setConnectTimeout(1200);
-                connection.setReadTimeout(1500);
-                connection.setUseCaches(false);
-                if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                    try (InputStream input = connection.getInputStream()) {
-                        byte[] buffer = new byte[128];
-                        int count = input.read(buffer);
-                        if (count > 0) {
-                            String body = new String(buffer, 0, count);
-                            if (body.contains("\"status\":\"ok\"")) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            } catch (Exception ignored) {
-                // Server is still importing OpenAver or initializing SQLite.
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-            if (!isServerAlive(boot)) {
-                return false;
-            }
-            SystemClock.sleep(700L);
         }
-        return false;
     }
 
     private boolean isServerAlive(PyObject boot) {
@@ -654,8 +663,24 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean isUiActive() {
+        return !destroying && !isFinishing() && !isDestroyed();
+    }
+
+    private boolean isCurrentWebView(WebView view) {
+        return isUiActive() && view != null && view == webView;
+    }
+
+    private void postWhileActive(Runnable action) {
+        mainHandler.post(() -> {
+            if (isUiActive()) {
+                action.run();
+            }
+        });
+    }
+
     private void updateLoadingText(String text) {
-        mainHandler.post(() -> loadingText.setText(text));
+        postWhileActive(() -> loadingText.setText(text));
     }
 
     private void ensureWebView() {
@@ -702,7 +727,7 @@ public final class MainActivity extends Activity {
     }
 
     private void recoverWebView(WebView deadView, RenderProcessGoneDetail detail) {
-        if (webRendererRecoveryPending) {
+        if (!isCurrentWebView(deadView) || webRendererRecoveryPending) {
             return;
         }
         webRendererRecoveryPending = true;
@@ -710,7 +735,7 @@ public final class MainActivity extends Activity {
         Log.e(TAG, "WebView renderer gone (didCrash=" + didCrash + ")");
 
         mainHandler.post(() -> {
-            if (isFinishing() || isDestroyed()) {
+            if (!isUiActive()) {
                 webRendererRecoveryPending = false;
                 return;
             }
@@ -730,6 +755,9 @@ public final class MainActivity extends Activity {
                     currentLocalPath = restorePath;
                 }
                 final String resolvedRestorePath = restorePath;
+                cancelWebDialog();
+                completeFileChooser(null);
+                webBackDispatchPending = false;
                 ViewGroup parent = deadView.getParent() instanceof ViewGroup
                         ? (ViewGroup) deadView.getParent()
                         : null;
@@ -774,6 +802,7 @@ public final class MainActivity extends Activity {
     private void applyLocalAuthCookie(Runnable afterCookieSet) {
         String cookie = localAuthCookieName + "=" + localAuthToken
                 + "; Path=/; HttpOnly; SameSite=Strict";
+        WebView owner = webView;
         CookieManager.getInstance().setCookie(
                 localBaseUrl(),
                 cookie,
@@ -781,7 +810,11 @@ public final class MainActivity extends Activity {
                     if (!accepted) {
                         Log.w(TAG, "WebView rejected loopback authentication cookie");
                     }
-                    mainHandler.post(afterCookieSet);
+                    postWhileActive(() -> {
+                        if (isCurrentWebView(owner)) {
+                            afterCookieSet.run();
+                        }
+                    });
                 }
         );
     }
@@ -826,15 +859,16 @@ public final class MainActivity extends Activity {
         webView.setDownloadListener(new OpenAverDownloadListener());
     }
 
-    private void syncUiLocaleFromWebView() {
-        if (webView == null) {
-            return;
-        }
+    private void syncUiLocaleFromWebView(WebView view) {
         try {
-            webView.evaluateJavascript(
+            view.evaluateJavascript(
                     "(function(){return window.__locale"
                             + "||document.documentElement.lang||'';})()",
-                    value -> applyUiLocale(decodeJavascriptString(value))
+                    value -> {
+                        if (isCurrentWebView(view)) {
+                            applyUiLocale(decodeJavascriptString(value));
+                        }
+                    }
             );
         } catch (Throwable error) {
             Log.w(TAG, "Unable to read the web UI locale", error);
@@ -886,35 +920,64 @@ public final class MainActivity extends Activity {
     }
 
     private void confirmNativeLeave(Runnable action) {
-        if (webView == null || webView.getUrl() == null || webView.getUrl().isEmpty()) {
+        if (!isUiActive()) {
+            return;
+        }
+        WebView view = webView;
+        if (view == null || view.getUrl() == null || view.getUrl().isEmpty()) {
             action.run();
             return;
         }
         try {
-            webView.evaluateJavascript(
+            view.evaluateJavascript(
                     "(function(){try{return window.__openaverNativeLeaveMessage"
                             + "?window.__openaverNativeLeaveMessage():'';}"
                             + "catch(e){return '';}})()",
                     value -> {
+                        if (!isCurrentWebView(view)) {
+                            return;
+                        }
                         String message = decodeJavascriptString(value);
                         if (message.isEmpty()) {
                             action.run();
                             return;
                         }
-                        new AlertDialog.Builder(
+                        showWebDialog(new AlertDialog.Builder(
                                 MainActivity.this,
                                 NativeUiTheme.dialogStyle(MainActivity.this)
                         )
                                 .setTitle(R.string.confirm_title)
                                 .setMessage(message)
-                                .setPositiveButton(R.string.ok, (dialog, which) -> action.run())
+                                .setPositiveButton(R.string.ok, (dialog, which) -> {
+                                    if (isCurrentWebView(view)) {
+                                        action.run();
+                                    }
+                                })
                                 .setNegativeButton(R.string.cancel, null)
-                                .show();
+                                .create());
                     }
             );
         } catch (Throwable error) {
             Log.w(TAG, "Unable to check unsaved changes before navigation", error);
             action.run();
+        }
+    }
+
+    private void showWebDialog(AlertDialog dialog) {
+        cancelWebDialog();
+        webDialog = dialog;
+        dialog.setOnDismissListener(ignored -> {
+            if (webDialog == dialog) {
+                webDialog = null;
+            }
+        });
+        dialog.show();
+    }
+
+    private void cancelWebDialog() {
+        if (webDialog != null) {
+            webDialog.cancel();
+            webDialog = null;
         }
     }
 
@@ -1317,24 +1380,28 @@ public final class MainActivity extends Activity {
             return true;
         }
         if ("intent".equals(scheme)) {
-            try {
-                Intent intent = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME);
-                startActivity(intent);
-            } catch (Exception ignored) {
-                toast(R.string.external_browser_missing);
-            }
             return true;
         }
         return !("blob".equals(scheme) || "data".equals(scheme) || "javascript".equals(scheme));
     }
 
     private boolean isLocalServer(Uri target) {
+        return isLocalServerUri(target, localPort);
+    }
+
+    static boolean isLocalServerUri(Uri target, int expectedPort) {
+        if (target == null || expectedPort <= 0) {
+            return false;
+        }
+        String scheme = target.getScheme();
+        if (!"http".equalsIgnoreCase(scheme)) {
+            return false;
+        }
         String host = target.getHost();
         if (host == null || !LOCAL_HOST.equalsIgnoreCase(host)) {
             return false;
         }
-        int port = target.getPort();
-        return port == -1 || port == localPort;
+        return target.getPort() == expectedPort;
     }
 
     private String localBaseUrl() {
@@ -1352,8 +1419,9 @@ public final class MainActivity extends Activity {
             return;
         }
         try {
+            Uri downloadUri = Uri.parse(url);
             String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));
+            DownloadManager.Request request = new DownloadManager.Request(downloadUri);
             request.setTitle(fileName);
             request.setDescription(getString(R.string.app_name));
             if (mimeType != null && !mimeType.isEmpty()) {
@@ -1362,9 +1430,11 @@ public final class MainActivity extends Activity {
             if (userAgent != null && !userAgent.isEmpty()) {
                 request.addRequestHeader("User-Agent", userAgent);
             }
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null && !cookie.isEmpty()) {
-                request.addRequestHeader("Cookie", cookie);
+            if (isLocalServer(downloadUri)) {
+                String cookie = CookieManager.getInstance().getCookie(url);
+                if (cookie != null && !cookie.isEmpty()) {
+                    request.addRequestHeader("Cookie", cookie);
+                }
             }
             request.setAllowedOverMetered(true);
             request.setAllowedOverRoaming(false);
@@ -1511,11 +1581,15 @@ public final class MainActivity extends Activity {
             return;
         }
         webBackDispatchPending = true;
+        WebView view = webView;
         try {
-            webView.evaluateJavascript(
+            view.evaluateJavascript(
                     "(function(){try{return !!(window.OpenAverMobileBack"
                             + "&&window.OpenAverMobileBack());}catch(e){return false;}})()",
                     result -> {
+                        if (!isCurrentWebView(view)) {
+                            return;
+                        }
                         webBackDispatchPending = false;
                         if (!"true".equals(result)) {
                             performWebHistoryBackOrExit();
@@ -1575,7 +1649,15 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroying = true;
         boolean finishing = isFinishing();
+        CfMobileAgent mobileToStop = cfMobile != null ? cfMobile : MobileRuntimeSession.getCfMobile();
+        AndroidCfTransport transportToStop = cfTransport != null
+                ? cfTransport : MobileRuntimeSession.getCfTransport();
+        String cookieNameToClear = (localAuthCookieName != null && !localAuthCookieName.isEmpty())
+                ? localAuthCookieName : MobileRuntimeSession.getAuthCookieName();
+        int portToClear = localPort > 0 ? localPort : MobileRuntimeSession.getPort();
+
         if (finishing) {
             FlutterEngineManager.destroy();
             MobileRuntimeSession.clear();
@@ -1583,39 +1665,58 @@ public final class MainActivity extends Activity {
         }
         mainHandler.removeCallbacksAndMessages(null);
         runtimeExecutor.shutdownNow();
-        if (finishing && localAuthCookieName != null && !localAuthCookieName.isEmpty()) {
+        if (finishing && cookieNameToClear != null && !cookieNameToClear.isEmpty() && portToClear > 0) {
             CookieManager.getInstance().setCookie(
-                    localBaseUrl(),
-                    localAuthCookieName + "=; Max-Age=0; Path=/"
+                    localBaseUrl(portToClear),
+                    cookieNameToClear + "=; Max-Age=0; Path=/"
             );
         }
         if (finishing) {
-            if (cfMobile != null) {
-                cfMobile.stop();
-                cfMobile = null;
+            if (mobileToStop != null) {
+                mobileToStop.stop();
             }
-            if (cfTransport != null) {
-                cfTransport.destroy();
-                cfTransport = null;
+            cfMobile = null;
+            if (transportToStop != null) {
+                transportToStop.destroy();
             }
-        } else if (cfTransport != null) {
-            cfTransport.detachHost(this);
+            cfTransport = null;
+        } else if (transportToStop != null) {
+            transportToStop.detachHost(this);
             cfTransport = null;
             cfMobile = null;
         }
-        if (webView != null) {
-            webView.stopLoading();
-            webView.setWebChromeClient(null);
-            webView.setWebViewClient(null);
-            webView.destroy();
+        cancelWebDialog();
+        hideFullscreen();
+        completeFileChooser(null);
+        WebView view = webView;
+        webView = null;
+        if (view != null) {
+            view.setWebChromeClient(null);
+            view.setWebViewClient(null);
+            view.setDownloadListener(null);
+            webContainer.removeView(view);
+            view.stopLoading();
+            view.destroy();
         }
         super.onDestroy();
+    }
+
+    private void completeFileChooser(Uri[] result) {
+        ValueCallback<Uri[]> callback = filePathCallback;
+        filePathCallback = null;
+        if (callback != null) {
+            callback.onReceiveValue(result);
+        }
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (!isUiActive()) {
+            return;
+        }
         if (requestCode == REQUEST_FILE_CHOOSER) {
+            fileChooserInFlight = false;
             if (filePathCallback == null) {
                 return;
             }
@@ -1623,8 +1724,7 @@ public final class MainActivity extends Activity {
             if (resultCode == RESULT_OK) {
                 result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
             }
-            filePathCallback.onReceiveValue(result);
-            filePathCallback = null;
+            completeFileChooser(result);
             return;
         }
         if (requestCode == REQUEST_ALL_FILES_ACCESS) {
@@ -1670,14 +1770,17 @@ public final class MainActivity extends Activity {
         }
         if (requestCode == REQUEST_STORAGE_TREE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                String error = StorageBridge.setTreeUri(this, data.getData());
-                Toast.makeText(
-                        this,
-                        error == null
-                                ? R.string.storage_tree_authorized
-                                : R.string.storage_tree_authorize_failed,
-                        Toast.LENGTH_LONG
-                ).show();
+                Uri tree = data.getData();
+                runtimeExecutor.execute(() -> {
+                    String error = StorageBridge.setTreeUri(this, tree);
+                    postWhileActive(() -> Toast.makeText(
+                            this,
+                            error == null
+                                    ? R.string.storage_tree_authorized
+                                    : R.string.storage_tree_authorize_failed,
+                            Toast.LENGTH_LONG
+                    ).show());
+                });
             }
         }
     }
@@ -1687,6 +1790,10 @@ public final class MainActivity extends Activity {
             int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQUEST_LEGACY_STORAGE) {
+            return;
+        }
+        LegacyStoragePermissions.recordResult(getSharedPreferences(PREFS_NAME, MODE_PRIVATE), grantResults);
+        if (!isUiActive()) {
             return;
         }
         updatePermissionUi();
@@ -1706,17 +1813,20 @@ public final class MainActivity extends Activity {
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-            return handleNavigation(request.getUrl());
+            return !isCurrentWebView(view) || handleNavigation(request.getUrl());
         }
 
         @Override
         public boolean shouldOverrideUrlLoading(WebView view, String url) {
-            return handleNavigation(Uri.parse(url));
+            return !isCurrentWebView(view) || handleNavigation(Uri.parse(url));
         }
 
         @Override
         public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
             super.onPageStarted(view, url, favicon);
+            if (!isCurrentWebView(view)) {
+                return;
+            }
             webBackDispatchPending = false;
             webError.setVisibility(View.GONE);
             pageProgress.setVisibility(View.VISIBLE);
@@ -1726,10 +1836,13 @@ public final class MainActivity extends Activity {
         @Override
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
+            if (!isCurrentWebView(view)) {
+                return;
+            }
             webPageLoading = false;
             mainHandler.removeCallbacks(pageLoadTimeout);
             pageProgress.setVisibility(View.GONE);
-            syncUiLocaleFromWebView();
+            syncUiLocaleFromWebView(view);
             view.evaluateJavascript(
                     "(function(){function sync(){location.href='openaver-theme://'"
                             + "+document.documentElement.dataset.theme;}"
@@ -1743,7 +1856,7 @@ public final class MainActivity extends Activity {
         public void onReceivedError(WebView view, WebResourceRequest request,
                                     WebResourceError error) {
             super.onReceivedError(view, request, error);
-            if (request.isForMainFrame()) {
+            if (isCurrentWebView(view) && request.isForMainFrame()) {
                 showPageError();
             }
         }
@@ -1752,7 +1865,7 @@ public final class MainActivity extends Activity {
         public void onReceivedHttpError(WebView view, WebResourceRequest request,
                                         WebResourceResponse errorResponse) {
             super.onReceivedHttpError(view, request, errorResponse);
-            if (request.isForMainFrame() && errorResponse.getStatusCode() >= 400) {
+            if (isCurrentWebView(view) && request.isForMainFrame() && errorResponse.getStatusCode() >= 400) {
                 showPageError();
             }
         }
@@ -1761,7 +1874,9 @@ public final class MainActivity extends Activity {
         public void onReceivedSslError(WebView view, SslErrorHandler handler,
                                        android.net.http.SslError error) {
             handler.cancel();
-            showPageError();
+            if (isCurrentWebView(view)) {
+                showPageError();
+            }
         }
     }
 
@@ -1769,7 +1884,11 @@ public final class MainActivity extends Activity {
         @Override
         public boolean onJsConfirm(WebView view, String url, String message,
                                    final JsResult result) {
-            new AlertDialog.Builder(
+            if (!isCurrentWebView(view)) {
+                result.cancel();
+                return true;
+            }
+            showWebDialog(new AlertDialog.Builder(
                     MainActivity.this,
                     NativeUiTheme.dialogStyle(MainActivity.this)
             )
@@ -1778,13 +1897,16 @@ public final class MainActivity extends Activity {
                     .setPositiveButton(R.string.ok, (dialog, which) -> result.confirm())
                     .setNegativeButton(R.string.cancel, (dialog, which) -> result.cancel())
                     .setOnCancelListener(dialog -> result.cancel())
-                    .show();
+                    .create());
             return true;
         }
 
         @Override
         public void onProgressChanged(WebView view, int newProgress) {
             super.onProgressChanged(view, newProgress);
+            if (!isCurrentWebView(view)) {
+                return;
+            }
             if (newProgress >= 100) {
                 pageProgress.setVisibility(View.GONE);
             } else {
@@ -1797,19 +1919,22 @@ public final class MainActivity extends Activity {
         public boolean onShowFileChooser(WebView webView,
                                          ValueCallback<Uri[]> callback,
                                          FileChooserParams fileChooserParams) {
-            if (filePathCallback != null) {
-                filePathCallback.onReceiveValue(null);
+            if (!isCurrentWebView(webView) || fileChooserInFlight) {
+                callback.onReceiveValue(null);
+                return true;
             }
             filePathCallback = callback;
-            Intent intent = fileChooserParams.createIntent();
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            fileChooserInFlight = true;
             try {
+                Intent intent = fileChooserParams.createIntent();
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
                 startActivityForResult(
                         Intent.createChooser(intent, getString(R.string.file_chooser_title)),
                         REQUEST_FILE_CHOOSER
                 );
                 return true;
             } catch (Exception ignored) {
+                fileChooserInFlight = false;
                 filePathCallback = null;
                 return false;
             }
@@ -1817,12 +1942,18 @@ public final class MainActivity extends Activity {
 
         @Override
         public void onShowCustomView(View view, CustomViewCallback callback) {
-            showFullscreen(view, callback);
+            if (isUiActive()) {
+                showFullscreen(view, callback);
+            } else {
+                callback.onCustomViewHidden();
+            }
         }
 
         @Override
         public void onHideCustomView() {
-            hideFullscreen();
+            if (isUiActive()) {
+                hideFullscreen();
+            }
         }
 
         @Override
@@ -1835,7 +1966,9 @@ public final class MainActivity extends Activity {
         @Override
         public void onDownloadStart(String url, String userAgent, String contentDisposition,
                                     String mimetype, long contentLength) {
-            download(url, userAgent, contentDisposition, mimetype);
+            if (isUiActive()) {
+                download(url, userAgent, contentDisposition, mimetype);
+            }
         }
     }
 }

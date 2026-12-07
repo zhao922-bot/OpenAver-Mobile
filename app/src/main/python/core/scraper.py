@@ -181,15 +181,16 @@ class _MetatubeShim:
         # （不變式 I-2）。與 core/metatube/probe.py:185/188 同一個契約——那邊早就接上了，
         # 搜尋這條路徑是唯一漏掉的一處。None = 不設圍欄（既有 mark_* 語意，供直接建構的測試用）。
         self._generation = generation
-        self._client = MetatubeHttpClient(base_url, token)
+        self._token = token
 
     def search(self, number: str) -> 'Video | None':
         try:
-            results = self._client.search(self._provider, number)
-            picked = pick_movie_result(results)
-            if not picked:
-                return None
-            info = self._client.get_info(self._provider, picked['id'])
+            with MetatubeHttpClient(self._base_url, self._token) as client:
+                results = client.search(self._provider, number)
+                picked = pick_movie_result(results)
+                if not picked:
+                    return None
+                info = client.get_info(self._provider, picked['id'])
             if not info:
                 return None
             video = map_movie_info(info, base_url=self._base_url)

@@ -7,24 +7,28 @@ collection.py — POST /api/collection/sql read-only SQL 查詢端點 + /api/use
 同時提供 user_tags_router（prefix=/api）實作 POST/GET /api/user-tags。
 """
 
+import base64
 import json
+import math
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from time import monotonic
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from core.config import load_config
-from core.database import Video, VideoRepository, get_connection, get_db_path
+from core.favorite_scan import resolve_favorite_folder
+from core.database import VideoRepository, get_connection, get_db_path
 from core.logger import get_logger
 from core.multipart_group import resolve_groups_bulk
 from core.nfo_updater import update_nfo_user_tags
-from core.path_utils import CURRENT_ENV, reverse_path_mapping, to_file_uri, uri_to_fs_path, uri_to_local_fs_path
-from core.readonly_paths import resolve_owning_output_root
-from core.scraper import extract_number, is_number_format
+from core.path_utils import CURRENT_ENV, reverse_path_mapping, to_file_uri, uri_to_fs_path
+from core.scraper import is_number_format
+from core.user_tags_write import apply_user_tags
 
 logger = get_logger(__name__)
 
@@ -121,8 +125,13 @@ def _has_japanese_tags(tags_json) -> bool:
 
 # ── Request / Response Model ──────────────────────────────────────────────────
 
+_SQL_TIMEOUT_SECONDS = 5
+_SQL_VALUE_BYTES = 1024 * 1024
+_SQL_RESULT_BYTES = 8 * 1024 * 1024
+
+
 class SqlRequest(BaseModel):
-    sql: str = Field(..., min_length=1)
+    sql: str = Field(..., min_length=1, max_length=16384)
     limit: int = Field(default=500, ge=1, le=500)
 
 
@@ -233,12 +242,14 @@ def validate_sql(sql: str) -> Optional[str]:
         None  — 通過所有檢查
         str   — 錯誤訊息（應回傳給 client）
     """
+    if '\x00' in sql or re.search(r'[\ud800-\udfff]', sql):
+        return "SQL 語句不合法"
     sql_no_strings, unsafe_syntax = _scan_sql_outside_strings(sql)
     if unsafe_syntax:
         return "SQL 語句不合法"
 
     # 層 1：只允許 SELECT 開頭
-    if not sql_no_strings.strip().upper().startswith("SELECT"):
+    if not re.match(r"\s*SELECT\b", sql_no_strings, re.IGNORECASE):
         return "只允許 SELECT 語句"
 
     # 層 2：禁止 ; （多語句攻擊）
@@ -313,6 +324,14 @@ def _collection_sql_authorizer(
 
 # ── 端點實作 ──────────────────────────────────────────────────────────────────
 
+def _sql_json_value(value):
+    if isinstance(value, bytes):
+        return {"base64": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 @router.post("/sql")
 def collection_sql(request: SqlRequest) -> dict:
     """
@@ -322,7 +341,7 @@ def collection_sql(request: SqlRequest) -> dict:
     - 層 1–7：字串層級 pre-check（validate_sql）
     - 層 8：read-only connection（mode=ro + PRAGMA query_only + busy_timeout）
     - 層 9：結果限制 min(limit, 500)
-    - 層 10：timeout 由 busy_timeout PRAGMA 控制
+    - 層 10：SQLite VM 進度回呼限制執行時間，SQLITE_LIMIT_LENGTH 限制單值大小
     - 層 11：columns 從 cursor.description 提取
     - 層 12：錯誤細節遮蔽（不暴露 sqlite 原始訊息）
     """
@@ -350,9 +369,11 @@ def collection_sql(request: SqlRequest) -> dict:
     conn = None
     try:
         # 層 8：read-only connection
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        conn.execute("PRAGMA query_only = ON")    # belt-and-suspenders
-        conn.execute("PRAGMA busy_timeout = 5000")  # 5 秒 timeout
+        deadline = monotonic() + _SQL_TIMEOUT_SECONDS
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=_SQL_TIMEOUT_SECONDS)
+        conn.execute("PRAGMA query_only = ON")
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _SQL_VALUE_BYTES)
+        conn.set_progress_handler(lambda: monotonic() >= deadline, 1000)
         conn.set_authorizer(_collection_sql_authorizer)
 
         cursor = conn.cursor()
@@ -361,8 +382,20 @@ def collection_sql(request: SqlRequest) -> dict:
         # 層 11：columns 從 cursor.description 提取
         columns: List[str] = [desc[0] for desc in cursor.description]
 
-        # 層 9：fetchmany 限制筆數
-        rows: List[List[Any]] = [list(row) for row in cursor.fetchmany(effective_limit)]
+        # 逐列核算 JSON 大小，避免大量合法的單值合併成過大的回應。
+        rows = []
+        result_bytes = 0
+        for _ in range(effective_limit):
+            record = cursor.fetchone()
+            if record is None:
+                break
+            row = [_sql_json_value(value) for value in record]
+            result_bytes += len(json.dumps(row, ensure_ascii=False).encode('utf-8'))
+            if result_bytes > _SQL_RESULT_BYTES:
+                return _err("SQL 資料超過大小限制")
+            rows.append(row)
+        if monotonic() >= deadline:
+            return _err("SQL 查詢逾時")
 
         return {
             "success": True,
@@ -372,11 +405,15 @@ def collection_sql(request: SqlRequest) -> dict:
         }
 
     except sqlite3.OperationalError as e:
+        if getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            return _err("SQL 查詢逾時")
         # 層 12：含 database is locked（timeout）+ 語法錯誤等
         logger.warning("[collection/sql] SQL 執行失敗: %s", e)
         return _err("SQL 執行失敗，請確認語法")
 
     except sqlite3.DatabaseError as e:
+        if getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_TOOBIG:
+            return _err("SQL 資料超過大小限制")
         logger.warning("[collection/sql] DB 錯誤: %s", e)
         return _err("SQL 執行失敗，請確認語法")
 
@@ -849,114 +886,35 @@ class UserTagsRequest(BaseModel):
 
 @user_tags_router.post("/user-tags")
 def post_user_tags(request: UserTagsRequest) -> dict:
-    """
-    新增 / 移除 user tags。
-
-    資料流：
-    1. get_by_path(file_path) 查 DB
-    2. 不存在 → 自動建立 stub 紀錄（從檔名解析 number），用於 Search 拖入但未掃描的檔案
-    3. 合併 add / 移除 remove（去重，remove 優先）
-    4. update_user_tags(file_path, merged) 更新 DB
-    5. 重寫 NFO（失敗不阻擋回傳）
-    6. 回傳 {success: true, user_tags: [...], nfo_updated: bool}
-    """
-    db_path = get_db_path()
-    repo = VideoRepository(db_path)
-
-    config = load_config()
-    path_mappings = config.get("gallery", {}).get("path_mappings", {}) or {}
-
-    # 0. 解析路徑 — 同時取得 canonical URI（DB key）+ local FS path（filesystem 操作）
+    """Add or remove user tags, creating a row for an unscanned library file."""
     if not request.file_path:
         return {"success": False, "error": "file_path 不可為空"}
+    config = load_config()
+    path_mappings = (config.get("gallery") or {}).get("path_mappings") or {}
     file_path, local_fs_path = _resolve_user_tag_paths(request.file_path, path_mappings)
     if not file_path:
         return {"success": False, "error": "file_path 格式無效"}
 
-    # 1. 查 DB；不存在則自動建立 stub 紀錄
-    video = repo.get_by_path(file_path)
-    if video is None:
-        if not local_fs_path or not Path(local_fs_path).is_file():
-            return {"success": False, "error": "檔案不存在"}
-
-        filename = Path(local_fs_path).name
-        try:
-            mtime = Path(local_fs_path).stat().st_mtime
-            size_bytes = Path(local_fs_path).stat().st_size
-        except Exception:
-            mtime = 0.0
-            size_bytes = 0
-
-        stub = Video(
-            path=file_path,
-            number=extract_number(filename) or "",
-            title=Path(local_fs_path).stem,
-            mtime=mtime,
-            size_bytes=size_bytes,
-        )
-        try:
-            repo.upsert(stub)
-        except Exception as e:
-            logger.warning("[user-tags] 建立 stub 紀錄失敗: %s", e)
-            return {"success": False, "error": "建立 DB 紀錄失敗"}
-
-        video = repo.get_by_path(file_path)
-        if video is None:
-            return {"success": False, "error": "建立 DB 紀錄失敗"}
-
-    # 2. 去重合併（remove 優先）
-    existing = list(video.user_tags)
-    # add：先加不重複的，同時對 add 本身去重
-    seen_add = set()
-    unique_add = []
-    for t in request.add:
-        if t not in seen_add:
-            seen_add.add(t)
-            unique_add.append(t)
-    after_add = existing + [t for t in unique_add if t not in existing]
-    # remove：移除指定 tags
-    merged_tags = [t for t in after_add if t not in request.remove]
-
-    # 3. 更新 DB
-    updated = repo.update_user_tags(file_path, merged_tags)
-    if not updated:
-        return {"success": False, "error": "DB 更新失敗"}
-
-    # 4. Surgical NFO update — 唯讀來源改寫輸出夾那份，來源零寫入（CD-143-4）
-    nfo_updated = False
-    nfo_exists = False
-    is_readonly = resolve_owning_output_root(file_path, config) is not None
-    if is_readonly:
-        # 樁列（從未成功 produce、輸出夾沒有東西）直接跳過，nfo_updated 維持 False
-        if video.output_dir:
-            try:
-                out_fs = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-                nfo_candidates = list(out_fs.glob("*.nfo"))
-                # 份數不是恰好一份時不猜（full-mode produce 是 holistic，正常恰有一份）
-                if len(nfo_candidates) == 1:
-                    nfo_updated = update_nfo_user_tags(str(nfo_candidates[0]), merged_tags)
-            except Exception as e:
-                logger.warning("[user-tags] 唯讀輸出夾 NFO 寫入失敗（忽略）: %s", e)
-    else:
-        try:
-            nfo_path = str(Path(local_fs_path).with_suffix(".nfo"))
-            nfo_exists = Path(nfo_path).exists()
-            nfo_updated = update_nfo_user_tags(nfo_path, merged_tags)
-        except Exception as e:
-            logger.warning("[user-tags] NFO 寫入失敗（忽略）: %s", e)
-
-    # readonly_no_output 是**導出的**，不是逐個失敗分支去設的（Codex PR #179 round 2）。
-    # 上一輪的修法是「例外路徑補一個 readonly_no_output = True」，下一輪就被找到第四種
-    # 失敗形狀：輸出夾恰有一份 NFO 但它壞掉／glob 之後消失時，`update_nfo_user_tags`
-    # 是 **catch 後回 False**（`core/nfo_updater.py:50`）不是 raise ⇒ 三個分支一個都沒中，
-    # 而標籤其實只進了 DB。列舉失敗分支這個形狀本身會一直生出下一個洞。
-    #
-    # 這個旗標要講的事情只有一句：**唯讀來源的片，媒體伺服器讀的那份 NFO 這次沒有更新。**
-    # 那就直接從結果導出。`update_nfo_user_tags` 的 False 只有「檔案不存在」與「解析／
-    # 寫入失敗」兩種來源（沒有「不需要改所以回 False」），所以不會誤報。
-    readonly_no_output = is_readonly and not nfo_updated
-    nfo_write_blocked = (not is_readonly) and nfo_exists and not nfo_updated
-    return {"success": True, "user_tags": merged_tags, "nfo_updated": nfo_updated, "readonly_no_output": readonly_no_output, "nfo_write_blocked": nfo_write_blocked}
+    result = apply_user_tags(
+        None, file_path, local_fs_path, config,
+        add=request.add, remove=request.remove,
+        nfo_writer=update_nfo_user_tags,
+        create_stub=True,
+        repo_factory=lambda: VideoRepository(get_db_path()),
+        resolve_favorites=resolve_favorite_folder,
+    )
+    if not result.ok:
+        error = {"success": False, "error": result.error}
+        if result.invalid_path:
+            return JSONResponse(status_code=403, content=error)
+        return error
+    return {
+        "success": True,
+        "user_tags": result.user_tags,
+        "nfo_updated": result.nfo_updated,
+        "readonly_no_output": result.readonly_no_output,
+        "nfo_write_blocked": result.nfo_write_blocked,
+    }
 
 
 @user_tags_router.get("/user-tags")

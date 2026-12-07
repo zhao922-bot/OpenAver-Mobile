@@ -27,9 +27,11 @@ from core.database import VideoRepository, organize_failures
 from core.db_inflow import try_inflow_upsert
 from core.focal_trigger import maybe_submit_video_focal
 from core.enricher import (
+    _is_valid_sample_file,
     enrich_single,
     fetch_samples_only_detailed,
     resolve_nfo_cover_paths,
+    sync_sample_images,
 )
 from core.enrich_contract import did_enrich_something, enrich_success, should_preserve_cover
 from core.organizer import organize_file
@@ -62,6 +64,7 @@ from core import thumbnail_cache
 from core import auto_organize_state
 from web.routers.notifications import emit_notification as _emit_notif
 from core.wishlist_reconcile import reconcile_wishlist, format_wishlist_removed_message
+from core.user_tags_write import hold_nfo_write
 
 logger = get_logger(__name__)
 
@@ -208,7 +211,7 @@ async def upload_scrape_cover(file: UploadFile = _COVER_UPLOAD_FILE_PARAM):
                 status_code=413,
                 content={"error": _api_text(locale, "cover_image_too_large")},
             )
-        data = await file.read()
+        data = await file.read(cover_upload.MAX_BYTES + 1)
         if len(data) > cover_upload.MAX_BYTES:
             return JSONResponse(
                 status_code=413,
@@ -382,10 +385,11 @@ def scrape_single(request: ScrapeRequest) -> dict:
                 # 命名空間，否則 get_by_path miss、既有 user_tags 靜默遺失。
                 path_uri = to_file_uri(new_filename, path_mappings)
                 repo = VideoRepository()
-                existing = repo.get_by_path(path_uri)
-                existing_user_tags = existing.user_tags if existing else []
-                merged = existing_user_tags + [t for t in user_tags if t not in existing_user_tags]
-                repo.update_user_tags(path_uri, merged)
+                with hold_nfo_write():
+                    existing = repo.get_by_path(path_uri)
+                    existing_user_tags = existing.user_tags if existing else []
+                    merged = existing_user_tags + [t for t in user_tags if t not in existing_user_tags]
+                    repo.update_user_tags(path_uri, merged)
         except Exception:
             logger.warning("scrape_single: DB upsert user_tags 失敗，result 仍回傳", exc_info=True)
 
@@ -1022,11 +1026,15 @@ def enrich_single_endpoint(request: EnrichRequest) -> dict:
         # hash（generate/serve 同源），故 invalidate 必須用同一 URI 原值——用冪等
         # coerce_to_file_uri（已是 URI 就原樣回），不可再套 to_file_uri 造成 file:///file:///
         # double-encode 砍錯 hash（PR #60 Codex P2）。
+        if result.success or result.cover_written:
+            try:
+                thumbnail_cache.invalidate(canonical)
+            except Exception:
+                logger.warning("enrich_single: thumbnail invalidation failed", exc_info=True)
         if result.success:
-            thumbnail_cache.invalidate(coerce_to_file_uri(request.file_path))  # uri-no-reverse: coerce_to_file_uri forward URI build, D2 complement
             _post_ingest_after_enrich(
                 request,
-                coerce_to_file_uri(request.file_path, path_mappings),
+                canonical,
                 True,
             )
             _reconcile_wishlist_after_write()
@@ -1225,66 +1233,61 @@ def _fetch_samples_impl(req: FetchSamplesRequest, cancel_event=None) -> dict:
                 existing=existing, output_root=output_root, output_uri=output_uri,
                 allocated_this_run=set(), path_mappings=path_mappings,
             )
+            written_files = {Path(path) for path in assets['sample_fs']}
+            extrafanart_dir = movie_dir / "extrafanart"
+            try:
+                candidates = list(extrafanart_dir.iterdir())
+            except OSError:
+                candidates = written_files
+            sample_files = sorted(
+                (path for path in candidates if path.suffix.lower() == ".jpg"
+                 and path.is_file() and _is_valid_sample_file(str(path))),
+                key=_fanart_file_sort_key,
+            )
+            written = len(written_files)
+            source_used = meta.get("source", "")
+            diagnostics = {
+                "source": source_used,
+                "source_used": source_used,
+                "sample_urls_found": len(sample_images),
+                "downloaded": written,
+                "extrafanart_written": written,
+                "skipped_existing": sum(path not in written_files for path in sample_files),
+                "extrafanart_on_disk": len(sample_files),
+                "download_failed": max(0, len(sample_images) - written),
+            }
             if cancel_event is not None and cancel_event.is_set():
                 return _samples_failure(
-                    "cancelled", _sample_text(locale, "cancelled")
+                    "cancelled", _sample_text(locale, "cancelled"), **diagnostics
                 )
-            written = len(assets.get('sample_fs', []))
-            extrafanart_dir = Path(movie_dir) / "extrafanart"
             try:
-                sample_files = sorted(
-                    (
-                        path for path in extrafanart_dir.iterdir()
-                        if path.is_file() and path.name.lower().endswith(".jpg")
-                    ),
-                    key=_fanart_file_sort_key,
+                # Bind a new output directory first so retries reuse it after a sample DB failure.
+                repo.set_output_dir_if_empty(canonical, assets['output_dir'])
+                if sample_files:
+                    sample_uris = [to_file_uri(str(path), path_mappings) for path in sample_files]
+                    target_paths = [member.path for member in group.members] if group else [canonical]
+                    for path in target_paths:
+                        sync_sample_images(repo, path, sample_uris)
+            except Exception:
+                logger.exception("Readonly sample image database sync failed")
+                return _samples_failure(
+                    "db_write_failed",
+                    _sample_text(locale, "error_db_write_failed"),
+                    **diagnostics,
                 )
-                on_disk = len(sample_files)
-            except OSError:
-                sample_files = []
-                on_disk = written
-            if group is not None and sample_files:
-                sample_uris = [
-                    to_file_uri(str(path), path_mappings)
-                    for path in sample_files
-                ]
-                try:
-                    for member in group.members:
-                        repo.update_sample_images(member.path, sample_uris)
-                except Exception:
-                    logger.exception("fetch_samples_endpoint 分集劇照 DB 更新失敗")
-                    return _samples_failure(
-                        "db_write_failed",
-                        _sample_text(locale, "error_db_write_failed"),
-                        source=meta.get("source", ""),
-                        sample_urls_found=len(sample_images),
-                    )
-            if on_disk == 0:
+            if not sample_files:
                 return _samples_failure(
                     "sample_download_failed",
                     _sample_text(locale, "error_sample_download_failed"),
-                    source=meta.get("source", ""),
-                    sample_urls_found=len(sample_images),
-                    downloaded=written,
-                    skipped_existing=0,
-                    extrafanart_on_disk=0,
-                    download_failed=len(sample_images),
+                    **diagnostics,
                 )
             payload = asdict(enrich_success(
                 nfo_written=False, cover_written=False,
                 extrafanart_written=written, fields_filled=[],
-                source_used=meta.get('source', ''),
+                source_used=source_used,
                 reason=None,
             ))
-            payload.update({
-                "error_code": None,
-                "source": meta.get("source", ""),
-                "sample_urls_found": len(sample_images),
-                "downloaded": written,
-                "skipped_existing": max(0, on_disk - written),
-                "extrafanart_on_disk": on_disk,
-                "download_failed": max(0, len(sample_images) - on_disk),
-            })
+            payload.update(diagnostics, error_code=None)
             return payload
         except AndroidStoragePermissionError:
             return _samples_failure(
@@ -1296,16 +1299,15 @@ def _fetch_samples_impl(req: FetchSamplesRequest, cancel_event=None) -> dict:
                 sample_urls_found=0,
             )
         except AndroidStorageWriteError as exc:
-            logger.exception("fetch_samples_endpoint readonly SAF 寫入失敗")
+            logger.error("fetch_samples_endpoint readonly SAF 寫入失敗: %s", type(exc).__name__)
             return _samples_failure(
                 "sample_write_failed",
                 _sample_text(locale, "error_sample_write_failed"),
                 source="",
                 sample_urls_found=0,
-                detail=str(exc),
             )
-        except Exception:
-            logger.exception("fetch_samples_endpoint readonly 改道失敗")
+        except Exception as exc:
+            logger.error("fetch_samples_endpoint readonly 改道失敗: %s", type(exc).__name__)
             return _samples_failure(
                 "internal_error",
                 _sample_text(locale, "error_internal"),
@@ -1358,8 +1360,8 @@ def _fetch_samples_impl(req: FetchSamplesRequest, cancel_event=None) -> dict:
                 number=req.number,
             )
         return payload
-    except Exception:
-        logger.exception("fetch_samples_endpoint 失敗")
+    except Exception as exc:
+        logger.error("fetch_samples_endpoint 失敗: %s", type(exc).__name__)
         return _samples_failure(
             "internal_error", _sample_text(locale, "error_internal")
         )
@@ -1564,7 +1566,7 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
                             for group_file_path in group_file_paths:
                                 try:
                                     thumbnail_cache.invalidate(
-                                        coerce_to_file_uri(group_file_path)
+                                        coerce_to_file_uri(group_file_path, _ro_mappings)
                                     )
                                 except Exception:
                                     logger.warning(
@@ -1684,29 +1686,27 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
                         ),
                     )
                     result_dict = asdict(result)
-                    if result.success:
-                        # CD-147b-5／147b-T4：fill_missing 才套四項判準（與前端 didEnrichSomething
-                        # 同步；⚠️ 前端沒有這道 mode 閘，多出 refresh_full 呼叫端時兩邊一起補）；
-                        # 其他 mode 維持 result.success（refresh_full 可能只更新 DB）。縮圖失效仍掛之。
-                        if batch.mode != "fill_missing" or did_enrich_something(result):
-                            success_count += 1
-                        else:
-                            failed_count += 1
-                        # feature/71 T8: 換封面成功 → 失效舊縮圖（廉價同步 unlink，不需 offload）。
-                        # item.file_path 已是 DB file:/// URI → 冪等 coerce，不可 double-encode
-                        # （同 enrich-single，PR #60 Codex P2）。
-                        # PR#114 P2: unlink 可拋 OSError → best-effort try/except 吞掉，避免被
-                        # 外層 except 捕獲導致同一成功項 success+failed 雙記 + 誤報失敗。
-                        for group_file_path in group_file_paths:
-                            try:
-                                thumbnail_cache.invalidate(coerce_to_file_uri(group_file_path))  # uri-no-reverse: coerce_to_file_uri forward URI build, D2 complement
-                            except Exception:
-                                logger.warning(
-                                    "batch_enrich item %s 縮圖失效失敗（不影響結果）",
-                                    item.number, exc_info=True,
-                                )
+                    completed_members = list(zip(group_file_paths, group_results, strict=False))
+                    if result.success and (batch.mode != "fill_missing" or did_enrich_something(result)):
+                        success_count += 1
                     else:
                         failed_count += 1
+                    if not result.success and len(completed_members) > 1:
+                        result_dict['member_results'] = [
+                            {'file_path': path, **asdict(member)}
+                            for path, member in completed_members
+                        ]
+                    # Invalidate replaced covers even when the DB sync failed.
+                    for path, member in completed_members:
+                        if not (member.success or member.cover_written):
+                            continue
+                        try:
+                            thumbnail_cache.invalidate(coerce_to_file_uri(path, _ro_mappings))  # uri-no-reverse: forward URI build
+                        except Exception:
+                            logger.warning(
+                                "batch_enrich item %s 縮圖失效失敗（不影響結果）",
+                                item.number, exc_info=True,
+                            )
                     yield f"data: {json.dumps({'type': 'result-item', 'number': item.number, 'file_path': item.file_path, **result_dict})}\n\n"
                 except Exception:
                     logger.exception("batch_enrich item %s 失敗", item.number)

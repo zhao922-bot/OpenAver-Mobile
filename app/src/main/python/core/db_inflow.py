@@ -6,13 +6,12 @@ Search 頁整理完成後，條件式將影片寫入 DB（in-flow upsert）。
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 from core.config import load_config, get_gallery_source_paths
 from core.database import Video, VideoRepository
 from core.gallery_scanner import VideoScanner
 from core.logger import get_logger
 from core.nfo_stat import NFO_MTIME_ON_UPSERT, nfo_mtime_or_none
+from core.nfo_utils import find_sidecar_nfos
 from core.path_utils import to_file_uri
 from core.settings_link import find_matched_directory
 
@@ -103,9 +102,9 @@ def try_inflow_upsert(
         # 或 NFO 被手動刪除）維持 0，誠實回報無 NFO。stat() 失敗保卡不拋例外。
         _NFO_MTIME_POLICY = NFO_MTIME_ON_UPSERT
         try:
-            nfo_path = Path(target_file_path).with_suffix('.nfo')
-            if nfo_path.exists():
-                video.nfo_mtime = nfo_mtime_or_none(nfo_path, on_error=_reraise_stat_error)
+            candidates = find_sidecar_nfos(target_file_path)
+            if candidates:
+                video.nfo_mtime = nfo_mtime_or_none(candidates[0], on_error=_reraise_stat_error)
         except OSError:
             logger.warning(
                 "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",

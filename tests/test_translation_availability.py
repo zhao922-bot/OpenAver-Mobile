@@ -30,6 +30,10 @@ def test_title_translation_without_nfo_creates_nfo_and_saves_database(tmp_path):
     calls = {}
 
     class FakeRepo:
+        def get_by_path(self, path):
+            assert path == video.path
+            return video
+
         def update_titles(self, path, title, original_title, nfo_mtime):
             calls["path"] = path
             calls["title"] = title

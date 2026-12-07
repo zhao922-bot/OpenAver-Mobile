@@ -20,7 +20,8 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+from urllib.parse import unquote
 
 from core import readonly_paths
 from core.atomic_write import atomic_move
@@ -47,6 +48,7 @@ from core.organizer import (
     generate_nfo,
 )
 from core.path_utils import is_fs_path_under_dir, to_file_uri, uri_to_local_fs_path
+from core.user_tags_write import hold_nfo_write
 
 logger = get_logger(__name__)
 
@@ -80,13 +82,12 @@ def _clean_stale_singletons(
     movie_dir: str,
     old_base: str,
     new_base: str,
-    has_cover: bool,
+    cover_fs: str,
     has_poster: bool,
     has_fanart: bool,
     has_strm: bool = False,
 ) -> None:
-    """Delete this movie's own previous-run singleton assets (nfo/cover/poster/
-    fanart), anchored strictly on old_base.
+    """Delete this movie's own previous-run singleton assets, anchored on old_base.
 
     Called from `_write_movie_assets` AFTER `generate_nfo` has already returned
     True — i.e. only once the new NFO write actually succeeded. This is
@@ -98,12 +99,11 @@ def _clean_stale_singletons(
 
     No-op when old_base is '' (first generation — nothing to clean) or
     old_base == new_base (title unchanged — the new write already overwrote the
-    same-named file in place; deleting here would clobber what generate_nfo /
-    download_image / generate_jellyfin_images just wrote, since this runs after
-    the write completes).
+    same-named file in place). With different names, compare file identity to
+    protect the published files on case-insensitive volumes.
 
     Each asset is deleted only when this run's corresponding write actually
-    succeeded: `<old_base>.jpg` only when has_cover, `<old_base>-poster.*` only
+    succeeded: `<old_base>.jpg` only when cover_fs is set, `<old_base>-poster.*` only
     when has_poster, `<old_base>-fanart.*` only when has_fanart, `<old_base>.strm`
     only when has_strm (TASK-90a-T3, media-server flavour). A transient
     download/generation failure this run keeps the matching old file on disk
@@ -127,8 +127,11 @@ def _clean_stale_singletons(
     # recurrence). The nfo/cover singletons use literal joins, no escape needed.
     esc = glob.escape(old_base)
     targets = [d / f"{old_base}.nfo"]
-    if has_cover:
+    new_stem = str(d / new_base)
+    published = [new_stem + '.nfo']
+    if cover_fs:
         targets.append(d / f"{old_base}.jpg")
+        published.append(cover_fs)
     # strm is a media-server flavour extra (TASK-90a-T3): exact filename, no glob
     # (literal join like nfo/cover, no glob.escape needed). Only cleaned when this
     # run actually re-wrote the strm (has_strm) — a transient strm write failure
@@ -137,12 +140,19 @@ def _clean_stale_singletons(
     # library entry in Emby/Jellyfin (<old>.strm + <new>.strm side by side).
     if has_strm:
         targets.append(d / f"{old_base}.strm")
+        published.append(new_stem + '.strm')
     if has_poster:
         targets.extend(d.glob(f"{esc}-poster.*"))
+        published.append(new_stem + '-poster.jpg')
     if has_fanart:
         targets.extend(d.glob(f"{esc}-fanart.*"))
+        published.append(new_stem + '-fanart.jpg')
     for target in targets:
         try:
+            # Keep a candidate when file identity matches or cannot be determined.
+            target_fs = str(target)
+            if any(same_target_verdict(target_fs, path)[0] for path in published):
+                continue
             delete_file(target)
         except OSError:
             logger.warning("[readonly_producer] stale asset 清除失敗（略過）: %s", target)
@@ -205,7 +215,7 @@ def _apply_path_mapping(source_fs_path: str, mappings: dict) -> str:
     # path-contract-ok: remote 為播放端命名空間、verbatim 寫入不 normalize；僅去尾分隔符做
     # join 衛生（remainder 由 URI 取、恆前導 '/'）。source/local 收斂到 file:/// URI 供比對修
     # Codex P1（跨命名空間 C:\ ↔ /mnt/c/ 靜默失效）+ P2（尾分隔符）。
-    return remote_prefix.rstrip('/\\') + su[len(lu):]
+    return remote_prefix.rstrip('/\\') + unquote(su[len(lu):])
 
 
 def _write_strm(base_stem: str, source_fs_path: str, config: dict, strm_mappings: dict = None) -> bool:
@@ -529,6 +539,8 @@ def _write_movie_assets(
     old_base: str = '',
     strm_mappings_getter=None,
     user_tags: Optional[list[str]] = None,
+    *,
+    load_user_tags: Optional[Callable[[], list[str]]] = None,
 ) -> dict:
     """Write nfo + cover + -poster/-fanart + extrafanart to movie_dir.
 
@@ -603,11 +615,9 @@ def _write_movie_assets(
     gets re-produced. Any hypothetical future caller that DOES pass full-mode
     samples still gets correct clean+rewrite semantics.
 
-    user_tags (TASK-143-T5, CD-143-5): forwarded verbatim to generate_nfo so a
-    rescrape REGENERATES <user_tag> instead of dropping it (the DB row keeps them
-    either way — what was lost is the copy a media server reads). _produce_one
-    must read them BEFORE _upsert_db overwrites the row. None → [] → byte-identical
-    to pre-T5, which is why the ~40 direct test call sites need no change.
+    load_user_tags supplies current personal tags when publishing an NFO. It
+    runs under the NFO write lock after image work. Standalone callers can
+    supply a list of user_tags directly.
     """
     ensure_directory(movie_dir)
 
@@ -710,36 +720,34 @@ def _write_movie_assets(
     # gate is never reintroduced here.
     meta['tags'] = effective_tags(os.path.basename(source_fs_path), meta.get('tags', []))
     nfo_fs = base_stem + '.nfo'
-    nfo_ok = generate_nfo(
-        number=meta['number'],
-        title=meta['title'],
-        original_title=meta.get('original_title', ''),
-        actors=meta.get('actors', []),
-        tags=meta.get('tags', []),
-        date=meta.get('date', ''),
-        maker=meta.get('maker', ''),
-        url=meta.get('url', ''),
-        output_path=nfo_fs,
-        has_poster=nfo_image_flag(base_stem, '-poster', has_poster),
-        has_fanart=nfo_image_flag(base_stem, '-fanart', has_fanart),
-        director=meta.get('director', ''),
-        duration=meta.get('duration'),
-        series=meta.get('series', ''),
-        label=meta.get('label', ''),
-        summary=meta.get('_summary', ''), rating=meta.get('_rating'),
-        external_manager=external_manager,
-        user_tags=user_tags or [],
-        nfo_title_format=config.get('nfo_title_format', '[{num}]{title}'),
-    )
-    if not nfo_ok:
-        raise RuntimeError(f"NFO write failed: {nfo_fs}")
-    # CD-104-4 (TASK-104-T1): real write mtime, not a hardcoded 0.0 — nfo_ok is
-    # True here so the file is guaranteed to exist (generate_nfo already raised
-    # above otherwise). MUTATION LOCK: replacing this stat with a hardcoded 0.0
-    # is caught by test_readonly_producer.py::TestUpsertDbAssetsMode's
-    # nfo_mtime-positive test (see that file for the mutation-lock comment).
-    _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
-    nfo_mtime = nfo_mtime_or_none(Path(nfo_fs), on_error=_reraise_nfo_stat_error)
+    with hold_nfo_write():
+        if load_user_tags is not None:
+            user_tags = load_user_tags()
+        nfo_ok = generate_nfo(
+            number=meta['number'],
+            title=meta['title'],
+            original_title=meta.get('original_title', ''),
+            actors=meta.get('actors', []),
+            tags=meta.get('tags', []),
+            date=meta.get('date', ''),
+            maker=meta.get('maker', ''),
+            url=meta.get('url', ''),
+            output_path=nfo_fs,
+            has_poster=nfo_image_flag(base_stem, '-poster', has_poster),
+            has_fanart=nfo_image_flag(base_stem, '-fanart', has_fanart),
+            director=meta.get('director', ''),
+            duration=meta.get('duration'),
+            series=meta.get('series', ''),
+            label=meta.get('label', ''),
+            summary=meta.get('_summary', ''), rating=meta.get('_rating'),
+            external_manager=external_manager,
+            user_tags=user_tags or [],
+            nfo_title_format=config.get('nfo_title_format', '[{num}]{title}'),
+        )
+        if not nfo_ok:
+            raise RuntimeError(f"NFO write failed: {nfo_fs}")
+        _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
+        nfo_mtime = nfo_mtime_or_none(Path(nfo_fs), on_error=_reraise_nfo_stat_error)
 
     # 5) strm sidecar — media-server flavours only (TASK-90a-T3). off / non
     # media-server → no strm. best-effort: a write failure returns False and
@@ -759,8 +767,11 @@ def _write_movie_assets(
     # Singleton stale-cleanup runs LAST, only after the new NFO write is confirmed
     # (T5 follow-up, Codex PR review P2) — see docstring above for why this is
     # post-write rather than pre-write.
-    _clean_stale_singletons(movie_dir, old_base, new_base, has_cover, has_poster, has_fanart, has_strm)
-    return {'cover_fs': cover_fs if has_cover else '', 'sample_fs': sample_fs, 'nfo_mtime': nfo_mtime}
+    published_cover = cover_fs if has_cover else ''
+    _clean_stale_singletons(
+        movie_dir, old_base, new_base, published_cover, has_poster, has_fanart, has_strm,
+    )
+    return {'cover_fs': published_cover, 'sample_fs': sample_fs, 'nfo_mtime': nfo_mtime}
 
 
 @dataclass(frozen=True)

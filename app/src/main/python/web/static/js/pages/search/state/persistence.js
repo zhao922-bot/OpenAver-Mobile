@@ -107,6 +107,7 @@ export function searchStatePersistence() {
 
         try {
             const state = JSON.parse(saved);
+            this.cancelAddTag?.();
 
             // TASK-113c-T7 裁決3: 清除殘留 _previewFailed，必須在指派進 Alpine state
             // 之前完成（見上方 clearPreviewFailedFlags 註解）。
@@ -177,6 +178,8 @@ export function searchStatePersistence() {
             // 用當下的 this.displayMode（可能是預設值）覆寫掉剛還原的 _preWishlistDisplayMode。
             if (this.listMode === 'wishlist') {
                 this.switchToWishlist();
+            } else {
+                this.fetchUserTagsForCurrent?.();
             }
 
         } catch (e) {
@@ -302,6 +305,10 @@ export function searchStatePersistence() {
         // 會變（length 段即偵測到），此殘留窄；且 Part 1 的 confirmEditX identity guard 作第二層
         // backstop（key 漏觸發時，current() 的新物件參照對不上捕獲來源 → 靜默擋下寫入，不寫壞資料）。
         this.$watch(() => pendingEditWatchKey(this), () => this._resetPendingEdits());
+        // A whole candidate list can be replaced without changing its length or position.
+        this.$watch(() => this.addingTag && this._isCurrentTagDraft(), (isCurrent) => {
+            if (!isCurrent && this.addingTag && !this._isCurrentTagDraft()) this.cancelAddTag();
+        });
     }
     };
 }

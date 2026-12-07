@@ -39,11 +39,10 @@
  # (claim 逾時, exec 逾時) 秒
 --- a/core/custom_source/fetch.py
 +++ b/core/custom_source/fetch.py
-@@ -19,6 +19,16 @@
- _DATA_STATUSES = frozenset({200, 404})
+@@ -20,6 +20,16 @@
  _CHUNK_SIZE = 64 * 1024
  _now = time.monotonic
-+
+ 
 +_BROWSER_HEADERS = {
 +    "User-Agent": (
 +        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -53,18 +52,33 @@
 +    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 +    "Accept-Language": "zh-TW,zh;q=0.9,ja;q=0.8,en;q=0.7",
 +}
- 
++
  
  class FetchError(Exception):
-@@ -65,6 +75,7 @@
+     """抓取失敗。reason 屬於 SCRAPE_ERROR_REASONS；訊息只含 reason 與狀態碼。"""
+@@ -65,7 +75,11 @@
      def __init__(self, source_id, config):
          self._session = new_session(source_id, settings=config.proxy_settings)
          self._headers = dict(DEFAULT_HEADERS)
 +        self._headers.update(_BROWSER_HEADERS)
          self._timeout = config.timeout
++
++    def close(self):
++        self._session.close()
  
      def request(self, url):
-@@ -134,7 +145,19 @@
+         resp = None
+@@ -102,6 +116,9 @@
+         self._timeout = config.timeout
+         self._proxy_kw = proxy_kwargs("source_query", source_id=source_id, settings=config.proxy_settings)
+ 
++    def close(self):
++        self._session.close()
++
+     def request(self, url):
+         try:
+             resp = self._session.get(url, timeout=self._timeout, allow_redirects=False, **self._proxy_kw)  # tls-hop
+@@ -134,7 +151,19 @@
      if fetch == "plain":
          return PlainTransport(source_id, config)
      if fetch == "tls":
@@ -85,6 +99,28 @@
      raise ValueError(f"unknown fetch mode: {fetch}")
  
  
+--- a/core/custom_source/interpret.py
++++ b/core/custom_source/interpret.py
+@@ -1,5 +1,6 @@
+ """自訂來源解譯器：照 Spec 找一個番號並跑 YAML 驗收案例；節流與逐跳守衛都在 fetch_page。"""
+ import re
++from contextlib import closing, nullcontext
+ from dataclasses import dataclass
+ from urllib.parse import quote, urldefrag, urljoin, urlparse, urlsplit
+ 
+@@ -221,8 +222,10 @@
+         return ScrapeResult("skipped")
+     canon = normalize_number_impl(number)
+     try:
+-        tr = transport or make_transport(spec.fetch, f"custom:{spec.id}", config)
+-        return work(canon, tr if budget_s is None else DeadlineTransport(tr, budget_s))
++        scope = (nullcontext(transport) if transport is not None
++                 else closing(make_transport(spec.fetch, f"custom:{spec.id}", config)))
++        with scope as tr:
++            return work(canon, tr if budget_s is None else DeadlineTransport(tr, budget_s))
+     except FetchError as exc:
+         return ScrapeResult("error", reason=exc.reason, http_status=exc.http_status)
+     except Exception:
 --- a/core/custom_source/schema.py
 +++ b/core/custom_source/schema.py
 @@ -304,10 +304,8 @@
@@ -100,6 +136,233 @@
      return value
  
  
+--- a/core/image_host_policy.py
++++ b/core/image_host_policy.py
+@@ -18,7 +18,7 @@
+ import ipaddress
+ import re
+ from dataclasses import dataclass
+-from urllib.parse import parse_qsl, urlparse
++from urllib.parse import parse_qsl, urljoin, urlparse
+ 
+ from core.public_target import check_public
+ 
+@@ -436,3 +436,112 @@
+             return False
+         return True
+     return False
++
++
++class SafeImageFetchError(ValueError):
++    """Raised when safe image download fails validation or HTTP check."""
++
++    def __init__(self, reason: str, *, status_code: int | None = None, content_length: int = 0) -> None:
++        self.reason = reason
++        self.status_code = status_code
++        self.content_length = content_length
++        super().__init__(reason)
++
++
++_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
++
++
++def fetch_safe_image(
++    url: str,
++    *,
++    headers: dict | None = None,
++    timeout: float | tuple[float, float] = 15,
++    max_bytes: int = 25 * 1024 * 1024,
++    max_redirects: int = 3,
++    min_bytes: int = 0,
++    req_mod=None,
++    request_kwargs: dict | None = None,
++    require_magic: bool = True,
++) -> tuple[bytes, str, str]:
++    """Download an image safely with SSRF checks, disabled auto-redirects, size cap, and magic validation."""
++    import requests
++    from core.image_codec import decode_image_payload, looks_like_image
++
++    http = req_mod or requests
++    extra_kwargs = dict(request_kwargs or {})
++    current_url = (url or "").strip()
++
++    for _hop in range(max_redirects + 1):
++        verdict = proxy_verdict(current_url)
++        if not verdict.allowed:
++            raise SafeImageFetchError(f"blocked_image_url:{verdict.reason or 'denied'}")
++
++        resp = http.get(
++            current_url,
++            headers=headers,
++            timeout=timeout,
++            stream=True,
++            allow_redirects=False,
++            **extra_kwargs,
++        )
++        try:
++            status = int(getattr(resp, "status_code", 0) or 0)
++            resp_headers = getattr(resp, "headers", None) or {}
++            if status in _REDIRECT_STATUS_CODES:
++                location = resp_headers.get("Location") or resp_headers.get("location")
++                if not location:
++                    raise SafeImageFetchError("http_error", status_code=status)
++                current_url = urljoin(current_url, location)
++                continue
++
++            if status != 200:
++                body_len = 0
++                raw_content = getattr(resp, "_content", None)
++                if isinstance(raw_content, (bytes, bytearray)):
++                    body_len = len(raw_content)
++                raise SafeImageFetchError("http_error", status_code=status, content_length=body_len)
++
++            raw_len = resp_headers.get("Content-Length") or resp_headers.get("content-length")
++            if raw_len is not None:
++                try:
++                    if int(raw_len) > max_bytes:
++                        raise SafeImageFetchError("image_too_large")
++                except (TypeError, ValueError):
++                    pass
++
++            iter_content = getattr(resp, "iter_content", None)
++            if callable(iter_content):
++                buf = bytearray()
++                for chunk in iter_content(chunk_size=65536):
++                    if not chunk:
++                        continue
++                    if len(buf) + len(chunk) > max_bytes:
++                        raise SafeImageFetchError("image_too_large")
++                    buf.extend(chunk)
++                payload = bytes(buf)
++            else:
++                payload = bytes(getattr(resp, "content", b"") or b"")
++                if len(payload) > max_bytes:
++                    raise SafeImageFetchError("image_too_large")
++
++            if min_bytes and len(payload) < min_bytes:
++                raise SafeImageFetchError("payload_too_small", status_code=status, content_length=len(payload))
++
++            try:
++                url_host = (urlparse(current_url).hostname or "").lower()
++            except Exception:
++                url_host = ""
++            if codec_for_host(url_host) is not None:
++                payload = decode_image_payload(url_host, payload)
++
++            if require_magic and not looks_like_image(payload):
++                raise SafeImageFetchError("not_an_image", status_code=status, content_length=len(payload))
++
++            content_type = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "")
++            return payload, content_type, current_url
++        finally:
++            close_fn = getattr(resp, "close", None)
++            if callable(close_fn):
++                close_fn()
++
++    raise SafeImageFetchError("too_many_redirects")
+--- a/core/metatube/client.py
++++ b/core/metatube/client.py
+@@ -78,6 +78,15 @@
+     # Public API methods
+     # ------------------------------------------------------------------
+ 
++    def close(self) -> None:
++        self._session.close()
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        self.close()
++
+     def list_providers(self) -> dict:
+         """
+         GET /v1/providers
+@@ -264,11 +273,12 @@
+     Returns:
+         Best matching dict, or None for empty input.
+     """
+-    if not results:
+-        return None
+-
+-    for r in results:
+-        if "video.dmm.co.jp" in r.get("homepage", ""):
+-            return r
+-
+-    return results[0]
++    first = None
++    for result in results:
++        if not isinstance(result, dict) or not result.get("id"):
++            continue
++        if first is None:
++            first = result
++        if "video.dmm.co.jp" in (result.get("homepage") or ""):
++            return result
++    return first
+--- a/core/metatube/mapper.py
++++ b/core/metatube/mapper.py
+@@ -34,7 +34,7 @@
+     是否相等」是判斷「會不會被 T3a 擋下」的精確 predicate，不是近似值
+     （Opus 審核裁決 4）。
+     """
+-    if not base_url or not image_url:
++    if not base_url or not image_url or not provider or not number:
+         return ""
+ 
+     # ---- Codex PR review P1（2026-08-07）：base_url 的 userinfo 不得外流 ----
+@@ -93,8 +93,8 @@
+     base_url：這次呼叫實際打的 metatube 伺服器（見 core/scraper.py 的
+     _MetatubeShim），用來出生時就綁定 preview_cover_url（CD-113c-4／12／13）。
+     """
+-    provider = info.get("provider", "")
+-    number = info.get("number", "")
++    provider = info.get("provider") or ""
++    number = info.get("number") or ""
+ 
+     logger.debug("map_movie_info provider=%s number=%s", provider, number)
+ 
+@@ -115,31 +115,31 @@
+     # summary 清理
+     summary = clean_metatube_summary(provider, info.get("summary") or "")
+ 
+-    cover_url = info.get("cover_url", "")
++    cover_url = info.get("cover_url") or ""
+     preview_cover_url = _build_preview_cover_url(base_url, provider, number, cover_url)
+ 
+     # CD-126-1／2：cover_url / sample_images 恆為原始網址；代理 URL 住在平行的
+     # preview_* 欄位。組不出代理的劇照格填 ''（不是填原始——同 preview_cover_url
+     # 形狀），讓消費端沿用 `preview || raw`。
+     raw_samples = info.get("preview_images") or []
+-    sample_images = list(raw_samples)
++    sample_images = [url for url in raw_samples if isinstance(url, str) and url]
+     preview_sample_images = [
+-        _build_proxy_image_url(base_url, provider, number, u) or "" for u in raw_samples
++        _build_proxy_image_url(base_url, provider, number, u) or "" for u in sample_images
+     ]
+ 
+     return Video(
+         number=number,
+-        title=info.get("title", ""),
+-        maker=info.get("maker", ""),
+-        director=info.get("director", ""),
+-        label=info.get("label", ""),
+-        series=info.get("series", ""),
++        title=info.get("title") or "",
++        maker=info.get("maker") or "",
++        director=info.get("director") or "",
++        label=info.get("label") or "",
++        series=info.get("series") or "",
+         actresses=actresses,
+         date=date,
+         cover_url=cover_url,
+         preview_cover_url=preview_cover_url,
+-        tags=info.get("genres") or [],
+-        detail_url=info.get("homepage", ""),
++        tags=[g for g in (info.get("genres") or []) if isinstance(g, str) and g],
++        detail_url=info.get("homepage") or "",
+         duration=runtime,
+         sample_images=sample_images,
+         preview_sample_images=preview_sample_images,
 --- a/core/metatube/probe.py
 +++ b/core/metatube/probe.py
 @@ -26,7 +26,7 @@
@@ -142,20 +405,25 @@
  
      Args:
          base_url:       Metatube server base URL (e.g. 'http://192.168.1.10:8900').
-@@ -162,7 +174,11 @@
+@@ -162,10 +174,13 @@
      logger.info('probe_all: probing %d providers via %s', total, redact_metatube_url(base_url))
  
      def _worker(name: str) -> tuple[str, bool]:
 -        """Worker: create own client, run probe_provider, return (name, result)."""
+-        client = MetatubeHttpClient(base_url, token)
+-        ok = probe_provider(client, name)
+-        return name, ok
 +        """Probe canary providers; others return fixed results without probing."""
 +        if classify_provider(name) == 'unknown':
 +            return name, True
 +        if classify_provider(name) == 'known_failing':
 +            return name, False
-         client = MetatubeHttpClient(base_url, token)
-         ok = probe_provider(client, name)
-         return name, ok
-@@ -177,16 +193,18 @@
++        with MetatubeHttpClient(base_url, token) as client:
++            return name, probe_provider(client, name)
+ 
+     with ThreadPoolExecutor(max_workers=10) as executor:
+         future_to_name = {
+@@ -177,16 +192,18 @@
          for future in as_completed(future_to_name):
              name, ok = future.result()
              results[name] = ok
@@ -176,6 +444,38 @@
  
              # Notify progress in main thread (serialised, no race)
              if on_progress is not None:
+--- a/core/metatube/validation.py
++++ b/core/metatube/validation.py
+@@ -29,6 +29,7 @@
+ _ERR_DOT_LOCAL = "不允許連線至 mDNS（.local）位址。"
+ _ERR_LOOPBACK = "不允許連線至迴路位址。"
+ _ERR_LINK_LOCAL = "不允許連線至鏈路本地位址。"
++_ERR_BLOCKED = "不允許連線至保留或無效的網路位址。"
+ _ERR_PRIVATE = "不允許連線至私有網路位址（請開啟「允許區域網路」選項）。"
+ _ERR_RESOLVE = "無法解析主機名稱，連線已拒絕。"
+ 
+@@ -41,14 +42,18 @@
+     """
+     Return an error string if the IP is blocked, or None if it passes.
+ 
+-    Loopback and link-local are ALWAYS blocked regardless of allow_lan.
+-    Private (RFC1918 / fc00::/7) is blocked only when allow_lan=False.
++    Loopback, link-local, unspecified, multicast, and reserved addresses are ALWAYS
++    blocked regardless of allow_lan. Non-global / private (RFC1918 / CGNAT / fc00::/7)
++    addresses are blocked when allow_lan=False.
+     """
++    ip = getattr(ip, "ipv4_mapped", None) or ip
+     if ip.is_loopback:
+         return _ERR_LOOPBACK
+     if ip.is_link_local:
+         return _ERR_LINK_LOCAL
+-    if ip.is_private:
++    if ip.is_unspecified or ip.is_multicast or ip.is_reserved:
++        return _ERR_BLOCKED
++    if ip.is_private or not ip.is_global:
+         if not allow_lan:
+             return _ERR_PRIVATE
+     return None
 --- a/core/proxy_policy.py
 +++ b/core/proxy_policy.py
 @@ -18,13 +18,15 @@
@@ -324,6 +624,184 @@
 +        return None
 +    finally:
 +        session.close()
+--- a/core/scrapers/actress/gfriends.py
++++ b/core/scrapers/actress/gfriends.py
+@@ -5,6 +5,7 @@
+ """
+ 
+ from typing import Optional
++from urllib.parse import quote
+ import requests
+ from core.proxy_policy import proxy_kwargs
+ 
+@@ -85,7 +86,9 @@
+     都 fallback 原版，避免 flaky timeout 讓整個 lookup abort。
+     """
+     # AI-Fix 優先（人工增強版）
+-    ai_fix_url = f"{CDN_BASE}/{folder}/AI-Fix-{name}.jpg"
++    directory = f"{CDN_BASE}/{quote(folder, safe='')}"
++    filename = quote(name, safe='') + ".jpg"
++    ai_fix_url = f"{directory}/AI-Fix-{filename}"
+     try:
+         resp = requests.head(ai_fix_url, timeout=3, **proxy_kwargs('actress'))
+         if resp.status_code == 200:
+@@ -95,7 +98,7 @@
+         pass
+ 
+     # Fallback 原版
+-    url = f"{CDN_BASE}/{folder}/{name}.jpg"
++    url = f"{directory}/{filename}"
+     try:
+         resp2 = requests.head(url, timeout=3, **proxy_kwargs('actress'))
+         if resp2.status_code == 200:
+--- a/core/scrapers/actress/orchestrator.py
++++ b/core/scrapers/actress/orchestrator.py
+@@ -9,9 +9,11 @@
+     TD-1     : current_age computed from text.birth, never read from source
+ """
+ 
++import time
+ import unicodedata
+ from collections import namedtuple
+ from datetime import datetime
++from threading import Lock
+ from typing import Optional, Dict
+ 
+ from core.logger import get_logger
+@@ -103,6 +105,7 @@
+ 
+ # Cache 結構（模組層級變數）
+ _cache = {}          # key: str (正規化女優名), value: dict (profile + timestamp)
++_cache_lock = Lock()
+ _CACHE_TTL = 3600    # 1 小時
+ _FETCH_BUDGET_S = 5  # 五路並行抓取的共享預算（秒）；於 _fetch_all_sources 函式體內讀取
+ 
+@@ -135,17 +138,18 @@
+ 
+ def get_cached_profile(name: str) -> Optional[dict]:
+     """公開 cache 讀取 — 回傳 cached profile dict 或 None（不觸發 scrape）"""
+-    import time
+     key = _normalize_name(name)
+-    entry = _cache.get(key)
+-    if entry and (time.time() - entry["timestamp"]) < _CACHE_TTL:
+-        return entry["data"]
++    with _cache_lock:
++        entry = _cache.get(key)
++        if entry is not None:
++            if time.monotonic() - entry['timestamp'] < _CACHE_TTL:
++                return entry['data']
++            del _cache[key]
+     return None
+ 
+ 
+ def _fetch_all_sources(name: str, makers: list = None) -> dict:
+     """Fetch five raw sources in parallel within a shared five-second budget."""
+-    import time
+     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+     from core.scrapers.actress.xcity import scrape_xcity
+     from core.scrapers.actress.wiki_ja import scrape_wiki_ja
+@@ -241,16 +245,9 @@
+ 
+ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
+     """Return a merged actress profile and preserve the legacy return shape."""
+-    import time
+-
+-    # Cache 檢查
+-    cache_key = _normalize_name(name)
+-    if cache_key in _cache:
+-        cached = _cache[cache_key]
+-        if time.time() - cached['timestamp'] < _CACHE_TTL:
+-            return ProfileResult(data=cached['data'], timed_out=False)
+-        else:
+-            del _cache[cache_key]  # 過期清理
++    cached = get_cached_profile(name)
++    if cached is not None:
++        return ProfileResult(data=cached, timed_out=False)
+ 
+     sources = _fetch_all_sources(name, makers)
+     xcity_result = sources["xcity"]
+@@ -323,10 +320,8 @@
+         "hobby":    (text or {}).get("hobby"),
+     }
+ 
+-    # Cache 寫入
+-    _cache[cache_key] = {
+-        'data': result,
+-        'timestamp': time.time()
+-    }
+-
+-    return ProfileResult(data=result, timed_out=False)
++    if not sources.timed_out:
++        with _cache_lock:
++            _cache[_normalize_name(name)] = {'data': result, 'timestamp': time.monotonic()}
++
++    return ProfileResult(data=result, timed_out=sources.timed_out)
+--- a/core/scrapers/avsox.py
++++ b/core/scrapers/avsox.py
+@@ -123,18 +123,20 @@
+         搜尋番號，遍歷 data 用 _number_match 比對，回首個命中 movieId 或 None。
+         """
+         result = self._api_post("/javu/data/api/search", [{"search": number, "lang": "cn"}, 60, 1])
+-        for d in result.get("data", []):
+-            fan_hao = d.get("movieFanHao", "")
++        for d in result.get("data") or []:
++            if not isinstance(d, dict):
++                continue
++            fan_hao = d.get("movieFanHao") or ""
+             if self._number_match(fan_hao, number):
+                 return d.get("movieId")
+         return None
+ 
+-    def _get_movie(self, movie_id: str) -> dict:
++    def _get_movie(self, movie_id: str) -> Optional[dict]:
+         """
+         呼叫 getMovie API，回 data dict。
+         """
+         result = self._api_post("/javu/data/api/getMovie", [movie_id, "cn"])
+-        return result["data"]
++        return result.get("data")
+ 
+     def _build_video(self, number: str, base: str, data: dict) -> Video:
+         """
+@@ -146,19 +148,20 @@
+         series = (data.get("series") or {}).get("seriesName", "") or ""
+         actresses = [
+             Actress(name=s["starName"])
+-            for s in data.get("star", [])
+-            if s.get("starName")
++            for s in (data.get("star") or [])
++            if isinstance(s, dict) and s.get("starName")
+         ]
+-        tags = [g["genreName"] for g in data.get("genre", []) if g.get("genreName")]
++        tags = [g["genreName"] for g in (data.get("genre") or [])
++                if isinstance(g, dict) and g.get("genreName")]
+         detail_url = f"{base}/cn/movies/{data['movieId']}"
+ 
+         return Video(
+             number=number,
+-            title=data.get("title_ja", ""),
++            title=data.get("title_ja") or "",
+             actresses=actresses,
+-            date=data.get("releaseDate", ""),
++            date=data.get("releaseDate") or "",
+             maker=maker,
+-            cover_url=data.get("posterLarge", ""),
++            cover_url=data.get("posterLarge") or "",
+             tags=tags,
+             source=self.source_name,
+             detail_url=detail_url,
+@@ -181,7 +184,10 @@
+         movie_id = self._search_movie_id(number)
+         if not movie_id:
+             return None  # 查無此番號（個別下架/未收；None 或空字串皆視為未命中）
+-        return self._build_video(number, base, self._get_movie(movie_id))
++        data = self._get_movie(movie_id)
++        if not data or not data.get("movieId"):
++            return None
++        return self._build_video(number, base, data)
+ 
+     def search(self, raw: str) -> Optional[Video]:
+         """
 --- a/core/scrapers/d2pass.py
 +++ b/core/scrapers/d2pass.py
 @@ -30,6 +30,11 @@
@@ -338,6 +816,58 @@
  
  
  class D2PassScraper(BaseScraper):
+@@ -151,7 +156,7 @@
+         Returns:
+             Video 物件，解析失敗返回 None
+         """
+-        if not data.get('Status', False):
++        if not data or not data.get('Status', False):
+             return None
+ 
+         title = data.get('Title') or data.get('TitleEn') or ''
+@@ -169,7 +174,7 @@
+             actress_names = [
+                 v.get('NameJa') or v.get('NameEn', '')
+                 for v in actress_list.values()
+-                if v.get('NameJa') or v.get('NameEn')
++                if isinstance(v, dict) and (v.get('NameJa') or v.get('NameEn'))
+             ]
+ 
+         actresses = [Actress(name=name) for name in actress_names if name]
+@@ -184,7 +189,7 @@
+         # 標籤（日文名優先）
+         tags = data.get('UCNAME') or data.get('UCNAMEEn') or []
+         # 過濾解析度標籤（如 "720p", "1080p"）
+-        tags = [t for t in tags if not re.match(r'^\d+p$', t)]
++        tags = [t for t in tags if isinstance(t, str) and t and not re.match(r'^\d+p$', t)]
+ 
+         # 詳情頁 URL
+         detail_url = self.SITE_DETAIL_URL[site].format(id=movie_id)
+@@ -212,13 +217,13 @@
+                 pass
+ 
+         # SampleImages
+-        sample_images: list = data.get('SampleImages') or []
++        sample_images: list = [u for u in (data.get('SampleImages') or []) if isinstance(u, str) and u]
+ 
+         return Video(
+             number=movie_id,
+             title=title,
+             actresses=actresses,
+-            date=data.get('Release', ''),
++            date=data.get('Release') or '',
+             maker='',  # D2Pass JSON 無片商欄位
+             cover_url=cover_url,
+             tags=tags,
+@@ -310,7 +315,7 @@
+                 block = m.group(1)
+                 tags = [t.strip() for t in re.findall(r'<a[^>]*>([^<]+)</a>', block) if t.strip()]
+                 # 過濾解析度標籤
+-                tags = [t for t in tags if not re.match(r'^\d+p$', t)]
++                tags = [t for t in tags if isinstance(t, str) and t and not re.match(r'^\d+p$', t)]
+ 
+             # Gallery — images/l/NNN.jpg pattern（去重保序）
+             nums = re.findall(r'images/l/(\d{3})\.jpg', html_text)
 @@ -374,6 +379,9 @@
              Video 物件，找不到返回 None
          """
@@ -350,12 +880,13 @@
          for site in site_order:
 --- /dev/null
 +++ b/core/scrapers/jable.py
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,300 @@
 +"""Jable.tv scraper backed by the shared Cloudflare transport."""
 +from __future__ import annotations
 +
 +import re
 +from typing import Optional
++from urllib.parse import urljoin
 +
 +from bs4 import BeautifulSoup
 +
@@ -420,13 +951,9 @@
 +        raise CfChallengeRequired("Jable Cloudflare verification is required")
 +
 +
-+def _normalise_image_url(value: str) -> str:
++def _normalise_image_url(value: str, detail_url: str) -> str:
 +    value = (value or "").strip()
-+    if value.startswith("//"):
-+        return f"https:{value}"
-+    if value.startswith("/"):
-+        return f"{BASE_URL}{value}"
-+    return value
++    return urljoin(detail_url, value) if value else ""
 +
 +
 +def _extract_actresses(soup: BeautifulSoup) -> list[str]:
@@ -559,12 +1086,13 @@
 +    title = strip_number_prefix(_clean_text(raw_title), number)
 +
 +    poster = soup.select_one("video[poster]")
-+    cover_url = (
++    cover_url = _normalise_image_url(
 +        _meta_content(soup, property_name="og:image")
-+        or _normalise_image_url(poster.get("poster", "") if poster else "")
++        or (poster.get("poster", "") if poster else ""),
++        detail_url,
 +    )
 +
-+    if not title and not cover_url:
++    if not title:
 +        return None
 +
 +    description_node = soup.select_one(".description, .video-description")

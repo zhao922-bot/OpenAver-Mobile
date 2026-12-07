@@ -236,7 +236,7 @@ def test_native_dialogs_use_the_open_aver_theme():
 
     assert "Theme.OpenAverMobile.Dialog" in themes
     assert activity.count("NativeUiTheme.dialogStyle(MainActivity.this)") == 3
-    assert player.count("NativeUiTheme.dialogStyle(activity)") == 3
+    assert player.count("NativeUiTheme.dialogStyle(activity)") == 4
     assert "android.R.style.Theme_Material_Dialog_Alert" not in activity
     assert "android.R.style.Theme_Material_Dialog_Alert" not in player
 

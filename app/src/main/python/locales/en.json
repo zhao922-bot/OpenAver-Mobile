@@ -2956,7 +2956,9 @@
     "database": {
       "missing": "Database not found; generate the list first",
       "export_failed": "Database export failed",
-      "import_too_large": "The backup exceeds 256 MB and cannot be imported",
+      "import_too_large": "The backup ZIP exceeds {size} MiB",
+      "unpacked_too_large": "The unpacked database backup exceeds {size} MiB",
+      "rollback_no_space": "Free some storage to back up the current database before restoring",
       "import_invalid_zip": "The backup ZIP is invalid or contains unsafe files",
       "import_invalid_manifest": "The backup manifest is invalid or does not match the database file",
       "import_version_unsupported": "This backup version is not supported by the current app",
@@ -3164,6 +3166,7 @@
     "translate": {
       "disabled": "Translation is not enabled",
       "empty_result": "The translation result is empty",
+      "truncated": "The translation was cut short. Please try again.",
       "config_invalid": "Translation settings are invalid. Check the API key configuration.",
       "failed": "Translation failed",
       "ollama_timeout": "Ollama connection timed out",

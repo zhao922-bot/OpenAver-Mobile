@@ -352,31 +352,28 @@ void main() {
     );
   });
 
-  testWidgets('M5: SearchResultDetailPage propagates VideoDetailPage deletion and tag/text filters', (
+  testWidgets('M5: SearchResultDetailPage propagates VideoDetailPage tag/text filters', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(800, 1400);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
 
-    final deleted = <String>[];
     final api = ApiClient(
       port: 8765,
       token: 't',
       httpClientAdapter: _MockAdapter((opts) {
         return switch (opts.path) {
-          '/api/showcase/video' => opts.method == 'DELETE'
-              ? _jsonRes({'success': true, 'deleted': 1})
-              : _jsonRes({
-                  'success': true,
-                  'video': {
-                    'path': 'file:///lib/ABC-123.mp4',
-                    'number': 'ABC-123',
-                    'title': 'Movie A',
-                    'maker': 'StudioZ',
-                    'tags': ['Drama'],
-                  },
-                }),
+          '/api/showcase/video' => _jsonRes({
+            'success': true,
+            'video': {
+              'path': 'file:///lib/ABC-123.mp4',
+              'number': 'ABC-123',
+              'title': 'Movie A',
+              'maker': 'StudioZ',
+              'tags': ['Drama'],
+            },
+          }),
           '/api/showcase/video/plot' => _jsonRes({'success': true, 'plot': ''}),
           _ => _jsonRes({'success': true}),
         };
@@ -404,7 +401,6 @@ void main() {
       wishlistedNumbers: const {},
       onToggleWishlist: (_) async => false,
       onSearchActor: (_) {},
-      onLocalVideoDeleted: deleted.add,
     );
 
     await tester.pumpWidget(
@@ -465,24 +461,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(container.read(showcaseSearchTextFilterProvider), 'StudioZ');
     expect(container.read(activeTabProvider), 0);
-
-    // 3) Deleting video updates local status and triggers onLocalVideoDeleted
-    await tester.tap(find.text('PushDetail'));
-    await tester.pumpAndSettle();
-    final viewInLib3 = find.text(_strings.viewInLibrary);
-    await tester.ensureVisible(viewInLib3);
-    await tester.pumpAndSettle();
-    await tester.tap(viewInLib3);
-    await tester.pumpAndSettle();
-    final removeBtn = find.text(_strings.removeFromDb);
-    await tester.ensureVisible(removeBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(removeBtn);
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(FilledButton, _strings.confirmRemove));
-    await tester.pumpAndSettle();
-    expect(deleted, ['file:///lib/ABC-123.mp4']);
-    expect(find.text(_strings.viewInLibrary), findsNothing);
   });
 
   testWidgets('L2: ActressDetailPage evicts unversioned canonical /api/actresses/photo/<name>', (

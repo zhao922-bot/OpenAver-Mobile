@@ -41,6 +41,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   bool _playbackFailed = false;
   bool _acceptPlayerErrors = false;
   bool _disposed = false;
+  bool _externalHandoffPending = false;
   int _loadGeneration = 0;
   int _orientationEpoch = 0;
   String? _loadedPath;
@@ -208,6 +209,66 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     setState(() => _playbackFailed = true);
   }
 
+  Future<void> _openInExternalPlayer() async {
+    if (_externalHandoffPending || _currentPart >= widget.partPaths.length) {
+      return;
+    }
+    final part = _currentPart;
+    final path = widget.partPaths[part];
+    final generation = _loadGeneration;
+    final messenger = ScaffoldMessenger.of(context);
+    final strings = ref.read(stringsProvider);
+
+    bool isCurrent() =>
+        mounted &&
+        !_disposed &&
+        generation == _loadGeneration &&
+        part == _currentPart &&
+        part < widget.partPaths.length &&
+        widget.partPaths[part] == path;
+
+    setState(() => _externalHandoffPending = true);
+    try {
+      await handOffPlayback(
+        wasPlaying: _player.state.playing && !_player.state.completed,
+        isCurrent: isCurrent,
+        pause: _player.pause,
+        open: () async {
+          try {
+            return await NativeBridge.instance.openExternalPlayer(
+              path: path,
+              allowFallback: false,
+            );
+          } catch (_) {
+            if (isCurrent()) {
+              messenger.showSnackBar(
+                SnackBar(
+                  content: Text(strings.externalPlayerUnavailable),
+                  duration: const Duration(seconds: 2),
+                ),
+              );
+            }
+            rethrow;
+          }
+        },
+        resume: () async {
+          final lifecycle = WidgetsBinding.instance.lifecycleState;
+          if (!_playbackFailed &&
+              !_player.state.playing &&
+              !_player.state.completed &&
+              (lifecycle == AppLifecycleState.resumed ||
+                  lifecycle == AppLifecycleState.inactive)) {
+            await _player.play();
+          }
+        },
+      );
+    } finally {
+      if (mounted && !_disposed) {
+        setState(() => _externalHandoffPending = false);
+      }
+    }
+  }
+
   Future<void> _toggleLandscape() async {
     final epoch = ++_orientationEpoch;
     _landscape = !_landscape;
@@ -325,25 +386,11 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                   onPressed: _toggleLandscape,
                 ),
                 IconButton(
+                  tooltip: strings.externalPlayer,
                   icon: const Icon(Icons.open_in_new_rounded),
-                  onPressed: () async {
-                    if (widget.partPaths.isEmpty) return;
-                    _player.pause();
-                    final messenger = ScaffoldMessenger.of(context);
-                    final strings = ref.read(stringsProvider);
-                    final opened = await NativeBridge.instance.openExternalPlayer(
-                      path: widget.partPaths[_currentPart],
-                      allowFallback: false,
-                    );
-                    if (!opened && mounted) {
-                      messenger.showSnackBar(
-                        SnackBar(
-                          content: Text(strings.externalPlayerUnavailable),
-                          duration: const Duration(seconds: 2),
-                        ),
-                      );
-                    }
-                  },
+                  onPressed: _externalHandoffPending
+                      ? null
+                      : _openInExternalPlayer,
                 ),
               ],
             ),
@@ -445,4 +492,29 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       child: page,
     );
   }
+}
+
+@visibleForTesting
+Future<bool> handOffPlayback({
+  required bool wasPlaying,
+  required bool Function() isCurrent,
+  required Future<void> Function() pause,
+  required Future<bool> Function() open,
+  required Future<void> Function() resume,
+}) async {
+  try {
+    if (wasPlaying) await pause();
+    if (!isCurrent()) return false;
+    if (await open()) return true;
+  } catch (error) {
+    debugPrint('External player handoff failed: ${error.runtimeType}');
+  }
+  if (wasPlaying && isCurrent()) {
+    try {
+      await resume();
+    } catch (error) {
+      debugPrint('Could not resume built-in playback: ${error.runtimeType}');
+    }
+  }
+  return false;
 }

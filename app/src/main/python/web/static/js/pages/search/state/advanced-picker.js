@@ -102,7 +102,7 @@ export function searchStateAdvancedPicker() {
             // 上面 currentIndex/searchResults 已改寫，persistence.js 的 $watch 會偵測到
             // 候選改變並呼叫 _resetPendingEdits()（連 editingActors 一起清，舊版這裡漏了）。
             this._resetCoverState();
-            this.addingTag = false;
+            this.cancelAddTag?.();
         },
 
         // OQ-3：metatube 來源 + 非番號 + 空結果 → 軟提示（scaffold）

@@ -18,7 +18,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urljoin, urlparse
 
 from core.public_target import check_public
 
@@ -436,3 +436,112 @@ def is_metatube_relay_url(url: str) -> bool:
             return False
         return True
     return False
+
+
+class SafeImageFetchError(ValueError):
+    """Raised when safe image download fails validation or HTTP check."""
+
+    def __init__(self, reason: str, *, status_code: int | None = None, content_length: int = 0) -> None:
+        self.reason = reason
+        self.status_code = status_code
+        self.content_length = content_length
+        super().__init__(reason)
+
+
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+def fetch_safe_image(
+    url: str,
+    *,
+    headers: dict | None = None,
+    timeout: float | tuple[float, float] = 15,
+    max_bytes: int = 25 * 1024 * 1024,
+    max_redirects: int = 3,
+    min_bytes: int = 0,
+    req_mod=None,
+    request_kwargs: dict | None = None,
+    require_magic: bool = True,
+) -> tuple[bytes, str, str]:
+    """Download an image safely with SSRF checks, disabled auto-redirects, size cap, and magic validation."""
+    import requests
+    from core.image_codec import decode_image_payload, looks_like_image
+
+    http = req_mod or requests
+    extra_kwargs = dict(request_kwargs or {})
+    current_url = (url or "").strip()
+
+    for _hop in range(max_redirects + 1):
+        verdict = proxy_verdict(current_url)
+        if not verdict.allowed:
+            raise SafeImageFetchError(f"blocked_image_url:{verdict.reason or 'denied'}")
+
+        resp = http.get(
+            current_url,
+            headers=headers,
+            timeout=timeout,
+            stream=True,
+            allow_redirects=False,
+            **extra_kwargs,
+        )
+        try:
+            status = int(getattr(resp, "status_code", 0) or 0)
+            resp_headers = getattr(resp, "headers", None) or {}
+            if status in _REDIRECT_STATUS_CODES:
+                location = resp_headers.get("Location") or resp_headers.get("location")
+                if not location:
+                    raise SafeImageFetchError("http_error", status_code=status)
+                current_url = urljoin(current_url, location)
+                continue
+
+            if status != 200:
+                body_len = 0
+                raw_content = getattr(resp, "_content", None)
+                if isinstance(raw_content, (bytes, bytearray)):
+                    body_len = len(raw_content)
+                raise SafeImageFetchError("http_error", status_code=status, content_length=body_len)
+
+            raw_len = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+            if raw_len is not None:
+                try:
+                    if int(raw_len) > max_bytes:
+                        raise SafeImageFetchError("image_too_large")
+                except (TypeError, ValueError):
+                    pass
+
+            iter_content = getattr(resp, "iter_content", None)
+            if callable(iter_content):
+                buf = bytearray()
+                for chunk in iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise SafeImageFetchError("image_too_large")
+                    buf.extend(chunk)
+                payload = bytes(buf)
+            else:
+                payload = bytes(getattr(resp, "content", b"") or b"")
+                if len(payload) > max_bytes:
+                    raise SafeImageFetchError("image_too_large")
+
+            if min_bytes and len(payload) < min_bytes:
+                raise SafeImageFetchError("payload_too_small", status_code=status, content_length=len(payload))
+
+            try:
+                url_host = (urlparse(current_url).hostname or "").lower()
+            except Exception:
+                url_host = ""
+            if codec_for_host(url_host) is not None:
+                payload = decode_image_payload(url_host, payload)
+
+            if require_magic and not looks_like_image(payload):
+                raise SafeImageFetchError("not_an_image", status_code=status, content_length=len(payload))
+
+            content_type = str(resp_headers.get("Content-Type") or resp_headers.get("content-type") or "")
+            return payload, content_type, current_url
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    raise SafeImageFetchError("too_many_redirects")

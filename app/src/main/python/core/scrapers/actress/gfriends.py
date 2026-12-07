@@ -5,6 +5,7 @@ gfriends CDN 查表模組
 """
 
 from typing import Optional
+from urllib.parse import quote
 import requests
 from core.proxy_policy import proxy_kwargs
 
@@ -85,7 +86,9 @@ def _check_gfriends_url(folder: str, name: str) -> Optional[str]:
     都 fallback 原版，避免 flaky timeout 讓整個 lookup abort。
     """
     # AI-Fix 優先（人工增強版）
-    ai_fix_url = f"{CDN_BASE}/{folder}/AI-Fix-{name}.jpg"
+    directory = f"{CDN_BASE}/{quote(folder, safe='')}"
+    filename = quote(name, safe='') + ".jpg"
+    ai_fix_url = f"{directory}/AI-Fix-{filename}"
     try:
         resp = requests.head(ai_fix_url, timeout=3, **proxy_kwargs('actress'))
         if resp.status_code == 200:
@@ -95,7 +98,7 @@ def _check_gfriends_url(folder: str, name: str) -> Optional[str]:
         pass
 
     # Fallback 原版
-    url = f"{CDN_BASE}/{folder}/{name}.jpg"
+    url = f"{directory}/{filename}"
     try:
         resp2 = requests.head(url, timeout=3, **proxy_kwargs('actress'))
         if resp2.status_code == 200:

@@ -24,6 +24,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from core.ai_services import faces_recompute, faces_state, similar_index, similar_state
+from core.ai_services.connections import validate_ai_base_url
 from core.ai_services.samples import (
     DIFF_MAX,
     DIM_MAX,
@@ -170,6 +171,8 @@ def _faces_status() -> dict:
         except ValueError:
             last = None
     degraded = bool(snap["degraded"])
+    faces_cfg = (config.get("ai_services") or {}).get("faces") or {}
+    out["provider"] = str(faces_cfg.get("provider") or "endpoint")
     out["using"] = "external" if (active and not degraded) else "local"
     out["observed"] = snap["observed_model"] is not None or last is not None
     out["last_success_at"] = last
@@ -206,6 +209,8 @@ async def similar_test(body: SimilarTestRequest | None = None):
     req = body or SimilarTestRequest()
     config = await asyncio.to_thread(load_config)
     cfg = _resolve_similar_cfg(req, config)
+    if validate_ai_base_url(cfg.url) is not None:
+        return {"ok": False, "elapsed_ms": 0, "kind": "connection", "check": "url"}
     result = await asyncio.to_thread(run_consistency_test, cfg)
     if _is_stored_target(cfg, config):
         await asyncio.to_thread(_observe_test_result, result)
@@ -270,6 +275,8 @@ async def faces_test(body: FacesTestRequest | None = None):
     req = body or FacesTestRequest()
     config = await asyncio.to_thread(load_config)
     cfg = _resolve_faces_cfg(req, config)
+    if validate_ai_base_url(cfg.url) is not None:
+        return {"ok": False, "elapsed_ms": 0, "kind": "connection", "check": "url", "boxes": [], "detection_verified": False}
     kwargs = {"image_data_uri": req.image_data_uri} if req.image_data_uri else {}
     result = await asyncio.to_thread(run_faces_test, cfg, **kwargs)
     if _is_stored_faces_target(cfg, config):
@@ -292,6 +299,8 @@ async def faces_models(body: FacesTestRequest):
     from core.ai_services.cloud_protocols import endpoint_url
     cfg = _resolve_faces_cfg(body, await asyncio.to_thread(load_config))
     if cfg.provider != "openai":
+        return {"success": False, "models": []}
+    if validate_ai_base_url(cfg.url) is not None:
         return {"success": False, "models": []}
     try:
         base = endpoint_url(cfg.url, "/chat/completions").removesuffix("/chat/completions")

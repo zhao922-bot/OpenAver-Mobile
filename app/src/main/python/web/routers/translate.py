@@ -142,6 +142,14 @@ async def translate_title(request: TranslateRequest) -> dict:
             }
 
         except TranslateError as e:
+            if e.kind == "truncated":
+                message = _translate_text(locale, "truncated")
+                return {
+                    "success": False,
+                    "reason": "truncated",
+                    "error": message,
+                    "message": message,
+                }
             return {
                 "success": False,
                 "error": _translate_text(locale, "empty_result"),

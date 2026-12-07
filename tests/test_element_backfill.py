@@ -431,14 +431,16 @@ def test_detail_rejects_unresolved_scope_without_fetching(library, tmp_path, mon
     assert not file.with_suffix('.nfo').exists() and not library.calls
 
 
-def test_detail_legacy_managed_shared_sidecar_and_samples_preserve_both_rows(library, tmp_path):
+@pytest.mark.parametrize('native_path', [False, True], ids=['uri', 'native-alias'])
+def test_detail_legacy_managed_shared_sidecar_and_samples_preserve_both_rows(library, tmp_path, native_path):
     output = tmp_path / 'output'
     managed = output / 'Shared'
     managed.mkdir(parents=True)
     library.config['gallery']['directories'] = [{'path':str(library.media), 'readonly':True, 'output_path':str(output)}]
     library.config['scraper'] = {'external_manager':'jellyfin'}
     store = to_file_uri(str(managed))
-    _, first = library.add(name='ABC-123-cd1', output_dir=store, tags=['one'])
+    first_output = managed.as_posix() if native_path else store
+    _, first = library.add(name='ABC-123-cd1', output_dir=first_output, tags=['one'])
     _, second = library.add(name='ABC-123-cd2', output_dir=store, tags=['two'])
     nfo = managed / 'shared.nfo'
     old = b'<movie><plot>Shared</plot><genre>Old</genre></movie>'

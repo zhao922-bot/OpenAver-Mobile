@@ -9,6 +9,7 @@ strongest group's weighted-average position is returned.
 """
 import ctypes
 import math
+from contextlib import ExitStack
 import os
 import sys
 import threading
@@ -421,24 +422,26 @@ def detect_focal_with_status(fs_path, ratio, work_width=MAX_IMAGE_WIDTH,
                              timeout_s=0):
     """Return (focal, status) where status is found/no_face/timeout/failed."""
     try:
-        img = Image.open(fs_path)
-        w, h = img.size
-        if w > work_width:
-            nh = max(1, int(round(work_width * h / w)))
-            work = img.resize((work_width, nh), Image.NEAREST)
-        else:
-            work = img
-        ww, wh = work.size
+        with ExitStack() as stack:
+            img = stack.enter_context(Image.open(fs_path))
+            w, h = img.size
+            if w > work_width:
+                nh = max(1, int(round(work_width * h / w)))
+                work = img.resize((work_width, nh), Image.NEAREST)
+                stack.callback(work.close)
+            else:
+                work = img
+            ww, wh = work.size
 
-        if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
-            timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
-            return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
+            if sys.platform == 'android' or os.environ.get('OPENAVER_FOCAL_NATIVE') == '1':
+                timeout_ms = max(0, int(float(timeout_s or 0) * 1000))
+                return _native_detect_focal_status(work, timeout_ms, ratio=ratio)
 
-        faces = detect_faces(work)  # single-angle only (CD-98a-2)
+            faces = detect_faces(work)  # single-angle only (CD-98a-2)
 
-        axis = _dominant_axis_by_ratio(ww, wh, ratio)
-        focal = _cluster_and_select_2d(ww, wh, faces, axis)
-        return focal, "found" if focal is not None else "no_face"
+            axis = _dominant_axis_by_ratio(ww, wh, ratio)
+            focal = _cluster_and_select_2d(ww, wh, faces, axis)
+            return focal, "found" if focal is not None else "no_face"
     except Exception as e:
         logger.warning(f"detect_focal failed for {fs_path}: {e}")
         return None, "failed"

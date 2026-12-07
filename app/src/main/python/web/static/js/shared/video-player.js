@@ -21,10 +21,8 @@ export function openVideoPlayer(path, options = {}) {
         return true;
     }
 
-    window.open(
-        '/api/gallery/player?path=' + encodeURIComponent(value),
-        '_blank'
-    );
+    const scanFilters = options.scanFilters ? '&scan_filters=true' : '';
+    window.open('/api/gallery/player?path=' + encodeURIComponent(value) + scanFilters, '_blank');
     return true;
 }
 

@@ -19,6 +19,12 @@ from core.path_utils import uri_to_local_fs_path
 
 @dataclass
 class EnrichResult:
+    """Overall outcome, completed file writes, and confirmed metadata fills.
+
+    A failed database update can leave the NFO, cover, or samples on disk.
+    The write flags and counts record that work even when success is false.
+    """
+
     success: bool
     nfo_written: bool
     cover_written: bool

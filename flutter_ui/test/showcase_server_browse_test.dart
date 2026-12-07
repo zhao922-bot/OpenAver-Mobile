@@ -166,6 +166,16 @@ void main() {
               'success': true,
               'video': _video('TGT-002', path: targetPath),
             };
+          case '/api/user-rating':
+            expect(options.data, {'file_path': targetPath, 'picked': true});
+            return {
+              'success': true,
+              'picked': true,
+              'changed': 1,
+              'results': [
+                {'path': targetPath, 'ok': true},
+              ],
+            };
           default:
             return {'success': true};
         }

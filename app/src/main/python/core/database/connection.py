@@ -218,6 +218,7 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
             release_date TEXT,
             mtime REAL,
             nfo_mtime REAL,
+            nfo_user_tags_mtime REAL,
             scrape_attempted_at REAL DEFAULT 0,
             auto_focal TEXT DEFAULT '',
             crop_mode TEXT NOT NULL DEFAULT 'auto',
@@ -393,10 +394,14 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
     # Migration: 加入 Phase 41b user_tags 欄位
     if 'user_tags' not in existing_cols:
         cursor.execute("ALTER TABLE videos ADD COLUMN user_tags TEXT DEFAULT '[]'")
+    # Until an NFO tag observation has been recorded, scans use the legacy nfo_mtime.
+    if 'nfo_user_tags_mtime' not in existing_cols:
+        cursor.execute("ALTER TABLE videos ADD COLUMN nfo_user_tags_mtime REAL")
 
     # Migration: 加入 89a output_dir 欄位
     if 'output_dir' not in existing_cols:
         cursor.execute("ALTER TABLE videos ADD COLUMN output_dir TEXT DEFAULT ''")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_videos_output_dir ON videos(output_dir COLLATE NOCASE)")
 
     # Migration: 加入 89b scrape_attempted_at 欄位 + 一次性 backfill
     if 'scrape_attempted_at' not in existing_cols:

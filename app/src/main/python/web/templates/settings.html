@@ -1677,9 +1677,12 @@
                             {{ t('settings.system.database_backup_label') }}
                             <small class="settings-hint">{{ t('settings.system.database_backup_hint') }}</small>
                         </label>
+                        <iframe name="database-export" class="hidden"
+                                title="{{ t('settings.system.database_backup_label') }}"
+                                @load="showDatabaseExportError($event)"></iframe>
                         <a class="btn btn-sm btn-outline btn-neutral"
                            href="/api/database/export"
-                           download>
+                           target="database-export">
                             <i class="bi bi-database-down"></i>
                             {{ t('settings.system.database_backup_action') }}
                         </a>

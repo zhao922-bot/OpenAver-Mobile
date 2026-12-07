@@ -3,7 +3,9 @@ web/routers/custom_sources.py — TASK-165-T5
 ============================================
 自訂來源 HTTP 路由：六個端點，只做 HTTP 轉換，業務全在 core.custom_source.service。
 """
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -33,10 +35,39 @@ class ApplicableRequest(BaseModel):
     number: str
 
 
-def _limit_body(request: Request):
-    length = request.headers.get("content-length", "")
-    if length.isdigit() and int(length) > MAX_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="檔案超過 256 KiB，請縮小後重傳")
+async def _read_source_body(request: Request) -> bytes:
+    too_large = "檔案超過 256 KiB，請縮小後重傳"
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            declared = int(length)
+        except ValueError:
+            raise HTTPException(400, detail="Content-Length 無效") from None
+        if declared > MAX_BODY_BYTES:
+            raise HTTPException(413, detail=too_large)
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY_BYTES:
+            raise HTTPException(413, detail=too_large)
+        body.extend(chunk)
+    if not body:
+        raise HTTPException(422, detail="請提供來源檔案")
+
+    # Body(bytes) also accepted a JSON string. Keep that input after the size check.
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type == "application/json" or media_type.endswith("+json"):
+        try:
+            value = json.loads(body)
+            if isinstance(value, str):
+                encoded = value.encode("utf-8")
+                if len(encoded) > MAX_BODY_BYTES:
+                    raise HTTPException(413, detail=too_large)
+                return encoded
+        except (ValueError, RecursionError):
+            pass
+        raise HTTPException(422, detail="請提供 JSON 字串")
+    return bytes(body)
 
 
 def _fail(error: ServiceError):
@@ -54,8 +85,16 @@ def _bad_id(source_id: str):
     return None
 
 
-@router.post("/custom-sources", dependencies=[Depends(_limit_body)])
-def upload_source(body: bytes = Body(...)):
+@router.post("/custom-sources", openapi_extra={
+    "requestBody": {
+        "required": True,
+        "content": {
+            "application/octet-stream": {"schema": {"type": "string", "format": "binary"}},
+            "application/json": {"schema": {"type": "string"}},
+        },
+    },
+})
+def upload_source(body: bytes = Depends(_read_source_body)):
     try:
         text = body.decode("utf-8-sig")
     except UnicodeDecodeError:

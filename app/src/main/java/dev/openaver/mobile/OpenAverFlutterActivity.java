@@ -69,6 +69,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
     private final Set<MethodChannel.Result> inFlightIoResults =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private MethodChannel bridgeChannel;
+    private ExternalPlayer.Handoff pendingExternalHandoff;
     private MethodChannel.Result pendingTreeResult;
     private MethodChannel.Result pendingPickFileResult;
     private MethodChannel.Result pendingPermissionResult;
@@ -147,6 +148,9 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         AndroidCfTransport cfTransport = MobileRuntimeSession.getCfTransport();
         if (cfTransport != null) {
             cfTransport.detachHost(this);
+        }
+        if (pendingExternalHandoff != null) {
+            pendingExternalHandoff.cancel();
         }
         if (pendingTreeResult != null) {
             pendingTreeResult.success(null);
@@ -233,9 +237,20 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 String path = call.argument("path");
                 String parts = call.argument("parts");
                 Boolean allowFallbackArg = call.argument("allowFallback");
-                boolean allowFallback = allowFallbackArg == null || allowFallbackArg;
-                ExternalPlayer.BuiltInMultipartFallback fallback = allowFallback
-                        ? (selectedPath, partNumber, parsedParts) -> runOnUiThread(() -> {
+                if (Boolean.FALSE.equals(allowFallbackArg)) {
+                    if (pendingExternalHandoff != null || isFinishing() || isDestroyed()) {
+                        result.success(false);
+                        break;
+                    }
+                    pendingExternalHandoff = new ExternalPlayer.Handoff(this, path, opened -> {
+                        pendingExternalHandoff = null;
+                        result.success(opened);
+                    });
+                    pendingExternalHandoff.start();
+                    break;
+                }
+                ExternalPlayer.BuiltInMultipartFallback fallback =
+                        (selectedPath, partNumber, parsedParts) -> runOnUiThread(() -> {
                             if (bridgeChannel != null) {
                                 List<Map<String, String>> serializedParts = new ArrayList<>();
                                 for (VideoPartParser.Part item : parsedParts) {
@@ -250,15 +265,14 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                                 payload.put("parts", serializedParts);
                                 bridgeChannel.invokeMethod("openBuiltInPlayer", payload);
                             }
-                        })
-                        : null;
-                boolean handled = ExternalPlayer.openExternalDirect(
+                        });
+                ExternalPlayer.openExternalDirectAsync(
                         this,
                         path,
                         parts,
-                        fallback
+                        fallback,
+                        result::success
                 );
-                result.success(handled);
                 break;
             }
             case "consumeTaskCenterRequest": {
@@ -286,10 +300,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 break;
             }
             case "getStorageTreeInfo": {
-                Map<String, Object> info = new HashMap<>();
-                info.put("granted", StorageBridge.hasTreeAccess());
-                info.put("description", StorageBridge.treeDescription());
-                result.success(info);
+                result.success(StorageBridge.treeInfo());
                 break;
             }
             case "openStoragePermission": {
@@ -301,8 +312,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 break;
             }
             case "clearStorageTree": {
-                StorageBridge.clearTreeUri();
-                result.success(null);
+                updateStorageTree(null, result);
                 break;
             }
             case "pickFile": {
@@ -319,14 +329,20 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 }
                 try {
                     ioExecutor.execute(() -> {
-                        String saved = saveToDownloads(tempPath, filename, mimeType);
+                        String saved = null;
+                        try {
+                            saved = saveToDownloads(tempPath, filename, mimeType);
+                        } catch (Throwable ignored) {
+                            saved = null;
+                        }
+                        final String resolvedSaved = saved;
                         runOnUiThread(() -> {
                             boolean active;
                             synchronized (inFlightIoResults) {
                                 active = inFlightIoResults.remove(result);
                             }
                             if (active && !isDestroyed()) {
-                                result.success(saved);
+                                result.success(resolvedSaved);
                             }
                         });
                     });
@@ -362,9 +378,9 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             }
             case "openExternalUrl": {
                 String url = call.argument("url");
-                if (url != null && !url.isEmpty()) {
+                if (MobileSecurityPolicy.isAllowedExternalUrl(url)) {
                     try {
-                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url.trim()).normalizeScheme()));
                         result.success(true);
                     } catch (Exception ignored) {
                         Toast.makeText(this, R.string.external_browser_missing, Toast.LENGTH_SHORT).show();
@@ -417,11 +433,11 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
 
     private void openStoragePermission(MethodChannel.Result result) {
         if (pendingPermissionResult != null) {
-            pendingPermissionResult.success(hasStorageAccess());
-            pendingPermissionResult = null;
+            result.success(hasStorageAccess());
+            return;
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            if (hasStorageAccess()) {
+            if (LegacyStoragePermissions.shouldOpenSettings(this, getSharedPreferences(PREFS_NAME, MODE_PRIVATE))) {
                 pendingPermissionResult = result;
                 try {
                     Intent appSettings = new Intent(
@@ -480,6 +496,43 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         } catch (Exception error) {
             pendingTreeResult = null;
             Toast.makeText(this, R.string.storage_tree_open_failed, Toast.LENGTH_LONG).show();
+            result.success(null);
+        }
+    }
+
+    private void updateStorageTree(Uri tree, MethodChannel.Result result) {
+        synchronized (inFlightIoResults) {
+            inFlightIoResults.add(result);
+        }
+        try {
+            ioExecutor.execute(() -> {
+                String error = tree == null ? StorageBridge.clearTreeUri()
+                        : StorageBridge.setTreeUri(this, tree);
+                runOnUiThread(() -> {
+                    synchronized (inFlightIoResults) {
+                        if (!inFlightIoResults.remove(result)) {
+                            return;
+                        }
+                    }
+                    if (error != null) {
+                        Toast.makeText(this, tree == null ? R.string.storage_tree_unlink_failed
+                                : R.string.storage_tree_authorize_failed, Toast.LENGTH_LONG).show();
+                    }
+                    if (tree == null) {
+                        result.success(null);
+                    } else {
+                        Map<String, Object> info = StorageBridge.treeInfo();
+                        if (error != null) {
+                            info.put("error", error);
+                        }
+                        result.success(info);
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (inFlightIoResults) {
+                inFlightIoResults.remove(result);
+            }
             result.success(null);
         }
     }
@@ -581,65 +634,98 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         }
     }
 
+    static File resolveCachedFile(File cacheDir, String tempPath) {
+        return DownloadFileUtils.resolveCachedFile(cacheDir, tempPath);
+    }
+
+    static String sanitizeDownloadFilename(String rawFilename) {
+        return DownloadFileUtils.sanitizeDownloadFilename(rawFilename);
+    }
+
     private String saveToDownloads(String tempPath, String filename, String mimeType) {
         if (tempPath == null || filename == null || filename.isEmpty()) {
             return null;
         }
-        File source = new File(tempPath);
-        if (!source.isFile()) {
+        File source = resolveCachedFile(getCacheDir(), tempPath);
+        if (source == null) {
             return null;
         }
+        String safeFilename = sanitizeDownloadFilename(filename);
         String resolvedMime = (mimeType == null || mimeType.isEmpty())
                 ? "application/octet-stream"
                 : mimeType;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = getContentResolver();
             ContentValues values = new ContentValues();
-            values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+            values.put(MediaStore.Downloads.DISPLAY_NAME, safeFilename);
             values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
             values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/OpenAver");
             values.put(MediaStore.Downloads.IS_PENDING, 1);
-            Uri item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            if (item == null) {
-                return null;
-            }
-            try (InputStream in = new FileInputStream(source);
-                 OutputStream out = resolver.openOutputStream(item)) {
-                if (out == null) {
-                    resolver.delete(item, null, null);
+            Uri item = null;
+            try {
+                item = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (item == null) {
                     return null;
                 }
+                try (InputStream in = new FileInputStream(source);
+                     OutputStream out = resolver.openOutputStream(item)) {
+                    if (out == null) {
+                        resolver.delete(item, null, null);
+                        return null;
+                    }
+                    byte[] buf = new byte[65536];
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        out.write(buf, 0, read);
+                    }
+                    out.flush();
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(item, done, null, null);
+                String actualName = safeFilename;
+                try (Cursor cursor = resolver.query(
+                        item,
+                        new String[]{MediaStore.MediaColumns.DISPLAY_NAME},
+                        null, null, null
+                )) {
+                    if (cursor != null && cursor.moveToFirst()) {
+                        String queried = cursor.getString(0);
+                        if (queried != null && !queried.trim().isEmpty()) {
+                            actualName = queried.trim();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return "Download/OpenAver/" + actualName;
+            } catch (Throwable error) {
+                if (item != null) {
+                    try {
+                        resolver.delete(item, null, null);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                return null;
+            }
+        }
+        try {
+            File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            File targetDir = new File(downloads, "OpenAver");
+            if (!targetDir.exists()) {
+                targetDir.mkdirs();
+            }
+            File target = new File(targetDir, safeFilename);
+            try (InputStream in = new FileInputStream(source);
+                 OutputStream out = new FileOutputStream(target)) {
                 byte[] buf = new byte[65536];
                 int read;
                 while ((read = in.read(buf)) != -1) {
                     out.write(buf, 0, read);
                 }
                 out.flush();
-            } catch (Exception error) {
-                resolver.delete(item, null, null);
-                return null;
+                return target.getAbsolutePath();
             }
-            ContentValues done = new ContentValues();
-            done.put(MediaStore.Downloads.IS_PENDING, 0);
-            resolver.update(item, done, null, null);
-            return "Download/OpenAver/" + filename;
-        }
-        File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        File targetDir = new File(downloads, "OpenAver");
-        if (!targetDir.exists()) {
-            targetDir.mkdirs();
-        }
-        File target = new File(targetDir, filename);
-        try (InputStream in = new FileInputStream(source);
-             OutputStream out = new FileOutputStream(target)) {
-            byte[] buf = new byte[65536];
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                out.write(buf, 0, read);
-            }
-            out.flush();
-            return target.getAbsolutePath();
-        } catch (Exception error) {
+        } catch (Throwable error) {
             return null;
         }
     }
@@ -658,14 +744,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             pendingTreeResult = null;
             if (callback != null) {
                 if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                    String error = StorageBridge.setTreeUri(this, data.getData());
-                    Map<String, Object> resp = new HashMap<>();
-                    resp.put("granted", error == null);
-                    resp.put("description", StorageBridge.treeDescription());
-                    if (error != null) {
-                        resp.put("error", error);
-                    }
-                    callback.success(resp);
+                    updateStorageTree(data.getData(), callback);
                 } else {
                     callback.success(null);
                 }
@@ -683,14 +762,20 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                     }
                     try {
                         ioExecutor.execute(() -> {
-                            Map<String, Object> copied = copyPickedUriToCache(pickedUri);
+                            Map<String, Object> copied = null;
+                            try {
+                                copied = copyPickedUriToCache(pickedUri);
+                            } catch (Throwable ignored) {
+                                copied = null;
+                            }
+                            final Map<String, Object> resolvedCopied = copied;
                             runOnUiThread(() -> {
                                 boolean active;
                                 synchronized (inFlightIoResults) {
                                     active = inFlightIoResults.remove(callback);
                                 }
                                 if (active && !isDestroyed()) {
-                                    callback.success(copied);
+                                    callback.success(resolvedCopied);
                                 }
                             });
                         });
@@ -719,6 +804,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             @NonNull int[] grantResults
     ) {
         if (requestCode == REQUEST_LEGACY_STORAGE) {
+            LegacyStoragePermissions.recordResult(getSharedPreferences(PREFS_NAME, MODE_PRIVATE), grantResults);
             if (pendingPermissionResult != null) {
                 pendingPermissionResult.success(hasStorageAccess());
                 pendingPermissionResult = null;

@@ -2956,7 +2956,9 @@
     "database": {
       "missing": "データベースがありません。先にリストを生成してください",
       "export_failed": "データベースのエクスポートに失敗しました",
-      "import_too_large": "バックアップが 256 MB を超えているため読み込めません",
+      "import_too_large": "バックアップ ZIP が {size} MiB を超えています",
+      "unpacked_too_large": "展開後のバックアップが {size} MiB を超えています",
+      "rollback_no_space": "復元前に現在のデータベースをバックアップするため、空き容量を確保してください",
       "import_invalid_zip": "バックアップ ZIP が無効か、安全でないファイルが含まれています",
       "import_invalid_manifest": "バックアップのマニフェストが無効、またはデータベースと一致しません",
       "import_version_unsupported": "このバックアップのバージョンは現在のアプリではサポートされていません",
@@ -3164,6 +3166,7 @@
     "translate": {
       "disabled": "翻訳機能が有効になっていません",
       "empty_result": "翻訳結果が空です",
+      "truncated": "翻訳が途中で打ち切られました。もう一度お試しください。",
       "config_invalid": "翻訳設定が無効です。API キーを確認してください",
       "failed": "翻訳に失敗しました",
       "ollama_timeout": "Ollama への接続がタイムアウトしました",

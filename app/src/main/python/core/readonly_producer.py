@@ -42,7 +42,14 @@ from core.enrich_contract import (
 )
 from core.focal import requires_face_detection
 from core.focal_trigger import maybe_submit_video_focal, schedule_focal_after_cover_write
-from core.gallery_scanner import IMAGE_EXTENSIONS, VideoScanner, fast_scan_directory
+from core.gallery_scanner import (
+    IMAGE_EXTENSIONS,
+    VideoScanner,
+    fast_scan_directory,
+    find_stale_video_paths,
+    scan_source_path_filter,
+    sync_scan_sizes,
+)
 from core.i18n import get_config_locale, t as i18n_t
 from core.logger import get_logger
 from core.nfo_utils import find_sidecar_nfos
@@ -59,7 +66,6 @@ from core.nfo_title_format import resolve_preserved_title_for_write, resolve_tit
 from core.nfo_updater import parse_nfo
 from core.path_utils import (
     is_fs_path_under_dir,
-    is_path_under_dir,
     normalize_path,
     to_file_uri,
     uri_to_fs_path,
@@ -126,6 +132,8 @@ def extract_number(filename: str) -> Optional[str]:
 def _list_source_videos(
     source_path: str, extensions: set, min_size_bytes: int,
     on_skip: Optional[Callable[[str, Exception], None]] = None,
+    *,
+    observed_sizes: Optional[dict[str, int]] = None,
 ) -> list[dict]:
     """List video files under source_path. Delegates to fast_scan_directory (CD-88b-1).
 
@@ -141,7 +149,8 @@ def _list_source_videos(
     (path, exception) for entries/subdirectories dropped due to OSError/PermissionError.
     """
     fs_dir = uri_to_fs_path(source_path)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
-    return fast_scan_directory(fs_dir, extensions, min_size_bytes, on_skip=on_skip)
+    return fast_scan_directory(fs_dir, extensions, min_size_bytes, on_skip=on_skip,
+                               observed_sizes=observed_sizes)
 
 
 def _should_skip(source_uri: str, attempted_index: dict, force: bool = False) -> bool:
@@ -172,12 +181,11 @@ def _upsert_db(
     assets: dict,
     path_mappings: dict,
     output_dir: str,
-    assets_mode: str = 'full',
     existing=None,
 ) -> None:
-    """Manually construct Video and upsert to repo (CD-88b-7).
+    """Upsert the video and its full-mode assets (CD-88b-7).
 
-    full mode (default): path = source_uri (streaming key). cover_path /
+    path = source_uri (streaming key). cover_path /
     sample_images = local output URIs (via to_file_uri). user_tags intentionally
     omitted → upsert preserves existing DB value. output_dir MUST be a non-empty
     file:/// URI (TASK-89a-T1's upsert CASE-WHEN treats '' as "leave existing
@@ -204,46 +212,7 @@ def _upsert_db(
         sample_images fetched by an earlier 補劇照 (samples_only) call.
         ``existing`` is None for a brand-new video, so the no-existing-row
         matrix still gets ``sample_images=[]`` (no regression).
-    Both preservations only apply in ``full`` mode — ``samples_only`` already
-    has its own symmetric skip-when-empty guard below. (A Codex PR#113 round-3
-    `write_nfo` skip-gate briefly made ``assets['nfo_mtime']`` optional too and
-    added a matching fallback here — REVERTED, round-3 review: the gate itself
-    was a P1 data-loss and readonly produce always writes the NFO now, so
-    ``assets['nfo_mtime']`` is unconditionally present.)
-
-    samples_only mode (TASK-104-T1 / CD-104-1): does NOT construct/upsert a full
-    Video row — a supplemental-samples fetch must never touch cover_path/
-    nfo_mtime/metadata (Codex P1-c symmetry with _write_movie_assets). Only
-    sample_images is updated, via the dedicated repo.update_sample_images (same
-    DB path the existing fetch-samples feature already uses).
-
-    P2 review (2026-07-21): `repo.update_sample_images` is skipped entirely when
-    `assets['sample_fs']` is empty — matching `core.enricher.fetch_samples_only`'s
-    OWN zero-download behaviour byte for byte (that function only calls its
-    `_db_upsert_samples_only` `if written_uris:`, leaving any existing DB
-    `sample_images` untouched when nothing was actually downloaded, regardless of
-    whether zero downloads happened because the scraper returned no sample URLs
-    at all or because every download attempt failed). Previously this branch
-    called `update_sample_images(source_uri, [])` unconditionally, which cleared
-    a video's existing sample_images to `[]` on a total download failure —
-    silently destroying data the caller never asked to touch. Do NOT revert to
-    the unconditional call: that is the exact bug this task fixes, not a
-    simplification.
     """
-    if assets_mode == 'samples_only':
-        if assets['sample_fs']:
-            repo.update_sample_images(
-                source_uri, [to_file_uri(p, path_mappings) for p in assets['sample_fs']]
-            )
-        # FIX P2-B (P2 parity closeout): a samples-only supplemental fetch must
-        # still record output_dir on a row that doesn't have one yet — otherwise
-        # a later full ingest can't rely on it being set. Idempotent: never
-        # clobbers an already-non-empty output_dir (set_output_dir_if_empty's
-        # WHERE clause).
-        if output_dir:
-            repo.set_output_dir_if_empty(source_uri, output_dir)
-        return
-
     if assets['sample_fs']:
         sample_imgs = [to_file_uri(p, path_mappings) for p in assets['sample_fs']]
     else:
@@ -721,13 +690,13 @@ def _produce_one(
     path_mappings: dict,
     strm_mappings_getter=None,
 ) -> tuple[Path, dict]:
-    """Resolve movie_dir, write assets, upsert DB for ONE file. Returns
-    ``(movie_dir, assets)`` (contract change, P2 review 2026-07-21 — was a
-    bare ``movie_dir`` Path; every caller must now unpack the tuple).
+    """Resolve the movie directory and write assets for one file.
 
-    ``assets`` is the dict `_write_movie_assets` returned (``{'cover_fs',
-    'sample_fs', 'nfo_mtime'}`` in full mode / ``{'sample_fs'}`` in
-    samples_only mode) — the shared enabler for two router-level bugs:
+    Returns ``(movie_dir, assets)``. Full production upserts the DB row here.
+    Sample-only production returns the resolved ``output_dir`` URI with the
+    asset results so the caller can reconcile the on-disk samples in the DB.
+
+    ``assets`` includes the results from `_write_movie_assets`:
       - fetch-samples was reporting the REQUESTED sample count instead of the
         ACTUALLY-downloaded one (`len(assets['sample_fs'])` is ground truth;
         `_write_movie_assets` only appends successfully-downloaded files to
@@ -866,12 +835,16 @@ def _produce_one(
     # _write_movie_assets 在真正落 .strm 那一刻才重讀 fresh strm_path_mappings
     # （見 _write_movie_assets 內部該段落的完整解釋）。strm_mappings_getter=None
     # （既有呼叫）→ 回退凍結 config、零重讀、行為不變。
+    def load_current_user_tags() -> list[str]:
+        current = repo.get_by_path(src_uri)
+        return current.user_tags if current else []
+
     try:
         assets = readonly_assets._write_movie_assets(
             str(movie_dir), meta, fd, file_info["path"], config,
             cover_strategy=cover_strategy, assets_mode=assets_mode,
             old_base=old_base, strm_mappings_getter=strm_mappings_getter,
-            user_tags=(existing.user_tags if existing else []),
+            load_user_tags=load_current_user_tags,
         )
     except Exception:
         if outcome.new_cover_uri:
@@ -893,9 +866,12 @@ def _produce_one(
             raise ReadonlyProduceError("readonly cover path CAS failed")
         existing.cover_path = outcome.new_cover_uri
 
+    if assets_mode == 'samples_only':
+        return movie_dir, {**assets, 'output_dir': output_dir_uri}
+
     _upsert_db(
         repo, src_uri, file_info, meta, assets, path_mappings, output_dir_uri,
-        assets_mode=assets_mode, existing=existing,
+        existing=existing,
     )
     return movie_dir, assets
 
@@ -1317,10 +1293,16 @@ def produce_source(source, config, repo, *, on_progress=None, should_abort=None,
     attempted_index = repo.get_attempted_index()
     allocated_this_run: set = set()
 
+    min_size_bytes = _min_size_bytes(gallery)
+    observed_sizes = {}
     files = _list_source_videos(
-        source.path, get_video_extensions(config), _min_size_bytes(gallery),
+        source.path, get_video_extensions(config), min_size_bytes,
         on_skip=lambda p, _e: result.skipped_paths.append(p),  # noqa: B023 — result consumed synchronously, same call stack
+        observed_sizes=observed_sizes if min_size_bytes > 0 else None,
     )
+    owns_path = scan_source_path_filter(source.path, gallery, path_mappings, readonly=True)
+    files = [fi for fi in files if owns_path(to_file_uri(fi['path'], path_mappings))]
+    observed_uris = sync_scan_sizes(repo, observed_sizes, path_mappings, owns_path=owns_path)
 
     for fi in files:
         if should_abort is not None and should_abort():
@@ -1333,54 +1315,59 @@ def produce_source(source, config, repo, *, on_progress=None, should_abort=None,
             _emit(on_progress, result, src_uri, "skipped")
             continue
 
-        number = extract_number(os.path.basename(fi["path"]))  # Optional[str]
-
-        # Codex PR#113 P2 #1: the old `if not number: continue` bailed BEFORE
-        # resolve_ingest_plan ever got a chance to read an adjacent NFO's
-        # <num>/<id>/<uniqueid> — a curated file whose FILENAME has no
-        # extractable number but whose sidecar NFO does was wrongly no_scrape'd.
-        # resolve_ingest_plan already guards this: its scrape branch is
-        # `search_jav(number, ...) if number else None`, so number=None never
-        # reaches search_jav — safe to always call it.
-        #
-        # CD-104-3a (TASK-104-T2): metadata + cover two-axis decision — .nfo
-        # sidecar (zero network) / local cover file win over search_jav /
-        # download when present (ingest intent, local-first). Falls straight
-        # to the pre-T2 scrape-everything behavior when neither sidecar nor
-        # local cover exists (CD-104-2's 3-state cover_strategy tuple lives
-        # inside resolve_ingest_plan now, not inline here).
-        meta, cover_strategy = resolve_ingest_plan(
-            fi["path"], number, scraper_cfg, action='ingest',
-        )
-        if not meta or not meta.get('number'):
-            # T2: always stub a row (with or without a filename number), matching
-            # the non-readonly scan's "every listed file gets a DB row" contract.
-            _readonly_stub_not_found(
-                repo, src_uri, number, fi["path"],
-                size_bytes=fi["size"], mtime=fi["mtime"],
-            )
-            result.no_scrape += 1
-            _emit(on_progress, result, src_uri, "no_scrape")
-            continue
-
+        number = ''
+        movie_dir = ''
+        error = ''
         try:
-            existing = repo.get_by_path(src_uri)  # T3: read once; T4 reuses title/actresses/maker/release_date
-            movie_dir, _assets = _produce_one(  # _produce_one now returns (movie_dir, assets) — this loop only needs movie_dir
-                repo, source, scraper_cfg,
-                file_info=fi, meta=meta, cover_strategy=cover_strategy, assets_mode='full',
-                existing=existing, output_root=output_root, output_uri=output_uri,
-                allocated_this_run=allocated_this_run, path_mappings=path_mappings,
-                strm_mappings_getter=strm_mappings_getter,
+            number = extract_number(os.path.basename(fi["path"]))  # Optional[str]
+
+            # Codex PR#113 P2 #1: the old `if not number: continue` bailed BEFORE
+            # resolve_ingest_plan ever got a chance to read an adjacent NFO's
+            # <num>/<id>/<uniqueid> — a curated file whose FILENAME has no
+            # extractable number but whose sidecar NFO does was wrongly no_scrape'd.
+            # resolve_ingest_plan already guards this: its scrape branch is
+            # `search_jav(number, ...) if number else None`, so number=None never
+            # reaches search_jav — safe to always call it.
+            #
+            # CD-104-3a (TASK-104-T2): metadata + cover two-axis decision — .nfo
+            # sidecar (zero network) / local cover file win over search_jav /
+            # download when present (ingest intent, local-first). Falls straight
+            # to the pre-T2 scrape-everything behavior when neither sidecar nor
+            # local cover exists (CD-104-2's 3-state cover_strategy tuple lives
+            # inside resolve_ingest_plan now, not inline here).
+            meta, cover_strategy = resolve_ingest_plan(
+                fi["path"], number, scraper_cfg, action='ingest',
             )
-            result.created += 1
-            _emit(on_progress, result, src_uri, "created", str(movie_dir), number)
+            if not meta or not meta.get('number'):
+                # T2: always stub a row (with or without a filename number), matching
+                # the non-readonly scan's "every listed file gets a DB row" contract.
+                _readonly_stub_not_found(
+                    repo, src_uri, number, fi["path"],
+                    size_bytes=fi["size"], mtime=fi["mtime"],
+                )
+                status = 'no_scrape'
+                result.no_scrape += 1
+            else:
+                existing = repo.get_by_path(src_uri)  # T3: read once; T4 reuses title/actresses/maker/release_date
+                movie_dir, _assets = _produce_one(  # _produce_one now returns (movie_dir, assets) — this loop only needs movie_dir
+                    repo, source, scraper_cfg,
+                    file_info=fi, meta=meta, cover_strategy=cover_strategy, assets_mode='full',
+                    existing=existing, output_root=output_root, output_uri=output_uri,
+                    allocated_this_run=allocated_this_run, path_mappings=path_mappings,
+                    strm_mappings_getter=strm_mappings_getter,
+                )
+                status = 'created'
+                result.created += 1
         except Exception:
             result.failed += 1
             # Full detail + traceback to the log (error level, diagnosable);
             # ProduceOutcome.error is the 88c SSE-bound field — use a fixed message
             # (repo error policy) so raw exception text (paths, errno) never leaks.
             logger.exception("[readonly_producer] 生成失敗: %s", src_uri)
-            _emit(on_progress, result, src_uri, "failed", number=number, error="生成失敗")
+            status = 'failed'
+            error = '生成失敗'
+        _emit(on_progress, result, src_uri, status, str(movie_dir),
+              number if status != 'no_scrape' else '', error)
 
     # TASK-99b-T1 (CD-99b-1/2/7/8, spec §3.10)：post-loop bulk focal pass。落在
     # per-file 迴圈之後——此時本次產出的產物封面已落盤，提前呼叫會讓
@@ -1418,20 +1405,16 @@ def produce_source(source, config, repo, *, on_progress=None, should_abort=None,
         except Exception:
             logger.warning("[readonly_producer] focal trigger 批次排程失敗（不影響生成結果）", exc_info=True)
 
-    # TASK-89b-T6 (CD-89b-6): DB-row-only prune. Gate = reachable AND this-run
-    # list non-empty AND no skipped_paths. reachable is implicitly True here —
-    # the "unreachable" guard above already returned before this point, so any
-    # execution path reaching here has aborted_reason == "" (empty).
-    if files and not result.skipped_paths:
+    # A reachable, complete scan may confirm stale rows even if every
+    # measured video is smaller than the minimum size.
+    if (files or observed_uris) and not result.skipped_paths:
         source_root_fs = uri_to_fs_path(source.path)  # uri-no-reverse: native config path (SourceConfig.path), comparison-only
-        source_root_uri = to_file_uri(source_root_fs, path_mappings)
-        this_run_uris = {to_file_uri(fi["path"], path_mappings) for fi in files}
-        candidates = [
+        present_paths = observed_uris | {to_file_uri(fi['path'], path_mappings) for fi in files}
+        managed_paths = (
             v.path for v in repo.get_all()
-            if is_path_under_dir(v.path, source_root_uri)
-            and (v.scrape_attempted_at > 0 or v.output_dir)
-            and v.path not in this_run_uris
-        ]
+            if ((v.scrape_attempted_at or 0) > 0 or v.output_dir) and owns_path(v.path)
+        )
+        candidates = find_stale_video_paths(managed_paths, present_paths, source_root_fs, path_mappings)
         if candidates:
             result.pruned = repo.delete_by_paths(candidates)
             # thumbnail cache parity with the non-readonly branch (scanner.py

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
@@ -34,6 +35,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Map<String, String> _probeResults = const {};
   int _presetRev = 0;
 
+  int _translateConnectionRevision = 0;
   bool _testingAi = false;
   bool _fetchingTranslateModels = false;
   List<String> _translateModels = const [];
@@ -72,6 +74,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     setState(() {
       _loading = true;
       _error = null;
+      _invalidateTranslateConnection();
     });
     try {
       final api = ref.read(apiClientProvider);
@@ -162,19 +165,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     if (_saving || !_dirty) return;
     final strings = ref.read(stringsProvider);
     final revision = _draftRevision;
+    final api = ref.read(apiClientProvider);
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     setState(() => _saving = true);
     try {
       final snapshot = jsonDecode(jsonEncode(_config)) as Map<String, dynamic>;
-      final api = ref.read(apiClientProvider);
       final resp = await api.dio.put<dynamic>('/api/config', data: snapshot);
       final body = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : const <String, dynamic>{};
-      if (!mounted) return;
-      if (resp.statusCode == 200 && body['success'] != false) {
+      final saved = resp.statusCode == 200 && body['success'] == true;
+      if (saved) refresh();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (saved) {
         if (_draftRevision == revision) {
           _savedRevision = revision;
           _toast(strings.saved);
         }
-        ref.read(libraryRevisionProvider.notifier).bump();
       } else {
         _toast((body['detail'] ?? body['error'] ?? strings.saveFailed).toString());
       }
@@ -203,8 +208,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   Future<void> _addGalleryDir() async {
-    final path = await BrowseDirSheet.pickFolder(context, ref.read(apiClientProvider));
-    if (path == null || path.isEmpty) return;
+    final api = ref.read(apiClientProvider);
+    final path = await BrowseDirSheet.pickFolder(context, api);
+    if (!mounted || ref.read(apiClientProvider) != api || path == null || path.isEmpty) return;
     _markDirty(() {
       final gallery = _section('gallery');
       final dirs = ((gallery['directories'] as List?) ?? []).toList();
@@ -315,8 +321,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final strings = ref.read(stringsProvider);
     setState(() => _metatubeBusy = true);
     try {
-      await ref.read(apiClientProvider).postJson('/api/settings/metatube/disconnect');
-      if (!mounted) return;
+      final api = ref.read(apiClientProvider);
+      final resp = await api.postJson('/api/settings/metatube/disconnect');
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (resp['success'] != true) {
+        _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+        return;
+      }
       setState(() {
         _metatubeConnected = false;
         _metatubeProviderCount = 0;
@@ -324,6 +335,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       });
     } catch (e) {
       debugPrint('disconnectMetatube error: $e');
+      _toast(strings.requestFailed('$e'));
     } finally {
       if (mounted) setState(() => _metatubeBusy = false);
     }
@@ -333,9 +345,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final strings = ref.read(stringsProvider);
     setState(() => _metatubeBusy = true);
     try {
-      final resp = await ref.read(apiClientProvider).postJson('/api/settings/metatube/test');
-      if (!mounted) return;
-      _toast((resp['message'] ?? strings.connectSuccess).toString());
+      final api = ref.read(apiClientProvider);
+      final resp = await api.postJson('/api/settings/metatube/test');
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      _toast(resp['success'] == true
+          ? (resp['message'] ?? strings.connectSuccess).toString()
+          : (resp['error'] ?? resp['detail'] ?? strings.connectFailed).toString());
     } catch (e) {
       debugPrint('retestMetatube error: $e');
       _toast(strings.requestFailed('$e'));
@@ -438,10 +453,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     return out;
   }
 
+  void _invalidateTranslateConnection() {
+    _translateConnectionRevision++;
+    _fetchingTranslateModels = false;
+    _testingAi = false;
+    _translateModels = const [];
+    _translateStatus = null;
+  }
+
+  void _editTranslateConnection(VoidCallback edit) {
+    _markDirty(() {
+      edit();
+      _invalidateTranslateConnection();
+    });
+  }
+
+  bool _ownsTranslateConnection(int revision, ApiClient api) =>
+      mounted && revision == _translateConnectionRevision && ref.read(apiClientProvider) == api;
+
   Future<void> _fetchTranslateModels(String provider) async {
+    final translate = _section('translate');
+    if (_fetchingTranslateModels || (translate['provider'] ?? 'ollama') != provider) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-    final sub = _nestedSection(_section('translate'), provider);
+    final revision = _translateConnectionRevision;
+    final sub = _nestedSection(translate, provider);
     setState(() {
       _fetchingTranslateModels = true;
       _translateStatus = null;
@@ -465,7 +501,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         },
       };
       final resp = await api.postJson(endpoint, data: payload);
-      if (!mounted) return;
+      if (!_ownsTranslateConnection(revision, api)) return;
       final models = _extractModelNames(resp['models']);
       if (resp['success'] == true && models.isNotEmpty) {
         setState(() {
@@ -485,22 +521,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         });
       }
     } catch (e) {
+      if (!_ownsTranslateConnection(revision, api)) return;
       debugPrint('fetchTranslateModels error: $e');
-      if (mounted) {
-        setState(() {
-          _translateStatus = strings.requestFailed('$e');
-          _translateStatusOk = false;
-        });
-      }
+      setState(() {
+        _translateStatus = strings.requestFailed('$e');
+        _translateStatusOk = false;
+      });
     } finally {
-      if (mounted) setState(() => _fetchingTranslateModels = false);
+      if (_ownsTranslateConnection(revision, api)) {
+        setState(() => _fetchingTranslateModels = false);
+      }
     }
   }
 
   Future<void> _testTranslateConnection(String provider) async {
+    final tCfg = _section('translate');
+    if (_testingAi || (tCfg['provider'] ?? 'ollama') != provider) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-    final tCfg = _section('translate');
+    final revision = _translateConnectionRevision;
     final sub = _nestedSection(tCfg, provider);
     setState(() {
       _testingAi = true;
@@ -514,8 +553,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         'openai_official' => '/api/openai/official/test',
         _ => '/api/openai/test',
       };
-      final resp = await api.postJson(endpoint, data: sub);
-      if (!mounted) return;
+      final resp = await api.postJson(endpoint, data: Map.of(sub));
+      if (!_ownsTranslateConnection(revision, api)) return;
       if (resp['success'] == true || resp['ok'] == true) {
         final preview = (resp['translation'] ?? resp['result'] ?? '').toString().trim();
         final msg = preview.isNotEmpty ? '${strings.connectSuccess}: $preview' : strings.connectSuccess;
@@ -533,16 +572,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         _toast(msg);
       }
     } catch (e) {
+      if (!_ownsTranslateConnection(revision, api)) return;
       debugPrint('testTranslateConnection error: $e');
-      if (mounted) {
-        setState(() {
-          _translateStatus = strings.requestFailed('$e');
-          _translateStatusOk = false;
-        });
-      }
+      setState(() {
+        _translateStatus = strings.requestFailed('$e');
+        _translateStatusOk = false;
+      });
       _toast(strings.requestFailed('$e'));
     } finally {
-      if (mounted) setState(() => _testingAi = false);
+      if (_ownsTranslateConnection(revision, api)) {
+        setState(() => _testingAi = false);
+      }
     }
   }
 
@@ -812,9 +852,34 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
     _toast(strings.loading);
+    final tempFile = File(
+      '${Directory.systemTemp.path}/openaver_export_${DateTime.now().microsecondsSinceEpoch}.zip',
+    );
     try {
-      final tempFile = File('${Directory.systemTemp.path}/openaver_export.zip');
-      await api.dio.download('/api/database/export', tempFile.path);
+      final resp = await api.dio.download(
+        '/api/database/export',
+        tempFile.path,
+        options: Options(
+          validateStatus: (status) => status != null && status < 500,
+        ),
+      );
+      if (resp.statusCode != 200) {
+        String? detail;
+        try {
+          if (await tempFile.exists()) {
+            final raw = await tempFile.readAsString();
+            final decoded = jsonDecode(raw);
+            if (decoded is Map) {
+              detail = (decoded['detail'] ?? decoded['error'])?.toString();
+            }
+          }
+        } catch (_) {}
+        _toast(detail != null && detail.isNotEmpty
+            ? detail
+            : '${strings.taskFailed} (${resp.statusCode ?? 'error'})');
+        return;
+      }
+      if (!mounted) return;
       final name = 'openaver-db-${DateTime.now().millisecondsSinceEpoch}.zip';
       final saved = await NativeBridge.instance.saveTempFileToDownloads(
         tempPath: tempFile.path,
@@ -825,23 +890,34 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     } catch (e) {
       debugPrint('exportDatabase error: $e');
       _toast(strings.requestFailed('$e'));
+    } finally {
+      try {
+        if (await tempFile.exists()) {
+          await tempFile.delete();
+        }
+      } catch (_) {}
     }
   }
 
   Future<void> _importDatabase() async {
+    final api = ref.read(apiClientProvider);
     final strings = ref.read(stringsProvider);
-    final picked = await NativeBridge.instance.pickFile(
-      mimeTypes: const ['application/zip', 'application/octet-stream'],
-    );
-    if (picked == null || picked.path.isEmpty) return;
     try {
+      final picked = await NativeBridge.instance.pickFile(
+        mimeTypes: const ['application/zip', 'application/octet-stream'],
+      );
+      if (!mounted || ref.read(apiClientProvider) != api || picked == null || picked.path.isEmpty) return;
       final form = FormData.fromMap({
         'file': await MultipartFile.fromFile(picked.path, filename: picked.name),
       });
-      final resp = await ref.read(apiClientProvider).dio.post<dynamic>('/api/database/import', data: form);
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+      final resp = await api.dio.post<dynamic>('/api/database/import', data: form);
       final body = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : const <String, dynamic>{};
-      if (body['ok'] == true) {
-        ref.read(libraryRevisionProvider.notifier).bump();
+      final restored = resp.statusCode == 200 && body['ok'] == true;
+      if (restored) refresh();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (restored) {
         _toast(strings.restoreDone);
       } else {
         _toast((body['detail'] ?? body['error'] ?? strings.taskFailed).toString());
@@ -853,6 +929,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   Future<void> _resetFactoryConfig() async {
+    final api = ref.read(apiClientProvider);
     final strings = ref.read(stringsProvider);
     final ok = await showDialog<bool>(
       context: context,
@@ -865,12 +942,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (!mounted || ok != true || ref.read(apiClientProvider) != api) return;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      await ref.read(apiClientProvider).deleteJson('/api/config');
-      if (!mounted) return;
+      final resp = await api.deleteJson('/api/config');
+      if (resp['success'] == true) refresh();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (resp['success'] != true) {
+        _toast((resp['error'] ?? resp['detail'] ?? strings.saveFailed).toString());
+        return;
+      }
       _toast(strings.saved);
-      _loadAll(syncUiPrefs: true);
+      await _loadAll(syncUiPrefs: true);
     } catch (e) {
       debugPrint('resetFactoryConfig error: $e');
       _toast(strings.requestFailed('$e'));
@@ -879,12 +962,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   Future<void> _clearThumbnails() async {
     final strings = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      await ref.read(apiClientProvider).postJson('/api/gallery/thumb/clear');
+      final resp = await api.postJson('/api/gallery/thumb/clear');
+      if (mounted && ref.read(apiClientProvider) != api) return;
+      if (resp['cleared'] != true || resp['success'] == false) {
+        _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+        return;
+      }
+      if (!refresh()) return;
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
-      ref.read(libraryRevisionProvider.notifier).bump();
-      _toast(strings.thumbCacheCleared);
+      if (mounted && ref.read(apiClientProvider) == api) _toast(strings.thumbCacheCleared);
     } catch (e) {
       debugPrint('clearThumbnails error: $e');
       _toast(strings.requestFailed('$e'));
@@ -905,6 +995,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final activeTheme = ref.watch(themeModeProvider);
     final activeLocale = ref.watch(localeProvider);
     final boot = ref.watch(bootstrapProvider);
+    ref.listen(apiClientProvider, (_, _) => setState(_invalidateTranslateConnection));
 
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -974,6 +1065,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final translateEnabled = translateCfg['enabled'] == true;
     final translateProvider = (translateCfg['provider'] ?? 'ollama').toString();
     final translateProviderCfg = _nestedSection(translateCfg, translateProvider);
+    final translateConnectionRevision = _translateConnectionRevision;
     final focalDevice = _section('focal_device');
     final focalDisabled = focalDevice['disabled'] == true;
     final aiServices = _section('ai_services');
@@ -1121,7 +1213,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             subtitle: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(_treeInfo.granted ? _treeInfo.description : strings.safNotConfigured),
+                                Text(_treeInfo.saved ? _treeInfo.description : strings.safNotConfigured),
+                                if (_treeInfo.saved && !_treeInfo.granted)
+                                  Text(strings.notGranted),
                                 Wrap(
                                   spacing: 8,
                                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -1135,7 +1229,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       },
                                       child: Text(strings.authorize),
                                     ),
-                                    if (_treeInfo.granted)
+                                    if (_treeInfo.saved)
                                       IconButton(
                                         icon: const Icon(Icons.link_off_rounded, size: 18),
                                         onPressed: () async {
@@ -1441,12 +1535,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                     icon: const Icon(Icons.folder_open_rounded),
                                     tooltip: strings.chooseFolder,
                                     onPressed: () async {
+                                      final api = ref.read(apiClientProvider);
                                       final picked = await BrowseDirSheet.pickFolder(
                                         context,
-                                        ref.read(apiClientProvider),
+                                        api,
                                         initialPath: favoriteFolder.isNotEmpty ? favoriteFolder : null,
                                       );
-                                      if (!mounted || picked == null || picked.isEmpty) return;
+                                      if (!mounted || ref.read(apiClientProvider) != api || picked == null || picked.isEmpty) return;
                                       _markDirty(() {
                                         searchCfg['favorite_folder'] = picked;
                                         _presetRev++;
@@ -1660,11 +1755,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               ],
                               onChanged: (v) {
                                 if (v != null) {
-                                  _markDirty(() {
-                                    translateCfg['provider'] = v;
-                                    _translateModels = const [];
-                                    _translateStatus = null;
-                                  });
+                                  _editTranslateConnection(() => translateCfg['provider'] = v);
                                 }
                               },
                             ),
@@ -1679,11 +1770,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   ('OpenRouter', 'https://openrouter.ai/api/v1', 'google/gemini-2.5-flash'),
                                   ('SiliconFlow', 'https://api.siliconflow.cn/v1', 'deepseek-ai/DeepSeek-V3'),
                                 ],
-                                onSelect: (url, model) => _markDirty(() {
+                                onSelect: (url, model) => _editTranslateConnection(() {
                                   translateProviderCfg['base_url'] = url;
                                   if (model.isNotEmpty) translateProviderCfg['model'] = model;
-                                  _translateModels = const [];
-                                  _translateStatus = null;
                                   _presetRev++;
                                 }),
                               ),
@@ -1694,14 +1783,14 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 label: strings.serviceUrlLabel,
                                 key: ValueKey('tr_url_${translateProvider}_$_presetRev'),
                                 initialValue: (translateProviderCfg['url'] ?? '').toString(),
-                                onChanged: (v) => _markDirty(() => translateProviderCfg['url'] = v.trim()),
+                                onChanged: (v) => _editTranslateConnection(() => translateProviderCfg['url'] = v.trim()),
                               )
                             else
                               _SettingsTextField(
                                 label: strings.baseUrlLabel,
                                 key: ValueKey('tr_base_${translateProvider}_$_presetRev'),
                                 initialValue: (translateProviderCfg['base_url'] ?? '').toString(),
-                                onChanged: (v) => _markDirty(() => translateProviderCfg['base_url'] = v.trim()),
+                                onChanged: (v) => _editTranslateConnection(() => translateProviderCfg['base_url'] = v.trim()),
                               ),
                             const SizedBox(height: _settingsFieldSpacing),
                             _SettingsTextField(
@@ -1709,7 +1798,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               key: ValueKey('tr_key_${translateProvider}_$_presetRev'),
                               initialValue: (translateProviderCfg['api_key'] ?? '').toString(),
                               obscureText: true,
-                              onChanged: (v) => _markDirty(() => translateProviderCfg['api_key'] = v.trim()),
+                              onChanged: (v) => _editTranslateConnection(() => translateProviderCfg['api_key'] = v.trim()),
                             ),
                             const SizedBox(height: _settingsFieldSpacing),
                             _SettingsTextField(
@@ -1746,10 +1835,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               currentModel: (translateProviderCfg['model'] ?? '').toString(),
                               title: strings.quickModelSelectLabel,
                               palette: palette,
-                              onSelected: (m) => _markDirty(() {
-                                translateProviderCfg['model'] = m;
-                                _presetRev++;
-                              }),
+                              onSelected: (m) {
+                                if (translateConnectionRevision != _translateConnectionRevision) return;
+                                _markDirty(() {
+                                  translateProviderCfg['model'] = m;
+                                  _presetRev++;
+                                });
+                              },
                             ),
                             _AiStatusBanner(
                               message: _translateStatus,

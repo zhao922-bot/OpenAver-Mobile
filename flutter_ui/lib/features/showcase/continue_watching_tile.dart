@@ -35,9 +35,7 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
     final raw = result['video'];
     if (result['success'] != true || raw is! Map<String, dynamic>) return null;
     final video = VideoItem.fromJson(raw);
-    final index = video.isMultipart
-        ? video.partPaths.indexOf(entry.path)
-        : (video.path == entry.path ? 0 : -1);
+    final index = video.playbackPaths.indexOf(entry.path);
     return index < 0 ? null : (entry: entry, video: video, index: index);
   }
 
@@ -68,7 +66,7 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
       final player = BuiltInPlayerPage(
         api: widget.api,
         title: _title(fresh),
-        partPaths: video.isMultipart ? video.partPaths : [video.path],
+        partPaths: video.playbackPaths,
         partTokens: video.partTokens,
         initialPartIndex: fresh.index,
       );

@@ -29,11 +29,11 @@ export function panelMode(form) {
     return form.aiFacesEnabled ? 'fields' : 'empty';
 }
 
-/** 重算鈕動作：stop／resume／none。target_model 空時不顯示繼續（後端會 no_target）。 */
+/** 重算鈕動作：stop／resume／none。target_model 空時（除 openai 雲端視覺外）不顯示繼續。 */
 export function recomputeAction(status) {
     if (!status) return 'none';
     if (status.running) return 'stop';
-    if ((status.pending || 0) > 0 && status.target_model) return 'resume';
+    if ((status.pending || 0) > 0 && (status.target_model || status.provider === 'openai')) return 'resume';
     return 'none';
 }
 
@@ -100,8 +100,8 @@ export function recomputeLine(status) {
             extra: null,
         };
     }
-    // 尚未有目標模型（開關剛開未存）時 pending 會是全部候選——不顯示未完成／已停止。
-    if (!status.target_model) return null;
+    // 尚未有目標模型（開關剛開未存）時 pending 會是全部候選——不顯示未完成／已停止（openai 雲端視覺例外）。
+    if (!status.target_model && status.provider !== 'openai') return null;
     if (status.stopped_reason === 'connection_changed') {
         return {key:'settings.ai.cloud.connection_changed',params:{},extra:null};
     }
@@ -142,14 +142,15 @@ export const adapter = {
         stop: '/api/ai/faces/recompute/stop',
     },
     normalize(raw) {
-        const pending = raw.target_model ? (raw.pending || 0) : 0;
+        const hasTarget = Boolean(raw.target_model || raw.provider === 'openai');
+        const pending = hasTarget ? (raw.pending || 0) : 0;
         return {
             running: Boolean(raw.running),
             processed: raw.processed || 0,
             total: raw.total || 0,
             pending,
             // 上一輪因失敗／被關閉而停下（stopped_reason 在下一輪開工前一直保留）且還有待處理
-            resumable: pending > 0 && Boolean(raw.target_model) && Boolean(raw.stopped_reason),
+            resumable: pending > 0 && hasTarget && Boolean(raw.stopped_reason),
             lastSuccessAt: raw.last_success_at ?? null,
             unreachable: Boolean(raw.unreachable),
             stopReason: raw.stopped_reason ?? null,

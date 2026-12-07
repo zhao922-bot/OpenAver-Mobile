@@ -62,36 +62,25 @@ class AliasRepository(_AliasRepositoryBase[AliasRecord]):
         Returns:
             {"primary_name": str, "skipped_aliases": list[str]}
         """
-        # resolve name → 找到所屬 group (若有)
-        resolved = self.resolve(name)
-        target_record: Optional[AliasRecord] = None
-
-        if len(resolved) > 1 or (len(resolved) == 1 and name not in resolved):
-            # name 解析到某個 group
-            primary_in_resolved = next(
-                (n for n in resolved if self.get_by_primary(n) is not None), None
-            )
-            if primary_in_resolved:
-                target_record = self.get_by_primary(primary_in_resolved)
-        else:
-            target_record = self.get_by_primary(name)
-
-        target_primary = target_record.primary_name if target_record else name
-
-        # §46 guard: 無既有記錄 + 輸入 aliases 為空 → 不建空記錄
-        if target_record is None and not aliases:
-            return {"primary_name": target_primary, "skipped_aliases": []}
-
         conn = self._get_connection()
         cursor = conn.cursor()
         skipped: List[str] = []
         try:
             cursor.execute("BEGIN EXCLUSIVE")
 
-            # 逐一檢查 incoming aliases
-            merged_aliases: List[str] = list(target_record.aliases) if target_record else []
+            row = cursor.execute(
+                "SELECT * FROM actress_aliases WHERE primary_name = ?", (name,)
+            ).fetchone()
+            if row is None:
+                row = cursor.execute(
+                    """SELECT aa.* FROM actress_aliases aa, json_each(aa.aliases) j
+                       WHERE j.value = ?""", (name,)
+                ).fetchone()
+            record = AliasRecord.from_row(row, self._get_columns()) if row else None
+            target_primary = record.primary_name if record else name
+            merged_aliases = [a for a in record.aliases if a != target_primary] if record else []
             for alias in aliases:
-                if alias == target_primary or alias in merged_aliases:
+                if not alias.strip() or alias == target_primary or alias in merged_aliases:
                     continue
                 ok, _ = self._check_global_uniqueness_cursor(
                     cursor, alias, exclude_primary=target_primary
@@ -101,8 +90,11 @@ class AliasRepository(_AliasRepositoryBase[AliasRecord]):
                 else:
                     merged_aliases.append(alias)
 
+            if row is None and not merged_aliases:
+                return {"primary_name": target_primary, "skipped_aliases": skipped}
+
             aliases_json = json.dumps(merged_aliases, ensure_ascii=False)
-            if target_record is None:
+            if row is None:
                 cursor.execute(
                     """INSERT INTO actress_aliases (primary_name, aliases, source)
                        VALUES (?, ?, ?)""",

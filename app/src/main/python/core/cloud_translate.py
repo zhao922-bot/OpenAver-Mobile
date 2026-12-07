@@ -118,7 +118,7 @@ async def cloud_request(
     if verb not in ("post", "get"):
         raise ValueError(f"unsupported method: {method}")
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
             if verb == "post":
                 return await client.post(url, headers=headers, json=json)
             return await client.get(url, headers=headers, params=params)

@@ -551,13 +551,6 @@ def _build_combined_item(
             )
         )
         cover_new = file_item.get("cover_path_new") or ""
-        if cover_new and new_folder != folder:
-            cover_new = _rebase_path(
-                cover_new,
-                folder,
-                new_folder,
-                path_mappings,
-            )
         samples_old = [
             str(value)
             for value in (getattr(row, "sample_images", None) or [])
@@ -572,7 +565,14 @@ def _build_combined_item(
                 path_mappings,
             )
         if folder_action == "create":
+            existing_move_keys = {
+                _path_key(move["old_path"]) for move in item["move_files"]
+            }
             for associated in file_item.get("associated_files", []):
+                old_key = _path_key(associated["old_path"])
+                if old_key in existing_move_keys:
+                    continue
+                existing_move_keys.add(old_key)
                 after_rename = Path(associated["new_path"])
                 item["move_files"].append({
                     "old_path": associated["old_path"],
@@ -618,6 +618,55 @@ def _build_combined_item(
         })
         item["conflicts"].extend(file_item.get("conflicts") or [])
 
+    group_cover_renames: dict[str, str] = {}
+    for file_item in file_items:
+        for associated in file_item.get("associated_files", []):
+            old_assoc = associated["old_path"]
+            new_assoc = associated["new_path"]
+            if _path_key(old_assoc) != _path_key(new_assoc):
+                group_cover_renames.setdefault(_path_key(old_assoc), new_assoc)
+    moved_by_after_key = {
+        _path_key(move["after_rename_path"]): move["new_path"]
+        for move in item.get("move_files", [])
+    }
+    moved_by_old_key = {
+        _path_key(move["old_path"]): move["new_path"]
+        for move in item.get("move_files", [])
+    }
+    for video in item["videos"]:
+        cover_old = video.get("cover_path_old") or ""
+        cover_new = video.get("cover_path_new") or ""
+        if cover_old and cover_new == cover_old:
+            old_cover_key = _path_key(uri_to_fs_path(cover_old))
+            if old_cover_key in group_cover_renames:
+                cover_new = to_file_uri(
+                    group_cover_renames[old_cover_key],
+                    path_mappings,
+                )
+        if cover_new:
+            cover_key = _path_key(uri_to_fs_path(cover_new))
+            if folder_action == "create":
+                if cover_key in moved_by_after_key:
+                    cover_new = to_file_uri(
+                        moved_by_after_key[cover_key],
+                        path_mappings,
+                    )
+                elif cover_old:
+                    old_cover_key = _path_key(uri_to_fs_path(cover_old))
+                    if old_cover_key in moved_by_old_key:
+                        cover_new = to_file_uri(
+                            moved_by_old_key[old_cover_key],
+                            path_mappings,
+                        )
+            elif new_folder != folder:
+                cover_new = _rebase_path(
+                    cover_new,
+                    folder,
+                    new_folder,
+                    path_mappings,
+                )
+        video["cover_path_new"] = cover_new
+
     file_states = {video["status"] for video in item["videos"]}
     folder_changed = folder_action != "none"
     has_file_changes = any(
@@ -645,9 +694,23 @@ def _build_combined_item(
 
 def _mark_combined_conflicts(items: list[dict[str, Any]]) -> None:
     """Detect folder, move, and video target collisions in place."""
-    source_folders = {
+    moving_source_folders = {
         _path_key(item["old_folder_path"])
         for item in items
+        if item.get("folder_action") == "rename"
+        and item.get("status") not in {"missing", "skipped"}
+    }
+    active_video_sources = {
+        _path_key(video["old_video_path"])
+        for item in items
+        if item.get("status") not in {"missing", "skipped"}
+        for video in item.get("videos", [])
+    }
+    active_move_sources = {
+        _path_key(move["old_path"])
+        for item in items
+        if item.get("status") not in {"missing", "skipped"}
+        for move in item.get("move_files", [])
     }
     folder_targets: dict[str, list[dict[str, Any]]] = {}
     video_targets: dict[str, list[dict[str, Any]]] = {}
@@ -689,22 +752,44 @@ def _mark_combined_conflicts(items: list[dict[str, Any]]) -> None:
         if (
             item["new_folder_path"] != item["old_folder_path"]
             and target.exists()
-            and new_folder_key not in source_folders
         ):
-            item["conflicts"].append(
-                f"folder_target_exists:{item['new_name']}"
-            )
+            if new_folder_key not in moving_source_folders:
+                item["conflicts"].append(
+                    f"folder_target_exists:{item['new_name']}"
+                )
+            elif new_folder_key != old_folder_key:
+                item["conflicts"].append(
+                    f"target_is_another_source:{item['new_name']}"
+                )
         if len(folder_targets.get(new_folder_key, [])) > 1:
             item["conflicts"].append(
                 f"duplicate_folder_target:{item['new_name']}"
             )
         for move in item.get("move_files", []):
-            if len(move_targets.get(_path_key(move["new_path"]), [])) > 1:
+            move_old_key = _path_key(move["old_path"])
+            move_new_key = _path_key(move["new_path"])
+            if (
+                move_new_key in active_move_sources
+                and move_new_key != move_old_key
+            ):
+                item["conflicts"].append(
+                    f"target_is_another_source:{Path(move['new_path']).name}"
+                )
+            if len(move_targets.get(move_new_key, [])) > 1:
                 item["conflicts"].append(
                     f"duplicate_move_target:{Path(move['new_path']).name}"
                 )
         for video in item["videos"]:
-            if len(video_targets.get(_path_key(video["new_video_path"]), [])) > 1:
+            video_old_key = _path_key(video["old_video_path"])
+            video_new_key = _path_key(video["new_video_path"])
+            if (
+                video_new_key in active_video_sources
+                and video_new_key != video_old_key
+            ):
+                item["conflicts"].append(
+                    f"target_is_another_source:{video['new_name']}"
+                )
+            if len(video_targets.get(video_new_key, [])) > 1:
                 item["conflicts"].append(
                     f"duplicate_video_target:{video['new_name']}"
                 )

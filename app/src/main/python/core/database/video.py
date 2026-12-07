@@ -18,6 +18,14 @@ logger = get_logger(__name__)
 # 算出來的張數恆為 >= 0，兩者永遠不相等，比對式會自然觸發重掃（見
 # get_mtime_index() docstring，TASK-118b-T9 Opus 裁決④）。
 _SAMPLE_COUNT_UNKNOWN = -1
+_SQLITE_IN_CHUNK = 900
+
+# A tag edit or another scan can commit after this scan read the row.
+_SCAN_TAG_BASELINE_MATCHES = (
+    "excluded.nfo_user_tags_mtime IS NOT NULL "
+    "AND videos.id = :scan_row_id "
+    "AND COALESCE(videos.nfo_user_tags_mtime, videos.nfo_mtime) IS :scan_tag_mtime"
+)
 
 
 class MtimeIndexEntry(NamedTuple):
@@ -75,6 +83,7 @@ class Video:
     # set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入（CD-123-1/3/4）
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+    nfo_user_tags_mtime: Optional[float] = None
 
     @classmethod
     def from_video_info(cls, info) -> 'Video':
@@ -113,12 +122,15 @@ class Video:
             cover_path=info.img,
             release_date=info.date,
             mtime=mtime_unix,
-            nfo_mtime=0.0  # VideoInfo 沒有直接的 nfo_mtime
+            nfo_mtime=0.0,  # VideoInfo 沒有直接的 nfo_mtime
+            nfo_user_tags_mtime=getattr(info, 'nfo_user_tags_mtime', None),
         )
 
     def to_dict(self) -> dict:
         """轉為字典（JSON 欄位序列化）"""
         data = asdict(self)
+        # Only tag edits and scan imports can update the observed sidecar version.
+        data.pop('nfo_user_tags_mtime')
         # 序列化 JSON 欄位
         data['actresses'] = json.dumps(self.actresses, ensure_ascii=False)
         data['tags'] = json.dumps(self.tags, ensure_ascii=False)
@@ -192,6 +204,7 @@ class Video:
         if existing.duration is not None:
             self.duration = existing.duration
 
+        # The scan upsert handles personal tags against the live tag baseline.
         # A fresh sidecar discovery must win over a stale DB reference.
         if not self.cover_path and existing.cover_path:
             self.cover_path = existing.cover_path
@@ -817,6 +830,7 @@ class VideoRepository:
         cursor = conn.cursor()
         path_changed = False
         try:
+            cursor.execute("BEGIN IMMEDIATE")
             existing: set[str] = set()
             paths = list(old_paths | new_paths)
             for start in range(0, len(paths), 900):
@@ -957,8 +971,14 @@ class VideoRepository:
 
         return True
 
-    def upsert_batch(self, videos: List[Video]) -> tuple:
+    def upsert_batch(
+        self, videos: List[Video], *, scan_rows: Optional[dict[str, Video]] = None,
+    ) -> tuple:
         """批次新增或更新
+
+        For a filesystem scan, scan_rows holds the DB rows read before parsing
+        the NFOs. Compare that baseline at write time so scans preserve newer
+        tag edits even when importing other metadata from the same NFO.
 
         Returns:
             Tuple[int, int]: (inserted, updated)
@@ -970,11 +990,17 @@ class VideoRepository:
         cursor = conn.cursor()
 
         try:
-            # 先取得現有 path 列表
+            # 先取得現有 path 列表（分塊避免超過 SQLite 變數上限）
             paths = [v.path for v in videos]
-            placeholders = ', '.join(['?'] * len(paths))
-            cursor.execute(f"SELECT path FROM videos WHERE path IN ({placeholders})", paths)
-            existing_paths = {row[0] for row in cursor.fetchall()}
+            existing_paths: set[str] = set()
+            for start in range(0, len(paths), _SQLITE_IN_CHUNK):
+                chunk = paths[start:start + _SQLITE_IN_CHUNK]
+                placeholders = ', '.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"SELECT path FROM videos WHERE path IN ({placeholders})",
+                    chunk,
+                )
+                existing_paths.update(row[0] for row in cursor.fetchall())
 
             inserted = 0
             updated = 0
@@ -986,8 +1012,11 @@ class VideoRepository:
                 video_dict.pop('updated_at', None)
                 video_dict.pop('user_rating', None)  # CD-123-3：只由 set_user_rating() 寫入，排除在動態欄位外
 
+                if scan_rows is not None:
+                    video_dict['nfo_user_tags_mtime'] = video.nfo_user_tags_mtime
+
                 columns = list(video_dict.keys())
-                placeholders_sql = ', '.join(['?'] * len(columns))
+                placeholders_sql = ', '.join(f':{col}' for col in columns)
                 update_parts = []
                 for col in columns:
                     if col == 'path':
@@ -1002,9 +1031,23 @@ class VideoRepository:
                         elif col == 'focal_attempted_at':
                             update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
                     elif col == 'user_tags':
-                        # user_tags = '[]' 時視同「不更新」，保留 DB 現有值
+                        if scan_rows is None:
+                            update_parts.append(
+                                "user_tags = CASE WHEN excluded.user_tags = '[]' "
+                                "THEN videos.user_tags ELSE excluded.user_tags END"
+                            )
+                        else:
+                            update_parts.append(
+                                f"user_tags = CASE WHEN {_SCAN_TAG_BASELINE_MATCHES} "
+                                "AND excluded.nfo_user_tags_mtime IS NOT :scan_tag_mtime "
+                                "AND excluded.nfo_user_tags_mtime IS NOT videos.nfo_mtime "
+                                "AND excluded.user_tags <> '[]' "
+                                "THEN excluded.user_tags ELSE videos.user_tags END"
+                            )
+                    elif col == 'nfo_user_tags_mtime':
                         update_parts.append(
-                            "user_tags = CASE WHEN excluded.user_tags = '[]' THEN videos.user_tags ELSE excluded.user_tags END"
+                            f"nfo_user_tags_mtime = CASE WHEN {_SCAN_TAG_BASELINE_MATCHES} "
+                            "THEN excluded.nfo_user_tags_mtime ELSE videos.nfo_user_tags_mtime END"
                         )
                     elif col == 'output_dir':
                         # output_dir = '' 時視同「不更新」，保留 DB 現有值（TASK-89a-T1，須與 upsert() 對稱）
@@ -1028,7 +1071,14 @@ class VideoRepository:
                         updated_at = CURRENT_TIMESTAMP
                 """
 
-                cursor.execute(sql, list(video_dict.values()))
+                if scan_rows is not None:
+                    scan_row = scan_rows.get(video.path)
+                    video_dict['scan_row_id'] = scan_row.id if scan_row else None
+                    tag_mtime = scan_row.nfo_user_tags_mtime if scan_row else None
+                    if tag_mtime is None and scan_row is not None:
+                        tag_mtime = scan_row.nfo_mtime
+                    video_dict['scan_tag_mtime'] = tag_mtime
+                cursor.execute(sql, video_dict)
 
                 if video.path in existing_paths:
                     updated += 1
@@ -1045,6 +1095,20 @@ class VideoRepository:
                 logger.exception("SimilarRankerCache invalidate failed (non-fatal)")
 
             return (inserted, updated)
+        finally:
+            conn.close()
+
+    def update_scan_sizes(self, sizes: dict[str, int]) -> None:
+        """Record measured sizes of existing rows for gallery filtering."""
+        if not sizes:
+            return
+        conn = self._get_connection()
+        try:
+            with conn:
+                conn.executemany(
+                    "UPDATE videos SET size_bytes = ? WHERE path = ? AND size_bytes IS NOT ?",
+                    ((size, path, size) for path, size in sizes.items()),
+                )
         finally:
             conn.close()
 
@@ -1491,9 +1555,15 @@ class VideoRepository:
         cursor = conn.cursor()
 
         try:
-            placeholders = ', '.join(['?'] * len(paths))
-            cursor.execute(f"DELETE FROM videos WHERE path IN ({placeholders})", paths)
-            deleted_count = cursor.rowcount
+            deleted_count = 0
+            for start in range(0, len(paths), _SQLITE_IN_CHUNK):
+                chunk = paths[start:start + _SQLITE_IN_CHUNK]
+                placeholders = ', '.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"DELETE FROM videos WHERE path IN ({placeholders})",
+                    chunk,
+                )
+                deleted_count += cursor.rowcount
             conn.commit()
 
             # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
@@ -1613,13 +1683,16 @@ class VideoRepository:
             upper_to_original = {n.upper(): n for n in numbers}
             upper_numbers = list(upper_to_original.keys())
 
-            # 使用 UPPER() 進行大小寫不敏感比對
-            placeholders = ', '.join(['?'] * len(upper_numbers))
-            cursor.execute(
-                f"SELECT * FROM videos WHERE UPPER(number) IN ({placeholders})",
-                upper_numbers
-            )
-            rows = cursor.fetchall()
+            # 使用 UPPER() 進行大小寫不敏感比對（分塊避免超過 SQLite 變數上限）
+            rows = []
+            for start in range(0, len(upper_numbers), _SQLITE_IN_CHUNK):
+                chunk = upper_numbers[start:start + _SQLITE_IN_CHUNK]
+                placeholders = ', '.join(['?'] * len(chunk))
+                cursor.execute(
+                    f"SELECT * FROM videos WHERE UPPER(number) IN ({placeholders})",
+                    chunk,
+                )
+                rows.extend(cursor.fetchall())
 
             # 建立結果字典（使用原始輸入的 key）
             result = {}
@@ -1717,18 +1790,23 @@ class VideoRepository:
         if not names:
             return []
 
-        placeholders = ",".join("?" * len(names))
         conn = self._get_connection()
         try:
-            cursor = conn.execute(
-                f"""SELECT DISTINCT videos.* FROM videos, json_each(videos.actresses)
-                   WHERE json_valid(videos.actresses) AND json_each.value IN ({placeholders})
-                   ORDER BY videos.id""",
-                tuple(names)
-            )
-            rows = cursor.fetchall()
             columns = self._get_columns(conn)
-            return [Video.from_row(row, columns) for row in rows]
+            by_path: dict[str, 'Video'] = {}
+            for start in range(0, len(names), _SQLITE_IN_CHUNK):
+                chunk = names[start:start + _SQLITE_IN_CHUNK]
+                placeholders = ",".join("?" * len(chunk))
+                cursor = conn.execute(
+                    f"""SELECT DISTINCT videos.* FROM videos, json_each(videos.actresses)
+                       WHERE json_valid(videos.actresses) AND json_each.value IN ({placeholders})
+                       ORDER BY videos.id""",
+                    tuple(chunk),
+                )
+                for row in cursor.fetchall():
+                    video = Video.from_row(row, columns)
+                    by_path.setdefault(video.path, video)
+            return sorted(by_path.values(), key=lambda v: v.id or 0)
         except sqlite3.OperationalError:
             logger.exception(
                 "get_videos_by_actress_names json_each failed for %d names (returning [])",
@@ -1744,34 +1822,28 @@ class VideoRepository:
         user_tags: List[str],
         *,
         ai_tagged: bool = False,
+        nfo_user_tags_mtime: Optional[float] = None,
     ) -> bool:
-        """安全更新 user_tags 欄位（不碰其他欄位）
+        """Update tags and optionally record the NFO version the edit observed.
 
         Args:
             path: 影片路徑（DB key，file:/// URI 格式）
             user_tags: 新的 user_tags 列表
             ai_tagged: 同一條 UPDATE 記「AI 跑過」
+            nfo_user_tags_mtime: The observed version, or None to keep the prior one.
 
         Returns:
             bool: 是否成功更新
         """
-        if ai_tagged:
-            sql = (
-                "UPDATE videos SET user_tags = ?, "
-                "ai_tagged_at = CURRENT_TIMESTAMP, "
-                "updated_at = CURRENT_TIMESTAMP WHERE path = ?"
-            )
-        else:
-            sql = (
-                "UPDATE videos SET user_tags = ?, "
-                "updated_at = CURRENT_TIMESTAMP WHERE path = ?"
-            )
+        ai_stamp = "ai_tagged_at = CURRENT_TIMESTAMP, " if ai_tagged else ""
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
             cursor.execute(
-                sql,
-                (json.dumps(user_tags, ensure_ascii=False), path),
+                "UPDATE videos SET user_tags = ?, "
+                "nfo_user_tags_mtime = COALESCE(?, nfo_user_tags_mtime), "
+                f"{ai_stamp}updated_at = CURRENT_TIMESTAMP WHERE path = ?",
+                (json.dumps(user_tags, ensure_ascii=False), nfo_user_tags_mtime, path),
             )
             conn.commit()
             updated = cursor.rowcount > 0
@@ -1784,6 +1856,18 @@ class VideoRepository:
                         "SimilarRankerCache invalidate failed (non-fatal)"
                     )
             return updated
+        finally:
+            conn.close()
+
+    def record_nfo_user_tags_mtime(self, path: str, mtime: float) -> None:
+        """Record a successful tag write without advancing the metadata cache."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE videos SET nfo_user_tags_mtime = ? WHERE path = ?",
+                (mtime, path),
+            )
+            conn.commit()
         finally:
             conn.close()
 
@@ -2016,13 +2100,17 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def paths_in_managed_output(self, output_dir: str) -> List[str]:
-        """Read physical co-owners of one managed output directory."""
+    def paths_in_managed_output(self, output_dir: str, *, aliases: tuple[str, ...] = ()) -> List[str]:
+        """Read output owners. Callers using aliases must verify the physical match."""
+        sql = "SELECT path FROM videos WHERE output_dir = ?"
+        params = (output_dir,)
+        if aliases:
+            params = tuple(dict.fromkeys((output_dir, *aliases)))
+            placeholders = ", ".join("?" for _ in params)
+            sql = f"SELECT path FROM videos WHERE output_dir COLLATE NOCASE IN ({placeholders})"
         conn = self._get_connection()
         try:
-            return [row[0] for row in conn.execute(
-                "SELECT path FROM videos WHERE output_dir = ?", (output_dir,)
-            )]
+            return [row[0] for row in conn.execute(sql, params)]
         finally:
             conn.close()
 

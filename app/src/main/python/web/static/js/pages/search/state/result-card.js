@@ -115,6 +115,10 @@ function cancelInlineEdit(ctx, name) {
 }
 
 export function searchStateResultCard() {
+    let tagDraft = null;
+    const tagReads = new WeakMap();
+    const tagWrites = new WeakMap();
+
     return {
     // ===== T1c: Result Card Computed =====
 
@@ -310,65 +314,32 @@ export function searchStateResultCard() {
         }
 
         // === Ollama 模式：批次翻譯 1 片 ===
-        const batch = [];
-        const batchMeta = [];
-
+        const needsTranslation = result => result?.title && !result.translated_title &&
+            this.hasJapanese(result.title);
+        let candidate;
+        let markedIndex = -1;
         if (this.listMode === 'file') {
-            for (let fi = this.currentFileIndex; fi < this.fileList.length && batch.length < 1; fi++) {
-                const file = this.fileList[fi];
-                const results = file.searchResults || [];
-
-                for (let ri = 0; ri < results.length && batch.length < 1; ri++) {
-                    const result = results[ri];
-                    if (result.title && this.hasJapanese(result.title) && !result.translated_title) {
-                        batch.push(result);
-                        batchMeta.push({ fileIndex: fi, resultIndex: ri });
-                    }
-                }
+            for (let i = this.currentFileIndex; i < this.fileList.length; i++) {
+                candidate = this.fileList[i]?.searchResults?.find(needsTranslation);
+                if (candidate) break;
             }
         } else {
-            for (let i = this.currentIndex; i < this.searchResults.length && batch.length < 1; i++) {
-                const result = this.searchResults[i];
-                if (result.title && this.hasJapanese(result.title) && !result.translated_title) {
-                    batch.push(result);
-                    batchMeta.push({ resultIndex: i });
-                }
+            markedIndex = this.searchResults.findIndex((result, i) =>
+                i >= this.currentIndex && needsTranslation(result));
+            candidate = this.searchResults[markedIndex];
+        }
+        if (!candidate) throw new Error(window.t('search.error.no_japanese_title'));
+
+        const title = candidate.title;
+        if (markedIndex >= 0) this._addBatchTranslatingIndex(markedIndex);
+        try {
+            const translations = await this.translateBatch([title]);
+            if (translations?.[0] && candidate.title === title && !candidate.translated_title) {
+                candidate.translated_title = translations[0];
+                this.saveState();
             }
-        }
-
-        if (batch.length === 0) {
-            throw new Error(window.t('search.error.no_japanese_title'));
-        }
-
-        if (this.listMode !== 'file') {
-            batchMeta.forEach(meta => {
-                this._addBatchTranslatingIndex(meta.resultIndex);
-            });
-        }
-
-        const titles = batch.map(r => r.title);
-        const translations = await this.translateBatch(titles);
-
-        if (translations && translations.length > 0) {
-            translations.forEach((trans, i) => {
-                if (!trans) return;
-                const meta = batchMeta[i];
-
-                if (this.listMode === 'file') {
-                    this.fileList[meta.fileIndex].searchResults[meta.resultIndex].translated_title = trans;
-                } else {
-                    this.searchResults[meta.resultIndex].translated_title = trans;
-                    this._deleteBatchTranslatingIndex(meta.resultIndex);
-                }
-            });
-
-            this.saveState();
-        }
-
-        if (this.listMode !== 'file') {
-            batchMeta.forEach(meta => {
-                this._deleteBatchTranslatingIndex(meta.resultIndex);
-            });
+        } finally {
+            if (markedIndex >= 0) this._deleteBatchTranslatingIndex(markedIndex);
         }
     },
 
@@ -385,103 +356,94 @@ export function searchStateResultCard() {
         return [];
     },
 
+    _currentTagFile() {
+        return this.listMode === 'file' ? this.fileList?.[this.currentFileIndex] : null;
+    },
+
+    _isCurrentTagDraft(draft = tagDraft) {
+        const file = this._currentTagFile();
+        return !!draft && draft.file === file && draft.path === file.path &&
+            draft.candidate === (file.searchResults?.[this.currentIndex] || file.blankCard);
+    },
+
     showAddTagInput() {
+        const file = this._currentTagFile();
+        if (!file?.path) return;
+        const draft = {
+            file,
+            path: file.path,
+            candidate: file.searchResults?.[this.currentIndex] || file.blankCard,
+        };
+        tagDraft = draft;
         this.newTagValue = '';
         this.addingTag = true;
         this.$nextTick(() => {
-            this.$refs.tagInput?.focus();
+            if (tagDraft === draft && this._isCurrentTagDraft(draft)) {
+                this.$refs.tagInput?.focus();
+            }
         });
     },
 
     async confirmAddTag() {
+        const draft = this.addingTag ? tagDraft : null;
         const tag = this.newTagValue.trim();
-        if (!tag) {
-            this.addingTag = false;
-            return;
-        }
+        this.cancelAddTag();
+        if (!tag || !this._isCurrentTagDraft(draft)) return;
+        if (draft.file.user_tags?.includes(tag) && !tagWrites.has(draft.file)) return;
 
-        const file = this.fileList?.[this.currentFileIndex];
-        const filePath = file?.path || '';
-        if (!filePath) {
-            this.showToast(window.t('search.error.tag_api_failed'), 'error');
-            this.addingTag = false;
-            return;
-        }
+        await this._writeUserTags(draft.file, { add: [tag] });
+    },
 
-        // E5: 前端去重，避免無謂 API call（P2: 用 file-level user_tags）
-        const existingTags = this.fileList[this.currentFileIndex].user_tags || [];
-        if (existingTags.includes(tag)) {
-            this.addingTag = false;
-            this.newTagValue = '';
-            return;
-        }
-
-        try {
-            const resp = await fetch('/api/user-tags', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ file_path: filePath, add: [tag] }),
-            });
-            const data = await resp.json();
-            if (data.success) {
-                // P2: 更新 file-level user_tags（用 captured file ref 避免 await 期間切檔 race）
-                file.user_tags = data.user_tags;
-                this.saveState();
-                // TASK-143-T4: 唯讀來源且輸出夾沒有 NFO → 標籤只存了 DB，Jellyfin 看不到。
-                // 燈箱那側同一條（state-lightbox.js）；這裡不補會讓同一個靜默失敗從搜尋頁復活。
-                if (data.readonly_no_output) {
-                    this.showToast(window.t('search.error.tag_nfo_not_written'), 'info');
-                }
-                if (data.nfo_write_blocked) {
-                    this.showToast(window.t('search.error.tag_nfo_write_blocked'), 'info');
-                }
-            } else {
-                this.showToast(window.t('search.error.tag_api_failed'), 'error');
-            }
-        } catch {
-            this.showToast(window.t('search.error.tag_api_failed'), 'error');
-        }
-
+    cancelAddTag() {
+        tagDraft = null;
         this.addingTag = false;
         this.newTagValue = '';
     },
 
-    cancelAddTag() {
-        this.addingTag = false;
+    async removeUserTag(tag) {
+        const file = this._currentTagFile();
+        if (file?.path) await this._writeUserTags(file, { remove: [tag] });
     },
 
-    async removeUserTag(tag) {
-        const file = this.fileList?.[this.currentFileIndex];
-        const filePath = file?.path || '';
-        if (!filePath) {
-            this.showToast(window.t('search.error.tag_api_failed'), 'error');
-            return;
-        }
-
-        try {
-            const resp = await fetch('/api/user-tags', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ file_path: filePath, remove: [tag] }),
-            });
-            const data = await resp.json();
-            if (data.success) {
-                // P2: 更新 file-level user_tags（用 captured file ref 避免 await 期間切檔 race）
+    async _writeUserTags(file, changes) {
+        const path = file.path;
+        const isVisible = () => this._currentTagFile() === file && file.path === path;
+        const notify = (key, kind) => {
+            if (isVisible()) this.showToast(window.t(key), kind);
+        };
+        // A read started before the write can still return its old tags.
+        tagReads.delete(file);
+        const previousWrite = tagWrites.get(file);
+        const write = (async () => {
+            if (previousWrite) await previousWrite;
+            try {
+                const resp = await fetch('/api/user-tags', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ file_path: path, ...changes }),
+                });
+                const data = await resp.json();
+                if (!resp.ok || !data.success) {
+                    notify('search.error.tag_api_failed', 'error');
+                    return;
+                }
+                if (file.path !== path) return;
                 file.user_tags = data.user_tags;
-                this.saveState();
-                // TASK-143-T4: 唯讀來源且輸出夾沒有 NFO → 標籤只存了 DB，Jellyfin 看不到。
-                // 燈箱那側同一條（state-lightbox.js）；這裡不補會讓同一個靜默失敗從搜尋頁復活。
-                if (data.readonly_no_output) {
-                    this.showToast(window.t('search.error.tag_nfo_not_written'), 'info');
+                if (this.fileList.includes(file) ||
+                    (this.pageState === 'loading' && this._searchSnapshot?.fileList?.includes(file))) {
+                    this.saveState();
                 }
-                if (data.nfo_write_blocked) {
-                    this.showToast(window.t('search.error.tag_nfo_write_blocked'), 'info');
-                }
-            } else {
-                this.showToast(window.t('search.error.tag_api_failed'), 'error');
+                if (data.readonly_no_output) notify('search.error.tag_nfo_not_written', 'info');
+                if (data.nfo_write_blocked) notify('search.error.tag_nfo_write_blocked', 'info');
+            } catch {
+                notify('search.error.tag_api_failed', 'error');
             }
-        } catch {
-            this.showToast(window.t('search.error.tag_api_failed'), 'error');
+        })();
+        tagWrites.set(file, write);
+        try {
+            await write;
+        } finally {
+            if (tagWrites.get(file) === write) tagWrites.delete(file);
         }
     },
 
@@ -493,19 +455,22 @@ export function searchStateResultCard() {
      * P2: 寫入 fileList[currentFileIndex].user_tags（file-level）
      */
     async fetchUserTagsForCurrent() {
-        if (this.listMode !== 'file') return;
-        const file = this.fileList?.[this.currentFileIndex];
-        if (!file?.path) return;
+        const file = this._currentTagFile();
+        const path = file?.path;
+        if (!path || tagWrites.has(file)) return;
 
+        const read = {};
+        tagReads.set(file, read);
         try {
-            const resp = await fetch(`/api/user-tags?file_path=${encodeURIComponent(file.path)}`);
+            const resp = await fetch(`/api/user-tags?file_path=${encodeURIComponent(path)}`);
             const data = await resp.json();
-            if (Array.isArray(data.user_tags)) {
-                // P2: 寫入 file-level user_tags（用 captured file ref 避免 await 期間切檔 race）
+            if (resp.ok && tagReads.get(file) === read && file.path === path && Array.isArray(data.user_tags)) {
                 file.user_tags = data.user_tags;
             }
         } catch {
             // E9: 靜默忽略，不阻擋搜尋結果顯示
+        } finally {
+            if (tagReads.get(file) === read) tagReads.delete(file);
         }
     },
 

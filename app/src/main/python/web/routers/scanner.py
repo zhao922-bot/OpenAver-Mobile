@@ -29,13 +29,24 @@ import requests
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Generator, List, Optional
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
-from core.gallery_scanner import VideoScanner, fast_scan_directory, scan_entry_needs_refresh, VideoInfo, _run_sample_images_cleanup_pass, is_nas_system_dir_name  # noqa: PLC2701 — scanner 的 rescan 端點需要在特定時機主動觸發 gallery_scanner 內部的樣本圖清理 pass（該 pass 平常只在 scanner 自身流程內被呼叫），避免把整段清理邏輯複製一份到 router 層
+from core.gallery_scanner import (
+    VideoInfo,
+    VideoScanner,
+    fast_scan_directory,
+    find_stale_video_paths,
+    is_nas_system_dir_name,
+    scan_entry_needs_refresh,
+    scan_source_path_filter,
+    sync_scan_sizes,
+    video_matches_scan_filters,
+)
+from core.gallery_scanner import _run_sample_images_cleanup_pass  # noqa: PLC2701 — same cleanup used by the core scan
 from core.cover_layout import cover_base_stem
 from core.cover_attributes import effective_tags
 from core.video_extensions import get_video_extensions
@@ -135,6 +146,7 @@ router = APIRouter(prefix="/api/gallery", tags=["gallery"])
 _jellyfin_cache_result: dict | None = None
 _jellyfin_cache_time: float = 0
 _rename_execute_lock = threading.Lock()
+_rename_plan_cache_lock = threading.Lock()
 _rename_plan_cache: dict[str, tuple[float, dict]] = {}
 _RENAME_PLAN_TTL_SECONDS = 30 * 60
 _MAINTENANCE_MANUAL_SOURCES = frozenset({'javlibrary', 'fc-javten', 'jable'})
@@ -595,14 +607,25 @@ def _scan_regular_source(
         # a5 Codex fix: 收集因 OSError/PermissionError 被跳過的路徑
         # （含 Windows 長路徑觸發的 OSError — 這些 entry 根本不會進 all_files）
         skipped_paths: dict[str, OSError] = {}
+        observed_sizes = {}
+        size_options = {"observed_sizes": observed_sizes} if min_size_bytes > 0 else {}
         all_files = fast_scan_directory(
             normalized_dir,
             video_extensions,
             min_size_bytes,
             on_skip=lambda path, error: skipped_paths.__setitem__(path, error),
+            **size_options,
         )
+        owns_path = scan_source_path_filter(
+            directory, config.get('gallery', {}), path_mappings, readonly=False,
+        )
+        all_files = [
+            file_info for file_info in all_files
+            if owns_path(to_file_uri(file_info['path'], path_mappings))
+        ]
+        observed_uris = sync_scan_sizes(repo, observed_sizes, path_mappings, owns_path=owns_path)
 
-        if not all_files and not skipped_paths:
+        if not all_files and not observed_uris and not skipped_paths:
             yield _sse_event({
                 "type": "log",
                 "level": "info",
@@ -650,15 +673,10 @@ def _scan_regular_source(
                 ),
             })
         else:
-            normalized_dir_uri = to_file_uri(normalized_dir, path_mappings)
-            deleted_paths = [
-                path
-                for path in db_index
-                if (
-                    is_path_under_dir(path, normalized_dir_uri)
-                    and path not in current_paths
-                )
-            ]
+            deleted_paths = find_stale_video_paths(
+                (path for path in db_index if owns_path(path)),
+                current_paths | observed_uris, normalized_dir, path_mappings,
+            )
             if deleted_paths:
                 deleted_count = repo.delete_by_paths(deleted_paths)
                 # feature/71 T8: deleted_paths 已是 DB URI，原樣失效縮圖。
@@ -698,7 +716,7 @@ def _scan_regular_source(
         )
 
         if videos_to_upsert:
-            inserted, updated = repo.upsert_batch(videos_to_upsert)
+            inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
             stats["inserted"] = inserted
             stats["updated"] = updated
 
@@ -988,9 +1006,15 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
             except ValueError:
                 continue
 
-        # 從 SQLite 取得影片，只保留當前設定資料夾底下的記錄
-        all_db_videos = [v for v in repo.get_all()
-                         if any(is_path_under_dir(v.path, uri) for uri in configured_dir_uris)]
+        # Apply the current settings to cached rows, including those that were
+        # skipped for indexing after a filter change.
+        video_extensions = get_video_extensions(config)
+        min_size_bytes = min_size_mb * 1024 * 1024
+        all_db_videos = [
+            v for v in repo.get_all()
+            if any(is_path_under_dir(v.path, uri) for uri in configured_dir_uris)
+            and video_matches_scan_filters(v, video_extensions, min_size_bytes)
+        ]
 
         # The generated page can render without an NFO, but title writeback and
         # later metadata maintenance need one. Surface this before the user
@@ -1359,6 +1383,95 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
 _DISCONNECT_POLL_INTERVAL_SEC = 0.5
 
 
+def _stream_cancelable_generator(
+    request: Request,
+    generator_factory: Callable[[threading.Event], Generator[str, None, None]],
+    cancel_event: threading.Event,
+) -> tuple[
+    AsyncGenerator[str, None],
+    asyncio.Task,
+    Callable[[], Awaitable[None]],
+    threading.Thread,
+]:
+    """Run a sync SSE generator in a dedicated worker thread and keep its lock until exit."""
+    loop = asyncio.get_running_loop()
+    chunk_queue: asyncio.Queue = asyncio.Queue()
+    sentinel = object()
+    state = {"started": False}
+
+    def _enqueue(item) -> None:
+        try:
+            loop.call_soon_threadsafe(chunk_queue.put_nowait, item)
+        except RuntimeError:
+            pass
+
+    def _pump() -> None:
+        gen = None
+        try:
+            gen = generator_factory(cancel_event)
+            for chunk in gen:
+                if cancel_event.is_set():
+                    break
+                _enqueue((False, chunk))
+        except BaseException as exc:
+            _enqueue((True, exc))
+        finally:
+            if gen is not None:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+            mark_generate_done(cancel_event)
+            _enqueue((False, sentinel))
+
+    worker_thread = threading.Thread(
+        target=_pump,
+        name="sse-cancelable-worker",
+        daemon=True,
+    )
+
+    async def _watch_disconnect() -> None:
+        try:
+            while not cancel_event.is_set():
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    _enqueue((False, sentinel))
+                    return
+                await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
+        except asyncio.CancelledError:
+            raise
+
+    watcher_task = asyncio.create_task(_watch_disconnect())
+
+    async def _cleanup_watcher() -> None:
+        cancel_event.set()
+        if not state["started"]:
+            mark_generate_done(cancel_event)
+        watcher_task.cancel()
+        try:
+            await watcher_task
+        except asyncio.CancelledError:
+            pass
+
+    async def _iterate() -> AsyncGenerator[str, None]:
+        state["started"] = True
+        try:
+            worker_thread.start()
+        except BaseException:
+            cancel_event.set()
+            mark_generate_done(cancel_event)
+            raise
+        while True:
+            is_err, payload = await chunk_queue.get()
+            if payload is sentinel:
+                break
+            if is_err:
+                raise payload
+            yield payload
+
+    return _iterate(), watcher_task, _cleanup_watcher, worker_thread
+
+
 async def _cancelable_sse_response(
     request: Request,
     generator_factory: Callable[[threading.Event], Generator[str, None, None]],
@@ -1383,30 +1496,12 @@ async def _cancelable_sse_response(
             headers={"Cache-Control": "no-cache"},
         )
 
-    async def _watch_disconnect() -> None:
-        try:
-            while not cancel_event.is_set():
-                if await request.is_disconnected():
-                    cancel_event.set()
-                    return
-                await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
-        except asyncio.CancelledError:
-            raise
-        finally:
-            mark_generate_done(cancel_event)
-
-    watcher_task = asyncio.create_task(_watch_disconnect())
-
-    async def _cleanup_watcher() -> None:
-        mark_generate_done(cancel_event)
-        watcher_task.cancel()
-        try:
-            await watcher_task
-        except asyncio.CancelledError:
-            pass
+    stream, watcher_task, _cleanup_watcher, worker_thread = (
+        _stream_cancelable_generator(request, generator_factory, cancel_event)
+    )
 
     response = StreamingResponse(
-        generator_factory(cancel_event),
+        stream,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1416,6 +1511,7 @@ async def _cancelable_sse_response(
     response.background = BackgroundTask(_cleanup_watcher)
     response.cancel_event = cancel_event
     response.watcher_task = watcher_task
+    response.worker_thread = worker_thread
     return response
 
 
@@ -1447,44 +1543,16 @@ async def generate(request: Request):
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
         )
 
-    async def _watch_disconnect() -> None:
-        try:
-            while not cancel_event.is_set():
-                if await request.is_disconnected():
-                    cancel_event.set()
-                    return
-                await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
-        except asyncio.CancelledError:
-            # 正常完成路徑：外層 BackgroundTask 收尾時會 cancel 這個 task，
-            # 屬預期流程，非錯誤。
-            raise
-        finally:
-            # 兩條路徑皆會走到：斷線 → watcher return → finally；正常完成 →
-            # _cleanup_watcher cancel → CancelledError → finally。故此處清 token
-            # 可靠涵蓋 normal + disconnect，不會讓「產生中」旗標永久卡住（切換被永久擋）。
-            mark_generate_done(cancel_event)
-
-    watcher_task = asyncio.create_task(_watch_disconnect())
-
-    async def _cleanup_watcher() -> None:
-        # BackgroundTask：涵蓋「正常完成」路徑——Starlette 於 response 正常
-        # 傳輸結束後 await 本 background，cancel 仍在輪詢的 watcher task，不留
-        # 孤兒（CD-90b-5 追加 P2）。⚠️ 斷線路徑不靠這裡：starlette 1.3.1 在
-        # send() 拋 OSError→ClientDisconnect 時會在 await background 之前就
-        # 往上拋，本 background 不會被執行；但斷線路徑的 watcher 已自行偵測到
-        # 斷線並 return（task 自然結束），故兩條路徑皆無 dangling task。
-        # 正常完成路徑一定走到這裡：即使 watcher task 還沒真正跑過就被 cancel
-        # （其 finally 因而不執行），這裡也保證清掉「產生中」token（idempotent），
-        # 不讓正常完成後旗標殘留把 mode-switch 永久擋住。斷線路徑靠 watcher finally。
-        mark_generate_done(cancel_event)
-        watcher_task.cancel()
-        try:
-            await watcher_task
-        except asyncio.CancelledError:
-            pass
+    stream, watcher_task, _cleanup_watcher, worker_thread = (
+        _stream_cancelable_generator(
+            request,
+            lambda event: generate_avlist(should_abort=event.is_set),
+            cancel_event,
+        )
+    )
 
     response = StreamingResponse(
-        generate_avlist(should_abort=cancel_event.is_set),
+        stream,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -1497,6 +1565,7 @@ async def generate(request: Request):
     # 情況下觀察 cancel_event / watcher_task 狀態。
     response.cancel_event = cancel_event
     response.watcher_task = watcher_task
+    response.worker_thread = worker_thread
     return response
 
 
@@ -1511,10 +1580,14 @@ def get_stats():
 
         repo = VideoRepository(db_path)
         config = load_config()
-        path_mappings = (
-            config.get("gallery", {}).get("path_mappings", {})
+        gallery_config = config.get("gallery", {})
+        path_mappings = gallery_config.get("path_mappings", {})
+        video_extensions = get_video_extensions(config)
+        min_size_bytes = gallery_config.get("min_size_mb", 0) * 1024 * 1024
+        total = logical_video_count(
+            [v for v in repo.get_all() if video_matches_scan_filters(v, video_extensions, min_size_bytes)],
+            path_mappings,
         )
-        total = logical_video_count(repo.get_all(), path_mappings)
 
         return {
             "success": True,
@@ -2190,13 +2263,13 @@ def generate_tag_source_update(
                     summary["failed_items"].append({
                         "path": video.path,
                         "number": video.number,
-                        "error": str(exc),
+                        "error": "source_lookup_failed",
                     })
                     logger.warning(
                         "tag source update failed: source=%s number=%s error=%s",
                         source,
                         video.number,
-                        exc,
+                        type(exc).__name__,
                     )
                     yield _sse_event({
                         "type": "log",
@@ -2206,7 +2279,7 @@ def generate_tag_source_update(
                             "tag_source_fetch_failed",
                             locale,
                             number=video.number,
-                            error=str(exc),
+                            error="source_lookup_failed",
                         ),
                     })
                     fetch_failed = True
@@ -2654,6 +2727,7 @@ def check_missing():
             groups,
             config,
             path_mappings,
+            repo=repo,
         )
         missing_plot_items = [
             {
@@ -2891,6 +2965,8 @@ def _localized_plot_error(
     *,
     number: str = "",
 ) -> str:
+    if error_code == "translation_truncated":
+        return _runtime_text("translate", "truncated", locale)
     key = _PLOT_ERROR_KEYS.get(error_code)
     if key:
         return _runtime_text(
@@ -3552,19 +3628,25 @@ def _sample_backfill_generator(
                         continue
 
                     failed_count += 1
-                    failed_items.append({
-                        "path": video.path,
+                    failure = {
                         "number": number,
+                        "error_code": error_code,
                         "error": error_message,
-                    })
+                    }
+                    for key in (
+                        "source", "source_used", "sample_urls_found", "downloaded",
+                        "extrafanart_written", "skipped_existing", "extrafanart_on_disk",
+                        "download_failed", "download_errors",
+                    ):
+                        if key in result:
+                            failure[key] = result[key]
+                    failed_items.append({"path": video.path, **failure})
                     yield _sse_event({
                         "type": "result-item",
                         "file_path": video.path,
-                        "number": number,
                         "success": False,
                         "skipped": False,
-                        "error_code": error_code,
-                        "error": error_message,
+                        **failure,
                         "current": processed_count,
                         "total": total,
                         "status": status,
@@ -3683,7 +3765,7 @@ def _plot_backfill_generator(
             candidates, source_plots = batch.pending()
         else:
             groups = list(logical_video_groups(repo.get_all(), path_mappings))
-            candidates = find_missing_plot_candidates(groups, config, path_mappings)
+            candidates = find_missing_plot_candidates(groups, config, path_mappings, repo=repo)
         total = len(candidates)
         if total == 0:
             yield _sse_event({
@@ -3777,7 +3859,10 @@ def _plot_backfill_generator(
                         )
                     )
                 except TranslateError as exc:
-                    error_code = _title_translation_error_code(exc)
+                    error_code = (
+                        "translation_truncated" if exc.kind == "truncated"
+                        else _title_translation_error_code(exc)
+                    )
                     return {
                         "success": False,
                         "skipped": False,
@@ -4233,12 +4318,8 @@ def _build_current_rename_plan(scope: str = "files") -> dict:
                 source_roots.append(
                     uri_to_fs_path(coerce_to_file_uri(source, mappings))
                 )
-            except Exception:
-                logger.warning(
-                    "rename folder source root is invalid: %s",
-                    source,
-                    exc_info=True,
-                )
+            except Exception as exc:
+                logger.warning("rename folder source root is invalid: %s", type(exc).__name__)
         return build_folder_rename_plan(
             videos,
             source_roots=source_roots,
@@ -4252,23 +4333,20 @@ def _build_current_rename_plan(scope: str = "files") -> dict:
 
 
 def _remember_rename_plan(plan: dict) -> None:
-    now = time.monotonic()
-    expired = [
-        plan_id
-        for plan_id, (created_at, _plan) in _rename_plan_cache.items()
-        if now - created_at > _RENAME_PLAN_TTL_SECONDS
-    ]
-    for plan_id in expired:
-        _rename_plan_cache.pop(plan_id, None)
-    plan_id = str(plan.get("plan_id") or "")
-    if plan_id:
-        _rename_plan_cache[plan_id] = (now, plan)
-    while len(_rename_plan_cache) > 4:
-        oldest = min(
-            _rename_plan_cache,
-            key=lambda key: _rename_plan_cache[key][0],
-        )
-        _rename_plan_cache.pop(oldest, None)
+    with _rename_plan_cache_lock:
+        now = time.monotonic()
+        expired = [
+            key for key, (created, _) in _rename_plan_cache.items()
+            if now - created > _RENAME_PLAN_TTL_SECONDS
+        ]
+        for key in expired:
+            del _rename_plan_cache[key]
+        plan_id = str(plan.get("plan_id") or "")
+        if plan_id:
+            _rename_plan_cache[plan_id] = (now, plan)
+        while len(_rename_plan_cache) > 4:
+            oldest = min(_rename_plan_cache, key=lambda key: _rename_plan_cache[key][0])
+            del _rename_plan_cache[oldest]
 
 
 def _combined_rename_sources(config: dict) -> tuple[list[Any], list[str], dict]:
@@ -4288,12 +4366,8 @@ def _combined_rename_sources(config: dict) -> tuple[list[Any], list[str], dict]:
             roots.append(
                 uri_to_fs_path(coerce_to_file_uri(source, mappings))
             )
-        except Exception:
-            logger.warning(
-                "rename source root is invalid: %s",
-                source,
-                exc_info=True,
-            )
+        except Exception as exc:
+            logger.warning("rename source root is invalid: %s", type(exc).__name__)
     return videos, roots, mappings
 
 
@@ -4348,7 +4422,7 @@ def generate_source_rename_preview(
 
         javbus_lang = get_javbus_lang()
         title_cache: dict[str, Optional[str]] = {}
-        title_errors: dict[str, str] = {}
+        title_errors: set[str] = set()
         stem_overrides: dict[str, str] = {}
         logged_title_numbers: set[str] = set()
         failed_group_indices: set[int] = set()
@@ -4414,7 +4488,7 @@ def generate_source_rename_preview(
                 try:
                     if number not in title_cache:
                         if number in title_errors:
-                            raise RuntimeError(title_errors[number])
+                            raise RuntimeError("source_lookup_failed")
                         try:
                             metadata = search_jav(
                                 number,
@@ -4422,8 +4496,8 @@ def generate_source_rename_preview(
                                 javbus_lang=javbus_lang,
                                 surface_access_errors=True,
                             )
-                        except Exception as exc:
-                            title_errors[number] = str(exc)
+                        except Exception:
+                            title_errors.add(number)
                             raise
                         title_cache[number] = (
                             str(metadata.get("title") or "")
@@ -4440,47 +4514,32 @@ def generate_source_rename_preview(
                             ),
                         )
                     )
-                    if not stem:
-                        raise ValueError(
-                            _runtime_text(
-                                "scanner",
-                                "source_rename_no_title",
-                                locale,
-                            )
-                            if reason == "empty_title"
-                            else reason
-                        )
-                    group_overrides[video.path] = stem
-                    if number not in logged_title_numbers:
-                        logged_title_numbers.add(number)
-                        yield _sse_event({
-                            "type": "log",
-                            "level": "info",
-                            "message": _runtime_text(
-                                "scanner",
-                                "source_rename_title_used",
-                                locale,
-                                number=normalized_number,
-                                title=source_title,
-                            ),
-                        })
+                    if stem:
+                        group_overrides[video.path] = stem
+                        if number not in logged_title_numbers:
+                            logged_title_numbers.add(number)
+                            yield _sse_event({
+                                "type": "log",
+                                "level": "info",
+                                "message": _runtime_text(
+                                    "scanner", "source_rename_title_used", locale,
+                                    number=normalized_number, title=source_title,
+                                ),
+                            })
+                        continue
+                    error = (_runtime_text("scanner", "source_rename_no_title", locale)
+                             if reason == "empty_title" else reason)
                 except Exception as exc:
-                    group_failures.append({
-                        "path": video.path,
-                        "number": number,
-                        "error": str(exc),
-                    })
-                    yield _sse_event({
-                        "type": "log",
-                        "level": "warn",
-                        "message": _runtime_text(
-                            "scanner",
-                            "source_rename_fetch_failed",
-                            locale,
-                            number=number,
-                            error=str(exc),
-                        ),
-                    })
+                    logger.warning("Source rename title lookup failed: %s", type(exc).__name__)
+                    error = _runtime_text("scanner", "source_rename_failed", locale)
+                group_failures.append({"path": video.path, "number": number, "error": error})
+                yield _sse_event({
+                    "type": "log",
+                    "level": "warn",
+                    "message": _runtime_text(
+                        "scanner", "source_rename_fetch_failed", locale, number=number, error=error,
+                    ),
+                })
 
             if group_cancelled:
                 break
@@ -4543,7 +4602,7 @@ def generate_source_rename_preview(
             "preview": True,
         })
     except Exception:
-        logger.exception("按来源统一命名预览失败: source=%s", source)
+        logger.error("按来源统一命名预览失败")
         yield _sse_event({
             "type": "error",
             "message": _runtime_text(
@@ -4561,7 +4620,7 @@ def rename_preview(scope: str = Query("files")):
     try:
         return {"success": True, "data": _build_current_rename_plan(scope)}
     except Exception as exc:
-        logger.exception("建立檔名正規化預覽失敗")
+        logger.error("建立檔名正規化預覽失敗: %s", type(exc).__name__)
         return {
             "success": False,
             "error": _runtime_text(
@@ -4578,105 +4637,115 @@ def rename_execute(request: RenameExecuteRequest):
             "success": False,
             "error": "rename_already_running",
         }
+    token = object()
     try:
-        db_path = get_db_path()
-        if request.scope == "combined":
-            cached = _rename_plan_cache.pop(request.plan_id, None)
-            if cached is None:
-                return {
-                    "success": False,
-                    "error": "plan_expired",
+        if not try_mark_generate_active(token):
+            return {"success": False, "error": "generate_in_progress"}
+        try:
+            result = _execute_previewed_rename(request)
+            if "rollback_errors" in result:
+                result = {
+                    **result,
+                    "error": "rename_failed",
+                    "rollback_errors": ["rollback_failed"] * len(result["rollback_errors"]),
                 }
-            created_at, plan = cached
-            if time.monotonic() - created_at > _RENAME_PLAN_TTL_SECONDS:
-                return {
-                    "success": False,
-                    "error": "plan_expired",
-                }
-            if plan.get("cancelled"):
-                return {
-                    "success": False,
-                    "error": "plan_cancelled",
-                }
-            if plan["summary"]["conflicts"]:
-                return {
-                    "success": False,
-                    "error": "plan_has_conflicts",
-                }
-            if not validate_combined_rename_plan(plan):
-                return {
-                    "success": False,
-                    "error": "plan_changed",
-                }
-            result = execute_combined_rename_plan(
-                plan,
-                VideoRepository(db_path),
-                manifest_dir=db_path.parent / "rename-manifests",
-            )
-            if result.get("success"):
-                for item in plan["items"]:
-                    if item["status"] != "ready":
-                        continue
-                    for video in item["videos"]:
-                        try:
-                            thumbnail_cache.invalidate(video["db_old_uri"])
-                        except Exception:
-                            logger.warning(
-                                "combined rename thumbnail invalidate failed: %s",
-                                video["db_old_uri"],
-                                exc_info=True,
-                            )
             return result
+        finally:
+            mark_generate_done(token)
+    except Exception as exc:
+        logger.error("執行檔名正規化失敗: %s", type(exc).__name__)
+        return {"success": False, "error": "rename_failed"}
+    finally:
+        _rename_execute_lock.release()
 
-        plan = _build_current_rename_plan(request.scope)
-        if not plan.get("plan_id") or plan["plan_id"] != request.plan_id:
+
+def _execute_previewed_rename(request: RenameExecuteRequest):
+    db_path = get_db_path()
+    if request.scope == "combined":
+        with _rename_plan_cache_lock:
+            cached = _rename_plan_cache.pop(request.plan_id, None)
+        if cached is None:
             return {
                 "success": False,
-                "error": "plan_changed",
+                "error": "plan_expired",
+            }
+        created_at, plan = cached
+        if time.monotonic() - created_at > _RENAME_PLAN_TTL_SECONDS:
+            return {
+                "success": False,
+                "error": "plan_expired",
+            }
+        if plan.get("cancelled"):
+            return {
+                "success": False,
+                "error": "plan_cancelled",
             }
         if plan["summary"]["conflicts"]:
             return {
                 "success": False,
                 "error": "plan_has_conflicts",
             }
-        if request.scope == "folders":
-            result = execute_folder_rename_plan(
-                plan,
-                VideoRepository(db_path),
-                manifest_dir=db_path.parent / "rename-manifests",
-            )
-        else:
-            result = execute_rename_plan(
-                plan,
-                VideoRepository(db_path),
-                manifest_dir=db_path.parent / "rename-manifests",
-            )
+        if not validate_combined_rename_plan(plan):
+            return {
+                "success": False,
+                "error": "plan_changed",
+            }
+        result = execute_combined_rename_plan(
+            plan,
+            VideoRepository(db_path),
+            manifest_dir=db_path.parent / "rename-manifests",
+        )
         if result.get("success"):
             for item in plan["items"]:
-                if item["status"] == "ready":
-                    old_uris = (
-                        [
-                            video["db_old_uri"]
-                            for video in item.get("videos", [])
-                        ]
-                        if request.scope == "folders"
-                        else [item["db_old_uri"]]
-                    )
-                    for old_uri in old_uris:
-                        try:
-                            thumbnail_cache.invalidate(old_uri)
-                        except Exception:
-                            logger.warning(
-                                "rename thumbnail invalidate failed: %s",
-                                old_uri,
-                                exc_info=True,
-                            )
+                if item["status"] != "ready":
+                    continue
+                for video in item["videos"]:
+                    try:
+                        thumbnail_cache.invalidate(video["db_old_uri"])
+                    except Exception as exc:
+                        logger.warning("combined rename thumbnail invalidate failed: %s", type(exc).__name__)
         return result
-    except Exception as exc:
-        logger.exception("執行檔名正規化失敗")
-        return {"success": False, "error": str(exc)}
-    finally:
-        _rename_execute_lock.release()
+
+    plan = _build_current_rename_plan(request.scope)
+    if not plan.get("plan_id") or plan["plan_id"] != request.plan_id:
+        return {
+            "success": False,
+            "error": "plan_changed",
+        }
+    if plan["summary"]["conflicts"]:
+        return {
+            "success": False,
+            "error": "plan_has_conflicts",
+        }
+    if request.scope == "folders":
+        result = execute_folder_rename_plan(
+            plan,
+            VideoRepository(db_path),
+            manifest_dir=db_path.parent / "rename-manifests",
+        )
+    else:
+        result = execute_rename_plan(
+            plan,
+            VideoRepository(db_path),
+            manifest_dir=db_path.parent / "rename-manifests",
+        )
+    if result.get("success"):
+        for item in plan["items"]:
+            if item["status"] == "ready":
+                old_uris = (
+                    [
+                        video["db_old_uri"]
+                        for video in item.get("videos", [])
+                    ]
+                    if request.scope == "folders"
+                    else [item["db_old_uri"]]
+                )
+                for old_uri in old_uris:
+                    try:
+                        thumbnail_cache.invalidate(old_uri)
+                    except Exception as exc:
+                        logger.warning("rename thumbnail invalidate failed: %s", type(exc).__name__)
+    return result
 
 
 @router.get("/rename-source-preview")
@@ -4832,6 +4901,7 @@ def generate_nfo_update(
             path_mappings,
             should_abort=cancel_event.is_set if cancel_event is not None else None,
             source=source,
+            repo=repo,
         )
         update_stats = None
         while True:
@@ -4892,6 +4962,8 @@ def generate_nfo_update(
                         existing = existing_by_uri.get(path)
                         if existing is not None:
                             video.preserve_missing_metadata(existing)
+                        # This operation updates metadata, so SQLite keeps its live personal tags.
+                        video.user_tags = []
                         nfo_path = get_nfo_path_from_video(path, path_mappings)
                         if nfo_path:
                             video.nfo_mtime = os.stat(nfo_path).st_mtime
@@ -5015,6 +5087,7 @@ from web.routers.scanner_extras import (
     _list_windows_drives,
     _path_flavour,
     browse_dir as _browse_dir_impl,
+    require_local_browser,
     generate_from_ids as _generate_from_ids_impl,
     view_list as _view_list_impl,
 )
@@ -5379,7 +5452,7 @@ def generate_from_ids(body: GenerateFromIdsRequest):
     return _generate_from_ids_impl(body)
 
 
-@router.get("/browse-dir")
+@router.get("/browse-dir", dependencies=[Depends(require_local_browser)])
 def browse_dir(path: Optional[str] = Query(None), expand: Optional[str] = Query(None)):
     """列舉資料夾目錄與影片檔案清單（委派 scanner_extras）。"""
     return _browse_dir_impl(path=path, expand=expand)

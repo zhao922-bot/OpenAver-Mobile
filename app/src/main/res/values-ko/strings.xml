@@ -61,6 +61,7 @@
     <string name="storage_tree_authorized">쓰기 가능한 폴더가 승인됨</string>
     <string name="storage_tree_authorize_failed">해당 폴더를 인증할 수 없습니다.</string>
     <string name="storage_tree_open_failed">폴더 선택기를 열 수 없습니다.</string>
+    <string name="storage_tree_unlink_failed">승인된 폴더의 연결을 해제할 수 없습니다.</string>
     <string name="menu_about">이 빌드 정보</string>
     <string name="menu_exit">종료</string>
     <string name="menu_open">메뉴 열기</string>

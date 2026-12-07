@@ -12,8 +12,11 @@ import {
 
 // 同時啟用來源數上限（前端鏡像；後端真理來源 core/source_config.py:MAX_ENABLED_SOURCES）
 const MAX_ENABLED_SOURCES = 10;
+const DISPLAY_FORM_FIELDS = ['browsePresentation', 'browseColumns', 'browsePerPage'];
+const copySettings = value => JSON.parse(JSON.stringify(value));
 
 export function stateConfig() {
+    let appearanceReloadPending = false;
     // 命名區 ChipEditor 實例與非響應狀態存**閉包 holder**（不進 Alpine x-data）：
     // ChipEditor 持 contentEditable DOM ref，被 reactive proxy 包裹有風險；folderLayerList
     // 與 formatVariables 才需響應（x-for + isDirty / 選單），留在 return 物件（CD-95a-9/12）。
@@ -525,7 +528,7 @@ export function stateConfig() {
             this.locale = next;
         },
 
-        async _saveFocalDeviceDisabled(disabled, notifyOnError = true) {
+        async _saveFocalDeviceDisabled(disabled) {
             try {
                 const resp = await fetch('/api/config/focal-device/disabled', {
                     method: 'PUT',
@@ -533,17 +536,12 @@ export function stateConfig() {
                     body: JSON.stringify({ value: disabled })
                 });
                 const result = await resp.json();
-                if (result.success) return true;
+                if (resp.ok && result.success) return true;
                 console.warn('[focalDevice] save failed:', result.error);
-                if (notifyOnError) {
-                    this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
-                }
             } catch (e) {
                 console.warn('[focalDevice] save error:', e);
-                if (notifyOnError) {
-                    this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
-                }
             }
+            this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
             return false;
         },
         // 90c-T5: 全域模式切換破壞性 confirm ─────────────────────────────────────
@@ -837,10 +835,10 @@ export function stateConfig() {
                             available: s.available ?? (s.type !== 'metatube'),  // builtins default available; metatube waits for /status
                         }))
                         .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-                    this.savedSources = this._sourceSnapshot();
+                    this.savedSources = copySettings(this._sourceSnapshot());
 
                     // 建立初始快照（dirty check 基準）— 必須在解鎖前建立
-                    this.savedState = JSON.parse(JSON.stringify(this.form));
+                    this.savedState = copySettings(this.form);
                     this.savedOpenaiUseCustomModel = this.openaiUseCustomModel;
                     // 解鎖表單（config hydrate 完成）
                     this._configLoading = false;
@@ -921,18 +919,30 @@ export function stateConfig() {
             if (this._configSaving) return false;
             this._configSaving = true;
             try {
-                const previousLocale = this.savedState?.locale;
-                const previousFontSize = this.savedState?.fontSize;
-                const saved = await this._saveServerConfig();
-                if (
-                    saved
-                    && (
-                        (previousLocale && previousLocale !== this.form.locale)
-                        || (previousFontSize && previousFontSize !== this.form.fontSize)
-                    )
-                    && !this.pendingNavigationUrl
-                ) {
-                    setTimeout(() => location.reload(), 250);
+                const submission = {
+                    form: copySettings(this.form),
+                    sources: copySettings(this._sourceSnapshot()),
+                    previousForm: copySettings(this.savedState),
+                    folderExcluded: new Set(this.formatVariables.filter(v => v.folder_ok === false).map(v => v.name)),
+                    uncensoredMode: this.uncensoredMode,
+                    metatubeEnabled: this.metatubeEnabled,
+                    metatubeConnected: this.metatubeConnected,
+                    openaiUseCustomModel: this.openaiUseCustomModel,
+                    general: {
+                        default_page: this.form.defaultPage,
+                        theme: this.form.theme || this.theme || document.documentElement.getAttribute('data-theme') || 'light',
+                        font_size: this.form.fontSize || 'md',
+                        locale: this.form.locale || this.locale || 'zh-CN',
+                    },
+                };
+                const saved = await this._saveServerConfig(submission);
+                if (saved && appearanceReloadPending && !this.isDirty && !this.pendingNavigationUrl) {
+                    setTimeout(() => {
+                        if (appearanceReloadPending && !this._configSaving && !this.isDirty && !this.pendingNavigationUrl) {
+                            appearanceReloadPending = false;
+                            location.reload();
+                        }
+                    }, 250);
                 }
                 return saved;
             } finally {
@@ -940,10 +950,12 @@ export function stateConfig() {
             }
         },
 
-        async _saveServerConfig() {
-            let saved = false;  // PUT 成功即 true（回傳給 saveConfig 包裝）
-            let focalNeedsRevert = false;
-            let prevFocalAutoEnabled = null;
+        async _saveServerConfig(submission) {
+            const { form, sources, previousForm, folderExcluded, general, uncensoredMode,
+                metatubeEnabled, metatubeConnected, openaiUseCustomModel } = submission;
+            // A change from the loaded form is explicit intent. The backend can auto-disable in the meantime.
+            const focalChanged = previousForm != null && form.focalAutoEnabled !== previousForm.focalAutoEnabled;
+            let saved = false;
             try {
                 // 先載入現有設定
                 const currentResp = await fetch('/api/config');
@@ -952,17 +964,11 @@ export function stateConfig() {
                     this.showToast(window.t('settings.toast.load_current_failed'), 'error');
                     return false;
                 }
-                let config = currentResult.data;
+                const config = currentResult.data;
                 // 71-T5: 存檔前的「已持久化」縮圖快取狀態（authoritative：剛從 server GET 的 config.json）。
                 // 用來在 PUT 成功後判定「這次儲存是否剛把它從開變關」→ 才清空 output/thumb/（現在只有 disable 半在用）。
                 const prevThumbEnabled = config.thumbnail_cache_enabled === true;
                 const prevMetatubeEnabled = config.metatube?.enabled === true;
-                prevFocalAutoEnabled = config.focal_device?.disabled !== true;
-                if (prevFocalAutoEnabled !== this.form.focalAutoEnabled) {
-                    const focalOk = await this._saveFocalDeviceDisabled(!this.form.focalAutoEnabled);
-                    if (!focalOk) return false;
-                    focalNeedsRevert = true;
-                }
                 // 90c-T6: 存前「已持久化」的 strm 映射（authoritative：剛 GET 的 config.json）。
                 // PUT 成功後與新映射比對，判定「這次儲存是否改動了路徑規則」→ 才提示改寫既有 strm。
                 const prevStrmMappings = JSON.stringify(config.scraper?.strm_path_mappings || {});
@@ -975,62 +981,30 @@ export function stateConfig() {
                 // 格式化呼叫）仍會消費它，繞過 folder_ok=false 契約建出 suffix-specific 資料夾。
                 // load 端（:628-630）已用 normalizeFolderLayers 剝除，此處對齊同一 helper +
                 // 同一 folderExcluded 推導（SSOT this.formatVariables），避免兩條剝除邏輯漂移。
-                const folderExcluded = new Set(
-                    this.formatVariables.filter(v => v.folder_ok === false).map(v => v.name)
-                );
-                let folderLayers = normalizeFolderLayers(
-                    this.form.folderLayerList.map(l => l.value.trim()),
-                    folderExcluded
-                );
-                // Codex PR #99 第二個 P2 fix — 空層 materialize：organizer.py（:914-919）
-                // create_folder=true 下若 folder_layers 為空，會 fallback 用 folder_format
-                // 拆層、預設 '{num}'。這裡把同一語意在存檔前顯性做掉（folderLayers=['{num}']），
-                // 讓 payload 的 folder_layers / folder_format 保持一致、不再依賴後端的隱形 fallback，
-                // 也讓下面的 form 回寫（reconcile）有一個非空值可比對/顯示。
-                if (folderLayers.length === 0) {
-                    folderLayers = ['{num}'];
-                }
-                // 把 payload 用的正規化/materialize 後 folderLayers 回寫可見 form（與 loadConfig
-                // :622-638 的 rawLayers→normalizeFolderLayers→folderLayerList pattern 對稱）。
-                // 不回寫會讓 saveConfig 存進 config.json 的值（folder_layers）與使用者仍看到的
-                // form.folderLayerList 不同步：
-                //   - {suffix} 案：手打 `{maker}{suffix}` 存成 `{maker}`，form 卻還顯示原字串。
-                //   - 空層案：清空層存成 `{num}`，form 卻顯示空/無層。
-                // 兩案都會讓 savedState（下面於 PUT 成功後從 form 複製）與實際持久化值分岔，
-                // dirty=false 但 display≠persisted，要到 reload 才追上。
-                // 僅在值序列真的不同才寫回：常見案（乾淨多層、無 {suffix}、非空）不重建
-                // chip editor，避免無謂 destroy/remount 造成閃爍或打斷編輯焦點。
-                const currentLayerValues = this.form.folderLayerList.map(l => l.value.trim());
-                if (JSON.stringify(folderLayers) !== JSON.stringify(currentLayerValues)) {
-                    // x-for :key="layer.id"（settings.html:859）換一批新 id 才會讓 Alpine teardown
-                    // 舊 chip-editor host、重新掛載 mountLayerEditor（naming.ready 已 true → 掛載時
-                    // 立即以新值 self-hydrate，同 loadConfig 側 pattern，見 :637-638 註解）。先
-                    // destroy 現有 layerEditors 並清空 naming.layerEditors，避免殘留舊 id 的無主
-                    // ChipEditor 實例（不 destroy 的話 naming.layerEditors 會跟 DOM 脫鉤）。
-                    for (const ed of Object.values(naming.layerEditors)) ed.destroy();
-                    naming.layerEditors = {};
-                    this.form.folderLayerList = folderLayers.map(v => ({ id: naming.layerSeq++, value: v }));
-                }
+                const submittedLayers = form.folderLayerList;
+                const layerValues = submittedLayers.map(layer => layer.value.trim());
+                const folderLayers = normalizeFolderLayers(layerValues, folderExcluded);
+                if (folderLayers.length === 0) folderLayers.push('{num}');
 
                 config.scraper = {
                     ...config.scraper,
-                    create_folder: this.form.createFolder,
+                    create_folder: form.createFolder,
                     folder_layers: folderLayers,
                     folder_format: folderLayers.join('/'),
-                    filename_format: this.form.filenameFormat,
-                    nfo_title_format: this.form.nfoTitleFormat,
-                    max_title_length: this.form.maxTitleLength,
-                    max_filename_length: this.form.maxFilenameLength,
-                    video_extensions: this.form.videoExtensions
+                    filename_format: form.filenameFormat,
+                    nfo_title_format: form.nfoTitleFormat,
+                    max_title_length: form.maxTitleLength,
+                    max_filename_length: form.maxFilenameLength,
+                    video_extensions: form.videoExtensions
                         .split(',').map(s => s.trim()).filter(s => s),
-                    suffix_keywords: this.form.suffixKeywords,
-                    external_manager: this.form.externalManager,
-                    download_sample_images: this.form.downloadSampleImages,
+                    suffix_keywords: form.suffixKeywords,
+                    external_manager: form.externalManager,
+                    download_sample_images: form.downloadSampleImages,
                     // strm 路徑映射：array → dict；local/remote 皆 trim（去貼上殘留空白）。
                     // 兩欄都非空才存（PR #93 P2）：半填規則 {local: ""}（如按範本「填入左欄」
                     // 後未填播放端就存）會讓後端把前綴剝掉只剩後綴、破壞 strm 內容 → 丟棄。
                     strm_path_mappings: Object.fromEntries(
-                        this.form.strmRules
+                        form.strmRules
                             .filter(r => r.local.trim() && (r.remote || '').trim())
                             .map(r => [r.local.trim(), r.remote.trim()])
                     ),
@@ -1039,44 +1013,44 @@ export function stateConfig() {
                 // 更新 search
                 config.search = {
                     ...config.search,
-                    uncensored_mode_enabled: this.uncensoredMode,
-                    favorite_folder: this.form.searchFavoriteFolder.trim(),
-                    proxy_url: this.form.proxyUrl.trim(),
-                    proxy_scope: this.form.proxyScope,
+                    uncensored_mode_enabled: uncensoredMode,
+                    favorite_folder: form.searchFavoriteFolder.trim(),
+                    proxy_url: form.proxyUrl.trim(),
+                    proxy_scope: form.proxyScope,
                 };
 
-                config.thumbnail_cache_enabled = this.form.thumbnailCacheEnabled;
+                config.thumbnail_cache_enabled = form.thumbnailCacheEnabled;
 
                 // 更新 translate
                 config.translate = {
                     ...config.translate,
-                    enabled: this.form.translateEnabled,
-                    provider: this.form.translateProvider,
+                    enabled: form.translateEnabled,
+                    provider: form.translateProvider,
                     ollama: {
-                        url: this.form.ollamaUrl.trim(),
-                        api_key: this.form.ollamaApiKey,
-                        model: this.form.ollamaModel
+                        url: form.ollamaUrl.trim(),
+                        api_key: form.ollamaApiKey,
+                        model: form.ollamaModel
                     },
                     gemini: {
-                        base_url: this.form.geminiBaseUrl.trim(),
-                        api_key: this.form.geminiApiKey,
-                        model: this.form.geminiModel || 'gemini-flash-lite-latest'
+                        base_url: form.geminiBaseUrl.trim(),
+                        api_key: form.geminiApiKey,
+                        model: form.geminiModel || 'gemini-flash-lite-latest'
                     },
                     openai: {
-                        base_url: this.form.openaiBaseUrl.trim(),
-                        api_key: this.form.openaiApiKey,
-                        model: this.form.openaiModel.trim() || 'gpt-4o-mini',
-                        use_custom_model: this.openaiUseCustomModel
+                        base_url: form.openaiBaseUrl.trim(),
+                        api_key: form.openaiApiKey,
+                        model: form.openaiModel.trim() || 'gpt-4o-mini',
+                        use_custom_model: openaiUseCustomModel
                     },
                     openai_official: {
-                        base_url: this.form.openaiOfficialBaseUrl.trim(),
-                        api_key: this.form.openaiOfficialApiKey,
-                        model: this.form.openaiOfficialModel.trim()
+                        base_url: form.openaiOfficialBaseUrl.trim(),
+                        api_key: form.openaiOfficialApiKey,
+                        model: form.openaiOfficialModel.trim()
                     },
                     claude: {
-                        base_url: this.form.claudeBaseUrl.trim(),
-                        api_key: this.form.claudeApiKey,
-                        model: this.form.claudeModel || 'claude-haiku-5-5'
+                        base_url: form.claudeBaseUrl.trim(),
+                        api_key: form.claudeApiKey,
+                        model: form.claudeModel || 'claude-haiku-5-5'
                     }
                 };
 
@@ -1084,72 +1058,48 @@ export function stateConfig() {
                     ...(config.ai_services || {}),
                     image_similar: {
                         ...(config.ai_services?.image_similar || {}),
-                        enabled: this.form.aiSimilarEnabled,
-                        provider: this.form.aiSimilarProvider || 'endpoint',
-                        url: this.form.aiSimilarUrl.trim(),
-                        api_key: this.form.aiSimilarApiKey,
-                        model: this.form.aiSimilarModel.trim(),
+                        enabled: form.aiSimilarEnabled,
+                        provider: form.aiSimilarProvider || 'endpoint',
+                        url: form.aiSimilarUrl.trim(),
+                        api_key: form.aiSimilarApiKey,
+                        model: form.aiSimilarModel.trim(),
                     },
                     faces: {
                         ...(config.ai_services?.faces || {}),
-                        enabled: this.form.aiFacesEnabled,
-                        provider: this.form.aiFacesProvider || 'endpoint',
-                        url: this.form.aiFacesUrl.trim(),
-                        api_key: this.form.aiFacesApiKey,
-                        model: this.form.aiFacesModel.trim(),
+                        enabled: form.aiFacesEnabled,
+                        provider: form.aiFacesProvider || 'endpoint',
+                        url: form.aiFacesUrl.trim(),
+                        api_key: form.aiFacesApiKey,
+                        model: form.aiFacesModel.trim(),
                     },
                     tags: {
                         ...(config.ai_services?.tags || {}),
-                        enabled: this.form.aiTagsEnabled,
-                        provider: this.form.aiTagsProvider,
-                        base_url: this.form.aiTagsBaseUrl.trim(),
-                        api_key: this.form.aiTagsApiKey,
+                        enabled: form.aiTagsEnabled,
+                        provider: form.aiTagsProvider,
+                        base_url: form.aiTagsBaseUrl.trim(),
+                        api_key: form.aiTagsApiKey,
                         connection_version: 1,
-                        model: this.form.aiTagsModel.trim(),
+                        model: form.aiTagsModel.trim(),
                     },
                 };
 
                 // 更新 gallery
                 config.gallery = {
                     ...config.gallery,
-                    default_sort: this.form.avlistSort,
-                    default_order: this.form.avlistOrder,
-                    items_per_page: this.form.avlistItemsPerPage,
-                    min_size_mb: this.form.avlistMinSize || 0,
-                    show_table_list: this.form.showTableList,
+                    default_sort: form.avlistSort,
+                    default_order: form.avlistOrder,
+                    items_per_page: form.avlistItemsPerPage,
+                    min_size_mb: form.avlistMinSize || 0,
+                    show_table_list: form.showTableList,
                     cover_badges: {
-                        enabled: this.form.coverBadgesEnabled,
-                        items: this.form.coverBadgeItems
+                        enabled: form.coverBadgesEnabled,
+                        items: form.coverBadgeItems
                     }
                 };
 
-                // 更新 general
-                config.general = {
-                    ...config.general,
-                    default_page: this.form.defaultPage,
-                    theme: this.form.theme || this.theme || document.documentElement.getAttribute('data-theme') || 'light',
-                    font_size: this.form.fontSize || 'md',
-                    locale: this.form.locale || this.locale || 'zh-CN',
-                    // Settings appearance controls are live previews; this PUT is
-                    // their only persistence path while the settings page is open.
-                };
-
-                // 更新 metatube enabled（CD-63b-3）：保留 url/token（GET 載入的），只更新 enabled。
-                config.metatube = { ...(config.metatube || {}), enabled: this.metatubeEnabled };
-
-                // 更新 sources（61c-2）：序列化回後端 SourceConfig 欄位形狀。
-                // order 重算 = 當前陣列 index。is_censored 是後端 computed，**不回送**。
-                config.sources = this.sources.map((s, i) => ({
-                    id: s.id,
-                    type: s.type,
-                    display_name_key: s.type === 'builtin' ? s.display_name : (s.display_name_key || ''),
-                    display_name_raw: s.type === 'metatube' ? s.display_name : '',
-                    enabled: s.enabled,
-                    order: i,
-                    config: s.config || {},
-                    is_beta: s.is_beta,
-                    manual_only: s.manual_only,
-                }));
+                config.general = { ...config.general, ...general };
+                config.metatube = { ...(config.metatube || {}), enabled: metatubeEnabled };
+                config.sources = sources;
 
                 const resp = await fetch('/api/config', {
                     method: 'PUT',
@@ -1157,23 +1107,54 @@ export function stateConfig() {
                     body: JSON.stringify(config)
                 });
                 const result = await resp.json();
-                if (result.success) {
-                    focalNeedsRevert = false;
-                    await saveChangedDisplayPreferences(this.form, this.savedState);
-                    saved = true;
-                    this.showToast(window.t('settings.toast.config_saved'), 'success');
-                    // 更新快照（避免儲存後仍為 dirty）
-                    this.savedState = JSON.parse(JSON.stringify(this.form));
-                    this.savedSources = this._sourceSnapshot();
-                    this.savedMetatubeEnabled = this.metatubeEnabled;
-                    this.savedOpenaiUseCustomModel = this.openaiUseCustomModel;
-                    if (prevMetatubeEnabled && !this.metatubeEnabled && this.metatubeConnected) {
+                if (resp.ok && result.success) {
+                    if (JSON.stringify(folderLayers) !== JSON.stringify(layerValues)) {
+                        form.folderLayerList = folderLayers.map(value => ({ id: naming.layerSeq++, value }));
+                        // Reconcile the visible editors only if their submitted layers are still present.
+                        if (JSON.stringify(this.form.folderLayerList) === JSON.stringify(submittedLayers)) {
+                            for (const editor of Object.values(naming.layerEditors)) editor.destroy();
+                            naming.layerEditors = {};
+                            this.form.folderLayerList = copySettings(form.folderLayerList);
+                        }
+                    }
+
+                    // The main PUT preserves focal provenance and display preferences on the server.
+                    const backendState = { ...form };
+                    if (previousForm) {
+                        backendState.focalAutoEnabled = previousForm.focalAutoEnabled;
+                        for (const key of DISPLAY_FORM_FIELDS) backendState[key] = previousForm[key];
+                    }
+                    this.savedState = backendState;
+                    this.savedSources = sources;
+                    this.savedMetatubeEnabled = metatubeEnabled;
+                    this.savedOpenaiUseCustomModel = openaiUseCustomModel;
+                    const previousLocale = previousForm?.locale;
+                    const previousFontSize = previousForm?.fontSize;
+                    if ((previousLocale && previousLocale !== general.locale) ||
+                        (previousFontSize && previousFontSize !== general.font_size)) {
+                        appearanceReloadPending = true;
+                    }
+
+                    const savedForm = this.savedState;
+                    const focalSaved = !focalChanged || await this._saveFocalDeviceDisabled(!form.focalAutoEnabled);
+                    if (focalChanged && focalSaved) savedForm.focalAutoEnabled = form.focalAutoEnabled;
+
+                    try {
+                        await saveChangedDisplayPreferences(form, previousForm);
+                        for (const key of DISPLAY_FORM_FIELDS) savedForm[key] = form[key];
+                        saved = focalSaved;
+                        if (saved) this.showToast(window.t('settings.toast.config_saved'), 'success');
+                    } catch (error) {
+                        this.showToast(window.t('settings.toast.save_failed', { error: error.message }), 'error');
+                    }
+
+                    if (prevMetatubeEnabled && !config.metatube.enabled && metatubeConnected) {
                         await this.metatubeDisconnect();
                     }
                     // 71b-T2: 縮圖快取「剛被關閉」(persisted true → 現在 false) 才清空 output/thumb/。
                     // 必在 PUT 成功之後——先存才清（config.json 已寫 false）。confirmThumbCacheDisable
                     // 自身不 POST clear，統一收斂於此。
-                    if (prevThumbEnabled && this.form.thumbnailCacheEnabled === false) {
+                    if (prevThumbEnabled && config.thumbnail_cache_enabled === false) {
                         this._triggerThumbClear();
                     }
                     // 90c-T6: strm 路徑規則「實際變更」且為 media-server 模式 → dry-run 計數；
@@ -1181,7 +1162,7 @@ export function stateConfig() {
                     //（count==0）→ 不提示（規則已存，僅未改寫既有 strm）。
                     const strmChanged =
                         prevStrmMappings !== JSON.stringify(config.scraper?.strm_path_mappings || {});
-                    if (strmChanged && ['jellyfin', 'emby', 'kodi'].includes(this.form.externalManager)) {
+                    if (strmChanged && ['jellyfin', 'emby', 'kodi'].includes(config.scraper.external_manager)) {
                         try {
                             const dryResp = await fetch('/api/config/rewrite-strm?dry_run=true', { method: 'POST' });
                             const dryResult = await dryResp.json();
@@ -1201,10 +1182,6 @@ export function stateConfig() {
                         }
                     }
                 } else {
-                    if (focalNeedsRevert) {
-                        await this._saveFocalDeviceDisabled(!prevFocalAutoEnabled, false);
-                        focalNeedsRevert = false;
-                    }
                     if (result.reason === 'generate_in_progress_strm_mapping') {
                         // PR #93 五審三次 P2：掃描/產生進行中改到 strm 播放映射被後端擋下。
                         // 直接顯示後端訊息（非「儲存失敗」誤導前綴）——這是「稍後再試」而非錯誤。
@@ -1221,9 +1198,6 @@ export function stateConfig() {
                 }
                 return saved;
             } catch (e) {
-                if (focalNeedsRevert) {
-                    await this._saveFocalDeviceDisabled(!prevFocalAutoEnabled, false);
-                }
                 this.showToast(window.t('settings.toast.save_failed', { error: e.message }), 'error');
                 return saved;
             }

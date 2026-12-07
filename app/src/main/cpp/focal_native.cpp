@@ -6,8 +6,11 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define LOG_TAG "OpenAverFocal"
@@ -63,16 +66,17 @@ float classify_region(const Cascade &c, int r0, int col0, int scale,
     return out - c.thresholds[c.trees - 1];
 }
 
+template <typename Clock>
 std::vector<Face> run_cascade(const Cascade &c, const std::vector<uint8_t> &pixels,
                               int rows, int cols, int min_size, int max_size,
-                              const std::chrono::steady_clock::time_point &deadline,
+                              const std::chrono::time_point<Clock> &deadline,
                               bool &timed_out) {
     std::vector<Face> dets;
     const float shift = 0.10f;
     const float scale_factor = 1.08f;
     int scale = min_size;
     while (scale <= max_size) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (Clock::now() >= deadline) {
             timed_out = true;
             return {};
         }
@@ -80,8 +84,7 @@ std::vector<Face> run_cascade(const Cascade &c, const std::vector<uint8_t> &pixe
         if (step < 1) step = 1;
         int offset = scale / 2 + 1;
         for (int row = offset; row <= rows - offset; row += step) {
-            if ((row & 7) == 0 &&
-                std::chrono::steady_clock::now() >= deadline) {
+            if (Clock::now() >= deadline) {
                 timed_out = true;
                 return {};
             }
@@ -96,13 +99,37 @@ std::vector<Face> run_cascade(const Cascade &c, const std::vector<uint8_t> &pixe
     return dets;
 }
 
+template <typename Clock>
+bool deadline_reached(const std::chrono::time_point<Clock> &deadline) {
+    return deadline != std::chrono::time_point<Clock>::max() && Clock::now() >= deadline;
+}
+
 struct Cluster { float x; float y; float weight; };
 
+template <typename Clock>
 std::vector<Cluster> strongest_cluster(const std::vector<Face> &faces,
-                                       int width, int height, int axis) {
-    int n = static_cast<int>(faces.size());
-    std::vector<int> parent(n);
-    for (int i = 0; i < n; ++i) parent[i] = i;
+                                       int width, int height, int axis,
+                                       const std::chrono::time_point<Clock> &deadline,
+                                       bool &timed_out) {
+    constexpr int deadline_check_interval = 256;
+    const bool has_deadline = deadline != std::chrono::time_point<Clock>::max();
+    int work_until_check = deadline_check_interval;
+    // Count work across rows of the pair loop as well as the linear passes.
+    const auto poll_deadline = [&] {
+        if (!has_deadline || --work_until_check != 0) return false;
+        work_until_check = deadline_check_interval;
+        if (Clock::now() < deadline) return false;
+        timed_out = true;
+        return true;
+    };
+
+    const int n = static_cast<int>(faces.size());
+    std::vector<int> parent;
+    parent.reserve(faces.size());
+    for (int i = 0; i < n; ++i) {
+        if (poll_deadline()) return {};
+        parent.push_back(i);
+    }
     auto find = [&](int x) {
         while (parent[x] != x) {
             parent[x] = parent[parent[x]];
@@ -112,6 +139,7 @@ std::vector<Cluster> strongest_cluster(const std::vector<Face> &faces,
     };
     for (int i = 0; i < n; ++i) {
         for (int j = i + 1; j < n; ++j) {
+            if (poll_deadline()) return {};
             float pi = axis == 0 ? float(faces[i].col) / width : float(faces[i].row) / height;
             float pj = axis == 0 ? float(faces[j].col) / width : float(faces[j].row) / height;
             if (std::fabs(pi - pj) <= 0.05f) {
@@ -123,6 +151,7 @@ std::vector<Cluster> strongest_cluster(const std::vector<Face> &faces,
     std::vector<Cluster> groups;
     std::vector<int> roots;
     for (int i = 0; i < n; ++i) {
+        if (poll_deadline()) return {};
         int root = find(i);
         auto it = std::find(roots.begin(), roots.end(), root);
         if (it == roots.end()) {
@@ -155,13 +184,22 @@ void rgb_to_gray(const uint8_t *rgb, int count, std::vector<uint8_t> &gray) {
 }
 
 bool unpack_cascade(Cascade &c, const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
-    in.seekg(8);
-    uint32_t depth = 0, trees = 0;
-    if (!read_u32(in, depth) || !read_u32(in, trees)) return false;
-    int n_code = 4 * (1 << depth) - 4;
-    int n_leaf = 1 << depth;
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff file_size = in.tellg();
+    // Bound both the model allocation and the classifier's integer offsets.
+    if (file_size < 16 || file_size > 64 * 1024 * 1024) return false;
+    in.seekg(0);
+    uint32_t version, bounds, depth, trees;
+    if (!read_u32(in, version) || !read_u32(in, bounds) ||
+        !read_u32(in, depth) || !read_u32(in, trees)) return false;
+    // This classifier implements the bundled v3 facefinder's sampling window.
+    if (version != 3 || bounds != 0x7f817f81u ||
+        depth == 0 || depth >= 31 || trees == 0) return false;
+    const int n_leaf = 1 << depth;
+    const uint64_t bytes_per_tree = uint64_t(n_leaf) * 8;
+    const uint64_t payload = static_cast<uint64_t>(file_size - 16);
+    if (payload / trees != bytes_per_tree || payload % trees != 0) return false;
+    const int n_code = 4 * n_leaf - 4;
     c.depth = static_cast<int>(depth);
     c.trees = static_cast<int>(trees);
     c.codes.reserve((4 + n_code) * trees);
@@ -188,57 +226,74 @@ bool unpack_cascade(Cascade &c, const std::string &path) {
 
 std::string cascade_path(JNIEnv *env, jobject context) {
     jclass cls = env->GetObjectClass(context);
+    if (!cls) return {};
     jmethodID get_files = env->GetMethodID(cls, "getFilesDir", "()Ljava/io/File;");
+    if (!get_files) return {};
     jobject file = env->CallObjectMethod(context, get_files);
+    if (env->ExceptionCheck() || !file) return {};
     jclass file_cls = env->GetObjectClass(file);
+    if (!file_cls) return {};
     jmethodID get_abs = env->GetMethodID(file_cls, "getAbsolutePath", "()Ljava/lang/String;");
+    if (!get_abs) return {};
     jstring jpath = static_cast<jstring>(env->CallObjectMethod(file, get_abs));
-    const char *chars = env->GetStringUTFChars(jpath, nullptr);
-    std::string base(chars);
-    env->ReleaseStringUTFChars(jpath, chars);
-    return base + "/chaquopy/AssetFinder/app/core/focal/facefinder";
+    if (env->ExceptionCheck() || !jpath) return {};
+    const auto release = [&](const char *s) { env->ReleaseStringUTFChars(jpath, s); };
+    std::unique_ptr<const char, decltype(release)> chars(env->GetStringUTFChars(jpath, nullptr), release);
+    if (!chars || !*chars) return {};
+    return std::string(chars.get()) + "/chaquopy/AssetFinder/app/core/focal/facefinder";
 }
 
 std::mutex g_cascade_mutex;
-Cascade g_cascade;
-bool g_cascade_loaded = false;
+std::shared_ptr<const Cascade> g_cascade;
 std::string g_cascade_path;
 
+std::shared_ptr<const Cascade> load_cascade(const char *path) {
+    std::lock_guard<std::mutex> lock(g_cascade_mutex);
+    if (!g_cascade || g_cascade_path != path) {
+        auto model = std::make_shared<Cascade>();
+        if (!unpack_cascade(*model, path)) {
+            ALOGW("unable to unpack facefinder: %s", path);
+            return {};
+        }
+        g_cascade_path = path;
+        g_cascade = std::move(model);
+    }
+    return g_cascade;
+}
+
+bool valid_dimensions(int width, int height) {
+    return width > 0 && width <= 10000 && height > 0 && height <= 10000;
+}
+
+template <typename Clock = std::chrono::steady_clock>
 int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
                const char *cascade_path_utf8, float *out, int timeout_ms,
                float ratio = 0.71f) {
-    if (rgb == nullptr || out == nullptr || width <= 0 || height <= 0 ||
-        width > 10000 || height > 10000 || min_face <= 0 ||
+    if (rgb == nullptr || out == nullptr || !valid_dimensions(width, height) ||
+        min_face <= 0 ||
         cascade_path_utf8 == nullptr || cascade_path_utf8[0] == '\0') {
         return -1;
     }
 
     try {
-        std::lock_guard<std::mutex> lock(g_cascade_mutex);
-        if (!g_cascade_loaded) {
-            if (!unpack_cascade(g_cascade, cascade_path_utf8)) {
-                ALOGW("unable to unpack facefinder: %s", cascade_path_utf8);
-                return -1;
-            }
-            g_cascade_path = cascade_path_utf8;
-            g_cascade_loaded = true;
-        }
+        const auto cascade = load_cascade(cascade_path_utf8);
+        if (!cascade) return -1;
 
         const int count = width * height;
         std::vector<uint8_t> gray(count);
         rgb_to_gray(rgb, count, gray);
 
         const auto deadline = timeout_ms > 0
-            ? std::chrono::steady_clock::now() +
+            ? Clock::now() +
                   std::chrono::milliseconds(timeout_ms)
-            : std::chrono::steady_clock::time_point::max();
+            : Clock::time_point::max();
         bool timed_out = false;
         const int max_face = static_cast<int>(float(width) * 0.8f);
         const std::vector<Face> faces = run_cascade(
-            g_cascade, gray, height, width, min_face, max_face,
+            *cascade, gray, height, width, min_face, max_face,
             deadline, timed_out
         );
-        if (timed_out) {
+        if (timed_out || deadline_reached(deadline)) {
             return -2;
         }
         if (faces.empty()) {
@@ -248,11 +303,14 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
         const float effective_ratio =
             (std::isfinite(ratio) && ratio > 0.0f) ? ratio : 0.71f;
         const int axis =
-            (static_cast<int>(static_cast<float>(height) * effective_ratio) < width)
+            (static_cast<float>(height) * effective_ratio < width)
                 ? 0
                 : 1;
         const std::vector<Cluster> clusters =
-            strongest_cluster(faces, width, height, axis);
+            strongest_cluster(faces, width, height, axis, deadline, timed_out);
+        if (timed_out || deadline_reached(deadline)) {
+            return -2;
+        }
         if (clusters.empty() || clusters.front().weight <= 0.0f) {
             return 0;
         }
@@ -303,17 +361,19 @@ Java_dev_openaver_mobile_MainActivity_openaverFocalDetect(
         JNIEnv *env, jobject /* this */, jbyteArray jrgb, jint width, jint height,
         jint min_face, jobject context, jfloatArray jout) {
     try {
-        if (jrgb == nullptr || jout == nullptr || width <= 0 || height <= 0) {
+        if (!jrgb || !jout || !context || min_face <= 0 || !valid_dimensions(width, height)) {
             return 0;
         }
-        const int count = width * height;
-        if (env->GetArrayLength(jrgb) < count * 3) {
+        const int64_t byte_count = int64_t(width) * height * 3;
+        if (byte_count > std::numeric_limits<jsize>::max() ||
+            env->GetArrayLength(jrgb) < byte_count || env->GetArrayLength(jout) < 2) {
             return 0;
         }
 
-        std::vector<uint8_t> rgb(count * 3);
+        const auto length = static_cast<jsize>(byte_count);
+        std::vector<uint8_t> rgb(length);
         env->GetByteArrayRegion(
-            jrgb, 0, count * 3, reinterpret_cast<jbyte *>(rgb.data())
+            jrgb, 0, length, reinterpret_cast<jbyte *>(rgb.data())
         );
         if (env->ExceptionCheck()) {
             return 0;
@@ -321,6 +381,7 @@ Java_dev_openaver_mobile_MainActivity_openaverFocalDetect(
 
         float out[2] = {0.0f, 0.0f};
         const std::string path = cascade_path(env, context);
+        if (path.empty()) return 0;
         const int status = detect_rgb(
             rgb.data(), width, height, min_face, path.c_str(), out, 0
         );
@@ -328,7 +389,7 @@ Java_dev_openaver_mobile_MainActivity_openaverFocalDetect(
             return status;
         }
         env->SetFloatArrayRegion(jout, 0, 2, out);
-        return 1;
+        return env->ExceptionCheck() ? 0 : 1;
     } catch (const std::exception &e) {
         ALOGW("native focal detection failed: %s", e.what());
         return 0;

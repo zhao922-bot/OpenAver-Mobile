@@ -28,6 +28,11 @@ public final class BackdropView extends View {
     @Override
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
+        if (width <= 0 || height <= 0) {
+            coralGlow = null;
+            slateGlow = null;
+            return;
+        }
         float minSide = Math.min(width, height);
         int baseTransparent = lightMode ? 0x00F5F6F8 : 0x00111317;
         coralGlow = new RadialGradient(

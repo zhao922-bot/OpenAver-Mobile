@@ -2956,7 +2956,9 @@
     "database": {
       "missing": "数据库不存在，请先生成列表",
       "export_failed": "数据库导出失败",
-      "import_too_large": "备份文件超过 256 MB，无法导入",
+      "import_too_large": "备份 ZIP 超过 {size} MiB",
+      "unpacked_too_large": "备份解压后的大小超过 {size} MiB",
+      "rollback_no_space": "请腾出存储空间，以便在恢复前备份当前数据库",
       "import_invalid_zip": "备份 ZIP 格式无效或包含不安全的文件",
       "import_invalid_manifest": "备份清单无效或与数据库文件不一致",
       "import_version_unsupported": "此备份版本不受当前 App 支持",
@@ -3164,6 +3166,7 @@
     "translate": {
       "disabled": "翻译功能未启用",
       "empty_result": "翻译结果为空",
+      "truncated": "翻译结果被截断，请重试。",
       "config_invalid": "翻译设置无效，请检查 API Key 设置",
       "failed": "翻译失败",
       "ollama_timeout": "Ollama 连接超时",

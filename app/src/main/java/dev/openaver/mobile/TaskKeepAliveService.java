@@ -26,10 +26,12 @@ public final class TaskKeepAliveService extends Service {
     private static final String DEFAULT_UI_LOCALE = "zh-CN";
     private static final long NOTIFICATION_REFRESH_INTERVAL_MS = 750L;
 
+    private static final Object LOCK = new Object();
     private static TaskKeepAliveService runningService;
     private static boolean requested = false;
     private static boolean classicRequested = false;
     private static boolean flutterRequested = false;
+    private static long requestGeneration = 0L;
     private static int flutterTaskCount;
     private static int flutterProgressCurrent;
     private static int flutterProgressTotal;
@@ -37,6 +39,7 @@ public final class TaskKeepAliveService extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable notificationRefresh = this::refreshNotificationNow;
+    private long instanceGeneration = 0L;
 
     @Override
     protected void attachBaseContext(Context newBase) {
@@ -51,62 +54,80 @@ public final class TaskKeepAliveService extends Service {
     }
 
     static boolean isRunning() {
-        return runningService != null;
+        synchronized (LOCK) {
+            return runningService != null;
+        }
     }
 
     static void start(Context context) {
-        classicRequested = true;
-        updateRequested(context);
+        synchronized (LOCK) {
+            classicRequested = true;
+            updateRequested(context);
+        }
     }
 
     static void stop(Context context) {
-        classicRequested = false;
-        updateRequested(context);
+        synchronized (LOCK) {
+            classicRequested = false;
+            updateRequested(context);
+        }
     }
 
     static void setFlutterActive(Context context, boolean active) {
-        if (active == flutterRequested) {
-            return;
+        synchronized (LOCK) {
+            if (active == flutterRequested) {
+                return;
+            }
+            flutterRequested = active;
+            if (!active) {
+                clearFlutterNotification();
+            }
+            updateRequested(context);
         }
-        flutterRequested = active;
-        if (!active) {
-            clearFlutterNotification();
-        }
-        updateRequested(context);
         refreshNotification();
     }
 
     static void stopAll(Context context) {
-        classicRequested = false;
-        flutterRequested = false;
-        clearFlutterNotification();
-        updateRequested(context);
+        synchronized (LOCK) {
+            classicRequested = false;
+            flutterRequested = false;
+            clearFlutterNotification();
+            updateRequested(context);
+        }
     }
 
     static void updateFlutterNotification(int taskCount, int current, int total, String summary) {
-        if (!flutterRequested) {
-            return;
+        TaskKeepAliveService target;
+        synchronized (LOCK) {
+            if (!flutterRequested) {
+                return;
+            }
+            taskCount = Math.max(0, taskCount);
+            total = taskCount > 0 ? Math.max(0, total) : 0;
+            current = Math.max(0, Math.min(current, total));
+            summary = taskCount > 0 && summary != null && !summary.trim().isEmpty() ? summary : null;
+            if (taskCount == flutterTaskCount && current == flutterProgressCurrent
+                    && total == flutterProgressTotal && Objects.equals(summary, flutterTaskSummary)) {
+                return;
+            }
+            flutterTaskCount = taskCount;
+            flutterProgressCurrent = current;
+            flutterProgressTotal = total;
+            flutterTaskSummary = summary;
+            target = runningService;
         }
-        taskCount = Math.max(0, taskCount);
-        total = taskCount > 0 ? Math.max(0, total) : 0;
-        current = Math.max(0, Math.min(current, total));
-        summary = taskCount > 0 && summary != null && !summary.trim().isEmpty() ? summary : null;
-        if (taskCount == flutterTaskCount && current == flutterProgressCurrent
-                && total == flutterProgressTotal && Objects.equals(summary, flutterTaskSummary)) {
-            return;
-        }
-        flutterTaskCount = taskCount;
-        flutterProgressCurrent = current;
-        flutterProgressTotal = total;
-        flutterTaskSummary = summary;
-        if (runningService != null) {
-            runningService.scheduleNotificationRefresh();
+        if (target != null) {
+            target.scheduleNotificationRefresh();
         }
     }
 
     static void refreshNotification() {
-        if (runningService != null) {
-            runningService.refreshNotificationNow();
+        TaskKeepAliveService target;
+        synchronized (LOCK) {
+            target = runningService;
+        }
+        if (target != null) {
+            target.refreshNotificationNow();
         }
     }
 
@@ -123,6 +144,7 @@ public final class TaskKeepAliveService extends Service {
             return;
         }
         requested = active;
+        requestGeneration++;
         if (active) {
             createNotificationChannel(context);
             startNow(context);
@@ -136,7 +158,12 @@ public final class TaskKeepAliveService extends Service {
         try {
             context.startForegroundService(intent);
         } catch (RuntimeException error) {
-            requested = false;
+            synchronized (LOCK) {
+                requested = false;
+                classicRequested = false;
+                flutterRequested = false;
+                clearFlutterNotification();
+            }
             Log.w(TAG, "Unable to start task keep-alive service", error);
         }
     }
@@ -157,9 +184,16 @@ public final class TaskKeepAliveService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         createNotificationChannel(this);
+        synchronized (LOCK) {
+            instanceGeneration = requestGeneration;
+        }
         startForeground(NOTIFICATION_ID, buildNotification());
-        runningService = this;
-        if (!requested) {
+        boolean shouldStop;
+        synchronized (LOCK) {
+            runningService = this;
+            shouldStop = !requested;
+        }
+        if (shouldStop) {
             stopSelf();
         }
         return START_NOT_STICKY;
@@ -167,13 +201,28 @@ public final class TaskKeepAliveService extends Service {
 
     @Override
     public void onDestroy() {
-        runningService = null;
-        requested = false;
-        classicRequested = false;
-        flutterRequested = false;
-        clearFlutterNotification();
+        boolean restartNeeded = false;
+        synchronized (LOCK) {
+            boolean isCurrent = runningService == this;
+            if (isCurrent) {
+                runningService = null;
+            }
+            if (requested && requestGeneration > instanceGeneration) {
+                // A newer start/restart request superseded this teardown.
+                restartNeeded = isCurrent;
+            } else if (!requested || isCurrent) {
+                requested = false;
+                classicRequested = false;
+                flutterRequested = false;
+                clearFlutterNotification();
+            }
+        }
         handler.removeCallbacks(notificationRefresh);
         stopForeground(true);
+        if (restartNeeded) {
+            createNotificationChannel(getApplicationContext());
+            startNow(getApplicationContext());
+        }
         super.onDestroy();
     }
 
@@ -216,6 +265,18 @@ public final class TaskKeepAliveService extends Service {
     }
 
     private Notification buildNotification() {
+        boolean isFlutterRequested;
+        int taskCount;
+        int progressCurrent;
+        int progressTotal;
+        String taskSummary;
+        synchronized (LOCK) {
+            isFlutterRequested = flutterRequested;
+            taskCount = flutterTaskCount;
+            progressCurrent = flutterProgressCurrent;
+            progressTotal = flutterProgressTotal;
+            taskSummary = flutterTaskSummary;
+        }
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         boolean flutterUi = "flutter".equals(prefs.getString("ui_mode", "flutter"));
         Class<?> launchActivity = flutterUi && MobileRuntimeSession.isReady()
@@ -232,9 +293,9 @@ public final class TaskKeepAliveService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
-        boolean showFlutterTasks = flutterUi && flutterRequested && flutterTaskCount > 0;
-        String message = showFlutterTasks && flutterTaskSummary != null
-                ? flutterTaskSummary : getString(R.string.task_keepalive_message);
+        boolean showFlutterTasks = flutterUi && isFlutterRequested && taskCount > 0;
+        String message = showFlutterTasks && taskSummary != null
+                ? taskSummary : getString(R.string.task_keepalive_message);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_openaver)
                 .setContentTitle(getString(R.string.task_keepalive_title))
@@ -247,9 +308,9 @@ public final class TaskKeepAliveService extends Service {
                 .setShowWhen(false)
                 .setVisibility(Notification.VISIBILITY_PUBLIC);
         if (showFlutterTasks) {
-            builder.setNumber(flutterTaskCount);
-            if (flutterProgressTotal > 0) {
-                builder.setProgress(flutterProgressTotal, flutterProgressCurrent, false);
+            builder.setNumber(taskCount);
+            if (progressTotal > 0) {
+                builder.setProgress(progressTotal, progressCurrent, false);
             }
         }
         return builder.build();

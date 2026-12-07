@@ -44,6 +44,7 @@ class VideoDetailPage extends ConsumerStatefulWidget {
 
 class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
   late final PageController _pageController;
+  late final ApiClient _api;
   late List<VideoItem> _videos;
   late int _currentIndex;
   late int _totalVideos;
@@ -53,6 +54,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
   @override
   void initState() {
     super.initState();
+    _api = ref.read(apiClientProvider);
     _videos = List<VideoItem>.from(widget.videos);
     _currentIndex = widget.initialIndex.clamp(
       0,
@@ -95,6 +97,37 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
     super.dispose();
   }
 
+  void _removeVideo(String path) {
+    if (!mounted) return;
+    final removedIndex = _videos.indexWhere((video) => video.path == path);
+    if (removedIndex == -1) return;
+    final previousIndex = _currentIndex;
+    final currentPath = _videos[previousIndex].path;
+    setState(() {
+      _videos.removeAt(removedIndex);
+      _totalVideos--;
+      if (_videos.isNotEmpty) {
+        final currentIndex = _videos.indexWhere((video) => video.path == currentPath);
+        _currentIndex = currentIndex == -1
+            ? previousIndex.clamp(0, _videos.length - 1)
+            : currentIndex;
+      }
+    });
+
+    if (_videos.isEmpty) {
+      final route = ModalRoute.of(context);
+      if (route == null || !route.isActive || route.isFirst) return;
+      final navigator = route.navigator!;
+      if (route.isCurrent) {
+        navigator.pop();
+      } else {
+        navigator.removeRoute(route);
+      }
+    } else if (_currentIndex != previousIndex && _pageController.hasClients) {
+      _pageController.jumpToPage(_currentIndex);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = OpenAverPalette.of(context);
@@ -104,6 +137,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
 
     final current = _videos[_currentIndex];
     final notifyUpdated = widget.onVideoUpdated;
+    final notifyDeleted = widget.onVideoDeleted;
     return Scaffold(
       backgroundColor: palette.canvas,
       appBar: AppBar(
@@ -127,6 +161,11 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
       body: PageView.builder(
         controller: _pageController,
         itemCount: _videos.length,
+        findChildIndexCallback: (key) {
+          if (key is! ValueKey<String>) return null;
+          final index = _videos.indexWhere((video) => video.path == key.value);
+          return index == -1 ? null : index;
+        },
         onPageChanged: (index) {
           setState(() => _currentIndex = index);
           _prefetchVideos();
@@ -138,6 +177,10 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
             video: item,
             isCurrentVideo: () => mounted && _videos.isNotEmpty &&
                 _videos[_currentIndex].path == item.path,
+            readLatestVideo: () {
+              if (!mounted || ref.read(apiClientProvider) != _api) return null;
+              return _videos.where((video) => video.path == item.path).firstOrNull;
+            },
             onUpdated: (updated) {
               if (mounted) {
                 final index = _videos.indexWhere((video) => video.path == updated.path);
@@ -146,18 +189,8 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
               notifyUpdated(updated);
             },
             onDeleted: (deletedPath) {
-              widget.onVideoDeleted(deletedPath);
-              if (!mounted || !_videos.any((v) => v.path == deletedPath)) return;
-              setState(() {
-                _videos.removeWhere((v) => v.path == deletedPath);
-                _totalVideos--;
-                if (_currentIndex >= _videos.length && _videos.isNotEmpty) {
-                  _currentIndex = _videos.length - 1;
-                }
-              });
-              if (_videos.isEmpty && mounted) {
-                Navigator.of(context).pop();
-              }
+              notifyDeleted(deletedPath);
+              _removeVideo(deletedPath);
             },
             onSelectActress: (name) {
               Navigator.of(context).pop();
@@ -183,6 +216,7 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
     super.key,
     required this.video,
     required this.isCurrentVideo,
+    required this.readLatestVideo,
     required this.onUpdated,
     required this.onDeleted,
     required this.onSelectActress,
@@ -192,6 +226,7 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
 
   final VideoItem video;
   final bool Function() isCurrentVideo;
+  final VideoItem? Function() readLatestVideo;
   final ValueChanged<VideoItem> onUpdated;
   final ValueChanged<String> onDeleted;
   final ValueChanged<String> onSelectActress;
@@ -210,7 +245,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   int _plotRequest = 0;
 
   @override
-  bool get wantKeepAlive => _rescraping;
+  bool get wantKeepAlive => _rescraping || _savingFavorite || _savingUserTags;
 
   // Dedicated ScrollController per video keeps sample scrolling reset to 0.0
   // on video transitions and prevents nested gesture leaks into the outer PageView.
@@ -233,7 +268,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   late final TextEditingController _titleCtrl;
 
   bool _fetchingSamples = false;
+  bool _savingFavorite = false;
   bool _autoTagging = false;
+  bool _savingUserTags = false;
 
   List<Map<String, dynamic>> _similar = const [];
   bool _similarLoading = false;
@@ -388,22 +425,67 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   }
 
   Future<void> _toggleFavorite() async {
+    final readLatest = widget.readLatestVideo;
+    final video = readLatest();
+    if (_savingFavorite || video == null) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-    final nextPicked = !widget.video.isFavorite;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+    final notifyUpdated = widget.onUpdated;
+    final notifyDeleted = widget.onDeleted;
+    final path = video.path;
+    final nextPicked = !video.isFavorite;
+    setState(() => _savingFavorite = true);
+    updateKeepAlive();
+
+    bool showFeedback() =>
+        mounted && ref.read(apiClientProvider) == api &&
+        widget.isCurrentVideo() && ModalRoute.of(context)?.isCurrent == true;
+
     try {
       final resp = await api.postJson('/api/user-rating', data: {
-        'file_path': widget.video.path,
+        'file_path': path,
         'picked': nextPicked,
       });
-      if (resp['success'] == true) {
-        widget.onUpdated(widget.video.copyWith(userRating: nextPicked ? 1 : 0));
-      } else {
-        _showToast((resp['error'] ?? strings.saveFailed).toString());
+      final results = resp['results'];
+      final item = resp['success'] == true && results is List
+          ? results.whereType<Map>().where((row) => row['path'] == path).firstOrNull
+          : null;
+      if (item?['ok'] == true) {
+        final latest = readLatest();
+        if (latest == null) {
+          refresh();
+        } else {
+          notifyUpdated(latest.copyWith(userRating: nextPicked ? 1 : 0));
+        }
+        return;
       }
+      if (item?['reason'] == 'not_found' && readLatest() != null) {
+        final response = await api.dio.get<Map<String, dynamic>>(
+          '/api/showcase/video',
+          queryParameters: {'path': path},
+        );
+        final latest = readLatest();
+        if (latest == null) return;
+        if (response.statusCode == 404) {
+          if (showFeedback()) _showToast(strings.videoNotInLibrary);
+          notifyDeleted(path);
+          return;
+        }
+        final row = response.data?['video'];
+        if (response.data?['success'] == true && row is Map<String, dynamic> && row['path'] == path) {
+          notifyUpdated(latest.copyWith(userRating: VideoItem.fromJson(row).userRating));
+        }
+      }
+      if (showFeedback()) _showToast((resp['error'] ?? strings.saveFailed).toString());
     } catch (e) {
       debugPrint('toggleFavorite error: $e');
-      _showToast(strings.requestFailed('$e'));
+      if (showFeedback()) _showToast(strings.requestFailed('$e'));
+    } finally {
+      if (mounted) {
+        setState(() => _savingFavorite = false);
+        updateKeepAlive();
+      }
     }
   }
 
@@ -505,7 +587,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           });
         }
       } else {
-        _showToast((resp['error'] ?? strings.translateFailed).toString());
+        final message = resp['reason'] == 'truncated' ? resp['message'] : null;
+        _showToast((message ?? resp['error'] ?? strings.translateFailed).toString());
       }
     } catch (e) {
       debugPrint('translatePlot error: $e');
@@ -595,7 +678,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           '/api/showcase/video',
           queryParameters: {'path': widget.video.path},
         );
-        if (fresh['success'] == true && fresh['video'] is Map) {
+        if (!mounted || ref.read(apiClientProvider) != api) return;
+        if (fresh['success'] == true && fresh['video'] is Map && fresh['video']['path'] == widget.video.path) {
           widget.onUpdated(VideoItem.fromJson(Map<String, dynamic>.from(fresh['video'])));
         }
         _showToast(strings.samplesFetched);
@@ -643,7 +727,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           '/api/showcase/video',
           queryParameters: {'path': widget.video.path},
         );
-        if (fresh['success'] == true && fresh['video'] is Map) {
+        if (!mounted || ref.read(apiClientProvider) != api) return;
+        if (fresh['success'] == true && fresh['video'] is Map && fresh['video']['path'] == widget.video.path) {
           widget.onUpdated(VideoItem.fromJson(Map<String, dynamic>.from(fresh['video'])));
         }
         final added = (resp['added'] as List?)?.map((e) => e.toString()).where((e) => e.isNotEmpty).toList() ?? const [];
@@ -661,6 +746,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
 
   Future<void> _addUserTag() async {
     final strings = ref.read(stringsProvider);
+    final path = widget.video.path;
+    final api = ref.read(apiClientProvider);
     final tag = await showPromptTextDialog(
       context: context,
       title: strings.addUserTagTitle,
@@ -668,46 +755,60 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       cancelLabel: strings.cancel,
       confirmLabel: strings.confirm,
     );
-    if (tag == null || tag.trim().isEmpty) return;
-    final api = ref.read(apiClientProvider);
-    try {
-      final resp = await api.postJson('/api/user-tags', data: {
-        'file_path': widget.video.path,
-        'add': [tag.trim()],
-        'remove': const [],
-      });
-      if (resp['success'] == true && resp['user_tags'] is List) {
-        widget.onUpdated(
-          widget.video.copyWith(
-            userTags: (resp['user_tags'] as List).map((e) => e.toString()).toList(),
-          ),
-        );
-      }
-    } catch (e) {
-      debugPrint('addUserTag error: $e');
-      _showToast(strings.requestFailed('$e'));
+    if (!mounted || !widget.isCurrentVideo() || widget.video.path != path ||
+        ref.read(apiClientProvider) != api || tag == null || tag.trim().isEmpty) {
+      return;
     }
+    await _changeUserTags(add: [tag.trim()]);
   }
 
-  Future<void> _removeUserTag(String tag) async {
+  Future<void> _changeUserTags({List<String> add = const [], List<String> remove = const []}) async {
+    final readLatest = widget.readLatestVideo;
+    final video = readLatest();
+    if (_savingUserTags || video == null) return;
+    setState(() => _savingUserTags = true);
+    updateKeepAlive();
+    final path = video.path;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
+    final notifyUpdated = widget.onUpdated;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
       final resp = await api.postJson('/api/user-tags', data: {
-        'file_path': widget.video.path,
-        'add': const [],
-        'remove': [tag],
+        'file_path': path,
+        'add': add,
+        'remove': remove,
       });
-      if (resp['success'] == true && resp['user_tags'] is List) {
-        widget.onUpdated(
-          widget.video.copyWith(
+      final committed = resp['success'] == true && resp['user_tags'] is List;
+      final latest = readLatest();
+      if (latest == null) {
+        if (committed) refresh();
+        return;
+      }
+      final showFeedback = mounted && widget.isCurrentVideo();
+      if (committed) {
+        notifyUpdated(
+          latest.copyWith(
             userTags: (resp['user_tags'] as List).map((e) => e.toString()).toList(),
           ),
         );
+        if (showFeedback && resp['readonly_no_output'] == true) {
+          _showToast(strings.tagsSavedReadOnlyNfo);
+        } else if (showFeedback && resp['nfo_write_blocked'] == true) {
+          _showToast(strings.tagsSavedNfoWriteBlocked);
+        }
+      } else if (showFeedback) {
+        _showToast((resp['error'] ?? resp['detail'] ?? strings.saveFailed).toString());
       }
     } catch (e) {
-      debugPrint('removeUserTag error: $e');
-      _showToast(strings.requestFailed('$e'));
+      if (mounted && ref.read(apiClientProvider) == api && widget.isCurrentVideo()) {
+        _showToast(strings.requestFailed('$e'));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _savingUserTags = false);
+        updateKeepAlive();
+      }
     }
   }
 
@@ -767,6 +868,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       )) {
         if (finished || streamError) continue;
         final data = event.data;
+        if (data['file_path'] != null && data['file_path'] != video.path) continue;
         final field = MetadataField.values.asNameMap()[data['element']];
         if (event.type == 'result-item') {
           if (field != null && sources.containsKey(field) &&
@@ -774,8 +876,16 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             changed.add(field);
           }
           recordFailure(data);
-        } else if (event.type == 'progress' && mounted && field != null) {
-          setState(() => _rescrapeStatus = '${field.label(strings)} · ${sources[field]?.label ?? ''}');
+        } else if (event.type == 'progress' && mounted && ref.read(apiClientProvider) == api) {
+          final current = data['current'];
+          final total = data['total'];
+          final label = field == null
+              ? [
+                  data['message'] ?? data['number'],
+                  if (current is num && total is num) '$current/$total',
+                ].whereType<String>().join(' · ')
+              : '${field.label(strings)} · ${sources[field]?.label ?? ''}';
+          if (label.isNotEmpty) setState(() => _rescrapeStatus = label);
         } else if (event.type == 'error') {
           streamError = true;
           failures.add((data['error'] ?? data['message'] ?? strings.taskStreamInterrupted).toString());
@@ -860,6 +970,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
 
   Future<void> _confirmDelete() async {
     final strings = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
+    final path = widget.video.path;
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -871,31 +983,33 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         ],
       ),
     );
-    if (ok != true) return;
-    final api = ref.read(apiClientProvider);
+    if (!mounted || !widget.isCurrentVideo() || ok != true ||
+        widget.readLatestVideo() == null || ref.read(apiClientProvider) != api) {
+      return;
+    }
+    final notifyDeleted = widget.onDeleted;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      final resp = await api.deleteJson('/api/showcase/video', queryParameters: {'path': widget.video.path});
-      if (!mounted) return;
+      final resp = await api.deleteJson('/api/showcase/video', queryParameters: {'path': path});
       final isOk = resp['success'] == true || (resp['success'] != false && resp['deleted'] is num);
       if (isOk) {
-        widget.onDeleted(widget.video.path);
-      } else {
+        if (mounted ? ref.read(apiClientProvider) == api : refresh()) notifyDeleted(path);
+      } else if (mounted && ref.read(apiClientProvider) == api) {
         _showToast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
       }
     } catch (e) {
       debugPrint('deleteVideo error: $e');
-      if (mounted) _showToast(strings.requestFailed('$e'));
+      if (mounted && ref.read(apiClientProvider) == api) _showToast(strings.requestFailed('$e'));
     }
   }
 
   void _openBuiltInPlayer(ApiClient api, {int partIndex = 0}) {
-    final paths = widget.video.isMultipart ? widget.video.partPaths : [widget.video.path];
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => BuiltInPlayerPage(
           api: api,
           title: widget.video.title,
-          partPaths: paths,
+          partPaths: widget.video.playbackPaths,
           partTokens: widget.video.partTokens,
           initialPartIndex: partIndex,
         ),
@@ -914,7 +1028,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       partsJson = jsonEncode(list);
     }
     NativeBridge.instance.openExternalPlayer(
-      path: widget.video.path,
+      path: widget.video.playbackPaths.first,
       partsJson: partsJson,
     );
   }
@@ -933,6 +1047,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final strings = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
     final v = widget.video;
+    final canEdit = widget.readLatestVideo() != null;
     final hasPlot = (_plotText ?? '').trim().isNotEmpty;
     final displayedPlot = _showOriginalPlot && (_originalPlot ?? '').isNotEmpty
         ? _originalPlot!
@@ -979,7 +1094,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                         foregroundColor: v.isFavorite ? palette.favoritePink : Colors.white,
                       ),
                       icon: Icon(v.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded),
-                      onPressed: _toggleFavorite,
+                      onPressed: canEdit && !_savingFavorite ? _toggleFavorite : null,
                     ),
                   ),
                 ],
@@ -1131,7 +1246,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             ActionChip(
               avatar: const Icon(Icons.delete_outline_rounded, size: 16),
               label: Text(strings.removeFromDb),
-              onPressed: _confirmDelete,
+              onPressed: canEdit ? _confirmDelete : null,
             ),
           ],
         ),
@@ -1211,7 +1326,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             Text(strings.tagsLabel, style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary)),
             const Spacer(),
             TextButton.icon(
-              onPressed: _addUserTag,
+              onPressed: canEdit && !_savingUserTags ? _addUserTag : null,
               icon: const Icon(Icons.add_rounded, size: 16),
               label: Text(strings.addTag),
             ),
@@ -1226,7 +1341,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                 label: Text(ut),
                 backgroundColor: palette.accent.withValues(alpha: 0.16),
                 onPressed: () => widget.onSelectTag(ut),
-                onDeleted: () => _removeUserTag(ut),
+                onDeleted: canEdit && !_savingUserTags ? () => _changeUserTags(remove: [ut]) : null,
               ),
             ),
             ...v.tags.map(

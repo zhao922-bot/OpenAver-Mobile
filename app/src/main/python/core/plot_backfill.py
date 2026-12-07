@@ -100,7 +100,13 @@ def pending_plot_translation_batches(db_path, locale: str) -> list[dict]:
     directory = Path(db_path).parent / 'plot_translation_batches'
     found = []
     seen = set()
-    for path in sorted(directory.glob('*.json'), key=lambda p:p.stat().st_mtime, reverse=True):
+    dated_paths = []
+    for path in directory.glob('*.json'):
+        try:
+            dated_paths.append((path.stat().st_mtime_ns, path))
+        except OSError:
+            continue  # A removed or unreadable batch must not hide its neighbors.
+    for _, path in sorted(dated_paths, reverse=True):
         try:
             batch = PlotTranslationBatch(db_path, path.stem)
             candidates, sources = batch.pending()
@@ -144,6 +150,8 @@ def find_missing_plot_candidates(
     groups,
     config: dict,
     path_mappings: dict,
+    *,
+    repo=None,
 ) -> list[PlotBackfillCandidate]:
     """Return one item per logical video that has an empty existing NFO plot.
 
@@ -161,6 +169,7 @@ def find_missing_plot_candidates(
                     member,
                     config,
                     path_mappings,
+                    repo=repo,
                 )
             except Exception:
                 continue

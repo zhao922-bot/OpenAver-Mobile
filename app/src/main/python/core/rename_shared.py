@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from datetime import datetime, timezone
@@ -105,7 +106,12 @@ def _delete_directory(target: str) -> None:
             raise
         direct_error = exc
     try:
-        android_storage.delete(target)
+        if target_path.exists() and any(target_path.iterdir()):
+            raise OSError(errno.ENOTEMPTY, "Directory not empty", target)
+    except PermissionError:
+        pass
+    try:
+        android_storage.delete_empty_directory(target)
     except Exception as exc:
         raise exc from direct_error
 

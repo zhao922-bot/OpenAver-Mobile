@@ -30,7 +30,7 @@ class SearchResultDetailPage extends ConsumerStatefulWidget {
   final Set<String> wishlistedNumbers;
   final Future<bool?> Function(SearchResultItem item) onToggleWishlist;
   final ValueChanged<String> onSearchActor;
-  final ValueChanged<String>? onLocalVideoDeleted;
+  final void Function(String path, String? number)? onLocalVideoDeleted;
 
   @override
   ConsumerState<SearchResultDetailPage> createState() => _SearchResultDetailPageState();
@@ -40,7 +40,6 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
   late final PageController _pageController;
   late int _index;
   late Set<String> _wishlisted;
-  late Map<String, LocalStatusInfo> _localStatus;
   final Map<String, String> _translatedTitles = {};
   bool _translating = false;
 
@@ -53,7 +52,6 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
     );
     _pageController = PageController(initialPage: _index);
     _wishlisted = Set<String>.from(widget.wishlistedNumbers);
-    _localStatus = Map<String, LocalStatusInfo>.from(widget.localStatus);
   }
 
   @override
@@ -112,34 +110,31 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
     }
   }
 
-  Future<void> _openInLibrary(ApiClient api, LocalStatusInfo local) async {
+  Future<void> _openInLibrary(ApiClient api, String number, LocalStatusInfo local) async {
     final strings = ref.read(stringsProvider);
+    bool ownsLookup() => ref.read(apiClientProvider) == api &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        widget.results[_index].number.trim().toUpperCase() == number &&
+        widget.localStatus[number]?.primaryPath == local.primaryPath;
     try {
       final resp = await api.getJson(
         '/api/showcase/video',
         queryParameters: {'path': local.primaryPath},
       );
-      if (!mounted) return;
+      if (!mounted || !ownsLookup()) return;
       if (resp['success'] == true && resp['video'] is Map) {
         final video = VideoItem.fromJson(Map<String, dynamic>.from(resp['video'] as Map));
+        final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+        final notifyDeleted = widget.onLocalVideoDeleted;
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => VideoDetailPage(
               videos: [video],
               initialIndex: 0,
-              onVideoUpdated: (_) {
-                if (mounted) ref.read(libraryRevisionProvider.notifier).bump();
-              },
+              onVideoUpdated: (_) => refresh(),
               onVideoDeleted: (deletedPath) {
-                if (mounted) {
-                  setState(() {
-                    _localStatus.removeWhere(
-                      (k, info) => info.primaryPath == deletedPath || k == video.number.toUpperCase(),
-                    );
-                  });
-                }
-                ref.read(libraryRevisionProvider.notifier).bump();
-                widget.onLocalVideoDeleted?.call(deletedPath);
+                if (!refresh()) return;
+                notifyDeleted?.call(deletedPath, deletedPath == video.path ? number : null);
               },
               onSelectActress: (name) {
                 Navigator.of(context).pop();
@@ -169,7 +164,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
       }
     } catch (e) {
       debugPrint('openInLibrary error: $e');
-      if (mounted) {
+      if (mounted && ownsLookup()) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(strings.requestFailed('$e'))),
         );
@@ -207,7 +202,8 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
         onPageChanged: (idx) => setState(() => _index = idx),
         itemBuilder: (_, idx) {
           final item = widget.results[idx];
-          final local = _localStatus[item.number.toUpperCase()];
+          final number = item.number.trim().toUpperCase();
+          final local = widget.localStatus[number];
           final saved = _wishlisted.contains(item.number.toUpperCase());
           final translated = _translatedTitles[item.number] ?? item.translatedTitle;
           final coverUrl = _proxyImage(item.cover);
@@ -333,7 +329,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
                       label: Text(strings.externalPlayer),
                     ),
                     FilledButton.tonalIcon(
-                      onPressed: () => _openInLibrary(api, local!),
+                      onPressed: () => _openInLibrary(api, number, local!),
                       icon: const Icon(Icons.library_books_outlined, size: 18),
                       label: Text(strings.viewInLibrary),
                     ),

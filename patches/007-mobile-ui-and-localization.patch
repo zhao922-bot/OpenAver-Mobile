@@ -83,35 +83,89 @@
      completed = 0
      for path in files:
          # ① should_abort → ② extract_number → ③ on_file_start，順序不可顛倒（DoD-5）
-@@ -185,10 +206,24 @@
+@@ -171,35 +192,55 @@
+                 completed += 1
+                 continue
  
-         metadata = dict(results[0])  # CD-144-5：原樣，不加不減（不覆蓋 number）
- 
+-        if is_number_format(number) or uncensored_mode:
+-            results = smart_search(number, uncensored_mode=uncensored_mode)  # CD-144-4：逐字同手動批次
+-        else:
+-            _r = search_jav(number)
+-            results = [_r] if _r else []
+-        if not results:
+-            if _remember_failure('not_found', upper_number, number):
+-                newly_recorded += 1
++        try:
++            if is_number_format(number) or uncensored_mode:
++                results = smart_search(number, uncensored_mode=uncensored_mode)  # CD-144-4：逐字同手動批次
++            else:
++                _r = search_jav(number)
++                results = [_r] if _r else []
++            if not results:
++                if _remember_failure('not_found', upper_number, number):
++                    newly_recorded += 1
++                failed.append(number)
++                completed += 1
++                continue
++
++            metadata = dict(results[0])  # CD-144-5：原樣，不加不減（不覆蓋 number）
++
++            if (
++                translate_service is not None
++                and title_needs_translation(
++                    metadata.get('title', ''),
++                    locale,
++                    proper_terms=metadata.get('actors') or (),
++                )
++            ):
++                try:
++                    translated = asyncio.run(
++                        translate_service.translate_single(
++                            metadata['title'],
++                            {
++                                'actors': metadata.get('actors') or [],
++                                'number': number,
++                            },
++                        )
++                    )
++                except Exception:
++                    # 不擋、不計 failed（DoD-8），但要留痕（Codex PR #181 二審 P3）：
++                    # 無人值守跑完只會回報「成功」，沒有這一行就查不出為什麼標題沒翻。
++                    logger.warning(
++                        "[auto_organize] 翻譯失敗，%s 沿用原標題", number, exc_info=True,
++                    )
++                    translated = ""
++                if translated:
++                    metadata['translated_title'] = translated
++
++            organize_result = organize_file(path, metadata, scraper_config)
++        except Exception:
++            logger.exception("[auto_organize] Processing failed for %s", number)
+             failed.append(number)
+             completed += 1
+             continue
+-
+-        metadata = dict(results[0])  # CD-144-5：原樣，不加不減（不覆蓋 number）
+-
 -        chinese_title = extract_chinese_title(filename, number, metadata.get('actors'))
 -        if not chinese_title and translate_service is not None and has_japanese(metadata.get('title', '')):
-+        if (
-+            translate_service is not None
-+            and title_needs_translation(
-+                metadata.get('title', ''),
-+                locale,
-+                proper_terms=metadata.get('actors') or (),
-+            )
-+        ):
-             try:
+-            try:
 -                translated = asyncio.run(translate_service.translate_single(metadata['title']))
-+                translated = asyncio.run(
-+                    translate_service.translate_single(
-+                        metadata['title'],
-+                        {
-+                            'actors': metadata.get('actors') or [],
-+                            'number': number,
-+                        },
-+                    )
-+                )
-             except Exception:
-                 # 不擋、不計 failed（DoD-8），但要留痕（Codex PR #181 二審 P3）：
-                 # 無人值守跑完只會回報「成功」，沒有這一行就查不出為什麼標題沒翻。
-@@ -221,7 +256,15 @@
+-            except Exception:
+-                # 不擋、不計 failed（DoD-8），但要留痕（Codex PR #181 二審 P3）：
+-                # 無人值守跑完只會回報「成功」，沒有這一行就查不出為什麼標題沒翻。
+-                logger.warning(
+-                    "[auto_organize] 翻譯失敗，%s 沿用原標題", number, exc_info=True,
+-                )
+-                translated = ""
+-            if translated:
+-                metadata['translated_title'] = translated
+-
+-        organize_result = organize_file(path, metadata, scraper_config)
+ 
+         if organize_result.get('duplicate'):
+             target = organize_result.get('duplicate_target', '')
+@@ -221,7 +262,15 @@
              # 不在 Scanner 追蹤夾內時靜默回 "not_linked"。
              target_file = organize_result.get('new_filename')
              if target_file:
@@ -138,6 +192,15 @@
      "truncated": "translate_failed",
      "empty_response": "translate_failed",
      "api_error": "translate_failed",
+@@ -117,7 +118,7 @@
+     if verb not in ("post", "get"):
+         raise ValueError(f"unsupported method: {method}")
+     try:
+-        async with httpx.AsyncClient(timeout=timeout) as client:
++        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+             if verb == "post":
+                 return await client.post(url, headers=headers, json=json)
+             return await client.get(url, headers=headers, params=params)
 --- a/core/config.py
 +++ b/core/config.py
 @@ -8,9 +8,11 @@
@@ -1625,17 +1688,34 @@
 +    raise build_error(TAG, "api_error", None, "", "vision retry exhausted")
 --- a/core/readonly_producer.py
 +++ b/core/readonly_producer.py
-@@ -43,7 +43,9 @@
+@@ -42,8 +42,17 @@
+ )
  from core.focal import requires_face_detection
  from core.focal_trigger import maybe_submit_video_focal, schedule_focal_after_cover_write
- from core.gallery_scanner import IMAGE_EXTENSIONS, VideoScanner, fast_scan_directory
+-from core.gallery_scanner import IMAGE_EXTENSIONS, VideoScanner, fast_scan_directory
++from core.gallery_scanner import (
++    IMAGE_EXTENSIONS,
++    VideoScanner,
++    fast_scan_directory,
++    find_stale_video_paths,
++    scan_source_path_filter,
++    sync_scan_sizes,
++)
 +from core.i18n import get_config_locale, t as i18n_t
  from core.logger import get_logger
 +from core.nfo_utils import find_sidecar_nfos
  from core.nfo_read import (
      nfo_actor_names,
      nfo_first_text,
-@@ -67,6 +69,15 @@
+@@ -57,7 +66,6 @@
+ from core.nfo_updater import parse_nfo
+ from core.path_utils import (
+     is_fs_path_under_dir,
+-    is_path_under_dir,
+     normalize_path,
+     to_file_uri,
+     uri_to_fs_path,
+@@ -67,6 +75,15 @@
  from core.video_extensions import get_video_extensions
  
  logger = get_logger(__name__)
@@ -1651,7 +1731,89 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -379,6 +390,8 @@
+@@ -115,6 +132,8 @@
+ def _list_source_videos(
+     source_path: str, extensions: set, min_size_bytes: int,
+     on_skip: Optional[Callable[[str, Exception], None]] = None,
++    *,
++    observed_sizes: Optional[dict[str, int]] = None,
+ ) -> list[dict]:
+     """List video files under source_path. Delegates to fast_scan_directory (CD-88b-1).
+ 
+@@ -130,7 +149,8 @@
+     (path, exception) for entries/subdirectories dropped due to OSError/PermissionError.
+     """
+     fs_dir = uri_to_fs_path(source_path)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
+-    return fast_scan_directory(fs_dir, extensions, min_size_bytes, on_skip=on_skip)
++    return fast_scan_directory(fs_dir, extensions, min_size_bytes, on_skip=on_skip,
++                               observed_sizes=observed_sizes)
+ 
+ 
+ def _should_skip(source_uri: str, attempted_index: dict, force: bool = False) -> bool:
+@@ -161,12 +181,11 @@
+     assets: dict,
+     path_mappings: dict,
+     output_dir: str,
+-    assets_mode: str = 'full',
+     existing=None,
+ ) -> None:
+-    """Manually construct Video and upsert to repo (CD-88b-7).
+-
+-    full mode (default): path = source_uri (streaming key). cover_path /
++    """Upsert the video and its full-mode assets (CD-88b-7).
++
++    path = source_uri (streaming key). cover_path /
+     sample_images = local output URIs (via to_file_uri). user_tags intentionally
+     omitted → upsert preserves existing DB value. output_dir MUST be a non-empty
+     file:/// URI (TASK-89a-T1's upsert CASE-WHEN treats '' as "leave existing
+@@ -193,46 +212,7 @@
+         sample_images fetched by an earlier 補劇照 (samples_only) call.
+         ``existing`` is None for a brand-new video, so the no-existing-row
+         matrix still gets ``sample_images=[]`` (no regression).
+-    Both preservations only apply in ``full`` mode — ``samples_only`` already
+-    has its own symmetric skip-when-empty guard below. (A Codex PR#113 round-3
+-    `write_nfo` skip-gate briefly made ``assets['nfo_mtime']`` optional too and
+-    added a matching fallback here — REVERTED, round-3 review: the gate itself
+-    was a P1 data-loss and readonly produce always writes the NFO now, so
+-    ``assets['nfo_mtime']`` is unconditionally present.)
+-
+-    samples_only mode (TASK-104-T1 / CD-104-1): does NOT construct/upsert a full
+-    Video row — a supplemental-samples fetch must never touch cover_path/
+-    nfo_mtime/metadata (Codex P1-c symmetry with _write_movie_assets). Only
+-    sample_images is updated, via the dedicated repo.update_sample_images (same
+-    DB path the existing fetch-samples feature already uses).
+-
+-    P2 review (2026-07-21): `repo.update_sample_images` is skipped entirely when
+-    `assets['sample_fs']` is empty — matching `core.enricher.fetch_samples_only`'s
+-    OWN zero-download behaviour byte for byte (that function only calls its
+-    `_db_upsert_samples_only` `if written_uris:`, leaving any existing DB
+-    `sample_images` untouched when nothing was actually downloaded, regardless of
+-    whether zero downloads happened because the scraper returned no sample URLs
+-    at all or because every download attempt failed). Previously this branch
+-    called `update_sample_images(source_uri, [])` unconditionally, which cleared
+-    a video's existing sample_images to `[]` on a total download failure —
+-    silently destroying data the caller never asked to touch. Do NOT revert to
+-    the unconditional call: that is the exact bug this task fixes, not a
+-    simplification.
+     """
+-    if assets_mode == 'samples_only':
+-        if assets['sample_fs']:
+-            repo.update_sample_images(
+-                source_uri, [to_file_uri(p, path_mappings) for p in assets['sample_fs']]
+-            )
+-        # FIX P2-B (P2 parity closeout): a samples-only supplemental fetch must
+-        # still record output_dir on a row that doesn't have one yet — otherwise
+-        # a later full ingest can't rely on it being set. Idempotent: never
+-        # clobbers an already-non-empty output_dir (set_output_dir_if_empty's
+-        # WHERE clause).
+-        if output_dir:
+-            repo.set_output_dir_if_empty(source_uri, output_dir)
+-        return
+-
+     if assets['sample_fs']:
+         sample_imgs = [to_file_uri(p, path_mappings) for p in assets['sample_fs']]
+     else:
+@@ -379,6 +359,8 @@
      scraper_data: Optional[dict] = None,
      source: Optional[str] = None,
      javbus_lang: Optional[str] = None,
@@ -1660,7 +1822,7 @@
  ) -> tuple:
      """Metadata + cover two-axis decision for one source file (CD-104-3a).
  
-@@ -455,7 +468,8 @@
+@@ -455,7 +437,8 @@
      the scrape/rescrape write path (`source_media is None` in
      `_write_movie_assets`) stays byte-identical to before this fix.
      """
@@ -1670,7 +1832,7 @@
      root = None
      if nfo_path.exists():
          _, root = parse_nfo(str(nfo_path))
-@@ -477,9 +491,15 @@
+@@ -477,9 +460,15 @@
          # javbus_lang instead of hardcoding source="auto" — mirrors the
          # rescrape branch's dispatch below.
          elif source and source not in (None, 'auto'):
@@ -1688,7 +1850,7 @@
  
          nfo_thumb = root.findtext('thumb') if valid_nfo else None
          cover_fs = VideoScanner().find_cover_image(src_fs_path, nfo_thumb=nfo_thumb)
-@@ -551,9 +571,15 @@
+@@ -551,9 +540,15 @@
          if scraper_data:
              meta = scraper_data
          elif source and source not in (None, 'auto'):
@@ -1706,7 +1868,60 @@
          cover_strategy = ('download', meta['cover']) if meta and meta.get('cover') else ('none',)
  
      if meta is None:
-@@ -1036,6 +1062,9 @@
+@@ -695,13 +690,13 @@
+     path_mappings: dict,
+     strm_mappings_getter=None,
+ ) -> tuple[Path, dict]:
+-    """Resolve movie_dir, write assets, upsert DB for ONE file. Returns
+-    ``(movie_dir, assets)`` (contract change, P2 review 2026-07-21 — was a
+-    bare ``movie_dir`` Path; every caller must now unpack the tuple).
+-
+-    ``assets`` is the dict `_write_movie_assets` returned (``{'cover_fs',
+-    'sample_fs', 'nfo_mtime'}`` in full mode / ``{'sample_fs'}`` in
+-    samples_only mode) — the shared enabler for two router-level bugs:
++    """Resolve the movie directory and write assets for one file.
++
++    Returns ``(movie_dir, assets)``. Full production upserts the DB row here.
++    Sample-only production returns the resolved ``output_dir`` URI with the
++    asset results so the caller can reconcile the on-disk samples in the DB.
++
++    ``assets`` includes the results from `_write_movie_assets`:
+       - fetch-samples was reporting the REQUESTED sample count instead of the
+         ACTUALLY-downloaded one (`len(assets['sample_fs'])` is ground truth;
+         `_write_movie_assets` only appends successfully-downloaded files to
+@@ -840,12 +835,16 @@
+     # _write_movie_assets 在真正落 .strm 那一刻才重讀 fresh strm_path_mappings
+     # （見 _write_movie_assets 內部該段落的完整解釋）。strm_mappings_getter=None
+     # （既有呼叫）→ 回退凍結 config、零重讀、行為不變。
++    def load_current_user_tags() -> list[str]:
++        current = repo.get_by_path(src_uri)
++        return current.user_tags if current else []
++
+     try:
+         assets = readonly_assets._write_movie_assets(
+             str(movie_dir), meta, fd, file_info["path"], config,
+             cover_strategy=cover_strategy, assets_mode=assets_mode,
+             old_base=old_base, strm_mappings_getter=strm_mappings_getter,
+-            user_tags=(existing.user_tags if existing else []),
++            load_user_tags=load_current_user_tags,
+         )
+     except Exception:
+         if outcome.new_cover_uri:
+@@ -867,9 +866,12 @@
+             raise ReadonlyProduceError("readonly cover path CAS failed")
+         existing.cover_path = outcome.new_cover_uri
+ 
++    if assets_mode == 'samples_only':
++        return movie_dir, {**assets, 'output_dir': output_dir_uri}
++
+     _upsert_db(
+         repo, src_uri, file_info, meta, assets, path_mappings, output_dir_uri,
+-        assets_mode=assets_mode, existing=existing,
++        existing=existing,
+     )
+     return movie_dir, assets
+ 
+@@ -1036,6 +1038,9 @@
      after_produce: Optional[Callable[[], None]] = None,
      focal_before_cover_recheck: bool = False,
      preserve_title: bool = False,
@@ -1716,7 +1931,7 @@
  ) -> EnrichResult:
      """單片/批次唯讀 enrich 共用的「產出核心」——薄搬移自
      `web/routers/scraper.py` 單片 enrich 端點（POST /enrich-single）的唯讀分支
-@@ -1082,13 +1111,15 @@
+@@ -1082,13 +1087,15 @@
      compute 呼叫、step 11 的 `if cover_written:` focal 區塊）本身的內容不因
      這個旗標而改變，只有先後順序被此旗標決定。
      """
@@ -1733,7 +1948,7 @@
      )
      if not meta:
          # FIX P2-A / FIX#4 (P2 parity closeout): mirror non-readonly
-@@ -1103,7 +1134,14 @@
+@@ -1103,7 +1110,14 @@
          # step 3
          repo = repo_factory()
          _readonly_stub_not_found(repo, canonical, number, fs_path)
@@ -1749,6 +1964,154 @@
      # step 4
      repo = repo_factory()
      existing = repo.get_by_path(canonical)
+@@ -1279,10 +1293,16 @@
+     attempted_index = repo.get_attempted_index()
+     allocated_this_run: set = set()
+ 
++    min_size_bytes = _min_size_bytes(gallery)
++    observed_sizes = {}
+     files = _list_source_videos(
+-        source.path, get_video_extensions(config), _min_size_bytes(gallery),
++        source.path, get_video_extensions(config), min_size_bytes,
+         on_skip=lambda p, _e: result.skipped_paths.append(p),  # noqa: B023 — result consumed synchronously, same call stack
++        observed_sizes=observed_sizes if min_size_bytes > 0 else None,
+     )
++    owns_path = scan_source_path_filter(source.path, gallery, path_mappings, readonly=True)
++    files = [fi for fi in files if owns_path(to_file_uri(fi['path'], path_mappings))]
++    observed_uris = sync_scan_sizes(repo, observed_sizes, path_mappings, owns_path=owns_path)
+ 
+     for fi in files:
+         if should_abort is not None and should_abort():
+@@ -1295,54 +1315,59 @@
+             _emit(on_progress, result, src_uri, "skipped")
+             continue
+ 
+-        number = extract_number(os.path.basename(fi["path"]))  # Optional[str]
+-
+-        # Codex PR#113 P2 #1: the old `if not number: continue` bailed BEFORE
+-        # resolve_ingest_plan ever got a chance to read an adjacent NFO's
+-        # <num>/<id>/<uniqueid> — a curated file whose FILENAME has no
+-        # extractable number but whose sidecar NFO does was wrongly no_scrape'd.
+-        # resolve_ingest_plan already guards this: its scrape branch is
+-        # `search_jav(number, ...) if number else None`, so number=None never
+-        # reaches search_jav — safe to always call it.
+-        #
+-        # CD-104-3a (TASK-104-T2): metadata + cover two-axis decision — .nfo
+-        # sidecar (zero network) / local cover file win over search_jav /
+-        # download when present (ingest intent, local-first). Falls straight
+-        # to the pre-T2 scrape-everything behavior when neither sidecar nor
+-        # local cover exists (CD-104-2's 3-state cover_strategy tuple lives
+-        # inside resolve_ingest_plan now, not inline here).
+-        meta, cover_strategy = resolve_ingest_plan(
+-            fi["path"], number, scraper_cfg, action='ingest',
+-        )
+-        if not meta or not meta.get('number'):
+-            # T2: always stub a row (with or without a filename number), matching
+-            # the non-readonly scan's "every listed file gets a DB row" contract.
+-            _readonly_stub_not_found(
+-                repo, src_uri, number, fi["path"],
+-                size_bytes=fi["size"], mtime=fi["mtime"],
++        number = ''
++        movie_dir = ''
++        error = ''
++        try:
++            number = extract_number(os.path.basename(fi["path"]))  # Optional[str]
++
++            # Codex PR#113 P2 #1: the old `if not number: continue` bailed BEFORE
++            # resolve_ingest_plan ever got a chance to read an adjacent NFO's
++            # <num>/<id>/<uniqueid> — a curated file whose FILENAME has no
++            # extractable number but whose sidecar NFO does was wrongly no_scrape'd.
++            # resolve_ingest_plan already guards this: its scrape branch is
++            # `search_jav(number, ...) if number else None`, so number=None never
++            # reaches search_jav — safe to always call it.
++            #
++            # CD-104-3a (TASK-104-T2): metadata + cover two-axis decision — .nfo
++            # sidecar (zero network) / local cover file win over search_jav /
++            # download when present (ingest intent, local-first). Falls straight
++            # to the pre-T2 scrape-everything behavior when neither sidecar nor
++            # local cover exists (CD-104-2's 3-state cover_strategy tuple lives
++            # inside resolve_ingest_plan now, not inline here).
++            meta, cover_strategy = resolve_ingest_plan(
++                fi["path"], number, scraper_cfg, action='ingest',
+             )
+-            result.no_scrape += 1
+-            _emit(on_progress, result, src_uri, "no_scrape")
+-            continue
+-
+-        try:
+-            existing = repo.get_by_path(src_uri)  # T3: read once; T4 reuses title/actresses/maker/release_date
+-            movie_dir, _assets = _produce_one(  # _produce_one now returns (movie_dir, assets) — this loop only needs movie_dir
+-                repo, source, scraper_cfg,
+-                file_info=fi, meta=meta, cover_strategy=cover_strategy, assets_mode='full',
+-                existing=existing, output_root=output_root, output_uri=output_uri,
+-                allocated_this_run=allocated_this_run, path_mappings=path_mappings,
+-                strm_mappings_getter=strm_mappings_getter,
+-            )
+-            result.created += 1
+-            _emit(on_progress, result, src_uri, "created", str(movie_dir), number)
++            if not meta or not meta.get('number'):
++                # T2: always stub a row (with or without a filename number), matching
++                # the non-readonly scan's "every listed file gets a DB row" contract.
++                _readonly_stub_not_found(
++                    repo, src_uri, number, fi["path"],
++                    size_bytes=fi["size"], mtime=fi["mtime"],
++                )
++                status = 'no_scrape'
++                result.no_scrape += 1
++            else:
++                existing = repo.get_by_path(src_uri)  # T3: read once; T4 reuses title/actresses/maker/release_date
++                movie_dir, _assets = _produce_one(  # _produce_one now returns (movie_dir, assets) — this loop only needs movie_dir
++                    repo, source, scraper_cfg,
++                    file_info=fi, meta=meta, cover_strategy=cover_strategy, assets_mode='full',
++                    existing=existing, output_root=output_root, output_uri=output_uri,
++                    allocated_this_run=allocated_this_run, path_mappings=path_mappings,
++                    strm_mappings_getter=strm_mappings_getter,
++                )
++                status = 'created'
++                result.created += 1
+         except Exception:
+             result.failed += 1
+             # Full detail + traceback to the log (error level, diagnosable);
+             # ProduceOutcome.error is the 88c SSE-bound field — use a fixed message
+             # (repo error policy) so raw exception text (paths, errno) never leaks.
+             logger.exception("[readonly_producer] 生成失敗: %s", src_uri)
+-            _emit(on_progress, result, src_uri, "failed", number=number, error="生成失敗")
++            status = 'failed'
++            error = '生成失敗'
++        _emit(on_progress, result, src_uri, status, str(movie_dir),
++              number if status != 'no_scrape' else '', error)
+ 
+     # TASK-99b-T1 (CD-99b-1/2/7/8, spec §3.10)：post-loop bulk focal pass。落在
+     # per-file 迴圈之後——此時本次產出的產物封面已落盤，提前呼叫會讓
+@@ -1380,20 +1405,16 @@
+         except Exception:
+             logger.warning("[readonly_producer] focal trigger 批次排程失敗（不影響生成結果）", exc_info=True)
+ 
+-    # TASK-89b-T6 (CD-89b-6): DB-row-only prune. Gate = reachable AND this-run
+-    # list non-empty AND no skipped_paths. reachable is implicitly True here —
+-    # the "unreachable" guard above already returned before this point, so any
+-    # execution path reaching here has aborted_reason == "" (empty).
+-    if files and not result.skipped_paths:
++    # A reachable, complete scan may confirm stale rows even if every
++    # measured video is smaller than the minimum size.
++    if (files or observed_uris) and not result.skipped_paths:
+         source_root_fs = uri_to_fs_path(source.path)  # uri-no-reverse: native config path (SourceConfig.path), comparison-only
+-        source_root_uri = to_file_uri(source_root_fs, path_mappings)
+-        this_run_uris = {to_file_uri(fi["path"], path_mappings) for fi in files}
+-        candidates = [
++        present_paths = observed_uris | {to_file_uri(fi['path'], path_mappings) for fi in files}
++        managed_paths = (
+             v.path for v in repo.get_all()
+-            if is_path_under_dir(v.path, source_root_uri)
+-            and (v.scrape_attempted_at > 0 or v.output_dir)
+-            and v.path not in this_run_uris
+-        ]
++            if ((v.scrape_attempted_at or 0) > 0 or v.output_dir) and owns_path(v.path)
++        )
++        candidates = find_stale_video_paths(managed_paths, present_paths, source_root_fs, path_mappings)
+         if candidates:
+             result.pruned = repo.delete_by_paths(candidates)
+             # thumbnail cache parity with the non-readonly branch (scanner.py
 --- a/core/scraper.py
 +++ b/core/scraper.py
 @@ -20,6 +20,7 @@
@@ -1790,7 +2153,30 @@
          return _LOCALE_TO_JAVBUS.get(locale, "zh-tw")
      except Exception as e:
          logger.warning("[i18n] 讀取 locale config 失敗，使用預設語系: %s", e)
-@@ -271,7 +279,8 @@
+@@ -173,15 +181,16 @@
+         # （不變式 I-2）。與 core/metatube/probe.py:185/188 同一個契約——那邊早就接上了，
+         # 搜尋這條路徑是唯一漏掉的一處。None = 不設圍欄（既有 mark_* 語意，供直接建構的測試用）。
+         self._generation = generation
+-        self._client = MetatubeHttpClient(base_url, token)
++        self._token = token
+ 
+     def search(self, number: str) -> 'Video | None':
+         try:
+-            results = self._client.search(self._provider, number)
+-            picked = pick_movie_result(results)
+-            if not picked:
+-                return None
+-            info = self._client.get_info(self._provider, picked['id'])
++            with MetatubeHttpClient(self._base_url, self._token) as client:
++                results = client.search(self._provider, number)
++                picked = pick_movie_result(results)
++                if not picked:
++                    return None
++                info = client.get_info(self._provider, picked['id'])
+             if not info:
+                 return None
+             video = map_movie_info(info, base_url=self._base_url)
+@@ -271,7 +280,8 @@
  
  def search_jav(
      number: str, source: str = 'auto', javbus_lang: Optional[str] = None,
@@ -1800,7 +2186,7 @@
  ) -> Optional[Dict[str, Any]]:
      """
      搜尋 JAV 資訊（向後相容函數）
-@@ -290,12 +299,20 @@
+@@ -290,12 +300,20 @@
      if not validate_source_id(source):
          logger.warning(f"[Search] 未知來源: {source}")
          return None
@@ -1821,7 +2207,7 @@
  
      # 來源 id → scraper factory（無參數 callable，回 scraper instance list）。
      # DMM 與 JavBus 是攜帶 closure 參數的特例：
-@@ -306,12 +323,13 @@
+@@ -306,12 +324,13 @@
          'dmm': lambda: [DMMScraper()],
          'javbus': lambda: [JavBusScraper(lang=_javbus_lang)],
          'jav321': lambda: [JAV321Scraper()],
@@ -1836,7 +2222,7 @@
          'fc-javten': lambda: [FC2JavtenScraper()],
      }
  
-@@ -441,26 +459,44 @@
+@@ -441,26 +460,44 @@
  
  def search_jav_single_source(
      number: str, source: str, javbus_lang: Optional[str] = None,
@@ -1886,7 +2272,7 @@
      return {"access_error": "refused", "source": source, "message": message}
  
  
-@@ -638,6 +674,25 @@
+@@ -638,6 +675,25 @@
      if meta is not None:
          meta['has_more'] = result.has_more
      return result.results
@@ -1923,7 +2309,7 @@
  import httpx
  import re
  
-@@ -31,6 +33,16 @@
+@@ -31,6 +33,22 @@
      request_translation,
  )
  from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error
@@ -1937,10 +2323,16 @@
 +
 +PLOT_TRANSLATE_TIMEOUT = 180
 +PLOT_MAX_TOKENS = 4096
++
++
++def _ollama_translation_content(data: dict) -> str:
++    if data.get("done_reason") == "length":
++        raise build_error("Ollama", "truncated", None, "length", "done_reason=length")
++    return data.get("message", {}).get("content", "").strip()
  
  
  # ============ 語言 Prompt 模板 ============
-@@ -38,30 +50,239 @@
+@@ -38,30 +56,239 @@
  LANGUAGE_PROMPTS = {
      "zh-TW": {
          "name": "繁體中文",
@@ -2189,7 +2581,7 @@
  
      @abstractmethod
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
-@@ -85,7 +306,74 @@
+@@ -85,7 +312,72 @@
          result = await self.translate_single(title, context)
          if not result:
              raise TranslateError("empty_response", None, "", "translation is empty")
@@ -2228,9 +2620,7 @@
 +                )
 +            if resp.status_code != 200:
 +                raise Exception(f"Ollama API error: {resp.status_code}")
-+            data = resp.json()
-+            result = data.get("message", {}).get("content", "").strip()
-+            result = self._clean_output(result)
++            result = self._clean_output(_ollama_translation_content(resp.json()))
 +        except TranslateError:
 +            raise
 +        except (httpx.LocalProtocolError, UnicodeEncodeError):
@@ -2265,7 +2655,7 @@
  
      @abstractmethod
      async def translate_batch(self, titles: List[str], context: Optional[Dict] = None) -> List[str]:
-@@ -105,7 +393,7 @@
+@@ -105,7 +397,7 @@
  class OllamaTranslateService(TranslateService):
      """Ollama 翻譯服務實現"""
  
@@ -2274,7 +2664,7 @@
          """
          初始化 Ollama 服務
  
-@@ -117,27 +405,23 @@
+@@ -117,27 +409,23 @@
                  }
              target_language: 目標語言代碼（zh-TW / zh-CN / en / ja）
          """
@@ -2310,8 +2700,16 @@
                      json={
                          "model": self.model,
                          "messages": [
-@@ -162,6 +446,10 @@
-             result = self._clean_output(result)
+@@ -155,13 +443,13 @@
+             if resp.status_code != 200:
+                 raise Exception(f"Ollama API error: {resp.status_code}")
+ 
+-            data = resp.json()
+-            result = data.get("message", {}).get("content", "").strip()
+-
+-            # 清理輸出
+-            result = self._clean_output(result)
++            result = self._clean_output(_ollama_translation_content(resp.json()))
          except TranslateError:
              raise
 +        except (httpx.LocalProtocolError, UnicodeEncodeError):
@@ -2356,8 +2754,9 @@
              target_language: 目標語言代碼（zh-TW / zh-CN / en / ja）
          """
          self.api_key = config.get("api_key", "")
+-        self.model = config.get("model", "gemini-flash-lite-latest")
 +        self.base_url = provider_base_url("gemini", config)
-         self.model = config.get("model", "gemini-flash-lite-latest")
++        self.model = (config.get("model") or "").strip() or "gemini-flash-lite-latest"
          self.target_language = target_language
  
 -        if not self.api_key:
@@ -4154,7 +4553,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2756,449 @@
+@@ -1976,5 +2756,452 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -4358,7 +4757,9 @@
 +    "database": {
 +      "missing": "Database not found; generate the list first",
 +      "export_failed": "Database export failed",
-+      "import_too_large": "The backup exceeds 256 MB and cannot be imported",
++      "import_too_large": "The backup ZIP exceeds {size} MiB",
++      "unpacked_too_large": "The unpacked database backup exceeds {size} MiB",
++      "rollback_no_space": "Free some storage to back up the current database before restoring",
 +      "import_invalid_zip": "The backup ZIP is invalid or contains unsafe files",
 +      "import_invalid_manifest": "The backup manifest is invalid or does not match the database file",
 +      "import_version_unsupported": "This backup version is not supported by the current app",
@@ -4566,6 +4967,7 @@
 +    "translate": {
 +      "disabled": "Translation is not enabled",
 +      "empty_result": "The translation result is empty",
++      "truncated": "The translation was cut short. Please try again.",
 +      "config_invalid": "Translation settings are invalid. Check the API key configuration.",
 +      "failed": "Translation failed",
 +      "ollama_timeout": "Ollama connection timed out",
@@ -6049,7 +6451,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2756,449 @@
+@@ -1976,5 +2756,452 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -6253,7 +6655,9 @@
 +    "database": {
 +      "missing": "データベースがありません。先にリストを生成してください",
 +      "export_failed": "データベースのエクスポートに失敗しました",
-+      "import_too_large": "バックアップが 256 MB を超えているため読み込めません",
++      "import_too_large": "バックアップ ZIP が {size} MiB を超えています",
++      "unpacked_too_large": "展開後のバックアップが {size} MiB を超えています",
++      "rollback_no_space": "復元前に現在のデータベースをバックアップするため、空き容量を確保してください",
 +      "import_invalid_zip": "バックアップ ZIP が無効か、安全でないファイルが含まれています",
 +      "import_invalid_manifest": "バックアップのマニフェストが無効、またはデータベースと一致しません",
 +      "import_version_unsupported": "このバックアップのバージョンは現在のアプリではサポートされていません",
@@ -6461,6 +6865,7 @@
 +    "translate": {
 +      "disabled": "翻訳機能が有効になっていません",
 +      "empty_result": "翻訳結果が空です",
++      "truncated": "翻訳が途中で打ち切られました。もう一度お試しください。",
 +      "config_invalid": "翻訳設定が無効です。API キーを確認してください",
 +      "failed": "翻訳に失敗しました",
 +      "ollama_timeout": "Ollama への接続がタイムアウトしました",
@@ -6501,7 +6906,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3204 @@
+@@ -0,0 +1,3207 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -9460,7 +9865,9 @@
 +    "database": {
 +      "missing": "데이터베이스를 찾을 수 없습니다. 먼저 목록을 생성하십시오",
 +      "export_failed": "데이터베이스 내보내기 실패",
-+      "import_too_large": "백업이 256MB를 초과하여 가져올 수 없습니다.",
++      "import_too_large": "백업 ZIP이 {size} MiB를 초과합니다.",
++      "unpacked_too_large": "압축을 푼 백업이 {size} MiB를 초과합니다.",
++      "rollback_no_space": "복원하기 전에 현재 데이터베이스를 백업할 수 있도록 저장 공간을 확보하세요.",
 +      "import_invalid_zip": "백업 ZIP이 잘못되었거나 안전하지 않은 파일이 포함되어 있습니다.",
 +      "import_invalid_manifest": "백업 매니페스트가 잘못되었거나 데이터베이스 파일과 일치하지 않습니다.",
 +      "import_version_unsupported": "이 백업 버전은 현재 앱에서 지원되지 않습니다.",
@@ -9668,6 +10075,7 @@
 +    "translate": {
 +      "disabled": "번역이 활성화되지 않았습니다.",
 +      "empty_result": "번역 결과가 비어 있습니다.",
++      "truncated": "번역이 중간에 잘렸습니다. 다시 시도해 주세요.",
 +      "config_invalid": "번역 설정이 잘못되었습니다. API 키 구성을 확인하세요.",
 +      "failed": "번역 실패",
 +      "ollama_timeout": "Ollama 연결 시간이 초과되었습니다",
@@ -11151,7 +11559,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2756,449 @@
+@@ -1976,5 +2756,452 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -11355,7 +11763,9 @@
 +    "database": {
 +      "missing": "数据库不存在，请先生成列表",
 +      "export_failed": "数据库导出失败",
-+      "import_too_large": "备份文件超过 256 MB，无法导入",
++      "import_too_large": "备份 ZIP 超过 {size} MiB",
++      "unpacked_too_large": "备份解压后的大小超过 {size} MiB",
++      "rollback_no_space": "请腾出存储空间，以便在恢复前备份当前数据库",
 +      "import_invalid_zip": "备份 ZIP 格式无效或包含不安全的文件",
 +      "import_invalid_manifest": "备份清单无效或与数据库文件不一致",
 +      "import_version_unsupported": "此备份版本不受当前 App 支持",
@@ -11563,6 +11973,7 @@
 +    "translate": {
 +      "disabled": "翻译功能未启用",
 +      "empty_result": "翻译结果为空",
++      "truncated": "翻译结果被截断，请重试。",
 +      "config_invalid": "翻译设置无效，请检查 API Key 设置",
 +      "failed": "翻译失败",
 +      "ollama_timeout": "Ollama 连接超时",
@@ -13294,7 +13705,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2756,449 @@
+@@ -1976,5 +2756,452 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -13498,7 +13909,9 @@
 +    "database": {
 +      "missing": "資料庫不存在，請先產生列表",
 +      "export_failed": "資料庫匯出失敗",
-+      "import_too_large": "備份檔超過 256 MB，無法匯入",
++      "import_too_large": "備份 ZIP 超過 {size} MiB",
++      "unpacked_too_large": "備份解壓縮後的大小超過 {size} MiB",
++      "rollback_no_space": "請釋出儲存空間，以便在還原前備份目前的資料庫",
 +      "import_invalid_zip": "備份 ZIP 格式無效或包含不安全的檔案",
 +      "import_invalid_manifest": "備份清單無效或與資料庫檔案不一致",
 +      "import_version_unsupported": "目前 App 不支援此備份版本",
@@ -13706,6 +14119,7 @@
 +    "translate": {
 +      "disabled": "翻譯功能未啟用",
 +      "empty_result": "翻譯結果為空",
++      "truncated": "翻譯結果遭截斷，請重試。",
 +      "config_invalid": "翻譯設定無效，請檢查 API Key 設定",
 +      "failed": "翻譯失敗",
 +      "ollama_timeout": "Ollama 連線逾時",
@@ -14145,7 +14559,25 @@
          # 首次設定與已登入者改密碼共用：set_auth 撤銷了所有票，重發一張讓呼叫端不被登出。
 --- a/web/routers/actress.py
 +++ b/web/routers/actress.py
-@@ -33,6 +33,12 @@
+@@ -13,6 +13,7 @@
+ """
+ 
+ import asyncio
++import glob
+ import json
+ import random
+ import re
+@@ -22,7 +23,8 @@
+ from typing import Optional, List
+ from urllib.parse import quote
+ 
+-from fastapi import APIRouter, UploadFile, File, Query, HTTPException
++from anyio import CancelScope
++from fastapi import APIRouter, Request, UploadFile, File, Query, HTTPException
+ from fastapi.responses import JSONResponse, Response, StreamingResponse
+ from pydantic import BaseModel, ValidationError
+ from PIL import Image
+@@ -33,6 +35,12 @@
  from core.database import (
      ActressRepository, AliasRepository, VideoRepository, Actress, init_db,
      get_library_actresses,
@@ -14158,7 +14590,7 @@
  )
  from core.actress_photo import (
      download_actress_photo, get_local_photo_path, delete_local_photo,
-@@ -43,6 +49,8 @@
+@@ -43,6 +51,8 @@
  from core.organizer import sanitize_filename
  from core.path_utils import to_file_uri as to_file_uri, uri_to_fs_path, uri_to_local_fs_path, coerce_to_file_uri
  from core.config import load_config
@@ -14167,7 +14599,7 @@
  from core.scrapers.actress.orchestrator import (
      get_cached_profile,
      get_actress_profile,
-@@ -55,6 +63,15 @@
+@@ -55,6 +65,15 @@
  logger = get_logger(__name__)
  
  router = APIRouter(prefix="/api/actresses", tags=["actresses"])
@@ -14183,7 +14615,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -132,24 +149,25 @@
+@@ -132,24 +151,25 @@
  })
  
  
@@ -14215,7 +14647,7 @@
          elif k == "height":
              if v != "":
                  # TASK-157-F4：\d+ 不限位數，4301+ 位數字字串會讓下面 int() 撞上
-@@ -161,32 +179,32 @@
+@@ -161,32 +181,32 @@
                      (isinstance(v, int) and -999 <= v <= 999) or
                      (isinstance(v, str) and re.fullmatch(r"\d{1,3}(?:cm)?", v))
                  ):
@@ -14257,7 +14689,7 @@
  
  
  def _flatten_aliases(raw) -> list:
-@@ -208,7 +226,29 @@
+@@ -208,7 +228,29 @@
      return [a.get("ja", "") if isinstance(a, dict) else str(a) for a in raw]
  
  
@@ -14288,7 +14720,7 @@
      """將 Actress dataclass 轉為 API response dict"""
      local_path = get_local_photo_path(actress.name)
      if local_path is not None:
-@@ -242,6 +282,7 @@
+@@ -242,6 +284,7 @@
          "crop_mode": actress.crop_mode,
          "created_at": actress.created_at.isoformat() if actress.created_at else None,
          "video_count": video_count,
@@ -14296,7 +14728,7 @@
          "is_favorite": True,
      }
  
-@@ -262,11 +303,15 @@
+@@ -262,11 +305,15 @@
      4. 組裝 Actress → DB save → 下載照片
      5. 回傳 200 with actress data
      """
@@ -14313,7 +14745,7 @@
          )
  
      init_db()
-@@ -313,7 +358,10 @@
+@@ -313,7 +360,10 @@
              if result.timed_out:
                  return JSONResponse(
                      status_code=504,
@@ -14325,7 +14757,7 @@
                  )
              # TASK-122-T10：五來源全 miss、非超時 —— 片庫裡若有這位女優的片
              # （NFO 已掃描寫進 videos.actresses），改建一張只有名字的本地卡，
-@@ -324,7 +372,10 @@
+@@ -324,7 +374,10 @@
              if not videos:
                  return JSONResponse(
                      status_code=404,
@@ -14337,7 +14769,7 @@
                  )
              local_crop_ok = _try_local_crop_photo(name, videos)
              profile = {
-@@ -402,16 +453,23 @@
+@@ -402,16 +455,23 @@
      )
  
      alias_repo = AliasRepository()
@@ -14363,7 +14795,7 @@
              "photo_downloaded": photo_downloaded,
              "skipped_aliases": skipped_aliases,
              "covered_names": sorted(covered_names),
-@@ -425,10 +483,14 @@
+@@ -425,10 +485,14 @@
  
  @router.post("/preview")
  def preview_actress(req: PreviewActressRequest):
@@ -14379,7 +14811,7 @@
  
          preview = get_actress_profile_preview(name)
          repo = ActressRepository()
-@@ -460,7 +522,10 @@
+@@ -460,7 +524,10 @@
          raise
      except Exception:
          logger.exception("[actress] preview_actress 失敗 name=%s", req.name)
@@ -14391,7 +14823,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -493,20 +558,28 @@
+@@ -493,20 +560,28 @@
      return None
  
  
@@ -14423,11 +14855,11 @@
      else:
          repo.save(Actress(name=name, **fields))
  
-@@ -540,18 +613,19 @@
+@@ -540,18 +615,19 @@
      # 別名擋下／500 update_fields 回 False 都是本函式既有的正常控制流）；其餘
      # 例外一律 log 後回固定中文 JSON 500，body 形狀沿用 `{"detail": ...}`
      # （不是照片家族用的 `{"error": ...}`）。
-+    locale = get_config_locale()
++    locale = await asyncio.to_thread(get_config_locale)
      try:
          name = name.strip()
          if not name:
@@ -14447,7 +14879,7 @@
          fields = {k: v for k, v in payload.items() if k != "photo"}
          if "height" in fields and fields["height"] != "":
              fields["height"] = f"{int(str(fields['height']).removesuffix('cm'))}cm"
-@@ -561,7 +635,9 @@
+@@ -561,7 +637,9 @@
          fields["primary_text_source"] = "ai"
  
          try:
@@ -14458,7 +14890,7 @@
          except HTTPException:
              raise
          except Exception:
-@@ -570,7 +646,10 @@
+@@ -570,7 +648,10 @@
              # 會原樣逸出到這個 async route。同一種 body 形狀 `{"detail": ...}`，沿用
              # 同一函式內既有的 `raise HTTPException(500, detail="操作失敗")`（:477）。
              logger.exception("[actress] AI 提交寫入失敗 name=%s", name)
@@ -14470,7 +14902,7 @@
  
          # 🔴 PR #211 第三輪 v3（owner 拍板保守補償）：`rollback_safe` 只在
          # `_apply_photo_change` 五個「確定尚未觸碰任何照片檔」的 return 點為
-@@ -578,18 +657,23 @@
+@@ -578,18 +659,23 @@
          # `_actress_to_response` 也在同一段外層防護內——此時文字已寫入成功，
          # 例外時只回固定中文 500，不做補償。
          if photo_req is not None:
@@ -14497,7 +14929,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -631,12 +715,21 @@
+@@ -631,12 +717,21 @@
      """
      init_db()
      repo = ActressRepository()
@@ -14522,7 +14954,7 @@
      return JSONResponse(
          status_code=200,
          content={
-@@ -702,7 +795,29 @@
+@@ -702,7 +797,29 @@
          return None
  
  
@@ -14553,7 +14985,7 @@
      """
      取得女優隨機影片（有封面的）。
  
-@@ -721,7 +836,18 @@
+@@ -721,7 +838,18 @@
          videos = repo.get_videos_by_actress_names(names)
          with_covers = [v for v in videos if v.cover_path]
          random.shuffle(with_covers)
@@ -14573,15 +15005,27 @@
      except Exception as e:
          logger.warning("[actress] _get_random_videos_with_covers 失敗: %s", e)
          return []
-@@ -733,15 +859,21 @@
+@@ -732,16 +860,33 @@
+ # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
++class _CandidateStream(StreamingResponse):
++    async def stream_response(self, send):
++        try:
++            await super().stream_response(send)
++        finally:
++            # A failed send can leave the generator suspended at a yield.
++            with CancelScope(shield=True):
++                await self.body_iterator.aclose()
++
++
  @router.get("/{name}/photo-candidates")
 -async def list_photo_candidates(name: str, attempt: int = Query(0, ge=0)):
 +async def list_photo_candidates(
 +    name: str,
 +    attempt: int = Query(0, ge=0),
 +    exclude: str = Query(""),
++    request: Request = None,
 +):
      """
      SSE 串流回傳女優候選照片（最多 6 張）。
@@ -14597,7 +15041,7 @@
      """
      _, actress = await asyncio.to_thread(_load_actress, name)
      if actress is None:
-@@ -751,7 +883,12 @@
+@@ -751,7 +896,12 @@
          )
  
      current_source = actress.photo_source
@@ -14611,7 +15055,7 @@
  
      def _resolve_query_names(n: str) -> list:
          # CD-2：序位 0 = 請求的 name（URL path param），不是 record.primary_name。
-@@ -774,11 +911,18 @@
+@@ -774,11 +924,18 @@
          "[actress] photo-candidates attempt=%d query_name=%s", attempt, query_name
      )  # CD-10(b)：不對此行寫斷言
  
@@ -14632,7 +15076,7 @@
          async def fetch_source(src: str):
              try:
                  url = await asyncio.wait_for(
-@@ -789,50 +933,119 @@
+@@ -789,54 +946,134 @@
              except Exception:
                  return (src, None)
  
@@ -14643,6 +15087,10 @@
 -                if url and total < max_cloud:
 -                    event_data = json.dumps({
 -                        "source": src,
+-                        "thumb_url": url,
+-                        "full_url": url,
+-                    })
+-                    yield f"event: candidate\ndata: {event_data}\n\n"
 +        async def fetch_graphis():
 +            try:
 +                urls = await asyncio.wait_for(
@@ -14687,44 +15135,52 @@
 +            asyncio.ensure_future(fetch_source(source))
 +            for source in cloud_sources
 +        ]
-+        pending = set(source_tasks) | {graphis_task}
++        tasks = {*source_tasks, graphis_task}
++        pending = tasks
 +        graphis_picks = []
-+        while pending:
-+            done, pending = await asyncio.wait(
-+                pending,
-+                return_when=asyncio.FIRST_COMPLETED,
-+            )
-+            for task in done:
-+                if task is graphis_task:
-+                    graphis_picks = task.result()
-+                    for event in take_graphis(graphis_picks[:2]):
-+                        yield event
-+                        total += 1
-+                    continue
-+                source, url = task.result()
-+                if not url or cloud_count >= max_cloud:
-+                    continue
-+                cid = candidate_id(url)
-+                if cid in exclude_ids or cid in seen_ids:
-+                    continue
-+                seen_ids.add(cid)
-+                yield _event(
-+                    {
-+                        "source": source,
-                         "thumb_url": url,
-                         "full_url": url,
--                    })
--                    yield f"event: candidate\ndata: {event_data}\n\n"
--                    total += 1
++        try:
++            while pending:
++                if request is not None and await request.is_disconnected():
++                    return
++                done, pending = await asyncio.wait(
++                    pending,
++                    return_when=asyncio.FIRST_COMPLETED, timeout=0.25,
++                )
++                for task in done:
++                    if task is graphis_task:
++                        graphis_picks = task.result()
++                        for event in take_graphis(graphis_picks[:2]):
++                            yield event
++                            total += 1
++                        continue
++                    source, url = task.result()
++                    if not url or cloud_count >= max_cloud:
++                        continue
++                    cid = candidate_id(url)
++                    if cid in exclude_ids or cid in seen_ids:
++                        continue
++                    seen_ids.add(cid)
++                    yield _event(
++                        {
++                            "source": source,
++                            "thumb_url": url,
++                            "full_url": url,
++                        }
++                    )
++                    cloud_count += 1
+                     total += 1
 -
 -        # 本機 crop 補足
-+                    }
-+                )
-+                cloud_count += 1
-+                total += 1
++        finally:
++            for task in pending:
++                task.cancel()
++            with CancelScope(shield=True):
++                await asyncio.gather(*tasks, return_exceptions=True)
 +
          needed = 6 - total
          if needed > 0:
++            if request is not None and await request.is_disconnected():
++                return
              local_videos = await asyncio.to_thread(
 -                _get_random_videos_with_covers, name, needed
 +                _get_random_videos_with_covers,
@@ -14781,7 +15237,12 @@
          done_data = json.dumps({"total": total})
          yield f"event: done\ndata: {done_data}\n\n"
  
-@@ -875,6 +1088,26 @@
+-    return StreamingResponse(generate(), media_type="text/event-stream")
++    return _CandidateStream(generate(), media_type="text/event-stream")
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -875,6 +1112,26 @@
      """
      names = list(AliasRepository().resolve(name))
      return VideoRepository().get_videos_by_actress_names(names)
@@ -14808,7 +15269,18 @@
  
  
  def _try_local_crop_photo(name: str, videos: list) -> bool:
-@@ -1104,8 +1337,8 @@
+@@ -951,8 +1208,8 @@
+     # warn-and-continue 缺的雙胞胎（該處已修，本函式當時漏補）。log 後繼續下一個
+     # sibling 檔，不中斷、不上拋。missing_ok=True 保留在 try 內：良性 TOCTOU（併發
+     # 寫者搶先刪掉同一殘檔）靜默通過、不留 warning log；try 只負責真異常（PermissionError）。
+-    for old in GFRIENDS_DIR.glob(f"{safe}.*"):
+-        if old != dest:
++    for old in GFRIENDS_DIR.glob(f"{glob.escape(safe)}.*"):
++        if old != dest and old.with_suffix(ext) == dest:
+             try:
+                 old.unlink(missing_ok=True)
+             except Exception as e:
+@@ -1104,8 +1361,8 @@
  # snake_case 錯誤字面（not_found/unknown_source/... ）是舊碼遺留，範圍外不動
  # （TASK-100a-T3 決策點：新增 code 就得守新規則，不因「既有端點還沒遷移」而
  # 再新增一條 snake_case 違規）。
@@ -14819,7 +15291,7 @@
  
  # P3-1（PR #211 review）：_apply_photo_change 是 set_actress_photo（UI 端點）與
  # submit_actress（AI-facing API 端點）共用的函式。set_actress_photo 沿用下列
-@@ -1115,32 +1348,33 @@
+@@ -1115,32 +1372,33 @@
  # 是 AI 呼叫的 API contract，AGENTS.md:81 要求新增／AI 呼叫路徑一律回固定中文，
  # 不可把內部 code 原樣透給呼叫端——故只在 submit_actress 收到 err 之後做轉譯，
  # 不動 _apply_photo_change 本體（set_actress_photo 既有測試仍斷言舊 code）。
@@ -14865,17 +15337,17 @@
      """Return (URL, error, rollback_safe).
  
      v3（owner 拍板，PR #211 第三輪 followup2）：不追蹤「照片是否已安裝」，改追蹤
-@@ -1155,6 +1389,9 @@
+@@ -1155,6 +1413,9 @@
      其他非預期例外 log 後轉既有固定中文 JSON 500，rollback_safe=False（狀態不
      明，不補償）。
      """
-+    locale = locale or get_config_locale()
++    locale = locale or await asyncio.to_thread(get_config_locale)
 +    set_photo_failed = _actress_text("set_photo_failed", locale)
 +    invalid_url = _actress_text("photo_url_invalid", locale)
      try:
          if req.source not in CLOUD_SOURCES and req.source != "local_crop":
              return None, JSONResponse(status_code=400, content={"error": "unknown_source"}), True
-@@ -1176,9 +1413,9 @@
+@@ -1176,9 +1437,9 @@
              # 是舊碼 snake_case 就跟著新增一條違規——TASK-100a-T3 已裁決過同一件事）。
              if not validate_photo_url(req.url, req.source):
                  logger.warning("[actress] set_photo URL 不在白名單 source=%s", req.source)
@@ -14887,7 +15359,7 @@
              if err:
                  return None, err, False
              ok = await asyncio.to_thread(download_actress_photo, name, req.url, req.source)
-@@ -1214,7 +1451,7 @@
+@@ -1214,7 +1475,7 @@
                  # （final3.txt：符合 owner 選擇的保守語義，不因它「其實也在寫入前」而放行）。
                  return None, JSONResponse(status_code=500, content={"error": "crop_failed"}), False
              # 🔴 CD-4 pre-invalidate：local_crop 分支插入點——crop 成功之後、寫入之前。
@@ -14896,7 +15368,7 @@
              if err:
                  return None, err, False
              # glob 刪舊副檔名 + 寫入
-@@ -1227,11 +1464,11 @@
+@@ -1227,11 +1488,11 @@
                  await asyncio.to_thread(_write_actress_photo, name, crop_bytes)
              except Exception:
                  logger.exception("[actress] set_photo local_crop 寫檔失敗 name=%s", name)
@@ -14910,7 +15382,7 @@
          if err:
              return None, err, False
  
-@@ -1240,7 +1477,7 @@
+@@ -1240,7 +1501,7 @@
          # 可能回 None（GFRIENDS_DIR 綁定不一致／外部同時刪除）——不 guard 會 None.stat()
          # 拋 AttributeError（mirror T2 review finding）。
          photo_url, err = await _photo_url_with_fp_cache_bust(
@@ -14919,7 +15391,7 @@
          if err:
              return None, err, False
          return photo_url, None, False
-@@ -1248,7 +1485,7 @@
+@@ -1248,7 +1509,7 @@
          raise
      except Exception:
          logger.exception("[actress] set_photo 未預期例外 name=%s", name)
@@ -14928,15 +15400,15 @@
  
  
  @router.post("/{name}/photo")
-@@ -1273,6 +1510,7 @@
+@@ -1273,6 +1534,7 @@
      photo_url；`auto_focal`/`crop_mode` 直接寫死（clear_focal 語意已知，不多一次
      DB round-trip），與 T2 上傳端點回應對稱（plan-100b CD-10 需要）。
      """
-+    locale = get_config_locale()
++    locale = await asyncio.to_thread(get_config_locale)
      repo, actress = await asyncio.to_thread(_load_actress, name)
      # 🔴 PR #211 第三輪 v3：身分守衛擴及本端點（原本只有 submit_actress／
      # upload_actress_photo 擋，set_actress_photo 完全沒查）——在判斷「女優是否
-@@ -1284,11 +1522,20 @@
+@@ -1284,11 +1546,20 @@
      primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
      if primary_name:
          return JSONResponse(status_code=400, content={
@@ -14961,7 +15433,7 @@
      if err:
          return err
      return JSONResponse(status_code=200, content={
-@@ -1309,10 +1556,10 @@
+@@ -1309,10 +1580,10 @@
  _UPLOAD_FORMAT_TO_EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
  
  # CD-8：錯誤訊息一律固定中文，機械分流走 HTTP status（不用 snake_case error code）。
@@ -14976,11 +15448,11 @@
  
  # ruff B008：fastapi.File 不在 ruff 預設 immutable-calls 允許清單內（Query/Depends/Body/
  # Form 都在，File 不在）。用模組層級單例取代 inline File(...) 呼叫，避免逐一 noqa 或改動
-@@ -1381,25 +1628,33 @@
+@@ -1381,25 +1652,33 @@
      HTTPException（別名擋下的 400）原樣放行；其他例外一律 log 後回既有固定
      中文 `_UPLOAD_ERR_FAILED`，不洩漏例外內容。
      """
-+    locale = get_config_locale()
++    locale = await asyncio.to_thread(get_config_locale)
 +    too_large = _actress_text(_UPLOAD_ERR_TOO_LARGE, locale)
 +    unsupported_format = _actress_text(_UPLOAD_ERR_UNSUPPORTED_FORMAT, locale)
 +    upload_not_found = _actress_text(_UPLOAD_ERR_NOT_FOUND, locale)
@@ -14990,8 +15462,9 @@
          # 恆設為非 None，此分支防禦不可信任的呼叫端）則讀出後用 len(data) 判斷。
          if file.size is not None and file.size > _UPLOAD_MAX_BYTES:
 -            return JSONResponse(status_code=413, content={"error": _UPLOAD_ERR_TOO_LARGE})
+-        data = await file.read()
 +            return JSONResponse(status_code=413, content={"error": too_large})
-         data = await file.read()
++        data = await file.read(_UPLOAD_MAX_BYTES + 1)
          if len(data) > _UPLOAD_MAX_BYTES:
 -            return JSONResponse(status_code=413, content={"error": _UPLOAD_ERR_TOO_LARGE})
 +            return JSONResponse(status_code=413, content={"error": too_large})
@@ -15014,7 +15487,7 @@
  
          # 4. 女優存在 + 別名擋下（CD-157 身分守衛，同 submit_actress 的判準，
          # PR #211 Codex P2-2）——必須在任何寫入之前執行，且不論 name 自己有沒有
-@@ -1408,16 +1663,23 @@
+@@ -1408,16 +1687,23 @@
          primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
          if primary_name:
              raise HTTPException(
@@ -15041,7 +15514,7 @@
          if err:
              return err
  
-@@ -1425,17 +1687,17 @@
+@@ -1425,17 +1711,17 @@
              await asyncio.to_thread(_write_actress_photo, name, data, ext)
          except Exception:
              logger.exception("[actress] upload 寫檔失敗 name=%s", name)
@@ -15062,7 +15535,7 @@
          if err:
              return err
          return JSONResponse(status_code=200, content={
-@@ -1448,7 +1710,7 @@
+@@ -1448,7 +1734,7 @@
          raise
      except Exception:
          logger.exception("[actress] upload_actress_photo 未預期例外 name=%s", name)
@@ -15071,7 +15544,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1471,11 +1733,11 @@
+@@ -1471,11 +1757,11 @@
  _FOCAL_DETECT_RATIO = 0.75
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  
@@ -15088,11 +15561,11 @@
  
  
  @router.post("/{name}/detect-focal")
-@@ -1513,14 +1775,21 @@
+@@ -1513,14 +1799,21 @@
      CD-13：不進 `web/routers/capabilities.py`（比照 showcase 的兩支 focal
      端點皆未揭露——同家族純預覽/寫入端點對 AI agent 用起來無明顯優勢）。
      """
-+    locale = get_config_locale()
++    locale = await asyncio.to_thread(get_config_locale)
      try:
          _, actress = await asyncio.to_thread(_load_actress, name)
          if actress is None:
@@ -15112,7 +15585,7 @@
  
          # 152d-T-D8：同 showcase，停用時不要進 run_detection 的全域鎖排隊。
          # 這支沒有預先載入的 config，而 is_disabled() 內部會讀檔 + 取鎖 ⇒ 必須 to_thread。
-@@ -1559,7 +1828,10 @@
+@@ -1559,7 +1852,10 @@
          )
      except Exception:
          logger.exception("[actress] 偵測焦點失敗 name=%s", name)
@@ -15124,11 +15597,11 @@
  
  
  @router.post("/{name}/focal")
-@@ -1589,14 +1861,21 @@
+@@ -1589,14 +1885,21 @@
      `async def` + `asyncio.to_thread`（同 detect-focal，理由見該端點 docstring）。
      CD-13：不進 capabilities（同 detect-focal）。
      """
-+    locale = get_config_locale()
++    locale = await asyncio.to_thread(get_config_locale)
      parsed = parse_focal(req.focal)
      if parsed is None:
 -        return JSONResponse(status_code=400, content={"success": False, "error": _FOCAL_ERR_INVALID_FORMAT})
@@ -15148,7 +15621,7 @@
  
          normalized = format_focal(parsed)
          written = await asyncio.to_thread(repo.update_manual_focal, name, normalized)
-@@ -1604,11 +1883,17 @@
+@@ -1604,11 +1907,17 @@
              # 理論不該發生（女優已確認存在）——唯一情境是驗證與寫入之間的 race，
              # spec §1.4 明示接受。無 compare token 可用，故視為一般失敗，非 409。
              logger.warning("[actress] update_manual_focal 回 False（race）name=%s", name)
@@ -15168,7 +15641,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1629,10 +1914,19 @@
+@@ -1629,10 +1938,19 @@
              content={"error": "not_found"}
          )
  
@@ -15306,7 +15779,7 @@
  )
  from core.cloud_translate import settings_error_key
  from core.config import load_config
-+from core.ai_services.connections import provider_base_url, requires_api_key
++from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
  from core.logger import get_logger
 -from core.secret_fields import read_secret, resolve_secret
 +from core.secret_fields import read_secret, resolve_secret_for_url
@@ -15346,7 +15819,7 @@
  
  
  @router.post("/models", response_model=ModelsResponse)
-@@ -63,9 +72,9 @@
+@@ -63,17 +72,25 @@
      """查詢 Anthropic 可用模型，過濾／排序後回 Haiku／Sonnet 清單。"""
      default_model = DEFAULT_CLAUDE_MODEL
      config = await asyncio.to_thread(load_config)
@@ -15358,16 +15831,24 @@
          return ModelsResponse(
              success=False,
              default_model=default_model,
-@@ -73,7 +82,7 @@
+             error="missing_key",
          )
  
++    target_url = provider_base_url("claude", {"base_url": request.base_url})
++    if validate_ai_base_url(target_url) is not None:
++        return ModelsResponse(
++            success=False,
++            default_model=default_model,
++            error="connection_failed",
++        )
++
      try:
 -        data = await list_models(key, timeout=10)
-+        data = await list_models(key, timeout=10, base_url=provider_base_url("claude", {"base_url": request.base_url}))
++        data = await list_models(key, timeout=10, base_url=target_url)
          models = pick_translate_models(data)
          latest_haiku = next((m for m in models if "haiku" in m.lower()), "")
          return ModelsResponse(
-@@ -104,12 +113,12 @@
+@@ -104,21 +121,24 @@
          return TestTranslateResponse(success=False, error="missing_model")
  
      config = await asyncio.to_thread(load_config)
@@ -15383,12 +15864,16 @@
      if locale == "ja":
          return TestTranslateResponse(success=True, translation="ja_skip")
  
-@@ -118,7 +127,7 @@
+     test_title = "新人女優デビュー"
+     prompt = build_cloud_translate_prompt(test_title, locale)
++    target_url = provider_base_url("claude", {"base_url": request.base_url})
++    if validate_ai_base_url(target_url) is not None:
++        return TestTranslateResponse(success=False, error="translate_failed")
  
      try:
          translation = await request_translation(
 -            key, request.model, prompt, timeout=15
-+            key, request.model, prompt, timeout=15, base_url=provider_base_url("claude", {"base_url": request.base_url})
++            key, request.model, prompt, timeout=15, base_url=target_url
          )
          return TestTranslateResponse(success=True, translation=translation)
      except AnthropicError as e:
@@ -15398,7 +15883,7 @@
  - POST /api/gemini/test - 測試 API Key 並獲取可用模型
  """
  
-+from core.ai_services.connections import provider_base_url, requires_api_key
++from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
  from core.logger import get_logger
  from core.config import load_config
 -from core.secret_fields import read_secret, resolve_secret
@@ -15422,7 +15907,7 @@
      model: str = "gemini-flash-lite-latest"
  
  
-@@ -79,16 +82,24 @@
+@@ -79,18 +82,28 @@
      Returns:
          TestResponse: 包含成功狀態和模型列表
      """
@@ -15434,6 +15919,8 @@
 -    key = resolve_secret(request.api_key, read_secret(config, "translate.gemini.api_key")).strip()
 +    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
 +    target_url = provider_base_url("gemini", {"base_url": request.base_url})
++    if validate_ai_base_url(target_url) is not None:
++        return TestResponse(success=False, error="Connection failed")
 +    stored_url = provider_base_url("gemini", stored_gemini)
 +    key = resolve_secret_for_url(
 +        request.api_key,
@@ -15446,12 +15933,25 @@
          # 調用 Gemini API 獲取模型列表
 -        url = "https://generativelanguage.googleapis.com/v1beta/models"
 -        headers = {"x-goog-api-key": key}
-+        url = provider_base_url("gemini", {"base_url": request.base_url}) + "/models"
+-
+-        async with httpx.AsyncClient() as client:
++        url = target_url + "/models"
 +        headers = {"x-goog-api-key": key} if key else {}
- 
-         async with httpx.AsyncClient() as client:
++
++        async with httpx.AsyncClient(follow_redirects=False) as client:
              response = await client.get(url, headers=headers, timeout=30.0)
-@@ -161,12 +172,20 @@
+             response.raise_for_status()
+ 
+@@ -149,7 +162,7 @@
+         )
+ 
+     except Exception as e:
+-        logger.error("測試 Gemini 連線失敗: %s", e)
++        logger.error("測試 Gemini 連線失敗: %s", type(e).__name__)
+         return TestResponse(
+             success=False,
+             error="測試 Gemini 連線失敗"
+@@ -161,12 +174,22 @@
  async def test_gemini_translate(request: TestTranslateRequest):
      """測試 Gemini 翻譯；與搜尋頁真翻譯共用 request_translation 路徑。"""
      config = await asyncio.to_thread(load_config)
@@ -15460,6 +15960,8 @@
 -    if not key:
 +    stored_gemini = (config.get("translate") or {}).get("gemini") or {}
 +    target_url = provider_base_url("gemini", {"base_url": request.base_url})
++    if validate_ai_base_url(target_url) is not None:
++        return TestTranslateResponse(success=False, error="translate_failed")
 +    stored_url = provider_base_url("gemini", stored_gemini)
 +    key = resolve_secret_for_url(
 +        request.api_key,
@@ -15476,7 +15978,7 @@
      if locale == "ja":
          return TestTranslateResponse(success=True, translation="ja_skip")
  
-@@ -176,7 +195,8 @@
+@@ -176,7 +199,8 @@
  
      try:
          translation = await request_translation(
@@ -15492,7 +15994,7 @@
  - POST /api/openai/test   - 翻譯測試
  """
  
-+from core.ai_services.connections import provider_base_url, requires_api_key
++from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
  from core.logger import get_logger
  from core.config import load_config
 -from core.secret_fields import read_secret, resolve_secret
@@ -15544,8 +16046,12 @@
  @router.post("/models", response_model=ModelsResponse)
  async def fetch_openai_models(request: ModelsRequest):
      """
-@@ -70,7 +104,13 @@
+@@ -68,9 +102,17 @@
+     """
+     if not request.base_url.strip():
          return ModelsResponse(success=False, error="missing_base_url")
++    if validate_ai_base_url(request.base_url) is not None:
++        return ModelsResponse(success=False, error="connection_failed")
  
      config = await asyncio.to_thread(load_config)
 -    key = resolve_secret(request.api_key, read_secret(config, "translate.openai.api_key"))
@@ -15559,7 +16065,38 @@
      key = (key or "").strip()
  
      base_url = request.base_url.rstrip("/")
-@@ -141,8 +181,14 @@
+@@ -79,7 +121,7 @@
+         headers["Authorization"] = f"Bearer {key}"
+ 
+     try:
+-        async with httpx.AsyncClient(timeout=10.0) as client:
++        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+             response = await client.get(f"{base_url}/models", headers=headers)
+             response.raise_for_status()
+ 
+@@ -114,7 +156,7 @@
+         return ModelsResponse(success=False, error="auth_failed")
+ 
+     except Exception as e:
+-        logger.warning("[OpenAI] 查詢模型列表失敗: %s", e)
++        logger.warning("[OpenAI] 查詢模型列表失敗: %s", type(e).__name__)
+         return ModelsResponse(success=False, error="connection_failed")
+ 
+ 
+@@ -133,16 +175,27 @@
+     """
+     if not request.base_url.strip():
+         return TestTranslateResponse(success=False, error="missing_base_url")
++    if validate_ai_base_url(request.base_url) is not None:
++        return TestTranslateResponse(success=False, error="translate_failed")
+ 
+     if not request.model.strip():
+         return TestTranslateResponse(success=False, error="missing_model")
++    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
++    if validate_ai_base_url(target_base) is not None:
++        return TestTranslateResponse(success=False, error="translate_failed")
+ 
+     # 使用安全的測試標題（與 gemini.py 行 191 相同）
      test_title = "新人女優デビュー"
  
      config = await asyncio.to_thread(load_config)
@@ -15576,7 +16113,7 @@
  
      # F2: ja short-circuit — 與 translate_service.py 的行為保持一致
      if locale == "ja":
-@@ -168,3 +214,94 @@
+@@ -168,3 +221,100 @@
          # 只記型別名：例外字串可能含金鑰
          logger.error("[OpenAI] 測試翻譯失敗: %s", type(e).__name__)
          return TestTranslateResponse(success=False, error="translate_failed")
@@ -15585,6 +16122,9 @@
 +@router.post("/official/models", response_model=OfficialModelsResponse)
 +async def fetch_openai_official_models(request: OfficialModelsRequest):
 +    """Return chat-capable models from the fixed official OpenAI endpoint."""
++    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
++    if validate_ai_base_url(target_base) is not None:
++        return OfficialModelsResponse(success=False, error="connection_failed")
 +    config = await asyncio.to_thread(load_config)
 +    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
 +    if not key and requires_api_key("openai_official", request.base_url):
@@ -15592,9 +16132,9 @@
 +
 +    headers = {"Authorization": f"Bearer {key}"} if key else {}
 +    try:
-+        async with httpx.AsyncClient(timeout=10.0) as client:
++        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
 +            response = await client.get(
-+                provider_base_url("openai_official", {"base_url": request.base_url}) + "/models",
++                target_base + "/models",
 +                headers=headers,
 +            )
 +            response.raise_for_status()
@@ -15639,6 +16179,9 @@
 +    """Test the same fixed official endpoint used by real translation."""
 +    if not request.model.strip():
 +        return TestTranslateResponse(success=False, error="missing_model")
++    target_base = provider_base_url("openai_official", {"base_url": request.base_url})
++    if validate_ai_base_url(target_base) is not None:
++        return TestTranslateResponse(success=False, error="translate_failed")
 +
 +    config = await asyncio.to_thread(load_config)
 +    key = (_resolve_openai_official_key(request.api_key, config, request.base_url) or "").strip()
@@ -29373,7 +29916,7 @@ HcmV?d00001
  
 --- /dev/null
 +++ b/web/static/js/components/mobile-back.js
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,252 @@
 +/**
 + * Android hardware-back bridge for the embedded WebView.
 + *
@@ -29531,7 +30074,9 @@ HcmV?d00001
 +
 +    function closeSearch(page) {
 +        if (!page) return false;
-+        var overlayHandled = closeFlag(page, 'rescrapeOpen', 'closeRescrape')
++        var overlayHandled = closeFlag(page, 'imgSearchResultsOpen', 'imgSearchCancel')
++            || closeFlag(page, 'imgSearchPrivacyOpen', 'imgSearchDeclinePrivacy')
++            || closeFlag(page, 'rescrapeOpen', 'closeRescrape')
 +            || closeFlag(page, 'browseDirOpen', 'closeBrowseDir')
 +            || closeFlag(page, 'duplicateModalOpen', 'closeDuplicateModal')
 +            || closeFlag(page, 'sampleGalleryOpen', 'closeSampleGallery')
@@ -31925,7 +32470,7 @@ HcmV?d00001
                      number: i.number,
                      path: i.file_path,
                      note: window.t('scanner.stats.missing_cover_tag'),
-@@ -66,38 +214,651 @@
+@@ -66,38 +214,659 @@
          get missingCoverDrilldownPayload() {
              return { title: window.t('scanner.stats.missing_cover_prefix'), items: this.missingCoverDrilldownItems, footnote: window.t('scanner.stats.missing_list_footnote') };
          },
@@ -32372,12 +32917,18 @@ HcmV?d00001
 +            }
 +        },
 +
-+        _setPendingPlotTranslation(value) {
-+            const batchId = value?.batch_id || this.pendingPlotTranslation?.batch_id;
++        _setPendingPlotTranslation(value, explicitBatchId = null) {
++            const batchId = value?.batch_id || explicitBatchId || this.pendingPlotTranslation?.batch_id;
 +            if (value) value = {...this.pendingPlotTranslations.find(b=>b.batch_id === batchId), ...value};
 +            this.pendingPlotTranslations = this.pendingPlotTranslations.filter(b=>b.batch_id !== batchId);
 +            if (value) this.pendingPlotTranslations.unshift(value);
-+            this.pendingPlotTranslation = value;
++            if (value) {
++                if (!explicitBatchId || !this.pendingPlotTranslation || this.pendingPlotTranslation.batch_id === batchId) {
++                    this.pendingPlotTranslation = value;
++                }
++            } else if (!batchId || this.pendingPlotTranslation?.batch_id === batchId) {
++                this.pendingPlotTranslation = null;
++            }
 +            this._savePendingPlotTranslations();
 +        },
 +
@@ -32394,6 +32945,8 @@ HcmV?d00001
 +
 +        async runPlotTranslation() {
 +            if (this.isBusy || !this.pendingPlotTranslation) return;
++            const batch = this.pendingPlotTranslation;
++            const batchId = batch.batch_id;
 +            if (this.config?.translate?.enabled !== true) {
 +                this.showToast(window.t('scanner.plot_flow.enable_translation'), 'warn');
 +                return;
@@ -32401,17 +32954,17 @@ HcmV?d00001
 +            this.plotTranslationConfirmOpen = false;
 +            const event = await this._runBackfillStream({
 +                url: '/api/gallery/translate-backfilled-plots',
-+                body: {batch_id:this.pendingPlotTranslation.batch_id},
++                body: {batch_id: batchId},
 +                taskState: 'plotTranslating', taskKind: 'plot-translate',
 +                startStatus: window.t('scanner.plot_flow.translating'),
-+                total: this.pendingPlotTranslation.count,
++                total: batch.count,
 +                doneToastKey: 'scanner.plot_flow.translated', mixedToastKey: 'scanner.plot_flow.translation_mixed',
 +                errorText: window.t('scanner.plot_flow.translation_error'),
 +            });
-+            if (event?.code === 'batch_missing') this._setPendingPlotTranslation(null);
++            if (event?.code === 'batch_missing') this._setPendingPlotTranslation(null, batchId);
 +            if (event?.type === 'done' && !event.cancelled) {
-+                if (!event.summary?.failed) this._setPendingPlotTranslation(null);
-+                else this._setPendingPlotTranslation({...this.pendingPlotTranslation,count:event.summary.failed});
++                if (!event.summary?.failed) this._setPendingPlotTranslation(null, batchId);
++                else this._setPendingPlotTranslation({...batch, count: event.summary.failed}, batchId);
 +            }
 +        },
 +
@@ -32587,7 +33140,7 @@ HcmV?d00001
  
              // TASK-13: 大批量 confirm gate — > 500 筆彈 modal，等用戶按確認才繼續
              if (!skipConfirm && this.missingItems.length > 500) {
-@@ -109,14 +870,17 @@
+@@ -109,14 +878,17 @@
              this.missingEnrichOffset = 0;
              this.missingEnrichSuccess = 0;
              this.missingEnrichFailed = 0;
@@ -32608,7 +33161,7 @@ HcmV?d00001
              this.clearLogs();
  
              const controller = new AbortController();
-@@ -136,7 +900,10 @@
+@@ -136,7 +908,10 @@
                          resp = await fetch('/api/batch-enrich', {
                              method: 'POST',
                              headers: { 'Content-Type': 'application/json' },
@@ -32620,7 +33173,7 @@ HcmV?d00001
                              signal: controller.signal,
                          });
                      } catch (fetchErr) {
-@@ -146,7 +913,7 @@
+@@ -146,7 +921,7 @@
                          }
                          this.addLog('error', window.t('scanner.stats.missing_enrich_connection_failed', { message: fetchErr.message }));
                          this.flushLogs();
@@ -32629,7 +33182,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          // Save remaining
-@@ -159,7 +926,7 @@
+@@ -159,7 +934,7 @@
                          const errText = await resp.text().catch(() => '');
                          this.addLog('error', window.t('scanner.stats.missing_enrich_batch_fail', { status: resp.status, error: errText }));
                          this.flushLogs();
@@ -32638,7 +33191,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -200,6 +967,12 @@
+@@ -200,6 +975,12 @@
                                  this.progressCurrent = this.missingEnrichOffset + (event.current || 0);
                                  this.progressTotal = items.length;
                                  this.currentCard = { number: event.number, status: 'searching', source: '', reason: '', coverSrc: '' };
@@ -32651,7 +33204,7 @@ HcmV?d00001
                              } else if (event.type === 'result-item') {
                                  // badge 在 handler 本體算，與動畫（T5 playInboundFly）解耦（G-5）
                                  // pre-merge SA-pre-9 P3-4：改用與成功數同一個判準。147b-T3 把成功數
-@@ -234,7 +1007,18 @@
+@@ -234,7 +1015,18 @@
                                      this.missingEnrichSuccess++;
                                  } else {
                                      this.missingEnrichFailed++;
@@ -32670,7 +33223,7 @@ HcmV?d00001
                                  // log reason-gate（U-2）：only error 記詳情，not_found 安靜不記
                                  if (event.reason === 'error') {
                                      this.addLog('error', window.t('scanner.stats.missing_enrich_item_failed', { number: event.number || '', error: event.error || '' }));
-@@ -246,7 +1030,7 @@
+@@ -246,7 +1038,7 @@
                              } else if (event.type === 'error') {
                                  this.addLog('error', window.t('scanner.stats.missing_enrich_error_prefix', { message: event.message || '' }));
                                  this.flushLogs();
@@ -32679,7 +33232,7 @@ HcmV?d00001
                                  this.currentCard = null;
                                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -258,7 +1042,7 @@
+@@ -258,7 +1050,7 @@
  
                      // P1 fix: only advance offset if batch actually completed (got 'done' SSE event)
                      if (!batchDone) {
@@ -32688,7 +33241,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -284,11 +1068,19 @@
+@@ -284,11 +1076,19 @@
                      if (lastCover) {
                          this._flyCover(lastCover);  // 待命格容器恆渲染（state 仍 'enriching'）→ rect 有效
                      }
@@ -32710,7 +33263,7 @@ HcmV?d00001
                      const summary = this.missingEnrichFailed > 0
                          ? window.t('scanner.stats.missing_enrich_toast_mixed', { success: this.missingEnrichSuccess, failed: this.missingEnrichFailed })
                          : window.t('scanner.stats.missing_enrich_toast_success', { success: this.missingEnrichSuccess });
-@@ -312,7 +1104,7 @@
+@@ -312,7 +1112,7 @@
                  if (e.name === 'AbortError') return;
                  console.error('runMissingEnrich error:', e);
                  this._clearFlushTimer();  // TASK-94 Codex P1：防禦性清 flush timer（正常路徑 timer 只在 try 尾排程）
@@ -32719,7 +33272,7 @@ HcmV?d00001
                  this.currentCard = null;
                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -380,6 +1172,8 @@
+@@ -380,6 +1180,8 @@
              // TASK-13: 不在此清 localStorage；交由 runMissingEnrich 成功完成時統一清除。
              // 若補完途中失敗或用戶取消，pending 保留、下次 reload 仍可恢復。
              // skipConfirm:true — 用戶前一次已明確按過「一鍵補完」，resume 視為延續既有意圖。
@@ -32728,7 +33281,7 @@ HcmV?d00001
              this.resumePillVisible = false;
              this.runMissingEnrich({ skipConfirm: true });
          },
-@@ -396,6 +1190,7 @@
+@@ -396,6 +1198,7 @@
          },
  
          dismissResume() {
@@ -33165,6 +33718,15 @@ HcmV?d00001
                  const response = await fetch(url, { signal: this._fallbackAbortController.signal });
                  const data = await response.json();
  
+@@ -102,7 +102,7 @@
+             // 上面 currentIndex/searchResults 已改寫，persistence.js 的 $watch 會偵測到
+             // 候選改變並呼叫 _resetPendingEdits()（連 editingActors 一起清，舊版這裡漏了）。
+             this._resetCoverState();
+-            this.addingTag = false;
++            this.cancelAddTag?.();
+         },
+ 
+         // OQ-3：metatube 來源 + 非番號 + 空結果 → 軟提示（scaffold）
 --- a/web/static/js/pages/search/state/batch.js
 +++ b/web/static/js/pages/search/state/batch.js
 @@ -3,6 +3,8 @@
@@ -33593,31 +34155,140 @@ HcmV?d00001
          },
 --- a/web/static/js/pages/search/state/navigation.js
 +++ b/web/static/js/pages/search/state/navigation.js
-@@ -63,6 +63,8 @@
+@@ -57,12 +57,15 @@
+      * confirmEditTitle/confirmEditChineseTitle/confirmEditActors 開頭的 identity guard
+      * （current() !== 開編輯當下捕獲的候選參照就擋下寫入）——本方法只清 UI flag，
+      * 慢觸發/漏觸發都不會寫壞資料。
+-     * 比照 result-card.js 既有 cancelEditX 慣例，只清 editingX，不清 editedXValue。
++     * The tag editor also clears its captured file and draft.
+      */
+     _resetPendingEdits() {
          this.editingTitle = false;
          this.editingChineseTitle = false;
          this.editingActors = false;
 +        this.editingNumber = false;
 +        this.editingMaker = false;
++        this.cancelAddTag?.();
      },
  
      /**
+@@ -182,6 +185,15 @@
+ 
+     // ==================== End Detail Cover Swipe ====================
+ 
++    _cancelLoadMore() {
++        const controller = this._abortControllers.loadMore;
++        if (controller) {
++            controller.abort();
++            this._clearAbort('loadMore', controller.signal);
++        }
++        this.isLoadingMore = false;
++    },
++
+     /**
+      * 載入更多結果
+      * @param {string} trigger - 呼叫入口（'detail' | 'grid' | 'lightbox'），預設 'detail'
+@@ -192,9 +204,10 @@
+         if (this.isLoadingMore || !this.hasMoreResults || (!this.currentQuery && !this.activeMaker())) return null;
+ 
+         this.isLoadingMore = true;
+-        const oldLength = this.searchResults.length;
++        const previousResults = this.searchResults;
++        const oldLength = previousResults.length;
+         const maker = this.activeMaker();
+-        const newOffset = this.currentOffset + (this.activeMaker() ? MAKER_PAGE_SIZE : this.PAGE_SIZE);
++        const newOffset = this.currentOffset + (maker ? MAKER_PAGE_SIZE : this.PAGE_SIZE);
+         const rid = this.requestId;
+         const loadMoreSignal = this._getAbortSignal('loadMore');
+ 
+@@ -203,12 +216,13 @@
+             const response = await fetch(url, { signal: loadMoreSignal });
+             const data = await response.json();
+ 
+-            // 世代守衛：換搜尋／取消／清除都會遞增 requestId；舊請求晚到不改任何 state
+-            if (rid !== this.requestId) return null;
++            // Discard a response after the search or its result list has been replaced.
++            if (loadMoreSignal.aborted || rid !== this.requestId ||
++                this.listMode !== 'search' || this.searchResults !== previousResults) return null;
+ 
+             if (response.ok && data.success && data.data && data.data.length > 0) {
+                 const loadedCount = data.data.length;
+-                this.searchResults = this.searchResults.concat(data.data);
++                this.searchResults = previousResults.concat(data.data);
+                 this.currentOffset = newOffset;
+                 this.hasMoreResults = data.has_more;
+                 this.currentCursor = data.cursor ?? null;  // 175d：token 每頁更新；成功但沒給 ⇒ null（I-F1）。在 rid 守衛之後，晚到回應不得覆寫
+@@ -226,12 +240,14 @@
+                 return null;
+             }
+         } catch (err) {
+-            if (err.name === 'AbortError') return null;  // T4.3: 靜默忽略取消
++            if (err.name === 'AbortError' || loadMoreSignal.aborted || rid !== this.requestId) return null;
+             console.error('載入更多失敗:', err);
+             return null;
+         } finally {
+-            this.isLoadingMore = false;
+-            this._clearAbort('loadMore', loadMoreSignal);  // T4.3: 操作完成清除 registry（比對 signal 避免刪掉新請求）
++            if (this._abortControllers.loadMore?.signal === loadMoreSignal) {
++                this.isLoadingMore = false;
++                this._clearAbort('loadMore', loadMoreSignal);
++            }
+         }
+     },
+ 
 --- a/web/static/js/pages/search/state/persistence.js
 +++ b/web/static/js/pages/search/state/persistence.js
-@@ -154,6 +154,10 @@
-                 if (currentFile?.searchResults?.length > 0) {
-                     this.searchResults = currentFile.searchResults;
+@@ -107,6 +107,7 @@
+ 
+         try {
+             const state = JSON.parse(saved);
++            this.cancelAddTag?.();
+ 
+             // TASK-113c-T7 裁決3: 清除殘留 _previewFailed，必須在指派進 Alpine state
+             // 之前完成（見上方 clearPreviewFailedFlags 註解）。
+@@ -156,6 +157,10 @@
                      this.hasMoreResults = currentFile.hasMoreResults || false;
-+                    this.pageState = 'result';
-+                    hasResult = true;
-+                } else if (currentFile?.blankCard) {
-+                    // TASK-183-T2：查無但有空白結果卡（使用者可能已填內容）→ F5 後直接還原成 result 頁
                      this.pageState = 'result';
                      hasResult = true;
++                } else if (currentFile?.blankCard) {
++                    // TASK-183-T2：查無但有空白結果卡（使用者可能已填內容）→ F5 後直接還原成 result 頁
++                    this.pageState = 'result';
++                    hasResult = true;
                  }
+             }
+ 
+@@ -173,6 +178,8 @@
+             // 用當下的 this.displayMode（可能是預設值）覆寫掉剛還原的 _preWishlistDisplayMode。
+             if (this.listMode === 'wishlist') {
+                 this.switchToWishlist();
++            } else {
++                this.fetchUserTagsForCurrent?.();
+             }
+ 
+         } catch (e) {
+@@ -298,6 +305,10 @@
+         // 會變（length 段即偵測到），此殘留窄；且 Part 1 的 confirmEditX identity guard 作第二層
+         // backstop（key 漏觸發時，current() 的新物件參照對不上捕獲來源 → 靜默擋下寫入，不寫壞資料）。
+         this.$watch(() => pendingEditWatchKey(this), () => this._resetPendingEdits());
++        // A whole candidate list can be replaced without changing its length or position.
++        this.$watch(() => this.addingTag && this._isCurrentTagDraft(), (isCurrent) => {
++            if (!isCurrent && this.addingTag && !this._isCurrentTagDraft()) this.cancelAddTag();
++        });
+     }
+     };
+ }
 --- a/web/static/js/pages/search/state/search-flow.js
 +++ b/web/static/js/pages/search/state/search-flow.js
-@@ -99,6 +99,11 @@
+@@ -63,6 +63,8 @@
+             this.activeEventSource = null;
+         }
+         this.requestId++;  // 使所有殘留的 async callback 失效
++        this.cancelAddTag?.();
++        this._cancelLoadMore?.();
+         // 取消進行中的 REST fallback fetch
+         if (this._fallbackAbortController) {
+             this._fallbackAbortController.abort();
+@@ -99,6 +101,11 @@
          this.searchQuery = '';  // 清空搜尋框
          this.currentOffset = 0;
          this.hasMoreResults = false;
@@ -33629,7 +34300,15 @@ HcmV?d00001
          this.fileList = [];
          this.currentFileIndex = 0;
          this.listMode = null;
-@@ -184,6 +189,11 @@
+@@ -144,6 +151,7 @@
+ 
+         // 2. 取消現有搜尋
+         this.cancelSearch();
++        this.cancelAddTag?.();
+ 
+         // 3. 新搜尋請求
+         this.requestId++;
+@@ -184,6 +192,11 @@
          this._resetCoverState();
          this.searchResults = [];
          this.currentIndex = 0;
@@ -33641,7 +34320,25 @@ HcmV?d00001
          this.fileList = [];
          this.currentFileIndex = 0;
          this.listMode = null;
-@@ -641,6 +651,20 @@
+@@ -472,7 +485,7 @@
+                         // ——currentIndex/searchResults 上面已改寫，persistence.js 的 $watch 會偵測到
+                         // 候選改變並呼叫 _resetPendingEdits()（連 editingActors 一起清，舊版這裡漏了）。
+                         this._resetCoverState();
+-                        this.addingTag = false;
++                        this.cancelAddTag?.();
+                     } else {
+                         this._searchSnapshot = null; // Fix 2: 清空 snapshot（搜尋失敗）
+                         if (this.activeMaker()) {
+@@ -600,7 +613,7 @@
+                 // TASK-106 Option C: editingTitle/editingChineseTitle 不再在這裡手動歸零——
+                 // 同上 doSearch SSE 成功分支註解，改由 persistence.js 的 $watch 統一處理。
+                 this._resetCoverState();
+-                this.addingTag = false;
++                this.cancelAddTag?.();
+             } else {
+                 this._searchSnapshot = null; // Fix 2: 清空 snapshot（搜尋失敗）
+                 // A7-Prod Issue 2: fallback 失敗時也要清理 _heroSlotReserved
+@@ -641,6 +654,20 @@
              this.errorKind = 'maker_not_found';
              this.pageState = 'error';
              this.hideMakerCapsule?.(maker.key);
@@ -33662,6 +34359,24 @@ HcmV?d00001
          } else {
              this.errorText = window.t('search.error.no_data');
              this.errorKind = 'no_data';
+@@ -705,6 +732,7 @@
+             this.activeEventSource = null;
+         }
+         this.requestId++;
++        this._cancelLoadMore?.();
+         // 取消進行中的 REST fallback fetch
+         if (this._fallbackAbortController) {
+             this._fallbackAbortController.abort();
+@@ -950,7 +978,9 @@
+         this._clearAllTimers();
+ 
+         // T4.3: 取消所有 fetch（loadMore / translateAll / setFileList / loadFavorite）
++        this._cancelLoadMore?.();
+         this._abortAllFetches();
++        this.cancelAddTag?.();
+ 
+         // T1(40b): 立即清除 batch/translate 暫停等待 interval（消除 100ms 競態窗口）
+         if (this._batchCheckInterval) { clearInterval(this._batchCheckInterval); this._batchCheckInterval = null; }
 --- a/web/static/js/pages/search/ui.js
 +++ b/web/static/js/pages/search/ui.js
 @@ -110,7 +110,7 @@
@@ -33675,7 +34390,7 @@ HcmV?d00001
          if (json.success && json.data && json.data.length > 0) {
 --- a/web/static/js/pages/settings/state-config.js
 +++ b/web/static/js/pages/settings/state-config.js
-@@ -1,10 +1,14 @@
+@@ -1,15 +1,22 @@
  import { ChipEditor } from '@/settings/chip-editor.js';
 +import { resolveDisplayPreferences, saveChangedDisplayPreferences, DISPLAY_PAGE_SIZES } from '../../shared/showcase-display.js';
  import { normalizeFolderLayers, buildNamingPreview, buildNfoTitlePreview } from '@/shared/naming-preview.js';
@@ -33694,7 +34409,15 @@ HcmV?d00001
  
  // 同時啟用來源數上限（前端鏡像；後端真理來源 core/source_config.py:MAX_ENABLED_SOURCES）
  const MAX_ENABLED_SOURCES = 10;
-@@ -32,6 +36,12 @@
++const DISPLAY_FORM_FIELDS = ['browsePresentation', 'browseColumns', 'browsePerPage'];
++const copySettings = value => JSON.parse(JSON.stringify(value));
+ 
+ export function stateConfig() {
++    let appearanceReloadPending = false;
+     // 命名區 ChipEditor 實例與非響應狀態存**閉包 holder**（不進 Alpine x-data）：
+     // ChipEditor 持 contentEditable DOM ref，被 reactive proxy 包裹有風險；folderLayerList
+     // 與 formatVariables 才需響應（x-for + isDirty / 選單），留在 return 物件（CD-95a-9/12）。
+@@ -32,6 +39,12 @@
              thumbnailCacheEnabled: true,   // 縮圖快取開關（feature/71 T2，top-level config 欄位）；新安裝預設開啟（0.9.11+），舊用戶 migration 維持關閉
  
              // Translate
@@ -33707,7 +34430,7 @@ HcmV?d00001
              translateEnabled: false,
              translateProvider: 'ollama',
              ollamaUrl: 'http://localhost:11434',
-@@ -41,11 +51,29 @@
+@@ -41,11 +54,29 @@
              openaiBaseUrl: '',
              openaiApiKey: '',
              openaiModel: 'gpt-4o-mini',
@@ -33737,7 +34460,7 @@ HcmV?d00001
              // 資料夾層級：{id,value}[] 動態清單（外→內，上到下）。load 時 slice(0,3) 正規化
              // （後端只用前 3 層，CD-95a-7/12）。id 走 naming.layerSeq，x-for :key="layer.id"。
              folderLayerList: [],
-@@ -60,62 +88,30 @@
+@@ -60,62 +91,30 @@
              strmRules: [],   // strm 路徑映射編輯狀態（array of {local, remote}）；load/save 兩端與 dict 對稱轉換
  
              // Gallery
@@ -33812,7 +34535,7 @@ HcmV?d00001
  
          // ===== 全域模式切換破壞性 confirm State (90c-T5) =====
          switchModeConfirmOpen: false,
-@@ -130,9 +126,13 @@
+@@ -130,9 +129,13 @@
  
          // ===== Dirty Check State =====
          savedState: null,
@@ -33826,7 +34549,7 @@ HcmV?d00001
          // 95a-T8: filename 膠囊編輯器收斂式 hydrate 就緒旗標（響應式鏡像，供 x-effect 追蹤；
          // naming.ready 是 closure 布林、非響應式，x-effect 追不到）。loadConfig 開頭重設 false、
          // form 設妥後翻 true；由 hydrateFilenameEditor() 讀取觸發 reactive 補載。
-@@ -204,11 +204,45 @@
+@@ -204,11 +207,45 @@
          },
  
          // ===== Computed Properties =====
@@ -33873,7 +34596,7 @@ HcmV?d00001
          },
  
          // 命名預覽（依 data 套範例值）。誠實反映後端空值行為（U-A2）：空變數 → 空字串，
-@@ -299,7 +333,7 @@
+@@ -299,7 +336,7 @@
              const censored = this.sources.filter(s => this.CENSORED_SOURCES.includes(s.id));
              return censored.length > 0 && censored.every(s => !s.enabled);
          },
@@ -33882,7 +34605,7 @@ HcmV?d00001
          // setter(false) = NO-OP + transient hint（EC-2：off 不自動重開有碼，由使用者手動重啟任一有碼 pill）。
          set uncensoredMode(v) {
              if (v === true) {
-@@ -308,7 +342,6 @@
+@@ -308,7 +345,6 @@
                          s.enabled = false;
                      }
                  });
@@ -33890,7 +34613,7 @@ HcmV?d00001
              } else {
                  this._flashUncensoredOffHint();
              }
-@@ -344,15 +377,15 @@
+@@ -344,15 +380,15 @@
  
          // ===== Lifecycle =====
          init() {
@@ -33909,7 +34632,7 @@ HcmV?d00001
  
              this.loadConfig().then(() => {
                  // B1: init scanner link state after config loaded
-@@ -389,108 +422,110 @@
+@@ -389,108 +425,110 @@
          },
  
          // ===== Methods =====
@@ -34117,22 +34840,21 @@ HcmV?d00001
 +            this.locale = next;
 +        },
 +
-+        async _saveFocalDeviceDisabled(disabled, notifyOnError = true) {
++        async _saveFocalDeviceDisabled(disabled) {
              try {
                  const resp = await fetch('/api/config/focal-device/disabled', {
                      method: 'PUT',
-@@ -498,51 +533,19 @@
+@@ -498,51 +536,14 @@
                      body: JSON.stringify({ value: disabled })
                  });
                  const result = await resp.json();
 -                if (!result.success) {
 -                    console.warn('[focalDevice] setFocalDeviceDisabled failed:', result.error);
-+                if (result.success) return true;
-+                console.warn('[focalDevice] save failed:', result.error);
-+                if (notifyOnError) {
-                     this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
+-                    this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
 -                    event.target.checked = !submittedChecked;
-                 }
+-                }
++                if (resp.ok && result.success) return true;
++                console.warn('[focalDevice] save failed:', result.error);
              } catch (e) {
 -                console.warn('[focalDevice] setFocalDeviceDisabled error:', e);
 -                this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
@@ -34164,10 +34886,7 @@ HcmV?d00001
 -                    this.showToast(window.t('settings.server_info.remote_only'), 'error');
 -                } else {
 -                    this.showToast(window.t('settings.access_auth.save_failed'), 'error');
-+                console.warn('[focalDevice] save error:', e);
-+                if (notifyOnError) {
-+                    this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
-                 }
+-                }
 -            } catch (e) {
 -                console.warn('[accessAuth] saveAccessAuth error:', e);
 -                this.showToast(window.t('settings.access_auth.save_failed'), 'error');
@@ -34176,13 +34895,15 @@ HcmV?d00001
 -            }
 -        },
 -
++                console.warn('[focalDevice] save error:', e);
 +            }
++            this.showToast(window.t('settings.scraper.focal_toggle_failed'), 'error');
 +            return false;
 +        },
          // 90c-T5: 全域模式切換破壞性 confirm ─────────────────────────────────────
          // 攔截 external_manager segmented button：即時 fetch 判離線來源 → 有則跳破壞性
          // confirm（消費 T4 POST /api/config/switch-external-manager）→ 成功後同步三處。
-@@ -647,26 +650,13 @@
+@@ -647,26 +648,13 @@
              this.pendingRewriteCount = 0;
          },
  
@@ -34211,7 +34932,7 @@ HcmV?d00001
              // 95a-T8: 對稱重設 hydrate 旗標（reset 設定 / 重跑 loadConfig 時需重新 hydrate，
              // 否則 one-shot 會擋住 filename editor 的重新載入）。
              this.namingConfigReady = false;
-@@ -683,7 +673,6 @@
+@@ -683,7 +671,6 @@
                  const resp = await fetch('/api/config');
                  const result = await resp.json();
                  if (result.success) {
@@ -34219,7 +34940,7 @@ HcmV?d00001
                      const config = result.data;
  
                      // Search
-@@ -714,10 +703,38 @@
+@@ -714,10 +701,38 @@
                      this.form.openaiModel = config.translate.openai?.model || 'gpt-4o-mini';
                      this.openaiUseCustomModel = config.translate.openai?.use_custom_model || false;
  
@@ -34258,7 +34979,7 @@ HcmV?d00001
  
                      // 自動測試 Gemini（如果有 API Key 且是 gemini provider）
                      if (config.translate.gemini?.api_key && config.translate.provider === 'gemini') {
-@@ -768,66 +785,36 @@
+@@ -768,66 +783,36 @@
                      this.form.strmRules = Object.entries(config.scraper?.strm_path_mappings || {})
                          .map(([local, remote]) => ({ local, remote }));
  
@@ -34339,21 +35060,22 @@ HcmV?d00001
  
                      // Sources（61c-2）：讀 config.sources 段填入 unified scope。
                      // FIELD-NAME TRAP：後端用 display_name_key / display_name_raw；
-@@ -850,12 +837,11 @@
+@@ -850,12 +835,11 @@
                              available: s.available ?? (s.type !== 'metatube'),  // builtins default available; metatube waits for /status
                          }))
                          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-+                    this.savedSources = this._sourceSnapshot();
++                    this.savedSources = copySettings(this._sourceSnapshot());
  
                      // 建立初始快照（dirty check 基準）— 必須在解鎖前建立
-                     this.savedState = JSON.parse(JSON.stringify(this.form));
+-                    this.savedState = JSON.parse(JSON.stringify(this.form));
++                    this.savedState = copySettings(this.form);
                      this.savedOpenaiUseCustomModel = this.openaiUseCustomModel;
 -                    // 168c-T4：client 模式下兩格改讀這台電腦（表單此時仍 inert）
 -                    await this._applyLocalMachine();
                      // 解鎖表單（config hydrate 完成）
                      this._configLoading = false;
  
-@@ -875,6 +861,7 @@
+@@ -875,6 +859,7 @@
  
                      // Hydrate metatube fields from config + /status (CD-63b-3)
                      this.metatubeEnabled = config.metatube?.enabled || false;
@@ -34361,7 +35083,7 @@ HcmV?d00001
                      this.metatubeServerUrl = config.metatube?.url || '';
                      this.metatubeToken = config.metatube?.token || '';
                      this.metatubeLanMode = !!config.metatube?.allow_lan;   // hydrate LAN opt-in so re-connect doesn't fail SSRF (Codex P2)
-@@ -886,9 +873,18 @@
+@@ -886,9 +871,18 @@
                      if (ollamaUrl && config.translate.provider === 'ollama') {
                          this.loadOllamaModels(ollamaUrl, ollamaModel);  // 不 await
                      }
@@ -34380,7 +35102,7 @@ HcmV?d00001
              } finally {
                  this._configLoading = false;
              }
-@@ -921,60 +917,33 @@
+@@ -921,60 +915,47 @@
              }
          },
  
@@ -34434,105 +35156,232 @@ HcmV?d00001
 -                    msg = window.t('settings.toast.local_failed_server_failed'); break;
 -            }
 -            if (msg) this.showToast(msg, serverOk && localOk ? 'success' : 'error');
+-        },
+-
+-        async _saveServerConfig() {
+-            let saved = false;  // PUT 成功即 true（回傳給 saveConfig 包裝）
 +            if (this._configSaving) return false;
 +            this._configSaving = true;
 +            try {
-+                const previousLocale = this.savedState?.locale;
-+                const previousFontSize = this.savedState?.fontSize;
-+                const saved = await this._saveServerConfig();
-+                if (
-+                    saved
-+                    && (
-+                        (previousLocale && previousLocale !== this.form.locale)
-+                        || (previousFontSize && previousFontSize !== this.form.fontSize)
-+                    )
-+                    && !this.pendingNavigationUrl
-+                ) {
-+                    setTimeout(() => location.reload(), 250);
++                const submission = {
++                    form: copySettings(this.form),
++                    sources: copySettings(this._sourceSnapshot()),
++                    previousForm: copySettings(this.savedState),
++                    folderExcluded: new Set(this.formatVariables.filter(v => v.folder_ok === false).map(v => v.name)),
++                    uncensoredMode: this.uncensoredMode,
++                    metatubeEnabled: this.metatubeEnabled,
++                    metatubeConnected: this.metatubeConnected,
++                    openaiUseCustomModel: this.openaiUseCustomModel,
++                    general: {
++                        default_page: this.form.defaultPage,
++                        theme: this.form.theme || this.theme || document.documentElement.getAttribute('data-theme') || 'light',
++                        font_size: this.form.fontSize || 'md',
++                        locale: this.form.locale || this.locale || 'zh-CN',
++                    },
++                };
++                const saved = await this._saveServerConfig(submission);
++                if (saved && appearanceReloadPending && !this.isDirty && !this.pendingNavigationUrl) {
++                    setTimeout(() => {
++                        if (appearanceReloadPending && !this._configSaving && !this.isDirty && !this.pendingNavigationUrl) {
++                            appearanceReloadPending = false;
++                            location.reload();
++                        }
++                    }, 250);
 +                }
 +                return saved;
 +            } finally {
 +                this._configSaving = false;
 +            }
-         },
- 
-         async _saveServerConfig() {
-             let saved = false;  // PUT 成功即 true（回傳給 saveConfig 包裝）
-+            let focalNeedsRevert = false;
-+            let prevFocalAutoEnabled = null;
++        },
++
++        async _saveServerConfig(submission) {
++            const { form, sources, previousForm, folderExcluded, general, uncensoredMode,
++                metatubeEnabled, metatubeConnected, openaiUseCustomModel } = submission;
++            // A change from the loaded form is explicit intent. The backend can auto-disable in the meantime.
++            const focalChanged = previousForm != null && form.focalAutoEnabled !== previousForm.focalAutoEnabled;
++            let saved = false;
              try {
                  // 先載入現有設定
                  const currentResp = await fetch('/api/config');
-@@ -987,6 +956,13 @@
+@@ -983,10 +964,11 @@
+                     this.showToast(window.t('settings.toast.load_current_failed'), 'error');
+                     return false;
+                 }
+-                let config = currentResult.data;
++                const config = currentResult.data;
                  // 71-T5: 存檔前的「已持久化」縮圖快取狀態（authoritative：剛從 server GET 的 config.json）。
                  // 用來在 PUT 成功後判定「這次儲存是否剛把它從開變關」→ 才清空 output/thumb/（現在只有 disable 半在用）。
                  const prevThumbEnabled = config.thumbnail_cache_enabled === true;
 +                const prevMetatubeEnabled = config.metatube?.enabled === true;
-+                prevFocalAutoEnabled = config.focal_device?.disabled !== true;
-+                if (prevFocalAutoEnabled !== this.form.focalAutoEnabled) {
-+                    const focalOk = await this._saveFocalDeviceDisabled(!this.form.focalAutoEnabled);
-+                    if (!focalOk) return false;
-+                    focalNeedsRevert = true;
-+                }
                  // 90c-T6: 存前「已持久化」的 strm 映射（authoritative：剛 GET 的 config.json）。
                  // PUT 成功後與新映射比對，判定「這次儲存是否改動了路徑規則」→ 才提示改寫既有 strm。
                  const prevStrmMappings = JSON.stringify(config.scraper?.strm_path_mappings || {});
-@@ -1077,10 +1053,12 @@
-                     enabled: this.form.translateEnabled,
-                     provider: this.form.translateProvider,
+@@ -999,62 +981,30 @@
+                 // 格式化呼叫）仍會消費它，繞過 folder_ok=false 契約建出 suffix-specific 資料夾。
+                 // load 端（:628-630）已用 normalizeFolderLayers 剝除，此處對齊同一 helper +
+                 // 同一 folderExcluded 推導（SSOT this.formatVariables），避免兩條剝除邏輯漂移。
+-                const folderExcluded = new Set(
+-                    this.formatVariables.filter(v => v.folder_ok === false).map(v => v.name)
+-                );
+-                let folderLayers = normalizeFolderLayers(
+-                    this.form.folderLayerList.map(l => l.value.trim()),
+-                    folderExcluded
+-                );
+-                // Codex PR #99 第二個 P2 fix — 空層 materialize：organizer.py（:914-919）
+-                // create_folder=true 下若 folder_layers 為空，會 fallback 用 folder_format
+-                // 拆層、預設 '{num}'。這裡把同一語意在存檔前顯性做掉（folderLayers=['{num}']），
+-                // 讓 payload 的 folder_layers / folder_format 保持一致、不再依賴後端的隱形 fallback，
+-                // 也讓下面的 form 回寫（reconcile）有一個非空值可比對/顯示。
+-                if (folderLayers.length === 0) {
+-                    folderLayers = ['{num}'];
+-                }
+-                // 把 payload 用的正規化/materialize 後 folderLayers 回寫可見 form（與 loadConfig
+-                // :622-638 的 rawLayers→normalizeFolderLayers→folderLayerList pattern 對稱）。
+-                // 不回寫會讓 saveConfig 存進 config.json 的值（folder_layers）與使用者仍看到的
+-                // form.folderLayerList 不同步：
+-                //   - {suffix} 案：手打 `{maker}{suffix}` 存成 `{maker}`，form 卻還顯示原字串。
+-                //   - 空層案：清空層存成 `{num}`，form 卻顯示空/無層。
+-                // 兩案都會讓 savedState（下面於 PUT 成功後從 form 複製）與實際持久化值分岔，
+-                // dirty=false 但 display≠persisted，要到 reload 才追上。
+-                // 僅在值序列真的不同才寫回：常見案（乾淨多層、無 {suffix}、非空）不重建
+-                // chip editor，避免無謂 destroy/remount 造成閃爍或打斷編輯焦點。
+-                const currentLayerValues = this.form.folderLayerList.map(l => l.value.trim());
+-                if (JSON.stringify(folderLayers) !== JSON.stringify(currentLayerValues)) {
+-                    // x-for :key="layer.id"（settings.html:859）換一批新 id 才會讓 Alpine teardown
+-                    // 舊 chip-editor host、重新掛載 mountLayerEditor（naming.ready 已 true → 掛載時
+-                    // 立即以新值 self-hydrate，同 loadConfig 側 pattern，見 :637-638 註解）。先
+-                    // destroy 現有 layerEditors 並清空 naming.layerEditors，避免殘留舊 id 的無主
+-                    // ChipEditor 實例（不 destroy 的話 naming.layerEditors 會跟 DOM 脫鉤）。
+-                    for (const ed of Object.values(naming.layerEditors)) ed.destroy();
+-                    naming.layerEditors = {};
+-                    this.form.folderLayerList = folderLayers.map(v => ({ id: naming.layerSeq++, value: v }));
+-                }
++                const submittedLayers = form.folderLayerList;
++                const layerValues = submittedLayers.map(layer => layer.value.trim());
++                const folderLayers = normalizeFolderLayers(layerValues, folderExcluded);
++                if (folderLayers.length === 0) folderLayers.push('{num}');
+ 
+                 config.scraper = {
+                     ...config.scraper,
+-                    create_folder: this.form.createFolder,
++                    create_folder: form.createFolder,
+                     folder_layers: folderLayers,
+                     folder_format: folderLayers.join('/'),
+-                    filename_format: this.form.filenameFormat,
+-                    nfo_title_format: this.form.nfoTitleFormat,
+-                    max_title_length: this.form.maxTitleLength,
+-                    max_filename_length: this.form.maxFilenameLength,
+-                    video_extensions: this.form.videoExtensions
++                    filename_format: form.filenameFormat,
++                    nfo_title_format: form.nfoTitleFormat,
++                    max_title_length: form.maxTitleLength,
++                    max_filename_length: form.maxFilenameLength,
++                    video_extensions: form.videoExtensions
+                         .split(',').map(s => s.trim()).filter(s => s),
+-                    suffix_keywords: this.form.suffixKeywords,
+-                    external_manager: this.form.externalManager,
+-                    download_sample_images: this.form.downloadSampleImages,
++                    suffix_keywords: form.suffixKeywords,
++                    external_manager: form.externalManager,
++                    download_sample_images: form.downloadSampleImages,
+                     // strm 路徑映射：array → dict；local/remote 皆 trim（去貼上殘留空白）。
+                     // 兩欄都非空才存（PR #93 P2）：半填規則 {local: ""}（如按範本「填入左欄」
+                     // 後未填播放端就存）會讓後端把前綴剝掉只剩後綴、破壞 strm 內容 → 丟棄。
+                     strm_path_mappings: Object.fromEntries(
+-                        this.form.strmRules
++                        form.strmRules
+                             .filter(r => r.local.trim() && (r.remote || '').trim())
+                             .map(r => [r.local.trim(), r.remote.trim()])
+                     ),
+@@ -1063,84 +1013,93 @@
+                 // 更新 search
+                 config.search = {
+                     ...config.search,
+-                    uncensored_mode_enabled: this.uncensoredMode,
+-                    favorite_folder: this.form.searchFavoriteFolder.trim(),
+-                    proxy_url: this.form.proxyUrl.trim(),
+-                    proxy_scope: this.form.proxyScope,
++                    uncensored_mode_enabled: uncensoredMode,
++                    favorite_folder: form.searchFavoriteFolder.trim(),
++                    proxy_url: form.proxyUrl.trim(),
++                    proxy_scope: form.proxyScope,
+                 };
+ 
+-                config.thumbnail_cache_enabled = this.form.thumbnailCacheEnabled;
++                config.thumbnail_cache_enabled = form.thumbnailCacheEnabled;
+ 
+                 // 更新 translate
+                 config.translate = {
+                     ...config.translate,
+-                    enabled: this.form.translateEnabled,
+-                    provider: this.form.translateProvider,
++                    enabled: form.translateEnabled,
++                    provider: form.translateProvider,
                      ollama: {
 -                        url: this.form.ollamaUrl,
-+                        url: this.form.ollamaUrl.trim(),
-+                        api_key: this.form.ollamaApiKey,
-                         model: this.form.ollamaModel
+-                        model: this.form.ollamaModel
++                        url: form.ollamaUrl.trim(),
++                        api_key: form.ollamaApiKey,
++                        model: form.ollamaModel
                      },
                      gemini: {
-+                        base_url: this.form.geminiBaseUrl.trim(),
-                         api_key: this.form.geminiApiKey,
-                         model: this.form.geminiModel || 'gemini-flash-lite-latest'
+-                        api_key: this.form.geminiApiKey,
+-                        model: this.form.geminiModel || 'gemini-flash-lite-latest'
++                        base_url: form.geminiBaseUrl.trim(),
++                        api_key: form.geminiApiKey,
++                        model: form.geminiModel || 'gemini-flash-lite-latest'
                      },
-@@ -1090,23 +1068,54 @@
-                         model: this.form.openaiModel.trim() || 'gpt-4o-mini',
-                         use_custom_model: this.openaiUseCustomModel
-                     },
-+                    openai_official: {
-+                        base_url: this.form.openaiOfficialBaseUrl.trim(),
-+                        api_key: this.form.openaiOfficialApiKey,
-+                        model: this.form.openaiOfficialModel.trim()
+                     openai: {
+-                        base_url: this.form.openaiBaseUrl.trim(),
+-                        api_key: this.form.openaiApiKey,
+-                        model: this.form.openaiModel.trim() || 'gpt-4o-mini',
+-                        use_custom_model: this.openaiUseCustomModel
++                        base_url: form.openaiBaseUrl.trim(),
++                        api_key: form.openaiApiKey,
++                        model: form.openaiModel.trim() || 'gpt-4o-mini',
++                        use_custom_model: openaiUseCustomModel
 +                    },
++                    openai_official: {
++                        base_url: form.openaiOfficialBaseUrl.trim(),
++                        api_key: form.openaiOfficialApiKey,
++                        model: form.openaiOfficialModel.trim()
+                     },
                      claude: {
-+                        base_url: this.form.claudeBaseUrl.trim(),
-                         api_key: this.form.claudeApiKey,
-                         model: this.form.claudeModel || 'claude-haiku-5-5'
-                     }
+-                        api_key: this.form.claudeApiKey,
+-                        model: this.form.claudeModel || 'claude-haiku-5-5'
+-                    }
++                        base_url: form.claudeBaseUrl.trim(),
++                        api_key: form.claudeApiKey,
++                        model: form.claudeModel || 'claude-haiku-5-5'
++                    }
 +                };
 +
 +                config.ai_services = {
 +                    ...(config.ai_services || {}),
 +                    image_similar: {
 +                        ...(config.ai_services?.image_similar || {}),
-+                        enabled: this.form.aiSimilarEnabled,
-+                        provider: this.form.aiSimilarProvider || 'endpoint',
-+                        url: this.form.aiSimilarUrl.trim(),
-+                        api_key: this.form.aiSimilarApiKey,
-+                        model: this.form.aiSimilarModel.trim(),
++                        enabled: form.aiSimilarEnabled,
++                        provider: form.aiSimilarProvider || 'endpoint',
++                        url: form.aiSimilarUrl.trim(),
++                        api_key: form.aiSimilarApiKey,
++                        model: form.aiSimilarModel.trim(),
 +                    },
 +                    faces: {
 +                        ...(config.ai_services?.faces || {}),
-+                        enabled: this.form.aiFacesEnabled,
-+                        provider: this.form.aiFacesProvider || 'endpoint',
-+                        url: this.form.aiFacesUrl.trim(),
-+                        api_key: this.form.aiFacesApiKey,
-+                        model: this.form.aiFacesModel.trim(),
++                        enabled: form.aiFacesEnabled,
++                        provider: form.aiFacesProvider || 'endpoint',
++                        url: form.aiFacesUrl.trim(),
++                        api_key: form.aiFacesApiKey,
++                        model: form.aiFacesModel.trim(),
 +                    },
 +                    tags: {
 +                        ...(config.ai_services?.tags || {}),
-+                        enabled: this.form.aiTagsEnabled,
-+                        provider: this.form.aiTagsProvider,
-+                        base_url: this.form.aiTagsBaseUrl.trim(),
-+                        api_key: this.form.aiTagsApiKey,
++                        enabled: form.aiTagsEnabled,
++                        provider: form.aiTagsProvider,
++                        base_url: form.aiTagsBaseUrl.trim(),
++                        api_key: form.aiTagsApiKey,
 +                        connection_version: 1,
-+                        model: this.form.aiTagsModel.trim(),
++                        model: form.aiTagsModel.trim(),
 +                    },
                  };
  
@@ -34540,55 +35389,133 @@ HcmV?d00001
                  config.gallery = {
                      ...config.gallery,
 -                    default_mode: this.form.avlistMode,
-                     default_sort: this.form.avlistSort,
-                     default_order: this.form.avlistOrder,
-                     items_per_page: this.form.avlistItemsPerPage,
-                     min_size_mb: this.form.avlistMinSize || 0,
+-                    default_sort: this.form.avlistSort,
+-                    default_order: this.form.avlistOrder,
+-                    items_per_page: this.form.avlistItemsPerPage,
+-                    min_size_mb: this.form.avlistMinSize || 0,
 -                    // 空字串原樣送出（跟著資料根走）；不可再用 || 'output'（FE-JS-01）
 -                    output_dir: this.form.avlistOutputDir.trim(),
 -                    output_filename: this.form.avlistOutputFilename.trim() || 'gallery_output.html',
-                     show_table_list: this.form.showTableList,
+-                    show_table_list: this.form.showTableList,
++                    default_sort: form.avlistSort,
++                    default_order: form.avlistOrder,
++                    items_per_page: form.avlistItemsPerPage,
++                    min_size_mb: form.avlistMinSize || 0,
++                    show_table_list: form.showTableList,
                      cover_badges: {
-                         enabled: this.form.coverBadgesEnabled,
-@@ -1118,12 +1127,12 @@
-                 config.general = {
-                     ...config.general,
-                     default_page: this.form.defaultPage,
+-                        enabled: this.form.coverBadgesEnabled,
+-                        items: this.form.coverBadgeItems
++                        enabled: form.coverBadgesEnabled,
++                        items: form.coverBadgeItems
+                     }
+                 };
+ 
+-                // 更新 general
+-                config.general = {
+-                    ...config.general,
+-                    default_page: this.form.defaultPage,
 -                    theme: this.theme || document.documentElement.getAttribute('data-theme') || 'light'
 -                    // theme / sidebar_collapsed 由 base.html $watch 即時同步，此處僅隨整體設定一併寫入
-+                    theme: this.form.theme || this.theme || document.documentElement.getAttribute('data-theme') || 'light',
-+                    font_size: this.form.fontSize || 'md',
-+                    locale: this.form.locale || this.locale || 'zh-CN',
-+                    // Settings appearance controls are live previews; this PUT is
-+                    // their only persistence path while the settings page is open.
-                 };
+-                };
 -
 -                // 168c-T4：showcase.player／general.close_action 依四態決定寫 form 還是保留 GET 原值
 -                config = applyServerLocalFields(config, this.form, this.localMachineState);
+-
+-                // 更新 metatube enabled（CD-63b-3）：保留 url/token（GET 載入的），只更新 enabled。
+-                config.metatube = { ...(config.metatube || {}), enabled: this.metatubeEnabled };
+-
+-                // 更新 sources（61c-2）：序列化回後端 SourceConfig 欄位形狀。
+-                // order 重算 = 當前陣列 index。is_censored 是後端 computed，**不回送**。
+-                config.sources = this.sources.map((s, i) => ({
+-                    id: s.id,
+-                    type: s.type,
+-                    display_name_key: s.type === 'builtin' ? s.display_name : (s.display_name_key || ''),
+-                    display_name_raw: s.type === 'metatube' ? s.display_name : '',
+-                    enabled: s.enabled,
+-                    order: i,
+-                    config: s.config || {},
+-                    is_beta: s.is_beta,
+-                    manual_only: s.manual_only,
+-                }));
++                config.general = { ...config.general, ...general };
++                config.metatube = { ...(config.metatube || {}), enabled: metatubeEnabled };
++                config.sources = sources;
  
-                 // 更新 metatube enabled（CD-63b-3）：保留 url/token（GET 載入的），只更新 enabled。
-                 config.metatube = { ...(config.metatube || {}), enabled: this.metatubeEnabled };
-@@ -1149,12 +1158,18 @@
+                 const resp = await fetch('/api/config', {
+                     method: 'PUT',
+@@ -1148,17 +1107,54 @@
+                     body: JSON.stringify(config)
                  });
                  const result = await resp.json();
-                 if (result.success) {
-+                    focalNeedsRevert = false;
-+                    await saveChangedDisplayPreferences(this.form, this.savedState);
-                     saved = true;
+-                if (result.success) {
+-                    saved = true;
 -                    this.cfWindowProxyRestartNeeded = result.cf_window_proxy_restart_needed === true;
-                     this.showToast(window.t('settings.toast.config_saved'), 'success');
-                     // 更新快照（避免儲存後仍為 dirty）
-                     this.savedState = JSON.parse(JSON.stringify(this.form));
-+                    this.savedSources = this._sourceSnapshot();
-+                    this.savedMetatubeEnabled = this.metatubeEnabled;
-                     this.savedOpenaiUseCustomModel = this.openaiUseCustomModel;
-+                    if (prevMetatubeEnabled && !this.metatubeEnabled && this.metatubeConnected) {
+-                    this.showToast(window.t('settings.toast.config_saved'), 'success');
+-                    // 更新快照（避免儲存後仍為 dirty）
+-                    this.savedState = JSON.parse(JSON.stringify(this.form));
+-                    this.savedOpenaiUseCustomModel = this.openaiUseCustomModel;
++                if (resp.ok && result.success) {
++                    if (JSON.stringify(folderLayers) !== JSON.stringify(layerValues)) {
++                        form.folderLayerList = folderLayers.map(value => ({ id: naming.layerSeq++, value }));
++                        // Reconcile the visible editors only if their submitted layers are still present.
++                        if (JSON.stringify(this.form.folderLayerList) === JSON.stringify(submittedLayers)) {
++                            for (const editor of Object.values(naming.layerEditors)) editor.destroy();
++                            naming.layerEditors = {};
++                            this.form.folderLayerList = copySettings(form.folderLayerList);
++                        }
++                    }
++
++                    // The main PUT preserves focal provenance and display preferences on the server.
++                    const backendState = { ...form };
++                    if (previousForm) {
++                        backendState.focalAutoEnabled = previousForm.focalAutoEnabled;
++                        for (const key of DISPLAY_FORM_FIELDS) backendState[key] = previousForm[key];
++                    }
++                    this.savedState = backendState;
++                    this.savedSources = sources;
++                    this.savedMetatubeEnabled = metatubeEnabled;
++                    this.savedOpenaiUseCustomModel = openaiUseCustomModel;
++                    const previousLocale = previousForm?.locale;
++                    const previousFontSize = previousForm?.fontSize;
++                    if ((previousLocale && previousLocale !== general.locale) ||
++                        (previousFontSize && previousFontSize !== general.font_size)) {
++                        appearanceReloadPending = true;
++                    }
++
++                    const savedForm = this.savedState;
++                    const focalSaved = !focalChanged || await this._saveFocalDeviceDisabled(!form.focalAutoEnabled);
++                    if (focalChanged && focalSaved) savedForm.focalAutoEnabled = form.focalAutoEnabled;
++
++                    try {
++                        await saveChangedDisplayPreferences(form, previousForm);
++                        for (const key of DISPLAY_FORM_FIELDS) savedForm[key] = form[key];
++                        saved = focalSaved;
++                        if (saved) this.showToast(window.t('settings.toast.config_saved'), 'success');
++                    } catch (error) {
++                        this.showToast(window.t('settings.toast.save_failed', { error: error.message }), 'error');
++                    }
++
++                    if (prevMetatubeEnabled && !config.metatube.enabled && metatubeConnected) {
 +                        await this.metatubeDisconnect();
 +                    }
                      // 71b-T2: 縮圖快取「剛被關閉」(persisted true → 現在 false) 才清空 output/thumb/。
                      // 必在 PUT 成功之後——先存才清（config.json 已寫 false）。confirmThumbCacheDisable
                      // 自身不 POST clear，統一收斂於此。
-@@ -1185,21 +1200,30 @@
+-                    if (prevThumbEnabled && this.form.thumbnailCacheEnabled === false) {
++                    if (prevThumbEnabled && config.thumbnail_cache_enabled === false) {
+                         this._triggerThumbClear();
+                     }
+                     // 90c-T6: strm 路徑規則「實際變更」且為 media-server 模式 → dry-run 計數；
+@@ -1166,7 +1162,7 @@
+                     //（count==0）→ 不提示（規則已存，僅未改寫既有 strm）。
+                     const strmChanged =
+                         prevStrmMappings !== JSON.stringify(config.scraper?.strm_path_mappings || {});
+-                    if (strmChanged && ['jellyfin', 'emby', 'kodi'].includes(this.form.externalManager)) {
++                    if (strmChanged && ['jellyfin', 'emby', 'kodi'].includes(config.scraper.external_manager)) {
+                         try {
+                             const dryResp = await fetch('/api/config/rewrite-strm?dry_run=true', { method: 'POST' });
+                             const dryResult = await dryResp.json();
+@@ -1185,18 +1181,20 @@
                              this.showToast(window.t('settings.scraper.strm_mapping.rewrite_failed'), 'error');
                          }
                      }
@@ -34604,10 +35531,6 @@ HcmV?d00001
 -                    this.showToast(result.error, 'warning');
                  } else {
 -                    this.showToast(window.t('settings.toast.save_failed', { error: result.error }), 'error');
-+                    if (focalNeedsRevert) {
-+                        await this._saveFocalDeviceDisabled(!prevFocalAutoEnabled, false);
-+                        focalNeedsRevert = false;
-+                    }
 +                    if (result.reason === 'generate_in_progress_strm_mapping') {
 +                        // PR #93 五審三次 P2：掃描/產生進行中改到 strm 播放映射被後端擋下。
 +                        // 直接顯示後端訊息（非「儲存失敗」誤導前綴）——這是「稍後再試」而非錯誤。
@@ -34624,13 +35547,7 @@ HcmV?d00001
                  }
                  return saved;
              } catch (e) {
-+                if (focalNeedsRevert) {
-+                    await this._saveFocalDeviceDisabled(!prevFocalAutoEnabled, false);
-+                }
-                 this.showToast(window.t('settings.toast.save_failed', { error: e.message }), 'error');
-                 return saved;
-             }
-@@ -1249,9 +1273,9 @@
+@@ -1249,9 +1247,9 @@
          },
  
          // ===== Thumbnail Cache Toggle Handler + Disable Modal (71b-T2) =====
@@ -34642,7 +35559,7 @@ HcmV?d00001
          async onThumbCacheToggleChange() {
              // x-model 已先翻值 → 進來時 form.thumbnailCacheEnabled 已是使用者撥到的新值。
              if (this.form.thumbnailCacheEnabled !== true) {
-@@ -1267,10 +1291,8 @@
+@@ -1267,10 +1265,8 @@
              }
              // persisted 已 true（未存的 OFF 後撥回 ON）：不開 modal，讓 toggle 照常變 true。
              if (this.savedState?.thumbnailCacheEnabled === true) return;
@@ -34654,7 +35571,7 @@ HcmV?d00001
          },
  
          // 71b-T2: 關閉確認取消 → 關 modal、toggle 維持 true（保持啟用）；不存檔、不清快取。
-@@ -1278,13 +1300,10 @@
+@@ -1278,13 +1274,10 @@
              this.thumbCacheDisableConfirmOpen = false;
          },
  
@@ -34669,7 +35586,7 @@ HcmV?d00001
          },
  
          // ===== 命名區膠囊編輯器（feature/95 Part A）=====
-@@ -1518,7 +1537,7 @@
+@@ -1518,7 +1511,7 @@
          },
  
          // Builtin：原地翻轉 enabled（膠囊留 Active Row、停用 = inline 刪除線）。
@@ -34678,7 +35595,7 @@ HcmV?d00001
          toggleBuiltin(id) {
              const s = this.sources.find(x => x.id === id);
              if (!s || s.type !== 'builtin') return;
-@@ -1527,7 +1546,6 @@
+@@ -1527,7 +1520,6 @@
                  return;
              }
              s.enabled = !s.enabled;
@@ -34686,7 +35603,7 @@ HcmV?d00001
          },
  
          // Promote：Parts Bin → Active Row（enabled=true）。cap 檢查。splice 移到陣列末尾
-@@ -1555,7 +1573,6 @@
+@@ -1555,7 +1547,6 @@
                  const [moved] = this.sources.splice(idx, 1);
                  this.sources.push(moved);
              }
@@ -34694,7 +35611,7 @@ HcmV?d00001
          },
  
          // Demote：Active Row → Parts Bin（enabled=false）。
-@@ -1563,7 +1580,6 @@
+@@ -1563,7 +1554,6 @@
              const s = this.sources.find(x => x.id === id);
              if (!s || s.type !== 'metatube') return;
              s.enabled = false;
@@ -34702,7 +35619,7 @@ HcmV?d00001
          },
  
          // 斷線 metatube 點擊：toast 提示重連，無 state mutation（EC-9）。
-@@ -1682,41 +1698,6 @@
+@@ -1682,41 +1672,6 @@
              }
          },
  
@@ -34744,7 +35661,7 @@ HcmV?d00001
          // 全開：builtin 先（依序），到 cap 即 break；不碰 metatube / manual_only。
          enableAllToCap() {
              for (const s of this.sources) {
-@@ -1725,7 +1706,6 @@
+@@ -1725,7 +1680,6 @@
                  if (this.enabledCount >= MAX_ENABLED_SOURCES) break;
                  s.enabled = true;
              }
@@ -34752,7 +35669,7 @@ HcmV?d00001
          },
  
          _flashCapAlert() {
-@@ -1749,8 +1729,8 @@
+@@ -1749,8 +1703,8 @@
          },
          onDragEnd() { this.draggingId = null; this.dropTargetId = null; },
          onDragOver(e, id) {
@@ -34763,7 +35680,7 @@ HcmV?d00001
              if (!this.draggingId || this.draggingId === id) return;
              const target = this.sources.find(x => x.id === id);
              if (!target || !this.isDraggable(target)) return;
-@@ -1771,7 +1751,6 @@
+@@ -1771,7 +1725,6 @@
              const insertAt = srcIdx < tgtIdx ? tgtIdx - 1 : tgtIdx;
              this.sources.splice(insertAt, 0, moved);
              this.onDragEnd();
@@ -34771,7 +35688,7 @@ HcmV?d00001
          },
  
          // ═══════════════════════════════════════════════════════════════
-@@ -1785,9 +1764,8 @@
+@@ -1785,9 +1738,8 @@
              if (!src) return;
              if (!this.isDraggable(src)) { this.clickActiveRowPill(src); return; }
              if (this._grabbedId === src.id) {
@@ -34782,7 +35699,7 @@ HcmV?d00001
              } else {
                  this._grabbedId = src.id;
              }
-@@ -1807,11 +1785,10 @@
+@@ -1807,11 +1759,10 @@
              this.sources.splice(targetIdx, 0, moved);
          },
  
@@ -34797,10 +35714,25 @@ HcmV?d00001
      };
 --- /dev/null
 +++ b/web/static/js/pages/settings/state-database.js
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,61 @@
 +export function stateDatabase() {
 +    return {
 +        restoringDatabase: false,
++
++        showDatabaseExportError(event) {
++            // Attachments stream to the browser. Only an error response loads in the frame.
++            const page = event.target.contentDocument;
++            const body = page?.body?.textContent?.trim();
++            if (!body) return;
++            let detail;
++            try {
++                detail = JSON.parse(body)?.detail;
++            } catch {
++                detail = null;
++            }
++            this.showToast(typeof detail === 'string' && detail
++                ? detail : window.t('runtime.database.export_failed'), 'error');
++        },
 +
 +        async restoreDatabase(event) {
 +            const input = event.target;
@@ -35649,7 +36581,7 @@ HcmV?d00001
 +}
 --- /dev/null
 +++ b/web/static/js/pages/showcase/state-lightbox-plot.js
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,528 @@
 +/**
 + * Lightbox plot panel: lazy NFO read, translation, writeback, and undo.
 + *
@@ -35905,10 +36837,12 @@ HcmV?d00001
 +                    || typeof translationData.result !== 'string'
 +                    || !translationData.result
 +                ) {
-+                    this.showToast(
-+                        window.t(translateFailureToastKey(translationData.reason)),
-+                        'error',
-+                    );
++                    const message = translationData.reason === 'truncated'
++                        && typeof translationData.message === 'string'
++                        && translationData.message
++                        ? translationData.message
++                        : window.t(translateFailureToastKey(translationData.reason));
++                    this.showToast(message, 'error');
 +                    return;
 +                }
 +                const translated = translationData.result;
@@ -36296,6 +37230,130 @@ HcmV?d00001
                  this.prevSampleGallery(); // swipe right → prev
              }
          },
+--- a/web/static/js/pages/showcase/state-lightbox-tags.js
++++ b/web/static/js/pages/showcase/state-lightbox-tags.js
+@@ -6,6 +6,32 @@
+  */
+ 
+ import { _recomputeVideoBadges } from '@/showcase/state-base.js';
++
++async function updateTags(vm, video, change) {
++    try {
++        const resp = await fetch('/api/user-tags', {
++            method: 'POST',
++            headers: { 'Content-Type': 'application/json' },
++            body: JSON.stringify({ file_path: video.path, ...change }),
++        });
++        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
++        const data = await resp.json();
++        if (!data.success) throw new Error(data.error || 'API failed');
++        video.user_tags = data.user_tags;
++        _recomputeVideoBadges(video);
++        if (vm.currentLightboxVideo !== video) return;
++        if (data.readonly_no_output) {
++            vm.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
++        }
++        if (data.nfo_write_blocked) {
++            vm.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
++        }
++    } catch {
++        if (vm.currentLightboxVideo === video) {
++            vm.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
++        }
++    }
++}
+ 
+ export function stateLightboxTags() {
+     return {
+@@ -27,46 +53,20 @@
+                 this.addingLbTag = false;
+                 return;
+             }
+-            if (!this.currentLightboxVideo?.path) {
++            const video = this.currentLightboxVideo;
++            if (!video?.path) {
+                 this.addingLbTag = false;
+                 return;
+             }
+-            const existingTags = this.currentLightboxVideo.user_tags || [];
++            const existingTags = video.user_tags || [];
+             if (existingTags.includes(tag)) {
+                 // 重複 tag，靜默忽略
+                 this.addingLbTag = false;
+                 this.newLbTagValue = '';
+                 return;
+             }
+-            try {
+-                const resp = await fetch('/api/user-tags', {
+-                    method: 'POST',
+-                    headers: { 'Content-Type': 'application/json' },
+-                    body: JSON.stringify({
+-                        file_path: this.currentLightboxVideo.path,
+-                        add: [tag],
+-                    }),
+-                });
+-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+-                const data = await resp.json();
+-                if (data.success) {
+-                    this.currentLightboxVideo.user_tags = data.user_tags;
+-                    _recomputeVideoBadges(this.currentLightboxVideo);
+-                    if (data.readonly_no_output) {
+-                        this.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
+-                    }
+-                    if (data.nfo_write_blocked) {
+-                        this.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
+-                    }
+-                } else {
+-                    throw new Error(data.error || 'API failed');
+-                }
+-            } catch (e) {
+-                this.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
+-            } finally {
+-                this.addingLbTag = false;
+-                this.newLbTagValue = '';
+-            }
++            this.cancelAddLbTag();
++            await updateTags(this, video, { add: [tag] });
+         },
+ 
+         // 取消輸入框
+@@ -77,33 +77,9 @@
+ 
+         // 刪除 user tag — 呼叫 POST /api/user-tags {remove: [tag]}
+         async removeLbUserTag(tag) {
+-            if (!this.currentLightboxVideo?.path) return;
+-            try {
+-                const resp = await fetch('/api/user-tags', {
+-                    method: 'POST',
+-                    headers: { 'Content-Type': 'application/json' },
+-                    body: JSON.stringify({
+-                        file_path: this.currentLightboxVideo.path,
+-                        remove: [tag],
+-                    }),
+-                });
+-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+-                const data = await resp.json();
+-                if (data.success) {
+-                    this.currentLightboxVideo.user_tags = data.user_tags;
+-                    _recomputeVideoBadges(this.currentLightboxVideo);
+-                    if (data.readonly_no_output) {
+-                        this.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
+-                    }
+-                    if (data.nfo_write_blocked) {
+-                        this.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
+-                    }
+-                } else {
+-                    throw new Error(data.error || 'API failed');
+-                }
+-            } catch (e) {
+-                this.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
+-            }
++            const video = this.currentLightboxVideo;
++            if (!video?.path) return;
++            await updateTags(this, video, { remove: [tag] });
+         },
+     };
+ }
 --- a/web/static/js/pages/showcase/state-lightbox-translate.js
 +++ b/web/static/js/pages/showcase/state-lightbox-translate.js
 @@ -15,20 +15,95 @@
@@ -36886,6 +37944,25 @@ HcmV?d00001
                      this._candidates = [...this._candidates, candidate];
                  } catch (err) {
                      console.warn('[Picker] Failed to parse candidate:', err);
+--- a/web/static/js/pages/showcase/state-similar.js
++++ b/web/static/js/pages/showcase/state-similar.js
+@@ -845,14 +845,12 @@
+       if (targetNumber) {
+         const found = _videos.find(v => v.number === targetNumber);
+         if (found?.path) {
+-          this.playVideo(found.path);
++          this.playVideo(found);
+           return;
+         }
+       }
+       // fallback：未 slip-through 過 + similarQueryVideo 無 number → 播 lightbox 原影片
+-      const path = this.currentLightboxVideo?.path;
+-      if (!path) return;  // graceful no-op，不 toast（避免重複錯誤訊息）
+-      this.playVideo(path);
++      if (this.currentLightboxVideo?.path) this.playVideo(this.currentLightboxVideo);
+     },
+ 
+     // ── 內部 helpers（T6/T7 carry-over，照搬 motion-lab）──────────────────
 --- a/web/static/js/pages/showcase/state-videos.js
 +++ b/web/static/js/pages/showcase/state-videos.js
 @@ -6,15 +6,17 @@
@@ -37320,7 +38397,7 @@ HcmV?d00001
              var slice;
              if (perPage === 0) {
                  slice = _filteredVideos.slice();
-@@ -866,17 +1096,23 @@
+@@ -866,29 +1096,34 @@
              (this.paginatedVideos || []).forEach(_recomputeCardActorAges);
          },
  
@@ -37340,22 +38417,19 @@ HcmV?d00001
 +            const video = (
 +                videoOrPath && typeof videoOrPath === 'object'
 +            ) ? videoOrPath : null;
-+            const path = video?.path || (
++            const parts = Array.isArray(video?.part_paths) ? video.part_paths : [];
++            const path = parts[0] || video?.path || (
 +                typeof videoOrPath === 'string' ? videoOrPath : ''
 +            );
 +            if (!path) return;
-+            const parts = Array.isArray(video?.part_paths)
-+                ? video.part_paths
-+                : [];
-+            const labels = Array.isArray(video?.part_tokens)
-+                ? video.part_tokens
-+                : [];
++            const labels = Array.isArray(video?.part_tokens) ? video.part_tokens : [];
 +            if (window.openVideoPlayer) {
-+                window.openVideoPlayer(path, { parts, labels });
++                window.openVideoPlayer(path, { parts, labels, scanFilters: true });
              } else {
-                 window.open('/api/gallery/player?path=' + encodeURIComponent(path), '_blank');
+-                window.open('/api/gallery/player?path=' + encodeURIComponent(path), '_blank');
++                window.open(`/api/gallery/player?path=${encodeURIComponent(path)}&scan_filters=true`, '_blank');
              }
-@@ -884,11 +1120,14 @@
+         },
  
          // 工具方法：從 paginatedVideos 的 index 映射到 filteredVideos 的 index
          getCurrentFilteredIndex(paginatedIndex) {
@@ -38105,7 +39179,7 @@ HcmV?d00001
 +}
 --- /dev/null
 +++ b/web/static/js/shared/video-player.js
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,52 @@
 +const ANDROID_SHELL_UA = /(?:^|\s)OpenAverMobile\/\S+/;
 +
 +export function openVideoPlayer(path, options = {}) {
@@ -38129,10 +39203,8 @@ HcmV?d00001
 +        return true;
 +    }
 +
-+    window.open(
-+        '/api/gallery/player?path=' + encodeURIComponent(value),
-+        '_blank'
-+    );
++    const scanFilters = options.scanFilters ? '&scan_filters=true' : '';
++    window.open('/api/gallery/player?path=' + encodeURIComponent(value) + scanFilters, '_blank');
 +    return true;
 +}
 +
@@ -43149,7 +44221,7 @@ HcmV?d00001
            <div class="card mb-4">
              <div class="settings-card-header"><i class="bi bi-sliders"></i> {{ t('settings.section.system') }}</div>
              <div class="card-body">
-@@ -1506,26 +1670,34 @@
+@@ -1506,26 +1670,37 @@
                              <option value="showcase">{{ t('nav.showcase') }}</option>
                          </select>
                      </div>
@@ -43171,9 +44243,12 @@ HcmV?d00001
 +                            {{ t('settings.system.database_backup_label') }}
 +                            <small class="settings-hint">{{ t('settings.system.database_backup_hint') }}</small>
 +                        </label>
++                        <iframe name="database-export" class="hidden"
++                                title="{{ t('settings.system.database_backup_label') }}"
++                                @load="showDatabaseExportError($event)"></iframe>
 +                        <a class="btn btn-sm btn-outline btn-neutral"
 +                           href="/api/database/export"
-+                           download>
++                           target="database-export">
 +                            <i class="bi bi-database-down"></i>
 +                            {{ t('settings.system.database_backup_action') }}
 +                        </a>
@@ -43202,7 +44277,7 @@ HcmV?d00001
                      </div>
                      <hr class="my-3">
  
-@@ -1543,14 +1715,30 @@
+@@ -1543,14 +1718,30 @@
              </div>
            </div>
          </section><!-- /sec-system -->
@@ -43240,7 +44315,7 @@ HcmV?d00001
  
      <!-- Dirty Check Modal -->
      <dialog class="modal fluent-modal"
-@@ -1629,38 +1817,6 @@
+@@ -1629,38 +1820,6 @@
          </div>
      </dialog>
  
@@ -43279,7 +44354,7 @@ HcmV?d00001
      <!-- 90c-T5: 全域模式切換（破壞性重設）Confirm Modal -->
      <dialog class="modal fluent-modal"
              :class="{ 'modal-open': switchModeConfirmOpen }"
-@@ -1709,20 +1865,13 @@
+@@ -1709,20 +1868,13 @@
      </dialog>
  
  <!-- Toast 容器（Alpine controlled）-->

@@ -179,9 +179,8 @@ def probe_all(
             return name, True
         if classify_provider(name) == 'known_failing':
             return name, False
-        client = MetatubeHttpClient(base_url, token)
-        ok = probe_provider(client, name)
-        return name, ok
+        with MetatubeHttpClient(base_url, token) as client:
+            return name, probe_provider(client, name)
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         future_to_name = {

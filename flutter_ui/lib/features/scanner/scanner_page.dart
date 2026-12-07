@@ -535,11 +535,16 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       }
       final data = (resp['data'] as Map?)?.cast<String, dynamic>() ?? const {};
       final planId = (data['plan_id'] ?? '').toString();
-      final items = ((data['items'] as List?) ?? const [])
+      final summary = (data['summary'] as Map?)?.cast<String, dynamic>() ?? const {};
+      final allItems = ((data['items'] as List?) ?? const [])
           .whereType<Map>()
           .map((e) => Map<String, dynamic>.from(e))
-          .where((e) => e['status'] == 'ready')
           .toList();
+      final conflictItems = allItems.where((e) => e['status'] == 'conflict').toList();
+      final readyItems = allItems.where((e) => e['status'] == 'ready').toList();
+      final summaryConflicts = (summary['conflicts'] as num?)?.toInt() ?? 0;
+      final conflictCount = conflictItems.length > summaryConflicts ? conflictItems.length : summaryConflicts;
+      final displayItems = [...conflictItems, ...readyItems];
 
       await showModalBottomSheet<void>(
         context: context,
@@ -550,17 +555,48 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           child: Column(
             children: [
               ListTile(
-                title: Text(strings.renamePreviewTitle(items.length), style: const TextStyle(fontWeight: FontWeight.w700)),
+                title: Text(strings.renamePreviewTitle(readyItems.length), style: const TextStyle(fontWeight: FontWeight.w700)),
                 trailing: IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => Navigator.of(ctx).pop()),
               ),
+              if (conflictCount > 0)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: Theme.of(ctx).colorScheme.error, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          strings.renameConflictsBlocked(conflictCount),
+                          style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 12.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               const Divider(height: 1),
               Expanded(
-                child: items.isEmpty
+                child: displayItems.isEmpty && conflictCount == 0
                     ? Center(child: Text(strings.renameAllClean))
                     : ListView.builder(
-                        itemCount: items.length,
+                        itemCount: displayItems.length,
                         itemBuilder: (_, idx) {
-                          final item = items[idx];
+                          final item = displayItems[idx];
+                          final isConflict = item['status'] == 'conflict';
+                          if (isConflict) {
+                            final conflictsList = (item['conflicts'] as List?)?.join(', ') ?? '';
+                            final reasonText = conflictsList.isNotEmpty
+                                ? conflictsList
+                                : (item['reason'] ?? '').toString();
+                            return ListTile(
+                              leading: Icon(Icons.error_outline_rounded, color: Theme.of(ctx).colorScheme.error, size: 20),
+                              title: Text((item['old_name'] ?? '').toString(), style: const TextStyle(fontSize: 12.5)),
+                              subtitle: Text(
+                                reasonText.isNotEmpty ? reasonText : '→ ${item['new_name'] ?? ''}',
+                                style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.error),
+                              ),
+                            );
+                          }
                           return ListTile(
                             title: Text((item['old_name'] ?? '').toString(), style: const TextStyle(fontSize: 12.5)),
                             subtitle: Text('→ ${item['new_name'] ?? ''}', style: const TextStyle(fontSize: 12.5)),
@@ -568,7 +604,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                         },
                       ),
               ),
-              if (items.isNotEmpty)
+              if (readyItems.isNotEmpty || conflictCount > 0)
                 SafeArea(
                   top: false,
                   child: Padding(
@@ -576,25 +612,27 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                     child: SizedBox(
                       width: double.infinity,
                       child: FilledButton(
-                        onPressed: () async {
-                          Navigator.of(ctx).pop();
-                          try {
-                            final execResp = await api.postJson('/api/gallery/rename-execute', data: {
-                              'plan_id': planId,
-                              'scope': 'files',
-                            });
-                            if (!mounted) return;
-                            if (execResp['success'] == true) {
-                              ref.read(libraryRevisionProvider.notifier).bump();
-                            }
-                            _toast(execResp['success'] == true
-                                ? strings.renameCompleted
-                                : (execResp['error'] ?? execResp['detail'] ?? strings.taskFailed).toString());
-                          } catch (e) {
-                            debugPrint('renameExecute error: $e');
-                            if (mounted) _toast(strings.requestFailed('$e'));
-                          }
-                        },
+                        onPressed: (conflictCount > 0 || readyItems.isEmpty)
+                            ? null
+                            : () async {
+                                Navigator.of(ctx).pop();
+                                try {
+                                  final execResp = await api.postJson('/api/gallery/rename-execute', data: {
+                                    'plan_id': planId,
+                                    'scope': 'files',
+                                  });
+                                  if (!mounted) return;
+                                  if (execResp['success'] == true) {
+                                    ref.read(libraryRevisionProvider.notifier).bump();
+                                  }
+                                  _toast(execResp['success'] == true
+                                      ? strings.renameCompleted
+                                      : (execResp['error'] ?? execResp['detail'] ?? strings.taskFailed).toString());
+                                } catch (e) {
+                                  debugPrint('renameExecute error: $e');
+                                  if (mounted) _toast(strings.requestFailed('$e'));
+                                }
+                              },
                         child: Text(strings.renameExecute),
                       ),
                     ),
@@ -813,6 +851,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   }
 
   Future<void> _confirmClearCache() async {
+    final api = ref.read(apiClientProvider);
     final strings = ref.read(stringsProvider);
     final ok = await showDialog<bool>(
       context: context,
@@ -825,11 +864,17 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         ],
       ),
     );
-    if (ok != true) return;
+    if (!mounted || ok != true || ref.read(apiClientProvider) != api) return;
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      await ref.read(apiClientProvider).deleteJson('/api/gallery/cache');
-      _loadStats();
-      ref.read(libraryRevisionProvider.notifier).bump();
+      final resp = await api.deleteJson('/api/gallery/cache');
+      if (resp['success'] == true) refresh();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (resp['success'] != true) {
+        _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
+        return;
+      }
+      await _loadStats();
     } catch (e) {
       debugPrint('clearCache error: $e');
       _toast(strings.requestFailed('$e'));

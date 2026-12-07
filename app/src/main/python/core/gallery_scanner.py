@@ -13,8 +13,9 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, fields as dataclass_fields
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+from core.config import iter_gallery_sources
 from core.cover_attributes import effective_tags
 from core.focal import requires_face_detection
 from core.focal_trigger import maybe_submit_video_focal
@@ -33,7 +34,14 @@ from core.nfo_read import (
 from core.nfo_stat import NFO_MTIME_REFRESH, nfo_mtime_or_none
 from core.nfo_title_format import resolve_title_body
 from core.nfo_utils import find_sidecar_nfos, sanitize_nfo_bytes
-from core.path_utils import normalize_path, to_file_uri, uri_to_fs_path, uri_to_local_fs_path
+from core.path_utils import (
+    file_uri_to_server_path,
+    is_path_under_dir,
+    normalize_path,
+    to_file_uri,
+    uri_to_fs_path,
+    uri_to_local_fs_path,
+)
 from core.scrapers.utils import FC2_TOKEN_PATTERN, normalize_number_impl
 from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, ZERO_SIZE_EXTENSIONS
 
@@ -71,6 +79,7 @@ class VideoInfo:
     sample_images: List[str] = field(default_factory=list)
     user_tags: List[str] = field(default_factory=list)
     nfo_thumb: Optional[str] = None  # 暫存用途，不序列化進 DB/cache
+    nfo_user_tags_mtime: Optional[float] = None  # Version of the NFO actually parsed.
 
     def to_dict(self) -> dict:
         return {
@@ -149,12 +158,105 @@ def is_nas_system_dir_name(name: str) -> bool:
     return name.lower() in _NAS_SYSTEM_DIR_NAMES or name.startswith('@')
 
 
+def _passes_min_size(extension: str, size: int, min_size_bytes: int) -> bool:
+    return min_size_bytes <= 0 or extension in ZERO_SIZE_EXTENSIONS or size >= min_size_bytes
+
+
+def video_matches_scan_filters(video, extensions: set, min_size_bytes: int) -> bool:
+    """Apply the scan's eligibility rules to a cached video row."""
+    extension = os.path.splitext(file_uri_to_server_path(video.path))[1].lower()
+    return extension != '.nfo' and extension in extensions and (
+        video.size_bytes is None or _passes_min_size(extension, video.size_bytes, min_size_bytes)
+    )
+
+
+def scan_source_path_filter(directory: str, gallery_config: dict, path_mappings: dict,
+                            *, readonly: bool) -> Callable[[str], bool]:
+    """Build a DB path filter for the innermost configured source."""
+    def source_uri(fs_path: str) -> str:
+        return to_file_uri(os.path.normpath(fs_path), path_mappings)
+
+    root_fs = uri_to_fs_path(directory)
+    root_uri = source_uri(root_fs)
+    real_root = None
+    excluded = set()
+    for source in iter_gallery_sources(gallery_config):
+        try:
+            child_uri = source_uri(uri_to_fs_path(source.path))
+            if not is_path_under_dir(child_uri, root_uri):
+                # Project a linked or mapped source into the path spelling the
+                # current traversal uses. Only resolve roots, not every video.
+                if real_root is None:
+                    real_root = os.path.realpath(uri_to_local_fs_path(directory, path_mappings))
+                real_child = os.path.realpath(uri_to_local_fs_path(source.path, path_mappings))
+                relative = os.path.relpath(real_child, real_root)
+                if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+                    continue
+                child_uri = source_uri(os.path.join(root_fs, relative))
+        except (OSError, ValueError):
+            continue
+        same_root = is_path_under_dir(root_uri, child_uri)
+        if not same_root or (readonly and not source.readonly):
+            excluded.add(child_uri)
+
+    def owns_path(path: str) -> bool:
+        if not excluded:
+            return True
+        # Normalize dot segments and preserve the mapped DB namespace.
+        comparable = to_file_uri(os.path.normpath(file_uri_to_server_path(path)))
+        return not any(is_path_under_dir(comparable, prefix) for prefix in excluded)
+
+    return owns_path
+
+
+def find_stale_video_paths(
+    db_paths: Iterable[str],
+    present_paths: set[str],
+    directory: str,
+    path_mappings: dict,
+) -> list[str]:
+    """Confirm that omitted rows are missing from a fully scanned, reachable root."""
+    root_uri = to_file_uri(directory, path_mappings)
+    fs_root = os.path.normcase(os.path.abspath(directory))
+    missing = []
+    for path in db_paths:
+        if path in present_paths or not is_path_under_dir(path, root_uri):
+            continue
+        try:
+            fs_path = uri_to_local_fs_path(path, path_mappings)
+            fs_key = os.path.normcase(os.path.abspath(fs_path))
+            if os.path.commonpath((fs_root, fs_key)) != fs_root:
+                continue
+            os.lstat(fs_path)
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            # Windows can also map network errors to FileNotFoundError.
+            if getattr(exc, 'winerror', None) in (None, 2, 3, 267):
+                missing.append(path)
+        except (OSError, ValueError):
+            continue
+    return missing if missing and os.path.isdir(directory) else []
+
+
+def sync_scan_sizes(repo, observed_sizes: dict[str, int], path_mappings: dict,
+                    *, owns_path: Optional[Callable[[str], bool]] = None) -> set[str]:
+    sizes_by_uri = {}
+    for path, size in observed_sizes.items():
+        uri = to_file_uri(path, path_mappings)
+        if owns_path is None or owns_path(uri):
+            sizes_by_uri[uri] = size
+    if sizes_by_uri:
+        repo.update_scan_sizes(sizes_by_uri)
+    return set(sizes_by_uri)
+
+
 def fast_scan_directory(
     directory: str,
     extensions: set,
     min_size_bytes: int = 0,
     on_skip: Optional[Callable[[str, Exception], None]] = None,
     recursive: bool = True,
+    *,
+    observed_sizes: Optional[dict[str, int]] = None,
 ) -> List[dict]:
     """快速掃描目錄，一次取得所有檔案資訊
 
@@ -171,6 +273,8 @@ def fast_scan_directory(
             根本不會進入回傳 results，僅透過 callback 讓呼叫端知道它們存在。
             callback 本身拋的例外會被吞掉，不影響掃描進度。
         recursive: 是否遞迴掃描子目錄。
+        observed_sizes: Optional FS path to size map for files with enabled extensions,
+            including those below the minimum size.
     """
     logger.debug(f"[FastScan] 掃描目錄: {directory}")
     results = []
@@ -237,10 +341,12 @@ def fast_scan_directory(
                                     on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                 )
                                 if mt is not None:
-                                    dir_nfos[stem] = mt
+                                    dir_nfos.setdefault(stem.casefold(), []).append((entry.name, stem, mt))
                             elif ext in extensions:
                                 stat = entry.stat()
-                                if min_size_bytes <= 0 or ext in ZERO_SIZE_EXTENSIONS or stat.st_size >= min_size_bytes:
+                                if observed_sizes is not None:
+                                    observed_sizes[entry.path] = stat.st_size
+                                if _passes_min_size(ext, stat.st_size, min_size_bytes):
                                     dir_files.append({
                                         'path': entry.path,
                                         'mtime': stat.st_mtime,
@@ -259,7 +365,13 @@ def fast_scan_directory(
 
                 # 將 NFO mtime 加入對應的影片資訊
                 for f in dir_files:
-                    f['nfo_mtime'] = dir_nfos.get(f['stem'], 0)
+                    stem = f['stem']
+                    candidates = dir_nfos.get(stem.casefold(), ())
+                    # Match find_sidecar_nfos without enumerating the directory per video.
+                    selected = min(candidates, default=None, key=lambda item: (
+                        item[1] != stem, not item[0].endswith('.nfo'), item[0].casefold(),
+                    ))
+                    f['nfo_mtime'] = selected[2] if selected else 0
                     # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
                     # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
                     # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
@@ -376,11 +488,15 @@ class VideoScanner:
     def parse_nfo(self, nfo_path: str) -> Optional[VideoInfo]:
         """讀取 NFO 檔案"""
         try:
-            raw = Path(nfo_path).read_bytes()
+            with Path(nfo_path).open('rb') as nfo_file:
+                tag_mtime = os.fstat(nfo_file.fileno()).st_mtime
+                raw = nfo_file.read()
+                if os.fstat(nfo_file.fileno()).st_mtime != tag_mtime:
+                    tag_mtime = None
             raw = sanitize_nfo_bytes(raw)
             root = ET.fromstring(raw)
 
-            info = VideoInfo()
+            info = VideoInfo(nfo_user_tags_mtime=tag_mtime)
 
             # 原始標題
             info.originaltitle = nfo_text(root, 'originaltitle')
@@ -633,7 +749,8 @@ class VideoScanner:
                 info.duration = nfo_info.duration if nfo_info.duration is not None else info.duration
                 info.series = nfo_info.series or info.series
                 info.label = nfo_info.label or info.label
-                info.user_tags = nfo_info.user_tags or []
+                info.user_tags = nfo_info.user_tags if nfo_info.nfo_user_tags_mtime is not None else []
+                info.nfo_user_tags_mtime = nfo_info.nfo_user_tags_mtime
                 info.nfo_thumb = nfo_info.nfo_thumb
 
         # 如果 NFO 沒有資料，從檔名解析
@@ -716,7 +833,14 @@ class VideoScanner:
 
         # 步驟 1: 快速掃描檔案取得 mtime
         logger.info("[*] 快速掃描目錄中...")
-        file_infos = fast_scan_directory(str(directory), extensions, min_size_bytes)
+        skipped_paths = set()
+        observed_sizes = {}
+        file_infos = fast_scan_directory(
+            str(directory), extensions, min_size_bytes,
+            on_skip=lambda path, exc: skipped_paths.add(path),
+            observed_sizes=observed_sizes if min_size_bytes > 0 else None,
+        )
+        observed_uris = sync_scan_sizes(repo, observed_sizes, self.path_mappings)
         logger.info(f"[*] 找到 {len(file_infos)} 個影片檔案")
 
         # 步驟 2: 從 SQLite 取得現有 mtime 索引
@@ -746,9 +870,14 @@ class VideoScanner:
                 ):
                     nfo_unchanged_uris.add(file_uri)
 
-        # 步驟 4: 清理已刪除的檔案（比對 file:/// 格式的路徑）
-        deleted_paths = set(db_index.keys()) - current_file_uris
-        deleted_count = repo.delete_by_paths(list(deleted_paths))
+        # 步驟 4: 清理已確認從磁碟消失的檔案
+        root = str(directory.resolve())
+        deleted_count = 0
+        present_paths = current_file_uris | observed_uris
+        if present_paths and not skipped_paths:
+            deleted_count = repo.delete_by_paths(find_stale_video_paths(
+                db_index, present_paths, root, self.path_mappings,
+            ))
         if deleted_count > 0:
             logger.info(f"[*] 清理 {deleted_count} 個已刪除檔案")
 
@@ -771,9 +900,11 @@ class VideoScanner:
             logger.info(f"[{i}/{total_needs_scan}] 處理: {video_name}")
 
             try:
+                existing = existing_by_uri.get(scan_uris[i - 1])
+                if existing and existing.output_dir and not _managed_output_reachable(existing.output_dir, self.path_mappings):
+                    continue
                 video_info = self.scan_file(file_info['path'], None)
                 video = Video.from_video_info(video_info)
-                existing = existing_by_uri.get(video.path)
                 if existing is not None:
                     if video.path in nfo_unchanged_uris:
                         video.preserve_existing_metadata(existing)
@@ -786,7 +917,7 @@ class VideoScanner:
                 logger.warning(f"  [!] 錯誤: {e}")
 
         # 批次寫入
-        inserted, updated = repo.upsert_batch(videos_to_upsert)
+        inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
         logger.info(f"[*] 完成: 新增 {inserted}, 更新 {updated}, 刪除 {deleted_count}")
 
         # 掃描 focal trigger（TASK-98b-T2 / Codex PR#105 P2）：與 web/routers/scanner.py
@@ -809,13 +940,19 @@ class VideoScanner:
             logger.warning("[*] focal trigger 批次排程失敗（不影響掃描結果）", exc_info=True)
 
         # §b1 AC#2: sample_images 孤兒清理 pass（CLI / 直接呼叫路徑覆蓋）
-        _run_sample_images_cleanup_pass(repo, self.path_mappings)
+        _run_sample_images_cleanup_pass(repo, self.path_mappings, current_file_uris)
 
+        root_uri = to_file_uri(root, self.path_mappings)
+        visible_videos = [
+            video for video in repo.get_all()
+            if not is_path_under_dir(video.path, root_uri)
+            or video_matches_scan_filters(video, extensions, min_size_bytes)
+        ]
         return {
             'inserted': inserted,
             'updated': updated,
             'deleted': deleted_count,
-            'total': logical_video_count(repo.get_all(), self.path_mappings)
+            'total': logical_video_count(visible_videos, self.path_mappings)
         }
 
     def scan_directory(self, directory: str, recursive: bool = True,
@@ -931,7 +1068,7 @@ class VideoScanner:
 
 def _validate_sample_images(sample_images: list, video_path: str = "", path_mappings: dict = None) -> list:
     """驗證 sample_images 中的 file:/// URI 對應磁碟檔案存在性。
-    不存在的項目剔除；uri_to_fs_path 轉換失敗也視為不存在（但 log warning）。
+    僅在父目錄可存取且檔案確實不存在時剔除；映射或磁碟錯誤保留原值。
     非 file:/// 且非 http:// / https:// 格式（相對路徑、絕對 FS 路徑等）原樣保留 —
     cleanup pass 只管 file:/// URI 的磁碟失效情境。
     http:// / https:// 遠端 URL 為 Codex P1 修前 scraper URL 污染，一律清除。
@@ -955,18 +1092,21 @@ def _validate_sample_images(sample_images: list, video_path: str = "", path_mapp
             fs = uri_to_local_fs_path(uri, path_mappings)
         except Exception as e:
             logger.warning(
-                "uri_to_fs_path failed for sample_image; treating as missing. "
+                "uri_to_fs_path failed for sample_image; keeping reference. "
                 "video=%s uri=%r error=%s: %s",
                 video_path, uri, type(e).__name__, e,
             )
-            continue
-        if os.path.exists(fs):
             valid.append(uri)
-        else:
-            logger.debug(
-                "sample_image missing on disk; removing from DB. video=%s uri=%r fs=%s",
-                video_path, uri, fs,
-            )
+            continue
+        try:
+            os.stat(fs)
+        except FileNotFoundError:
+            # A missing parent can be an unmounted output volume.
+            if os.path.isdir(os.path.dirname(fs)):
+                continue
+        except OSError:
+            pass  # Permission and I/O errors give no evidence of deletion.
+        valid.append(uri)
     if non_file_purged > 0:
         logger.info(
             "[sample_images cleanup] %s: purged %d non-file:// URI entries",
@@ -975,15 +1115,29 @@ def _validate_sample_images(sample_images: list, video_path: str = "", path_mapp
     return valid
 
 
-def _run_sample_images_cleanup_pass(repo, path_mappings: dict = None) -> int:
+def _managed_output_reachable(output_dir: str, path_mappings: dict) -> bool:
+    try:
+        return os.path.isdir(uri_to_local_fs_path(output_dir, path_mappings))
+    except (OSError, ValueError):
+        return False
+
+
+def _run_sample_images_cleanup_pass(repo, path_mappings: dict = None, scanned_uris=None) -> int:
     """一次性孤兒清理 pass：驗證所有 Video row 的 sample_images URI，
     不存在的剔除，寫回 DB。回傳清理的 row 數。
     共用於 scan_to_sqlite() + generate_avlist() 兩個流程（Canonical Decision #4）。
     """
-    all_videos = repo.get_all()
+    all_videos = repo.get_all() if scanned_uris is None else repo.get_by_paths(list(scanned_uris)).values()
     cleaned_count = 0
     for video in all_videos:
         if not video.sample_images:
+            continue
+        try:
+            if not os.path.isfile(uri_to_local_fs_path(video.path, path_mappings)):
+                continue
+        except (OSError, ValueError):
+            continue
+        if video.output_dir and not _managed_output_reachable(video.output_dir, path_mappings):
             continue
         validated = _validate_sample_images(video.sample_images, video_path=video.path, path_mappings=path_mappings)
         if validated != video.sample_images:

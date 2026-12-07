@@ -324,41 +324,41 @@ def crop_video_cover(cover_path: str, crop_spec: str = "v1") -> Optional[bytes]:
         return None
 
     try:
-        img = Image.open(cover_path)
-        img_w, img_h = img.size
+        with Image.open(cover_path) as img:
+            img_w, img_h = img.size
 
-        if crop_spec == "v1":
-            # 右半 50%~100% x，上 0%~80% y
-            region_x0 = int(img_w * 0.5)
-            region_y0 = 0
-            region_x1 = img_w
-            region_y1 = int(img_h * 0.8)
+            if crop_spec == "v1":
+                # 右半 50%~100% x，上 0%~80% y
+                region_x0 = int(img_w * 0.5)
+                region_y0 = 0
+                region_x1 = img_w
+                region_y1 = int(img_h * 0.8)
 
-            region_w = region_x1 - region_x0
-            region_h = region_y1 - region_y0
+                region_w = region_x1 - region_x0
+                region_h = region_y1 - region_y0
 
-            # 在此 region 內取最大 3:4 portrait，置中
-            # 3:4 → target_w / target_h = 3 / 4
-            # 以 region 為限：
-            #   target_w = min(region_w, region_h * 3 / 4)
-            #   target_h = target_w * 4 / 3
-            target_w = min(region_w, int(region_h * 3 / 4))
-            target_h = int(target_w * 4 / 3)
+                # 在此 region 內取最大 3:4 portrait，置中
+                # 3:4 → target_w / target_h = 3 / 4
+                # 以 region 為限：
+                #   target_w = min(region_w, region_h * 3 / 4)
+                #   target_h = target_w * 4 / 3
+                target_w = min(region_w, int(region_h * 3 / 4))
+                target_h = int(target_w * 4 / 3)
 
-            # 置中計算 offset
-            cx = region_x0 + (region_w - target_w) // 2
-            cy = region_y0 + (region_h - target_h) // 2
+                # 置中計算 offset
+                cx = region_x0 + (region_w - target_w) // 2
+                cy = region_y0 + (region_h - target_h) // 2
 
-            crop_box = (cx, cy, cx + target_w, cy + target_h)
-            cropped = img.crop(crop_box)
-        else:
-            # 未知 spec：回 None
-            logger.warning("[actress_photo] 未知 crop_spec: %s", crop_spec)
-            return None
+                crop_box = (cx, cy, cx + target_w, cy + target_h)
+                cropped = img.crop(crop_box)
+            else:
+                # 未知 spec：回 None
+                logger.warning("[actress_photo] 未知 crop_spec: %s", crop_spec)
+                return None
 
-        buf = io.BytesIO()
-        cropped.convert("RGB").save(buf, format="JPEG", quality=85)
-        result = buf.getvalue()
+        with cropped, cropped.convert("RGB") as rgb, io.BytesIO() as buf:
+            rgb.save(buf, format="JPEG", quality=85)
+            result = buf.getvalue()
         if cache_key is not None:
             _cache_put(cache_key, result)
         return result

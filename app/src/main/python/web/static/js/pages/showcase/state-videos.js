@@ -1101,20 +1101,16 @@ export function stateVideos() {
             const video = (
                 videoOrPath && typeof videoOrPath === 'object'
             ) ? videoOrPath : null;
-            const path = video?.path || (
+            const parts = Array.isArray(video?.part_paths) ? video.part_paths : [];
+            const path = parts[0] || video?.path || (
                 typeof videoOrPath === 'string' ? videoOrPath : ''
             );
             if (!path) return;
-            const parts = Array.isArray(video?.part_paths)
-                ? video.part_paths
-                : [];
-            const labels = Array.isArray(video?.part_tokens)
-                ? video.part_tokens
-                : [];
+            const labels = Array.isArray(video?.part_tokens) ? video.part_tokens : [];
             if (window.openVideoPlayer) {
-                window.openVideoPlayer(path, { parts, labels });
+                window.openVideoPlayer(path, { parts, labels, scanFilters: true });
             } else {
-                window.open('/api/gallery/player?path=' + encodeURIComponent(path), '_blank');
+                window.open(`/api/gallery/player?path=${encodeURIComponent(path)}&scan_filters=true`, '_blank');
             }
         },
 

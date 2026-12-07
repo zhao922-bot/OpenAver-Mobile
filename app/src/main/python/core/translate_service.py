@@ -45,6 +45,12 @@ PLOT_TRANSLATE_TIMEOUT = 180
 PLOT_MAX_TOKENS = 4096
 
 
+def _ollama_translation_content(data: dict) -> str:
+    if data.get("done_reason") == "length":
+        raise build_error("Ollama", "truncated", None, "length", "done_reason=length")
+    return data.get("message", {}).get("content", "").strip()
+
+
 # ============ 語言 Prompt 模板 ============
 
 LANGUAGE_PROMPTS = {
@@ -340,9 +346,7 @@ class TranslateService(ABC):
                 )
             if resp.status_code != 200:
                 raise Exception(f"Ollama API error: {resp.status_code}")
-            data = resp.json()
-            result = data.get("message", {}).get("content", "").strip()
-            result = self._clean_output(result)
+            result = self._clean_output(_ollama_translation_content(resp.json()))
         except TranslateError:
             raise
         except (httpx.LocalProtocolError, UnicodeEncodeError):
@@ -439,11 +443,7 @@ class OllamaTranslateService(TranslateService):
             if resp.status_code != 200:
                 raise Exception(f"Ollama API error: {resp.status_code}")
 
-            data = resp.json()
-            result = data.get("message", {}).get("content", "").strip()
-
-            # 清理輸出
-            result = self._clean_output(result)
+            result = self._clean_output(_ollama_translation_content(resp.json()))
         except TranslateError:
             raise
         except (httpx.LocalProtocolError, UnicodeEncodeError):
@@ -536,7 +536,7 @@ class GeminiTranslateService(TranslateService):
         """
         self.api_key = config.get("api_key", "")
         self.base_url = provider_base_url("gemini", config)
-        self.model = config.get("model", "gemini-flash-lite-latest")
+        self.model = (config.get("model") or "").strip() or "gemini-flash-lite-latest"
         self.target_language = target_language
 
         if not self.api_key and requires_api_key("gemini", self.base_url):

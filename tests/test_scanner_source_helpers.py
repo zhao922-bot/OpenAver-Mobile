@@ -27,7 +27,7 @@ class _FakeRepo:
     def get_by_paths(self, paths):
         return {}
 
-    def upsert_batch(self, videos):
+    def upsert_batch(self, videos, *, scan_rows=None):
         self.upserted.extend(videos)
         return len(videos), 0
 

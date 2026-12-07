@@ -1,0 +1,685 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_ui/core/api_client.dart';
+import 'package:flutter_ui/core/app_providers.dart';
+import 'package:flutter_ui/core/l10n.dart';
+import 'package:flutter_ui/core/models/video_item.dart';
+import 'package:flutter_ui/features/search/search_page.dart';
+import 'package:flutter_ui/features/search/search_result_detail_page.dart';
+import 'package:flutter_ui/features/showcase/video_detail_sheet.dart';
+
+final _strings = AppStrings('en');
+const _number = 'SYN-101';
+const _title = 'Synthetic search result';
+const _first = 'file:///library/first/SYN-101-CD1.mp4';
+const _firstSecondPart = 'file:///library/first/SYN-101-CD2.mp4';
+const _second = 'file:///library/second/SYN-101-CD1.mp4';
+const _secondSecondPart = 'file:///library/second/SYN-101-CD2.mp4';
+const _bridge = MethodChannel('dev.openaver.mobile/bridge');
+
+const _searchResult = SseEvent({
+  'type': 'result',
+  'data': [
+    {'number': 'syn-101', 'title': _title},
+  ],
+});
+
+class _ClientRevision extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void advance() => state++;
+}
+
+final _clientRevision = NotifierProvider<_ClientRevision, int>(
+  _ClientRevision.new,
+);
+
+class _FixtureApi extends ApiClient {
+  _FixtureApi({required this.onRequest, super.port = 8765}) : super(token: '') {
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) async {
+          final data = await onRequest(options);
+          final statusCode = identical(data, _unavailable)
+              ? 503
+              : identical(data, _notFound)
+              ? 404
+              : 200;
+          final response = Response<dynamic>(
+            requestOptions: options,
+            statusCode: statusCode,
+            data: data,
+          );
+          if (statusCode == 503) {
+            handler.reject(
+              DioException.badResponse(
+                statusCode: statusCode,
+                requestOptions: options,
+                response: response,
+              ),
+            );
+          } else {
+            handler.resolve(response);
+          }
+        },
+      ),
+    );
+    addTearDown(dio.close);
+  }
+
+  final FutureOr<Object> Function(RequestOptions options) onRequest;
+  Stream<SseEvent> searchResults = const Stream.empty();
+
+  @override
+  Stream<SseEvent> streamSse(
+    String path, {
+    String method = 'GET',
+    Map<String, dynamic>? queryParameters,
+    Object? data,
+    CancelToken? cancelToken,
+  }) {
+    expect(path, '/api/search/stream');
+    return searchResults;
+  }
+}
+
+const _notFound = {'success': false, 'error': 'Video not found'};
+const _unavailable = {'error': 'Local status temporarily unavailable'};
+const _missingFavorite = {
+  'success': true,
+  'changed': 0,
+  'results': [
+    {'path': _first, 'ok': false, 'reason': 'not_found'},
+  ],
+};
+
+Map<String, dynamic> _group(String path, String secondPart) => {
+  'path': path,
+  'paths': [path, secondPart],
+  'part_tokens': ['CD1', 'CD2'],
+};
+
+Map<String, dynamic> _status(List<Map<String, dynamic>> groups) => {
+  _number: groups.isEmpty
+      ? {'exists': false}
+      : {
+          'exists': true,
+          'count': groups.length,
+          'paths': groups.expand((group) => group['paths'] as List).toList(),
+          'playback': groups.first,
+          'groups': groups,
+        },
+};
+
+Map<String, dynamic> _video(String path) => {
+  'path': path,
+  'number': _number,
+  'title': 'Local video',
+};
+
+Object _defaultResponse(RequestOptions opts) => switch (opts.path) {
+  '/api/wishlist' => const [],
+  '/api/showcase/video/plot' => {'success': true, 'plot': ''},
+  _ => <String, dynamic>{},
+};
+
+Future<ProviderContainer> _startApp(
+  WidgetTester tester,
+  List<_FixtureApi> clients,
+  Widget home,
+) async {
+  tester.view.physicalSize = const Size(850, 1500);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWith(
+          (ref) => clients[ref.watch(_clientRevision)],
+        ),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: MaterialApp(home: home),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return ProviderScope.containerOf(tester.element(find.byWidget(home)));
+}
+
+Future<void> _submitSearch(WidgetTester tester) async {
+  await tester.enterText(find.byType(TextField), _number);
+  await tester.testTextInput.receiveAction(TextInputAction.search);
+  await tester.pump();
+}
+
+Future<void> _tapText(WidgetTester tester, String label) async {
+  final finder = find.text(label);
+  await tester.ensureVisible(finder);
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _confirmRemoval(WidgetTester tester) async {
+  await _tapText(tester, _strings.removeFromDb);
+  await tester.tap(find.widgetWithText(FilledButton, _strings.confirmRemove));
+  await tester.pumpAndSettle();
+}
+
+Widget _videoLauncher({
+  required ValueChanged<VideoItem> onUpdated,
+  required ValueChanged<String> onDeleted,
+  List<VideoItem>? videos,
+}) => Builder(
+  builder: (context) => Scaffold(
+    body: TextButton(
+      onPressed: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => VideoDetailPage(
+            videos: videos ?? [VideoItem.fromJson(_video(_first))],
+            initialIndex: 0,
+            onVideoUpdated: onUpdated,
+            onVideoDeleted: onDeleted,
+            onSelectActress: (_) {},
+          ),
+        ),
+      ),
+      child: const Text('Open video'),
+    ),
+  ),
+);
+
+void main() {
+  testWidgets(
+    'R3-M6 keeps known surviving parts on a failed refresh and rejects an older read',
+    (tester) async {
+      final initial = _status([
+        _group(_first, _firstSecondPart),
+        _group(_second, _secondSecondPart),
+      ]);
+      final delayedStatus = Completer<Map<String, dynamic>>();
+      final lookups = <String>[];
+      final opened = <String>[];
+      final deleted = <String>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          switch (opts.path) {
+            case '/api/search/local-status':
+              lookups.add(opts.queryParameters['numbers'] as String);
+              if (lookups.length == 2) return delayedStatus.future;
+              if (deleted.isEmpty) return initial;
+              // Exercise both a failed request and a response missing the number.
+              return deleted.length == 1 ? _unavailable : <String, dynamic>{};
+            case '/api/showcase/video':
+              final path = opts.queryParameters['path'] as String;
+              if (opts.method == 'DELETE') {
+                deleted.add(path);
+                return {'deleted': 2};
+              }
+              opened.add(path);
+              return {'success': true, 'video': _video(path)};
+            default:
+              return _defaultResponse(opts);
+          }
+        },
+      );
+      final results = StreamController<SseEvent>();
+      api.searchResults = results.stream;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final playerCalls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(_bridge, (call) async {
+        playerCalls.add(call);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(_bridge, null));
+      await _startApp(tester, [api], const SearchPage());
+      await _submitSearch(tester);
+      results.add(_searchResult);
+      await tester.pump(const Duration(milliseconds: 16));
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(lookups, [_number]);
+      expect(find.text(_strings.playLabel), findsOneWidget);
+      results.add(_searchResult);
+      unawaited(results.close());
+      await tester.pumpAndSettle();
+      expect(lookups, [_number, _number]);
+
+      await _tapText(tester, _title);
+      await _tapText(tester, _strings.viewInLibrary);
+      await _confirmRemoval(tester);
+      expect(deleted, [_first]);
+      expect(lookups, [_number, _number, _number]);
+      delayedStatus.complete(initial);
+      await tester.pumpAndSettle();
+
+      expect(find.text(_strings.builtinPlayer), findsOneWidget);
+      await _tapText(tester, _strings.externalPlayer);
+      final call = playerCalls.singleWhere(
+        (call) => call.method == 'openExternalPlayer',
+      );
+      expect(call.arguments['path'], _second);
+      expect(call.arguments['parts'], contains(_secondSecondPart));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text(_strings.playLabel), findsOneWidget);
+
+      await _tapText(tester, _title);
+      await _tapText(tester, _strings.viewInLibrary);
+      expect(opened, [_first, _second]);
+      await _confirmRemoval(tester);
+      expect(deleted, [_first, _second]);
+      expect(lookups, List.filled(4, _number));
+      expect(find.byType(SearchResultDetailPage), findsOneWidget);
+      expect(find.text(_strings.viewInLibrary), findsNothing);
+      expect(find.text(_strings.addWishlist), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text(_strings.playLabel), findsNothing);
+      expect(find.text(_strings.addWishlist), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'R3-M6 ignores an edition removal delivered by a replaced client',
+    (tester) async {
+      final removal = Completer<Map<String, dynamic>>();
+      var oldReads = 0;
+      final oldApi = _FixtureApi(
+        onRequest: (opts) {
+          switch (opts.path) {
+            case '/api/search/local-status':
+              oldReads++;
+              return _status([_group(_first, _firstSecondPart)]);
+            case '/api/showcase/video':
+              return opts.method == 'DELETE'
+                  ? removal.future
+                  : {'success': true, 'video': _video(_first)};
+            default:
+              return _defaultResponse(opts);
+          }
+        },
+      )..searchResults = Stream.value(_searchResult);
+      var newReads = 0;
+      final newApi = _FixtureApi(
+        port: 8766,
+        onRequest: (opts) {
+          if (opts.path == '/api/search/local-status') {
+            newReads++;
+            return _status([_group(_second, _secondSecondPart)]);
+          }
+          return _defaultResponse(opts);
+        },
+      )..searchResults = Stream.value(_searchResult);
+      final container = await _startApp(tester, [
+        oldApi,
+        newApi,
+      ], const SearchPage());
+      await _submitSearch(tester);
+      await tester.pumpAndSettle();
+      await _tapText(tester, _title);
+      await _tapText(tester, _strings.viewInLibrary);
+      await _confirmRemoval(tester);
+
+      container.read(_clientRevision.notifier).advance();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await _submitSearch(tester);
+      await tester.pumpAndSettle();
+      removal.complete({'deleted': 2});
+      await tester.pumpAndSettle();
+      expect(oldReads, 1);
+      expect(newReads, 1);
+      expect(container.read(libraryRevisionProvider), 0);
+      expect(find.text(_strings.playLabel), findsOneWidget);
+      await _tapText(tester, _title);
+      final detail = tester.widget<SearchResultDetailPage>(
+        find.byType(SearchResultDetailPage),
+      );
+      expect(detail.localStatus[_number]?.primaryPath, _second);
+    },
+  );
+
+  testWidgets(
+    'R3-L1 checks acknowledgement for the submitted path and refreshes a missing record',
+    (tester) async {
+      final updated = <VideoItem>[];
+      final deleted = <String>[];
+      final missing = Completer<Object>();
+      var ratingRequests = 0;
+      var refreshes = 0;
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/user-rating') {
+            ratingRequests++;
+            expect(opts.data, {'file_path': _first, 'picked': true});
+            return {
+              'success': true,
+              'picked': true,
+              'changed': ratingRequests == 1 ? 1 : 0,
+              'results': [
+                if (ratingRequests == 1)
+                  {'path': _second, 'ok': true}
+                else
+                  {'path': _first, 'ok': false, 'reason': 'not_found'},
+              ],
+            };
+          }
+          if (opts.path == '/api/showcase/video') {
+            expect(opts.queryParameters['path'], _first);
+            refreshes++;
+            return missing.future;
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: updated.add, onDeleted: deleted.add));
+      await _tapText(tester, 'Open video');
+      final heart = find.byIcon(Icons.favorite_border_rounded);
+      await tester.tap(heart);
+      await tester.pumpAndSettle();
+      expect(find.text(_strings.saveFailed), findsOneWidget);
+      expect(updated, isEmpty);
+      expect(heart, findsOneWidget);
+
+      await tester.tap(heart);
+      await tester.pumpAndSettle();
+      expect(refreshes, 1);
+      expect(heart, findsOneWidget);
+      expect(updated, isEmpty);
+      missing.complete(_notFound);
+      await tester.pumpAndSettle();
+      expect(deleted, [_first]);
+      expect(find.byType(VideoDetailPage), findsNothing);
+      expect(updated, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'R3-L1 removes only the covered detail route on a missing favorite',
+    (tester) async {
+      final deleted = <String>[];
+      final missing = Completer<Object>();
+      final api = _FixtureApi(
+        onRequest: (opts) => switch (opts.path) {
+          '/api/user-rating' => _missingFavorite,
+          '/api/showcase/video' => missing.future,
+          _ => _defaultResponse(opts),
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: (_) {}, onDeleted: deleted.add));
+      await _tapText(tester, 'Open video');
+      await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+      await tester.pumpAndSettle();
+
+      // Cover the detail route without starting native playback in the fixture.
+      final detailContext = tester.element(find.byType(VideoDetailPage));
+      final navigator = Navigator.of(detailContext);
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                Scaffold(appBar: AppBar(title: const Text('Other route'))),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      missing.complete(_notFound);
+      await tester.pumpAndSettle();
+
+      expect(deleted, [_first]);
+      expect(find.text('Other route'), findsOneWidget);
+      expect(find.byType(VideoDetailPage, skipOffstage: false), findsNothing);
+      navigator.pop();
+      await tester.pumpAndSettle();
+      expect(find.text('Open video'), findsOneWidget);
+    },
+  );
+
+  testWidgets('R3-L1 keeps the visible video when an earlier page is removed', (
+    tester,
+  ) async {
+    final deleted = <String>[];
+    final missing = Completer<Object>();
+    final api = _FixtureApi(
+      onRequest: (opts) => switch (opts.path) {
+        '/api/user-rating' => _missingFavorite,
+        '/api/showcase/video' => missing.future,
+        _ => _defaultResponse(opts),
+      },
+    );
+    final videos = [
+      VideoItem.fromJson(_video(_first)),
+      VideoItem.fromJson({
+        ..._video(_second),
+        'number': 'SYN-102',
+        'title': 'Keep this video',
+      }),
+      VideoItem.fromJson({..._video(_secondSecondPart), 'number': 'SYN-103'}),
+    ];
+    await _startApp(
+      tester,
+      [api],
+      _videoLauncher(videos: videos, onUpdated: (_) {}, onDeleted: deleted.add),
+    );
+    await _tapText(tester, 'Open video');
+    await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+    await tester.pumpAndSettle();
+    final pages = find.byType(PageView);
+    await tester.drag(pages, const Offset(-700, 0));
+    await tester.pumpAndSettle();
+    final currentTitle = find.descendant(
+      of: find.byType(AppBar),
+      matching: find.text('SYN-102'),
+    );
+    expect(currentTitle, findsOneWidget);
+
+    missing.complete(_notFound);
+    await tester.pumpAndSettle();
+    expect(deleted, [_first]);
+    expect(currentTitle, findsOneWidget);
+    expect(find.text('Keep this video').hitTestable(), findsOneWidget);
+    expect(find.text('1 / 2'), findsOneWidget);
+
+    await tester.drag(pages, const Offset(-700, 0));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: find.byType(AppBar), matching: find.text('SYN-103')),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'R3-M10 displays truncation guidance and keeps the original synopsis',
+    (tester) async {
+      const plot = 'Synthetic original synopsis';
+      const message = 'The translation was cut short. Please retry.';
+      var translations = 0;
+      var saves = 0;
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/showcase/video/plot') {
+            if (opts.method == 'POST') saves++;
+            return {'success': true, 'plot': plot};
+          }
+          if (opts.path == '/api/translate') {
+            translations++;
+            expect(opts.data['text'], plot);
+            return {
+              'success': false,
+              'reason': 'truncated',
+              'message': message,
+            };
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: (_) {}, onDeleted: (_) {}));
+      await _tapText(tester, 'Open video');
+      final translate = find
+          .widgetWithText(ActionChip, _strings.translateAi)
+          .last;
+      await tester.ensureVisible(translate);
+      await tester.tap(translate);
+      await tester.pumpAndSettle();
+
+      expect(find.text(message), findsOneWidget);
+      expect(find.text(plot), findsOneWidget);
+      expect(saves, 0);
+      await tester.tap(translate);
+      await tester.pumpAndSettle();
+      expect(translations, 2);
+      expect(saves, 0);
+    },
+  );
+
+  testWidgets(
+    'R3-L1 and L2 keep concurrent edits and report both kinds of partial tag saves',
+    (tester) async {
+      final updated = <VideoItem>[];
+      final rating = Completer<Map<String, dynamic>>();
+      final tags = Completer<Map<String, dynamic>>();
+      final tagRequests = <Object?>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/user-rating') return rating.future;
+          if (opts.path == '/api/user-tags') {
+            tagRequests.add(opts.data);
+            return tagRequests.length == 1
+                ? tags.future
+                : {
+                    'success': true,
+                    'user_tags': [],
+                    'nfo_updated': false,
+                    'readonly_no_output': false,
+                    'nfo_write_blocked': true,
+                  };
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: updated.add, onDeleted: (_) {}));
+      await _tapText(tester, 'Open video');
+      await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<IconButton>(
+              find.widgetWithIcon(IconButton, Icons.favorite_border_rounded),
+            )
+            .onPressed,
+        isNull,
+      );
+      await _tapText(tester, _strings.addTag);
+      await tester.enterText(find.byType(TextField), 'synthetic');
+      await _tapText(tester, _strings.confirm);
+      expect(tagRequests.single, {
+        'file_path': _first,
+        'add': ['synthetic'],
+        'remove': [],
+      });
+      tags.complete({
+        'success': true,
+        'user_tags': ['synthetic'],
+        'nfo_updated': false,
+        'readonly_no_output': true,
+        'nfo_write_blocked': false,
+      });
+      rating.complete({
+        'success': true,
+        'picked': true,
+        'changed': 1,
+        'results': [
+          {'path': _first, 'ok': true},
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(updated.last.isFavorite, isTrue);
+      expect(updated.last.userTags, ['synthetic']);
+      expect(find.byIcon(Icons.favorite_rounded), findsOneWidget);
+      expect(find.text(_strings.tagsSavedReadOnlyNfo), findsOneWidget);
+      final chip = find.widgetWithText(InputChip, 'synthetic');
+      expect(chip, findsOneWidget);
+
+      ScaffoldMessenger.of(tester.element(chip)).hideCurrentSnackBar();
+      await tester.pumpAndSettle();
+      final remove = find.descendant(
+        of: chip,
+        matching: find.byTooltip('Delete'),
+      );
+      await tester.tap(remove);
+      await tester.pumpAndSettle();
+      expect(tagRequests.last, {
+        'file_path': _first,
+        'add': [],
+        'remove': ['synthetic'],
+      });
+      expect(chip, findsNothing);
+      expect(updated.last.isFavorite, isTrue);
+      expect(find.text(_strings.tagsSavedNfoWriteBlocked), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'R3-L1 ignores a favorite acknowledgement from a replaced client',
+    (tester) async {
+      final updated = <VideoItem>[];
+      final rating = Completer<Map<String, dynamic>>();
+      var newRequests = 0;
+      final oldApi = _FixtureApi(
+        onRequest: (opts) => opts.path == '/api/user-rating'
+            ? rating.future
+            : _defaultResponse(opts),
+      );
+      final newApi = _FixtureApi(
+        port: 8766,
+        onRequest: (opts) {
+          newRequests++;
+          return _defaultResponse(opts);
+        },
+      );
+      final container = await _startApp(tester, [
+        oldApi,
+        newApi,
+      ], _videoLauncher(onUpdated: updated.add, onDeleted: (_) {}));
+      await _tapText(tester, 'Open video');
+      await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+      await tester.pumpAndSettle();
+      container.read(_clientRevision.notifier).advance();
+      await tester.pumpAndSettle();
+      rating.complete({
+        'success': true,
+        'picked': true,
+        'changed': 1,
+        'results': [
+          {'path': _first, 'ok': true},
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(updated, isEmpty);
+      expect(newRequests, 0);
+      final heart = find.widgetWithIcon(
+        IconButton,
+        Icons.favorite_border_rounded,
+      );
+      expect(tester.widget<IconButton>(heart).onPressed, isNull);
+      expect(container.read(libraryRevisionProvider), 0);
+    },
+  );
+}

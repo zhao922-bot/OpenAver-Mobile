@@ -57,7 +57,7 @@ export function searchStateNavigation() {
      * confirmEditTitle/confirmEditChineseTitle/confirmEditActors 開頭的 identity guard
      * （current() !== 開編輯當下捕獲的候選參照就擋下寫入）——本方法只清 UI flag，
      * 慢觸發/漏觸發都不會寫壞資料。
-     * 比照 result-card.js 既有 cancelEditX 慣例，只清 editingX，不清 editedXValue。
+     * The tag editor also clears its captured file and draft.
      */
     _resetPendingEdits() {
         this.editingTitle = false;
@@ -65,6 +65,7 @@ export function searchStateNavigation() {
         this.editingActors = false;
         this.editingNumber = false;
         this.editingMaker = false;
+        this.cancelAddTag?.();
     },
 
     /**
@@ -184,6 +185,15 @@ export function searchStateNavigation() {
 
     // ==================== End Detail Cover Swipe ====================
 
+    _cancelLoadMore() {
+        const controller = this._abortControllers.loadMore;
+        if (controller) {
+            controller.abort();
+            this._clearAbort('loadMore', controller.signal);
+        }
+        this.isLoadingMore = false;
+    },
+
     /**
      * 載入更多結果
      * @param {string} trigger - 呼叫入口（'detail' | 'grid' | 'lightbox'），預設 'detail'
@@ -194,9 +204,10 @@ export function searchStateNavigation() {
         if (this.isLoadingMore || !this.hasMoreResults || (!this.currentQuery && !this.activeMaker())) return null;
 
         this.isLoadingMore = true;
-        const oldLength = this.searchResults.length;
+        const previousResults = this.searchResults;
+        const oldLength = previousResults.length;
         const maker = this.activeMaker();
-        const newOffset = this.currentOffset + (this.activeMaker() ? MAKER_PAGE_SIZE : this.PAGE_SIZE);
+        const newOffset = this.currentOffset + (maker ? MAKER_PAGE_SIZE : this.PAGE_SIZE);
         const rid = this.requestId;
         const loadMoreSignal = this._getAbortSignal('loadMore');
 
@@ -205,12 +216,13 @@ export function searchStateNavigation() {
             const response = await fetch(url, { signal: loadMoreSignal });
             const data = await response.json();
 
-            // 世代守衛：換搜尋／取消／清除都會遞增 requestId；舊請求晚到不改任何 state
-            if (rid !== this.requestId) return null;
+            // Discard a response after the search or its result list has been replaced.
+            if (loadMoreSignal.aborted || rid !== this.requestId ||
+                this.listMode !== 'search' || this.searchResults !== previousResults) return null;
 
             if (response.ok && data.success && data.data && data.data.length > 0) {
                 const loadedCount = data.data.length;
-                this.searchResults = this.searchResults.concat(data.data);
+                this.searchResults = previousResults.concat(data.data);
                 this.currentOffset = newOffset;
                 this.hasMoreResults = data.has_more;
                 this.currentCursor = data.cursor ?? null;  // 175d：token 每頁更新；成功但沒給 ⇒ null（I-F1）。在 rid 守衛之後，晚到回應不得覆寫
@@ -228,12 +240,14 @@ export function searchStateNavigation() {
                 return null;
             }
         } catch (err) {
-            if (err.name === 'AbortError') return null;  // T4.3: 靜默忽略取消
+            if (err.name === 'AbortError' || loadMoreSignal.aborted || rid !== this.requestId) return null;
             console.error('載入更多失敗:', err);
             return null;
         } finally {
-            this.isLoadingMore = false;
-            this._clearAbort('loadMore', loadMoreSignal);  // T4.3: 操作完成清除 registry（比對 signal 避免刪掉新請求）
+            if (this._abortControllers.loadMore?.signal === loadMoreSignal) {
+                this.isLoadingMore = false;
+                this._clearAbort('loadMore', loadMoreSignal);
+            }
         }
     },
 

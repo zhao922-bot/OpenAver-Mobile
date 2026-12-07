@@ -34,7 +34,7 @@ def _build_proxy_image_url(base_url: str, provider: str, number: str, image_url:
     是否相等」是判斷「會不會被 T3a 擋下」的精確 predicate，不是近似值
     （Opus 審核裁決 4）。
     """
-    if not base_url or not image_url:
+    if not base_url or not image_url or not provider or not number:
         return ""
 
     # ---- Codex PR review P1（2026-08-07）：base_url 的 userinfo 不得外流 ----
@@ -93,8 +93,8 @@ def map_movie_info(info: dict, base_url: str = "") -> Video:
     base_url：這次呼叫實際打的 metatube 伺服器（見 core/scraper.py 的
     _MetatubeShim），用來出生時就綁定 preview_cover_url（CD-113c-4／12／13）。
     """
-    provider = info.get("provider", "")
-    number = info.get("number", "")
+    provider = info.get("provider") or ""
+    number = info.get("number") or ""
 
     logger.debug("map_movie_info provider=%s number=%s", provider, number)
 
@@ -115,31 +115,31 @@ def map_movie_info(info: dict, base_url: str = "") -> Video:
     # summary 清理
     summary = clean_metatube_summary(provider, info.get("summary") or "")
 
-    cover_url = info.get("cover_url", "")
+    cover_url = info.get("cover_url") or ""
     preview_cover_url = _build_preview_cover_url(base_url, provider, number, cover_url)
 
     # CD-126-1／2：cover_url / sample_images 恆為原始網址；代理 URL 住在平行的
     # preview_* 欄位。組不出代理的劇照格填 ''（不是填原始——同 preview_cover_url
     # 形狀），讓消費端沿用 `preview || raw`。
     raw_samples = info.get("preview_images") or []
-    sample_images = list(raw_samples)
+    sample_images = [url for url in raw_samples if isinstance(url, str) and url]
     preview_sample_images = [
-        _build_proxy_image_url(base_url, provider, number, u) or "" for u in raw_samples
+        _build_proxy_image_url(base_url, provider, number, u) or "" for u in sample_images
     ]
 
     return Video(
         number=number,
-        title=info.get("title", ""),
-        maker=info.get("maker", ""),
-        director=info.get("director", ""),
-        label=info.get("label", ""),
-        series=info.get("series", ""),
+        title=info.get("title") or "",
+        maker=info.get("maker") or "",
+        director=info.get("director") or "",
+        label=info.get("label") or "",
+        series=info.get("series") or "",
         actresses=actresses,
         date=date,
         cover_url=cover_url,
         preview_cover_url=preview_cover_url,
-        tags=info.get("genres") or [],
-        detail_url=info.get("homepage", ""),
+        tags=[g for g in (info.get("genres") or []) if isinstance(g, str) and g],
+        detail_url=info.get("homepage") or "",
         duration=runtime,
         sample_images=sample_images,
         preview_sample_images=preview_sample_images,

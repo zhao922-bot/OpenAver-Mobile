@@ -192,49 +192,55 @@ def run_one_round(
                 completed += 1
                 continue
 
-        if is_number_format(number) or uncensored_mode:
-            results = smart_search(number, uncensored_mode=uncensored_mode)  # CD-144-4：逐字同手動批次
-        else:
-            _r = search_jav(number)
-            results = [_r] if _r else []
-        if not results:
-            if _remember_failure('not_found', upper_number, number):
-                newly_recorded += 1
+        try:
+            if is_number_format(number) or uncensored_mode:
+                results = smart_search(number, uncensored_mode=uncensored_mode)  # CD-144-4：逐字同手動批次
+            else:
+                _r = search_jav(number)
+                results = [_r] if _r else []
+            if not results:
+                if _remember_failure('not_found', upper_number, number):
+                    newly_recorded += 1
+                failed.append(number)
+                completed += 1
+                continue
+
+            metadata = dict(results[0])  # CD-144-5：原樣，不加不減（不覆蓋 number）
+
+            if (
+                translate_service is not None
+                and title_needs_translation(
+                    metadata.get('title', ''),
+                    locale,
+                    proper_terms=metadata.get('actors') or (),
+                )
+            ):
+                try:
+                    translated = asyncio.run(
+                        translate_service.translate_single(
+                            metadata['title'],
+                            {
+                                'actors': metadata.get('actors') or [],
+                                'number': number,
+                            },
+                        )
+                    )
+                except Exception:
+                    # 不擋、不計 failed（DoD-8），但要留痕（Codex PR #181 二審 P3）：
+                    # 無人值守跑完只會回報「成功」，沒有這一行就查不出為什麼標題沒翻。
+                    logger.warning(
+                        "[auto_organize] 翻譯失敗，%s 沿用原標題", number, exc_info=True,
+                    )
+                    translated = ""
+                if translated:
+                    metadata['translated_title'] = translated
+
+            organize_result = organize_file(path, metadata, scraper_config)
+        except Exception:
+            logger.exception("[auto_organize] Processing failed for %s", number)
             failed.append(number)
             completed += 1
             continue
-
-        metadata = dict(results[0])  # CD-144-5：原樣，不加不減（不覆蓋 number）
-
-        if (
-            translate_service is not None
-            and title_needs_translation(
-                metadata.get('title', ''),
-                locale,
-                proper_terms=metadata.get('actors') or (),
-            )
-        ):
-            try:
-                translated = asyncio.run(
-                    translate_service.translate_single(
-                        metadata['title'],
-                        {
-                            'actors': metadata.get('actors') or [],
-                            'number': number,
-                        },
-                    )
-                )
-            except Exception:
-                # 不擋、不計 failed（DoD-8），但要留痕（Codex PR #181 二審 P3）：
-                # 無人值守跑完只會回報「成功」，沒有這一行就查不出為什麼標題沒翻。
-                logger.warning(
-                    "[auto_organize] 翻譯失敗，%s 沿用原標題", number, exc_info=True,
-                )
-                translated = ""
-            if translated:
-                metadata['translated_title'] = translated
-
-        organize_result = organize_file(path, metadata, scraper_config)
 
         if organize_result.get('duplicate'):
             target = organize_result.get('duplicate_target', '')

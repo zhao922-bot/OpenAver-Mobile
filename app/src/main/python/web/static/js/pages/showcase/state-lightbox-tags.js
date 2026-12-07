@@ -7,6 +7,32 @@
 
 import { _recomputeVideoBadges } from '@/showcase/state-base.js';
 
+async function updateTags(vm, video, change) {
+    try {
+        const resp = await fetch('/api/user-tags', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file_path: video.path, ...change }),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        if (!data.success) throw new Error(data.error || 'API failed');
+        video.user_tags = data.user_tags;
+        _recomputeVideoBadges(video);
+        if (vm.currentLightboxVideo !== video) return;
+        if (data.readonly_no_output) {
+            vm.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
+        }
+        if (data.nfo_write_blocked) {
+            vm.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
+        }
+    } catch {
+        if (vm.currentLightboxVideo === video) {
+            vm.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
+        }
+    }
+}
+
 export function stateLightboxTags() {
     return {
         // User Tags 狀態
@@ -27,46 +53,20 @@ export function stateLightboxTags() {
                 this.addingLbTag = false;
                 return;
             }
-            if (!this.currentLightboxVideo?.path) {
+            const video = this.currentLightboxVideo;
+            if (!video?.path) {
                 this.addingLbTag = false;
                 return;
             }
-            const existingTags = this.currentLightboxVideo.user_tags || [];
+            const existingTags = video.user_tags || [];
             if (existingTags.includes(tag)) {
                 // 重複 tag，靜默忽略
                 this.addingLbTag = false;
                 this.newLbTagValue = '';
                 return;
             }
-            try {
-                const resp = await fetch('/api/user-tags', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        file_path: this.currentLightboxVideo.path,
-                        add: [tag],
-                    }),
-                });
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const data = await resp.json();
-                if (data.success) {
-                    this.currentLightboxVideo.user_tags = data.user_tags;
-                    _recomputeVideoBadges(this.currentLightboxVideo);
-                    if (data.readonly_no_output) {
-                        this.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
-                    }
-                    if (data.nfo_write_blocked) {
-                        this.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
-                    }
-                } else {
-                    throw new Error(data.error || 'API failed');
-                }
-            } catch (e) {
-                this.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
-            } finally {
-                this.addingLbTag = false;
-                this.newLbTagValue = '';
-            }
+            this.cancelAddLbTag();
+            await updateTags(this, video, { add: [tag] });
         },
 
         // 取消輸入框
@@ -77,33 +77,9 @@ export function stateLightboxTags() {
 
         // 刪除 user tag — 呼叫 POST /api/user-tags {remove: [tag]}
         async removeLbUserTag(tag) {
-            if (!this.currentLightboxVideo?.path) return;
-            try {
-                const resp = await fetch('/api/user-tags', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        file_path: this.currentLightboxVideo.path,
-                        remove: [tag],
-                    }),
-                });
-                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const data = await resp.json();
-                if (data.success) {
-                    this.currentLightboxVideo.user_tags = data.user_tags;
-                    _recomputeVideoBadges(this.currentLightboxVideo);
-                    if (data.readonly_no_output) {
-                        this.showToast(window.t('showcase.lightbox.tag_nfo_not_written'), 'info');
-                    }
-                    if (data.nfo_write_blocked) {
-                        this.showToast(window.t('showcase.lightbox.tag_nfo_write_blocked'), 'info');
-                    }
-                } else {
-                    throw new Error(data.error || 'API failed');
-                }
-            } catch (e) {
-                this.showToast(window.t('showcase.lightbox.tag_api_failed'), 'error');
-            }
+            const video = this.currentLightboxVideo;
+            if (!video?.path) return;
+            await updateTags(this, video, { remove: [tag] });
         },
     };
 }

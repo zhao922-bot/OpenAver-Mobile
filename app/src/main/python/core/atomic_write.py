@@ -233,7 +233,7 @@ def atomic_move(src: Union[Path, str], dest: Union[Path, str]) -> None:
             android_storage.move(src_str, dest_str)
             return
         if android_storage.has_access(dest_str):
-            android_storage.write_bytes(dest_str, src_path.read_bytes())
+            android_storage.copy_from_file(src_str, dest_str)
             try:
                 os.unlink(src_path)
             except OSError as unlink_error:
@@ -260,9 +260,23 @@ def atomic_move(src: Union[Path, str], dest: Union[Path, str]) -> None:
         if e.errno == errno.EXDEV:
             try:
                 shutil.copy2(src, dest)
-                os.unlink(src)
-                return
             except OSError as copy_err:
                 _move_with_mobile_fallback(Path(src), Path(dest), copy_err)
                 return
+            try:
+                os.unlink(src)
+            except FileNotFoundError:
+                return
+            except OSError as unlink_err:
+                from core import android_storage
+
+                if android_storage.is_access_error(unlink_err):
+                    if android_storage.has_access(str(src)):
+                        android_storage.delete(str(src))
+                        return
+                    raise android_storage.AndroidStoragePermissionError(
+                        "storage_tree_not_authorized"
+                    ) from unlink_err
+                raise
+            return
         _move_with_mobile_fallback(Path(src), Path(dest), e)

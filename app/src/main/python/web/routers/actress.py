@@ -13,6 +13,7 @@
 """
 
 import asyncio
+import glob
 import json
 import random
 import re
@@ -22,7 +23,8 @@ from io import BytesIO
 from typing import Optional, List
 from urllib.parse import quote
 
-from fastapi import APIRouter, UploadFile, File, Query, HTTPException
+from anyio import CancelScope
+from fastapi import APIRouter, Request, UploadFile, File, Query, HTTPException
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ValidationError
 from PIL import Image
@@ -613,7 +615,7 @@ async def submit_actress(name: str, payload: dict):
     # 別名擋下／500 update_fields 回 False 都是本函式既有的正常控制流）；其餘
     # 例外一律 log 後回固定中文 JSON 500，body 形狀沿用 `{"detail": ...}`
     # （不是照片家族用的 `{"error": ...}`）。
-    locale = get_config_locale()
+    locale = await asyncio.to_thread(get_config_locale)
     try:
         name = name.strip()
         if not name:
@@ -858,11 +860,22 @@ def _get_random_videos_with_covers(
 # NOTE：必須定義在 GET /{name} 之前！
 # ---------------------------------------------------------------------------
 
+class _CandidateStream(StreamingResponse):
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # A failed send can leave the generator suspended at a yield.
+            with CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
 @router.get("/{name}/photo-candidates")
 async def list_photo_candidates(
     name: str,
     attempt: int = Query(0, ge=0),
     exclude: str = Query(""),
+    request: Request = None,
 ):
     """
     SSE 串流回傳女優候選照片（最多 6 張）。
@@ -977,39 +990,50 @@ async def list_photo_candidates(
             asyncio.ensure_future(fetch_source(source))
             for source in cloud_sources
         ]
-        pending = set(source_tasks) | {graphis_task}
+        tasks = {*source_tasks, graphis_task}
+        pending = tasks
         graphis_picks = []
-        while pending:
-            done, pending = await asyncio.wait(
-                pending,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in done:
-                if task is graphis_task:
-                    graphis_picks = task.result()
-                    for event in take_graphis(graphis_picks[:2]):
-                        yield event
-                        total += 1
-                    continue
-                source, url = task.result()
-                if not url or cloud_count >= max_cloud:
-                    continue
-                cid = candidate_id(url)
-                if cid in exclude_ids or cid in seen_ids:
-                    continue
-                seen_ids.add(cid)
-                yield _event(
-                    {
-                        "source": source,
-                        "thumb_url": url,
-                        "full_url": url,
-                    }
+        try:
+            while pending:
+                if request is not None and await request.is_disconnected():
+                    return
+                done, pending = await asyncio.wait(
+                    pending,
+                    return_when=asyncio.FIRST_COMPLETED, timeout=0.25,
                 )
-                cloud_count += 1
-                total += 1
+                for task in done:
+                    if task is graphis_task:
+                        graphis_picks = task.result()
+                        for event in take_graphis(graphis_picks[:2]):
+                            yield event
+                            total += 1
+                        continue
+                    source, url = task.result()
+                    if not url or cloud_count >= max_cloud:
+                        continue
+                    cid = candidate_id(url)
+                    if cid in exclude_ids or cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    yield _event(
+                        {
+                            "source": source,
+                            "thumb_url": url,
+                            "full_url": url,
+                        }
+                    )
+                    cloud_count += 1
+                    total += 1
+        finally:
+            for task in pending:
+                task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         needed = 6 - total
         if needed > 0:
+            if request is not None and await request.is_disconnected():
+                return
             local_videos = await asyncio.to_thread(
                 _get_random_videos_with_covers,
                 name,
@@ -1049,7 +1073,7 @@ async def list_photo_candidates(
         done_data = json.dumps({"total": total})
         yield f"event: done\ndata: {done_data}\n\n"
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    return _CandidateStream(generate(), media_type="text/event-stream")
 
 
 # ---------------------------------------------------------------------------
@@ -1184,8 +1208,8 @@ def _write_actress_photo(name: str, crop_bytes: bytes, ext: str = ".jpg") -> Non
     # warn-and-continue 缺的雙胞胎（該處已修，本函式當時漏補）。log 後繼續下一個
     # sibling 檔，不中斷、不上拋。missing_ok=True 保留在 try 內：良性 TOCTOU（併發
     # 寫者搶先刪掉同一殘檔）靜默通過、不留 warning log；try 只負責真異常（PermissionError）。
-    for old in GFRIENDS_DIR.glob(f"{safe}.*"):
-        if old != dest:
+    for old in GFRIENDS_DIR.glob(f"{glob.escape(safe)}.*"):
+        if old != dest and old.with_suffix(ext) == dest:
             try:
                 old.unlink(missing_ok=True)
             except Exception as e:
@@ -1389,7 +1413,7 @@ async def _apply_photo_change(repo: ActressRepository, actress: Actress, name: s
     其他非預期例外 log 後轉既有固定中文 JSON 500，rollback_safe=False（狀態不
     明，不補償）。
     """
-    locale = locale or get_config_locale()
+    locale = locale or await asyncio.to_thread(get_config_locale)
     set_photo_failed = _actress_text("set_photo_failed", locale)
     invalid_url = _actress_text("photo_url_invalid", locale)
     try:
@@ -1510,7 +1534,7 @@ async def set_actress_photo(name: str, req: SetActressPhotoRequest):
     photo_url；`auto_focal`/`crop_mode` 直接寫死（clear_focal 語意已知，不多一次
     DB round-trip），與 T2 上傳端點回應對稱（plan-100b CD-10 需要）。
     """
-    locale = get_config_locale()
+    locale = await asyncio.to_thread(get_config_locale)
     repo, actress = await asyncio.to_thread(_load_actress, name)
     # 🔴 PR #211 第三輪 v3：身分守衛擴及本端點（原本只有 submit_actress／
     # upload_actress_photo 擋，set_actress_photo 完全沒查）——在判斷「女優是否
@@ -1628,7 +1652,7 @@ async def upload_actress_photo(name: str, file: UploadFile = _UPLOAD_FILE_PARAM)
     HTTPException（別名擋下的 400）原樣放行；其他例外一律 log 後回既有固定
     中文 `_UPLOAD_ERR_FAILED`，不洩漏例外內容。
     """
-    locale = get_config_locale()
+    locale = await asyncio.to_thread(get_config_locale)
     too_large = _actress_text(_UPLOAD_ERR_TOO_LARGE, locale)
     unsupported_format = _actress_text(_UPLOAD_ERR_UNSUPPORTED_FORMAT, locale)
     upload_not_found = _actress_text(_UPLOAD_ERR_NOT_FOUND, locale)
@@ -1638,7 +1662,7 @@ async def upload_actress_photo(name: str, file: UploadFile = _UPLOAD_FILE_PARAM)
         # 恆設為非 None，此分支防禦不可信任的呼叫端）則讀出後用 len(data) 判斷。
         if file.size is not None and file.size > _UPLOAD_MAX_BYTES:
             return JSONResponse(status_code=413, content={"error": too_large})
-        data = await file.read()
+        data = await file.read(_UPLOAD_MAX_BYTES + 1)
         if len(data) > _UPLOAD_MAX_BYTES:
             return JSONResponse(status_code=413, content={"error": too_large})
 
@@ -1775,7 +1799,7 @@ async def detect_actress_focal(name: str):
     CD-13：不進 `web/routers/capabilities.py`（比照 showcase 的兩支 focal
     端點皆未揭露——同家族純預覽/寫入端點對 AI agent 用起來無明顯優勢）。
     """
-    locale = get_config_locale()
+    locale = await asyncio.to_thread(get_config_locale)
     try:
         _, actress = await asyncio.to_thread(_load_actress, name)
         if actress is None:
@@ -1861,7 +1885,7 @@ async def set_actress_focal(name: str, req: SetActressFocalRequest):
     `async def` + `asyncio.to_thread`（同 detect-focal，理由見該端點 docstring）。
     CD-13：不進 capabilities（同 detect-focal）。
     """
-    locale = get_config_locale()
+    locale = await asyncio.to_thread(get_config_locale)
     parsed = parse_focal(req.focal)
     if parsed is None:
         return JSONResponse(

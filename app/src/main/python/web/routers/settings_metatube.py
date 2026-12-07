@@ -68,9 +68,8 @@ def _verify_token_canary(base_url: str, token: str, providers: dict) -> None:
     if canary_provider is None:
         # No known canary in this server's provider list — skip, treat as pass.
         return
-    MetatubeHttpClient(base_url, token, timeout=5).search(
-        canary_provider, METATUBE_PROBE_CANARIES[canary_provider]
-    )
+    with MetatubeHttpClient(base_url, token, timeout=5) as client:
+        client.search(canary_provider, METATUBE_PROBE_CANARIES[canary_provider])
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +177,8 @@ def startup_reconnect(config: dict) -> tuple[list[str], int] | None:
     with _connect_lock:
         # Fetch provider list
         try:
-            providers = MetatubeHttpClient(url, token).list_providers()
+            with MetatubeHttpClient(url, token) as client:
+                providers = client.list_providers()
         except MetatubeError:
             logger.warning(
                 "startup_reconnect: list_providers failed for target=%s",
@@ -268,7 +268,8 @@ def _connect_sync_impl(url: str, token: str, allow_lan: bool) -> dict:
     """
     # Step 3: fetch provider list from the metatube server
     try:
-        providers = MetatubeHttpClient(url, token).list_providers()
+        with MetatubeHttpClient(url, token) as client:
+            providers = client.list_providers()
     except MetatubeError:
         logger.exception(
             "metatube connect: list_providers failed for target=%s",
@@ -370,7 +371,7 @@ async def connect(req: ConnectRequest):
     and fires a background probe of all providers.
     """
     # Step 1: SSRF validation
-    err = validate_metatube_url(req.url, req.allow_lan)
+    err = await asyncio.to_thread(validate_metatube_url, req.url, req.allow_lan)
     if err:
         return {"success": False, "error": err}
 

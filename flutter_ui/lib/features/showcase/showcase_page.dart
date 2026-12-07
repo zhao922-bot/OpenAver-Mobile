@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
@@ -442,6 +443,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final total = _total;
     final hasMore = _page < _totalPages;
     var browseChanged = false;
+    var userTagsChanged = false;
+    var detailClosed = false;
+    final api = ref.read(apiClientProvider);
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => VideoDetailPage(
@@ -457,9 +462,17 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   return (videos: _videos, hasMore: _page < _totalPages);
                 },
           onVideoUpdated: (updated) {
-            if (!mounted || (cancel != null && !_ownsLoad(cancel))) return;
+            if (!mounted || ref.read(apiClientProvider) != api) return;
             final idx = _videos.indexWhere((v) => v.path == updated.path);
             final previous = idx == -1 ? null : _videos[idx];
+            if (previous == null || !listEquals(previous.userTags, updated.userTags)) {
+              if (detailClosed) {
+                refresh();
+                return;
+              }
+              userTagsChanged = true;
+            }
+            if (cancel != null && !_ownsLoad(cancel)) return;
             if (_searchCtrl.text.trim().isNotEmpty ||
                 ref.read(showcaseTagFilterProvider) != null ||
                 (_favoritesOnly && previous?.isFavorite != updated.isFavorite) ||
@@ -496,7 +509,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
         ),
       ),
     );
-    if (browseChanged && mounted && (cancel == null || _ownsLoad(cancel))) {
+    detailClosed = true;
+    if (userTagsChanged) {
+      refresh();
+    } else if (browseChanged && mounted && (cancel == null || _ownsLoad(cancel))) {
       _loadData();
     }
   }

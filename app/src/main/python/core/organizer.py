@@ -18,7 +18,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import urlparse
 
 from core import android_storage
-from core.android_storage import AndroidStoragePermissionError
+from core.android_storage import AndroidStorageError, AndroidStoragePermissionError, AndroidStorageWriteError
 from core.atomic_write import atomic_move, atomic_write
 from core.config import STEM_IMAGE_MODES
 from core.cover_attributes import effective_tags
@@ -665,56 +665,45 @@ def _attempt_download_image(
             "host": (urlparse(url).hostname or "") if url else "",
             "success": False,
         })
+    from core.image_host_policy import SafeImageFetchError, fetch_safe_image
+
     headers = build_download_headers(url, referer)
     timeout = (CONNECT_TIMEOUT, REQUEST_TIMEOUT) if short_connect else REQUEST_TIMEOUT
     try:
-        resp = requests.get(url, headers=headers, timeout=timeout, **proxy_kwargs('image', url=url))
-        if resp.status_code == 200 and len(resp.content) > 1000:
-            # 解碼用的 host 走 urlparse——與 proxy 端（web/routers/search.py）同一種取法。
-            # **刻意不重用 `_host_key()`**：那支對畸形 port 回 None（理由見它自己的
-            # docstring），而「畸形 port」不該讓「解碼 → 驗魔數」整組被跳過——那會讓
-            # registry 標了 codec 的 host 靜默寫出一個打不開的檔，正是 CD-132b-16
-            # 承諾不存在的那個狀態。（pre-merge branch review P3 實測到的不對稱。）
-            try:
-                url_host = (urlparse(url).hostname or "").lower()
-            except Exception:
-                url_host = ""
-            # 只有 registry 標了 payload_codec 的 host 才走「解碼 → 驗魔數」。
-            # 既有 28 筆條目的 payload_codec 都是 None ⇒ 它們**結構上走不進這裡**，
-            # 寫進磁碟的位元組與改動前逐位元相同。
-            #
-            # 為什麼不對全部 host 一視同仁（plan §T4 的爆炸半徑限制）：魔數表只認
-            # JPEG/PNG/GIF/WebP。哪天某個既有圖床改用 AVIF 之類的新格式，全站閘一開
-            # 就是「那個來源整排破圖」——那會是本 branch 引進的**新**回歸，而它要修的
-            # 「明文 CDN 回 200 錯誤頁」是本來就存在的曝險。後者列 backlog，不在本 branch 做。
-            payload = resp.content
-            if codec_for_host(url_host) is not None:
-                payload = decode_image_payload(url_host, payload)
-                if not looks_like_image(payload):
-                    logger.warning("[!] 下載圖片失敗：解碼後不是圖片 host=%s", url_host)
-                    mark("decoded_payload_not_image")
-                    return False
-            _write_image_payload(save_path, payload)
-            if diagnostics is not None:
-                diagnostics.update({
-                    "reason": "success",
-                    "success": True,
-                    "http_status": resp.status_code,
-                    "bytes": len(payload),
-                })
-            return True
-        if resp.status_code != 200:
+        payload, _content_type, _final_url = fetch_safe_image(
+            url,
+            headers=headers,
+            timeout=timeout,
+            min_bytes=1001,
+            req_mod=requests,
+            request_kwargs=proxy_kwargs('image', url=url),
+            require_magic=True,
+        )
+        _write_image_payload(save_path, payload)
+        if diagnostics is not None:
+            diagnostics.update({
+                "reason": "success",
+                "success": True,
+                "http_status": 200,
+                "bytes": len(payload),
+            })
+        return True
+    except SafeImageFetchError as e:
+        if e.reason == "http_error" and e.status_code is not None:
             logger.warning(
                 "[!] 下載圖片失敗: HTTP %s host=%s",
-                resp.status_code, (urlparse(url).hostname or ""),
+                e.status_code, (urlparse(url).hostname or ""),
             )
-            mark("http_error", http_status=resp.status_code, bytes=len(resp.content))
-        else:
+            mark("http_error", http_status=e.status_code, bytes=e.content_length)
+        elif e.reason == "payload_too_small":
             logger.warning(
                 "[!] 下載圖片失敗: payload too small (%d bytes) host=%s",
-                len(resp.content), (urlparse(url).hostname or ""),
+                e.content_length, (urlparse(url).hostname or ""),
             )
-            mark("payload_too_small", http_status=resp.status_code, bytes=len(resp.content))
+            mark("payload_too_small", http_status=e.status_code or 200, bytes=e.content_length)
+        else:
+            logger.warning("[!] 下載圖片失敗（%s）host=%s", e.reason, (urlparse(url).hostname or ""))
+            mark(e.reason, http_status=e.status_code, bytes=e.content_length)
     except requests.exceptions.ConnectionError as e:
         # ConnectTimeout is a ConnectionError subclass; ReadTimeout is not.
         _record_host_failure(_host_key(url))
@@ -1474,6 +1463,7 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
             if containment_error:
                 result['error'] = containment_error
                 return result
+            placeholder_created = False
             try:
                 fd = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -1490,11 +1480,36 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
                     result['duplicate_target'] = os.path.basename(target_path)
                     return result
             else:
+                placeholder_created = True
                 os.close(fd)
 
             try:
                 atomic_move(file_path, target_path)
+            except AndroidStorageWriteError as exc:
+                if placeholder_created and "target_exists" in str(exc):
+                    try:
+                        if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
+                            os.unlink(target_path)
+                        atomic_move(file_path, target_path)
+                    except (PermissionError, AndroidStorageError):
+                        result['error'] = _permission_error_message()
+                        return result
+                else:
+                    if placeholder_created:
+                        try:
+                            if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
+                                os.unlink(target_path)
+                        except OSError:
+                            pass
+                    result['error'] = _permission_error_message()
+                    return result
             except (PermissionError, AndroidStoragePermissionError):
+                if placeholder_created:
+                    try:
+                        if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
+                            os.unlink(target_path)
+                    except OSError:
+                        pass
                 result['error'] = _permission_error_message()
                 return result
 

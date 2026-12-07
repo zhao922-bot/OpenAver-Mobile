@@ -26,6 +26,7 @@ import httpx
 import threading
 
 from core.logger import get_logger
+from core.loopback import is_loopback_host
 from core.config import (
     AppConfig,
     FocalDeviceState,
@@ -42,8 +43,10 @@ from core.secret_fields import (
     SECRET_FIELDS,
     read_secret,
     render_config_secrets,
+    resolve_config_secret_for_url,
     resolve_secret,
     resolve_secret_for_url,
+    secret_effective_url,
 )
 from core.database import VideoRepository, get_db_path, init_db
 from core import thumbnail_cache
@@ -244,8 +247,11 @@ def update_config(config: AppConfig) -> dict:
                     for part in parents:
                         node = node.get(part) if isinstance(node, dict) else None
                     if isinstance(node, dict) and leaf in node:
-                        node[leaf] = resolve_secret(
-                            read_secret(payload, dotted), read_secret(cfg, dotted)
+                        node[leaf] = resolve_config_secret_for_url(
+                            read_secret(payload, dotted),
+                            read_secret(cfg, dotted),
+                            secret_effective_url(payload, dotted),
+                            secret_effective_url(cfg, dotted),
                         )
                 from core.ai_services.similar_state import preserve_legacy_connection
                 preserve_legacy_connection(
@@ -376,7 +382,7 @@ def update_general_field(field: str, request: GeneralFieldRequest, raw_request: 
         if field == "server_mode":
             _client = raw_request.client
             _client_host = _client.host if _client else None
-            if _client_host not in ("127.0.0.1", "::1"):
+            if not is_loopback_host(_client_host):
                 logger.warning(
                     "拒絕非本機切換 server_mode（來源 %s）：僅主機可切換", _client_host
                 )
@@ -753,13 +759,17 @@ async def get_format_variables() -> dict:
 @router.get("/ollama/models")
 async def get_ollama_models(url: str) -> dict:
     """取得 Ollama 可用模型列表"""
+    from core.ai_services.connections import validate_ai_base_url
+
     locale = get_config_locale()
     try:
         # 確保 URL 格式正確
         url = url.rstrip('/')
+        if validate_ai_base_url(url) is not None:
+            return {"success": False, "error": _config_text("ollama_models_failed", locale)}
         api_url = f"{url}/api/tags"
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
             resp = await client.get(api_url)
             resp.raise_for_status()
             data = resp.json()
@@ -783,8 +793,10 @@ class OllamaModelsRequest(BaseModel):
 
 @router.post("/ollama/models")
 async def post_ollama_models(request: OllamaModelsRequest) -> dict:
-    from core.ai_services.connections import fetch_provider_models, provider_base_url
+    from core.ai_services.connections import fetch_provider_models, provider_base_url, validate_ai_base_url
     config = await asyncio.to_thread(load_config)
+    if validate_ai_base_url(request.url.strip()) is not None:
+        return {"success": False, "error": _config_text("ollama_models_failed", get_config_locale(config))}
     stored_ollama = (config.get("translate") or {}).get("ollama") or {}
     key = resolve_secret_for_url(
         request.api_key,
@@ -815,16 +827,19 @@ _OLLAMA_TEST_ERRORS = {
 @router.post("/ollama/test")
 async def test_ollama_model(request: OllamaTestRequest) -> dict:
     """測試 Ollama 模型是否能正常回應（與搜尋頁真翻譯共用引擎請求）"""
+    from core.ai_services.connections import provider_base_url, validate_ai_base_url
+
     locale = get_config_locale()
     try:
         url = request.url.rstrip('/')
+        if validate_ai_base_url(url) is not None:
+            return {"success": False, "error": _config_text("ollama_test_failed", locale)}
 
         config = await asyncio.to_thread(load_config)
         locale = get_config_locale(config)
         if locale == "ja":
             return {"success": True, "result": "ja_skip"}
 
-        from core.ai_services.connections import provider_base_url
         stored_ollama = (config.get("translate") or {}).get("ollama") or {}
         key = resolve_secret_for_url(
             request.api_key,

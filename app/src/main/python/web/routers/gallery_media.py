@@ -12,10 +12,10 @@ import os
 import time
 from pathlib import Path
 from typing import List, Optional
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import Response, FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import Response, FileResponse, HTMLResponse
 
 from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, uri_to_local_fs_path
 from core.config import (
@@ -25,9 +25,10 @@ from core.config import (
     get_gallery_source_paths,
 )
 from core.database import get_db_path, VideoRepository
+from core.gallery_scanner import video_matches_scan_filters
 from core.i18n import SUPPORTED_LOCALES
 from core.multipart_group import resolve_group
-from core.video_extensions import get_proxy_extensions
+from core.video_extensions import get_proxy_extensions, get_video_extensions
 from core.readonly_paths import resolve_output_root
 from core import thumbnail_cache
 from core.logger import get_logger
@@ -37,6 +38,15 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/gallery", tags=["gallery"])
 
 _DEFAULT_LOAD_CONFIG = load_config
+_IMAGE_MIME = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+    '.tbn': 'image/jpeg',  # Kodi uses this suffix for JPEG covers.
+}
 
 
 def _read_config() -> dict:
@@ -121,21 +131,10 @@ def _image_whitelist_dirs(config: dict) -> List[str]:
     return dirs
 
 
+@router.head("/image")
 @router.get("/image")
 def get_image(path: str = Query(..., description="圖片路徑")):
     """代理圖片請求，解決 file:// 在 iframe 中無法載入的問題"""
-    from urllib.parse import unquote
-    from core.path_utils import normalize_path
-
-    # URL decode
-    path = unquote(path)
-
-    # 使用 path_utils 統一處理路徑轉換
-    try:
-        local_path = normalize_path(path)
-    except ValueError:
-        local_path = path  # 無法轉換時使用原路徑
-
     # 0. 字面式早退（PR#178 R2 缺陷C）：在任何 realpath 之前，用純字面（lexical）URI
     # 判斷來源是否已知斷線。safe_realpath 與 _dir_candidate_forms 都會對位在斷線來源上
     # 的路徑呼叫 os.path.realpath()（跑在 sync def 的 threadpool worker），滿頁封面請求
@@ -147,6 +146,8 @@ def get_image(path: str = Query(..., description="圖片路徑")):
     gallery_config = config.get('gallery', {})
     path_mappings = gallery_config.get('path_mappings', {})
 
+    local_path = uri_to_local_fs_path(path, path_mappings)
+
     from core.source_reachability import is_path_on_unreachable_source
     lexical_uri = to_file_uri(os.path.normpath(local_path), path_mappings)
     if is_path_on_unreachable_source(lexical_uri, gallery_config):
@@ -157,16 +158,7 @@ def get_image(path: str = Query(..., description="圖片路徑")):
 
     # 2. 副檔名白名單（只允許圖片格式）
     ext = os.path.splitext(local_path)[1].lower()
-    mime_types = {
-        '.jpg': 'image/jpeg',
-        '.jpeg': 'image/jpeg',
-        '.png': 'image/png',
-        '.gif': 'image/gif',
-        '.webp': 'image/webp',
-        '.bmp': 'image/bmp',
-        '.tbn': 'image/jpeg',  # Kodi ecosystem: JPEG with a .tbn suffix
-    }
-    if ext not in mime_types:
+    if ext not in _IMAGE_MIME:
         logger.warning("get_image: 拒絕非圖片副檔名請求 ext=%s", ext)
         return Response(status_code=403, content="不允許的檔案類型")
 
@@ -196,10 +188,10 @@ def get_image(path: str = Query(..., description="圖片路徑")):
     # 就已經先付過遠端成本，第二道也救不了牆），行為等同本 branch 之前。
 
     # 4. 檔案存在性
-    if not os.path.exists(local_path):
+    if not os.path.isfile(local_path):
         return Response(status_code=404, content="檔案不存在")
 
-    media_type = mime_types[ext]
+    media_type = _IMAGE_MIME[ext]
     return FileResponse(
         local_path,
         media_type=media_type,
@@ -207,12 +199,10 @@ def get_image(path: str = Query(..., description="圖片路徑")):
     )
 
 
+@router.head("/video")
 @router.get("/video")
 def get_video(request: Request, path: str = Query(..., description="影片路徑（file:/// URI 或 FS 路徑）")):
     """代理影片請求，解決瀏覽器無法開啟 file:/// URI 的問題"""
-    # URL decode
-    path = unquote(path)
-
     # TASK-91-T2b #12：config/gallery_config/path_mappings 搬到 local_path 計算之前，
     # 讓 uri_to_local_fs_path 取用得到 path_mappings（原本晚於 local_path 賦值，會 NameError）。
     config = _read_config()
@@ -247,7 +237,7 @@ def get_video(request: Request, path: str = Query(..., description="影片路徑
         return Response(status_code=403, content="路徑不在允許的資料夾範圍內")
 
     # 5. 檔案存在性
-    if not os.path.exists(local_path):
+    if not os.path.isfile(local_path):
         return Response(status_code=404, content="檔案不存在")
 
     # 6. MIME 類型映射
@@ -261,59 +251,7 @@ def get_video(request: Request, path: str = Query(..., description="影片路徑
     }
     media_type = video_mime.get(ext, 'application/octet-stream')
 
-    # 7. Range request 支援（影片 seek 必要）
-    file_size = os.path.getsize(local_path)
-    range_header = request.headers.get("range")
-
-    if range_header:
-        import re
-        range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
-        if range_match:
-            start = int(range_match.group(1))
-            end = int(range_match.group(2)) if range_match.group(2) else file_size - 1
-            end = min(end, file_size - 1)
-
-            # 無效 Range：start 超出檔案大小或 start > end
-            if start >= file_size or start > end:
-                return Response(
-                    status_code=416,
-                    headers={"Content-Range": f"bytes */{file_size}"},
-                )
-
-            chunk_size = end - start + 1
-
-            def iter_file():
-                with open(local_path, 'rb') as f:
-                    f.seek(start)
-                    remaining = chunk_size
-                    while remaining > 0:
-                        read_size = min(remaining, 65536)
-                        data = f.read(read_size)
-                        if not data:
-                            break
-                        remaining -= len(data)
-                        yield data
-
-            return StreamingResponse(
-                iter_file(),
-                status_code=206,
-                media_type=media_type,
-                headers={
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(chunk_size),
-                    "Content-Disposition": "inline",
-                },
-            )
-
-    # 無 Range：完整回傳
-    return FileResponse(
-        local_path, media_type=media_type,
-        headers={
-            "Content-Disposition": "inline",
-            "Accept-Ranges": "bytes",
-        },
-    )
+    return FileResponse(local_path, media_type=media_type, headers={"Content-Disposition": "inline"})
 
 
 def _render_player_html(
@@ -362,6 +300,7 @@ def _render_player_html(
 def video_player(
     path: str = Query(..., description="影片路徑（file:/// URI 或 FS 路徑）"),
     part: Optional[int] = Query(None, ge=1, description="要開始播放的分段（1 起算）"),
+    scan_filters: bool = False,
 ):
     """影片播放頁面 — 用 HTML5 <video> 標籤在新分頁播放"""
     from html import escape as html_escape
@@ -390,35 +329,42 @@ def video_player(
     gallery_config = config.get('gallery', {})
     path_mappings = gallery_config.get('path_mappings', {})
 
-    group = None
-    selected_member_index = 0
+    video = group = None
     try:
         db_path = get_db_path()
         if db_path.exists():
             repo = VideoRepository(db_path)
-            v = repo.get_by_path(path)
-            if v is not None:
-                group = resolve_group(repo, path, path_mappings, folder_source_uri=v.path)
-                if group is not None:
-                    selected_member_index = next(
-                        (
-                            index for index, member in enumerate(group.members)
-                            if member.path == v.path
-                        ),
-                        0,
-                    )
+            video = repo.get_by_path(path)
+            if video is not None:
+                group = resolve_group(repo, path, path_mappings, folder_source_uri=video.path)
     except Exception:
         logger.warning("video_player: 分組查詢失敗，退回單檔播放", exc_info=True)
-        group = None
 
-    if group is not None and len(group.members) > 1:
-        parts_urls = [f"/api/gallery/video?path={quote(m.path, safe='')}" for m in group.members]
+    members = group.members if group is not None else ([video] if video is not None else [])
+    part_tokens = group.part_tokens if group is not None else []
+    if scan_filters:
+        extensions = get_video_extensions(config)
+        min_size_bytes = gallery_config.get('min_size_mb', 0) * 1024 * 1024
+        eligible_indices = [
+            i for i, member in enumerate(members)
+            if video_matches_scan_filters(member, extensions, min_size_bytes)
+        ]
+        if not eligible_indices:
+            return HTMLResponse(content=hint_text_network, status_code=404)
+        members = [members[i] for i in eligible_indices]
+        part_tokens = [part_tokens[i] for i in eligible_indices] if part_tokens else []
+        if len(members) == 1:
+            video_url_safe = html_escape(f"/api/gallery/video?path={quote(members[0].path, safe='')}")
+
+    if len(members) > 1:
+        parts_urls = [f"/api/gallery/video?path={quote(m.path, safe='')}" for m in members]
+        selected_member_index = next((i for i, m in enumerate(members) if m.path == path), 0)
         data_parts_json = html_escape(
             json.dumps(parts_urls, separators=(',', ':')),
             quote=True,
         )
         data_part_tokens_json = html_escape(
-            json.dumps(group.part_tokens, separators=(',', ':')),
+            json.dumps(part_tokens, separators=(',', ':')),
             quote=True,
         )
         part_label_template = html_escape(i18n_t('showcase.video.part_progress', locale=html_lang), quote=True)
@@ -467,17 +413,6 @@ def video_player(
     ))
 
 
-# fallback 原圖用副檔名 → mime（thumb 端點不抄 get_image 的安全鏈，用 DB 背書）
-_THUMB_FALLBACK_MIME = {
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.png': 'image/png',
-    '.gif': 'image/gif',
-    '.webp': 'image/webp',
-    '.bmp': 'image/bmp',
-}
-
-
 def _serve_thumb_file(tf: Path, request: Request) -> Response:
     """serve 一個已存在的 thumb webp：強 ETag + no-cache + If-None-Match → 304。
 
@@ -508,7 +443,6 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
 
     P2-A（TASK-71c）：不呼叫 unquote(path)。FastAPI 已自動 decode query string 一次；
     再 unquote 造成 double-decode → 檔名含字面 % 的影片 key 失配 → 404。
-    get_image / get_video 的 unquote 是 pre-existing 不同建構鏈，留作 follow-up。
     """
     tf = thumbnail_cache.thumb_file_for(path)
 
@@ -534,22 +468,28 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
         return Response(status_code=404, content="無封面")
 
     # 路徑轉換一步（不疊 normalize_path）；DB 背書取代 realpath 安全鏈
-    # TASK-91-T2b #9：is_known_cover_path 內部用「不帶 path_mappings 的 to_file_uri」
-    # 跟 DB 存的 mapped-namespace URI 字面比對（round-trip 契約），若改餵反解後的本機
-    # 路徑進去，to_file_uri 落 fallback 分支產生四斜線怪字串、永遠比對不到 → 誤判
-    # 「封面不在快取記錄中」（本 task 發現的卡片未涵蓋 gap，見 report）。
-    # 修法：DB 背書比對維持用裸 uri_to_fs_path（與改動前行為等價，零回歸）；
-    # 反解只用在「即將真的碰磁碟」的 cover_fs（generate/fallback FileResponse/os.path.isfile）。
+    # + 圖片格式與目錄白名單驗證（R2-H11）
     config = _read_config()
     gallery_config = config.get('gallery', {})
     path_mappings = gallery_config.get('path_mappings', {})
     cover_fs_for_db = uri_to_fs_path(video.cover_path)  # uri-no-reverse: DB round-trip comparison-only (is_known_cover_path), real disk path uses uri_to_local_fs_path below  # db-ns-ok: _for_db, sourced from existing DB URI (uri_to_fs_path, not reverse-mapped), round-trips to mapped namespace
     if not repo.is_known_cover_path(cover_fs_for_db):
         return Response(status_code=404, content="封面不在快取記錄中")
-    cover_fs = uri_to_local_fs_path(video.cover_path, path_mappings)
+    cover_fs = safe_realpath(uri_to_local_fs_path(video.cover_path, path_mappings), "get_thumb")
+    cover_ext = os.path.splitext(cover_fs)[1].lower()
+    if cover_ext not in _IMAGE_MIME:
+        logger.warning("get_thumb: 拒絕非圖片副檔名請求 ext=%s", cover_ext)
+        return Response(status_code=403, content="不允許的檔案類型")
 
     from core.source_reachability import is_path_on_unreachable_source
     cover_uri = to_file_uri(cover_fs, path_mappings)
+    if not any(
+        is_path_under_dir(cover_uri, form)
+        for p in _image_whitelist_dirs(config)
+        for form in _dir_candidate_forms(p, path_mappings)
+    ):
+        logger.warning("get_thumb: 拒絕白名單外路徑請求 uri=%s", cover_uri)
+        return Response(status_code=403, content="路徑不在允許的資料夾範圍內")
     if is_path_on_unreachable_source(cover_uri, gallery_config):
         return Response(status_code=404, content="來源目前無法存取")
 
@@ -575,9 +515,17 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
             thumbnail_cache.invalidate(path)
             return Response(status_code=404, content="影片已不存在")
         # TASK-91-T2b #10：同函式同一個 path_mappings（上方 #9 已算好）
-        fresh_fs = uri_to_local_fs_path(fresh.cover_path, path_mappings)
+        fresh_fs = safe_realpath(uri_to_local_fs_path(fresh.cover_path, path_mappings), "get_thumb")
         if fresh_fs != cover_fs:
             thumbnail_cache.invalidate(path)
+            fresh_ext = os.path.splitext(fresh_fs)[1].lower()
+            fresh_uri = to_file_uri(fresh_fs, path_mappings)
+            if fresh_ext not in _IMAGE_MIME or not any(
+                is_path_under_dir(fresh_uri, form)
+                for p in _image_whitelist_dirs(config)
+                for form in _dir_candidate_forms(p, path_mappings)
+            ):
+                return Response(status_code=403, content="路徑不在允許的資料夾範圍內")
             cover_fs = fresh_fs
             # fall through 到 fallback：serve 當前封面（cover_fs 已重指）
         else:
@@ -595,7 +543,7 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
     if not os.path.isfile(cover_fs):
         return Response(status_code=404, content="封面檔不存在")
     ext = os.path.splitext(cover_fs)[1].lower()
-    media_type = _THUMB_FALLBACK_MIME.get(ext, "application/octet-stream")
+    media_type = _IMAGE_MIME[ext]
     return FileResponse(
         cover_fs,
         media_type=media_type,

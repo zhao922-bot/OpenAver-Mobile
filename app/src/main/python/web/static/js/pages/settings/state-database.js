@@ -2,6 +2,21 @@ export function stateDatabase() {
     return {
         restoringDatabase: false,
 
+        showDatabaseExportError(event) {
+            // Attachments stream to the browser. Only an error response loads in the frame.
+            const page = event.target.contentDocument;
+            const body = page?.body?.textContent?.trim();
+            if (!body) return;
+            let detail;
+            try {
+                detail = JSON.parse(body)?.detail;
+            } catch {
+                detail = null;
+            }
+            this.showToast(typeof detail === 'string' && detail
+                ? detail : window.t('runtime.database.export_failed'), 'error');
+        },
+
         async restoreDatabase(event) {
             const input = event.target;
             const file = input.files?.[0];

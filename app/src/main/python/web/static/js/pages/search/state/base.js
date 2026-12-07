@@ -5,7 +5,13 @@
 import { isFileSearching as isPathSearching } from '../batch-search-rules.js';
 import { organizeState } from '../blank-card-rules.js';
 
+const LOCAL_STATUS_BATCH_SIZE = 100;
+
 export function searchStateBase() {
+    let statusRequestSeq = 0;
+    const appliedMembership = new WeakMap();
+    const appliedLocalStatus = new WeakMap();
+
     return {
         // ===== Page State =====
         pageState: 'empty',  // 'empty' | 'loading' | 'result' | 'error'
@@ -350,78 +356,86 @@ export function searchStateBase() {
         },
 
         async checkLocalStatus(results) {
-            // 收集所有有效番號
-            const numberList = results
-                .map(r => r.number)
-                .filter(n => n);
-            const numbers = numberList.join(',');
+            const rid = this.requestId;
+            const sequence = ++statusRequestSeq;
+            const resultsByNumber = new Map();
+            for (const result of results) {
+                const number = result?.number;
+                if (!number) continue;
+                if (!resultsByNumber.has(number)) resultsByNumber.set(number, []);
+                resultsByNumber.get(number).push(result);
+            }
 
-            if (!numbers) return;
+            // Each endpoint advances its own ordering only for values it applies.
+            const applyBatch = (batch, applied, update) => {
+                if (rid !== this.requestId) return;
+                for (const [number, matches] of batch) {
+                    for (const result of matches) {
+                        if (result.number !== number || (applied.get(result) ?? 0) >= sequence) continue;
+                        if (update(result, number)) applied.set(result, sequence);
+                    }
+                }
+            };
 
-            // TASK-140-T5：membership hydration。
-            // 🔴 **兩件事都要獨立：發出要平行，「處理」也要平行**（Codex review P2）。
-            // 第一版先 await membership 再 await local-status——即使兩個 fetch 是平行發出的，
-            // **處理**仍串在同一條 async 序列上：membership 卡住不 resolve 時，local-status
-            // 明明早就回來了，寫 `_localStatus` 那段也永遠不會執行。
-            // 使用者後果與沒修之前一模一樣：**「本地已有」的紅框與播放鈕不會出現**，
-            // 使用者以為這片沒下載過，又去整理／下載一次。
-            // ⇒ 兩邊各自包成獨立的 async 任務，最後一起 await；任一邊卡住都不擋另一邊。
-            const membershipTask = (async () => {
+            const loadMembership = async (batch, numbers) => {
                 try {
-                    const membershipResp = await fetch('/api/wishlist/membership', {
+                    const resp = await fetch('/api/wishlist/membership', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ numbers: numberList }),
+                        body: JSON.stringify({ numbers }),
                     });
-                    if (!membershipResp.ok) {
-                        console.warn('[WishlistMembership] API 請求失敗:', membershipResp.status);
+                    if (!resp.ok) {
+                        console.warn('[WishlistMembership] API 請求失敗:', resp.status);
                         return;
                     }
-                    const membershipData = await membershipResp.json();
-                    results.forEach(result => {
-                        if (result.number) {
-                            result._wishlisted = membershipData[result.number];
-                        }
+                    const data = await resp.json();
+                    applyBatch(batch, appliedMembership, (result, number) => {
+                        const member = data?.[number];
+                        if (typeof member !== 'boolean') return false;
+                        result._wishlisted = member;
+                        return true;
                     });
                 } catch (err) {
                     console.error('[WishlistMembership] 查詢失敗:', err);
                 }
-            })();
+            };
 
-            const localStatusTask = (async () => {
+            const loadLocalStatus = async (batch, numbers) => {
                 try {
-                    const resp = await fetch(`/api/search/local-status?numbers=${encodeURIComponent(numbers)}`);
+                    const resp = await fetch(`/api/search/local-status?numbers=${encodeURIComponent(numbers.join(','))}`);
                     if (!resp.ok) {
                         console.warn('[LocalStatus] API 請求失敗:', resp.status);
                         return;
                     }
-
                     const data = await resp.json();
-
-                    // 更新搜尋結果的本地狀態
-                    results.forEach(result => {
-                        if (result.number) {
-                            result._localStatus = data[result.number] || data[result.number?.toUpperCase()];
-                        }
+                    const visibleResults = new Set(this.listMode === 'wishlist' ? [] : this.searchResults);
+                    const localMatches = new Set();
+                    applyBatch(batch, appliedLocalStatus, (result, number) => {
+                        const status = data?.[number] ?? data?.[number.toUpperCase()];
+                        if (typeof status?.exists !== 'boolean') return false;
+                        result._localStatus = status;
+                        if (status.exists && visibleResults.has(result)) localMatches.add(number);
+                        return true;
                     });
-
-                    // 收集有本地匹配的番號
-                    const localMatchNumbers = results
-                        .filter(r => r._localStatus?.exists)
-                        .map(r => r.number);
-
-                    // 觸發跨 scope 事件（通知 sidebar + 卡片）
-                    if (localMatchNumbers.length > 0) {
+                    if (localMatches.size > 0) {
                         window.dispatchEvent(new CustomEvent('search:local-match', {
-                            detail: { numbers: localMatchNumbers }
+                            detail: { numbers: [...localMatches] }
                         }));
                     }
                 } catch (err) {
                     console.error('[LocalStatus] 查詢失敗:', err);
                 }
-            })();
+            };
 
-            await Promise.all([membershipTask, localStatusTask]);
+            // Process each response independently so a slow wishlist lookup cannot delay playback badges.
+            const entries = [...resultsByNumber];
+            const tasks = [];
+            for (let i = 0; i < entries.length; i += LOCAL_STATUS_BATCH_SIZE) {
+                const batch = entries.slice(i, i + LOCAL_STATUS_BATCH_SIZE);
+                const numbers = batch.map(([number]) => number);
+                tasks.push(loadMembership(batch, numbers), loadLocalStatus(batch, numbers));
+            }
+            await Promise.all(tasks);
         },
 
         translateAllButtonText() {

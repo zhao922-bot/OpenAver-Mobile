@@ -88,6 +88,16 @@ class LibraryRevisionNotifier extends Notifier<int> {
   int build() => 0;
 
   void bump() => state = state + 1;
+
+  // A write can finish after its initiating route closes or the server changes.
+  bool Function() refreshOnCommit(ApiClient api) {
+    final owner = ref;
+    return () {
+      if (!owner.mounted || !identical(owner.read(apiClientProvider), api)) return false;
+      bump();
+      return true;
+    };
+  }
 }
 
 final libraryRevisionProvider = NotifierProvider<LibraryRevisionNotifier, int>(

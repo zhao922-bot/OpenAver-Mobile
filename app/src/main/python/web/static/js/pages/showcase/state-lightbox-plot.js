@@ -253,10 +253,12 @@ export function stateLightboxPlot() {
                     || typeof translationData.result !== 'string'
                     || !translationData.result
                 ) {
-                    this.showToast(
-                        window.t(translateFailureToastKey(translationData.reason)),
-                        'error',
-                    );
+                    const message = translationData.reason === 'truncated'
+                        && typeof translationData.message === 'string'
+                        && translationData.message
+                        ? translationData.message
+                        : window.t(translateFailureToastKey(translationData.reason));
+                    this.showToast(message, 'error');
                     return;
                 }
                 const translated = translationData.result;

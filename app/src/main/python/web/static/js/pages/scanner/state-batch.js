@@ -647,12 +647,18 @@ export function stateBatch() {
             }
         },
 
-        _setPendingPlotTranslation(value) {
-            const batchId = value?.batch_id || this.pendingPlotTranslation?.batch_id;
+        _setPendingPlotTranslation(value, explicitBatchId = null) {
+            const batchId = value?.batch_id || explicitBatchId || this.pendingPlotTranslation?.batch_id;
             if (value) value = {...this.pendingPlotTranslations.find(b=>b.batch_id === batchId), ...value};
             this.pendingPlotTranslations = this.pendingPlotTranslations.filter(b=>b.batch_id !== batchId);
             if (value) this.pendingPlotTranslations.unshift(value);
-            this.pendingPlotTranslation = value;
+            if (value) {
+                if (!explicitBatchId || !this.pendingPlotTranslation || this.pendingPlotTranslation.batch_id === batchId) {
+                    this.pendingPlotTranslation = value;
+                }
+            } else if (!batchId || this.pendingPlotTranslation?.batch_id === batchId) {
+                this.pendingPlotTranslation = null;
+            }
             this._savePendingPlotTranslations();
         },
 
@@ -669,6 +675,8 @@ export function stateBatch() {
 
         async runPlotTranslation() {
             if (this.isBusy || !this.pendingPlotTranslation) return;
+            const batch = this.pendingPlotTranslation;
+            const batchId = batch.batch_id;
             if (this.config?.translate?.enabled !== true) {
                 this.showToast(window.t('scanner.plot_flow.enable_translation'), 'warn');
                 return;
@@ -676,17 +684,17 @@ export function stateBatch() {
             this.plotTranslationConfirmOpen = false;
             const event = await this._runBackfillStream({
                 url: '/api/gallery/translate-backfilled-plots',
-                body: {batch_id:this.pendingPlotTranslation.batch_id},
+                body: {batch_id: batchId},
                 taskState: 'plotTranslating', taskKind: 'plot-translate',
                 startStatus: window.t('scanner.plot_flow.translating'),
-                total: this.pendingPlotTranslation.count,
+                total: batch.count,
                 doneToastKey: 'scanner.plot_flow.translated', mixedToastKey: 'scanner.plot_flow.translation_mixed',
                 errorText: window.t('scanner.plot_flow.translation_error'),
             });
-            if (event?.code === 'batch_missing') this._setPendingPlotTranslation(null);
+            if (event?.code === 'batch_missing') this._setPendingPlotTranslation(null, batchId);
             if (event?.type === 'done' && !event.cancelled) {
-                if (!event.summary?.failed) this._setPendingPlotTranslation(null);
-                else this._setPendingPlotTranslation({...this.pendingPlotTranslation,count:event.summary.failed});
+                if (!event.summary?.failed) this._setPendingPlotTranslation(null, batchId);
+                else this._setPendingPlotTranslation({...batch, count: event.summary.failed}, batchId);
             }
         },
 

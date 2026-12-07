@@ -68,6 +68,15 @@
  from typing import Any
  
  import httpx
+@@ -20,7 +21,7 @@
+ ANTHROPIC_VERSION = "2023-06-01"
+ DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5"
+ MAX_TOKENS = 1024
+-_ILLEGAL_KEY_MESSAGE = "API Key contains illegal characters (whitespace/newline)"
++_ILLEGAL_KEY_MESSAGE = "API Key contains illegal characters (invalid header value)"
+ 
+ 
+ class AnthropicError(TranslateError):
 @@ -46,18 +47,58 @@
  
  def build_headers(api_key: str) -> dict[str, str]:
@@ -131,7 +140,17 @@
      }
  
  
-@@ -146,14 +187,20 @@
+@@ -77,7 +118,8 @@
+             "response missing content list",
+         )
+ 
+-    parts = [b.get("text", "") for b in content if b.get("type") == "text"]
++    parts = [b["text"] for b in content
++             if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
+     text = "".join(parts).strip()
+     if not text:
+         raise _log_and_build_error("empty_response", None, "", "empty text content")
+@@ -146,14 +188,20 @@
      prompt: str,
      *,
      timeout: float,
@@ -141,20 +160,31 @@
      """POST /v1/messages；成功回非空 str，失敗拋 AnthropicError。"""
      headers = build_headers(api_key)
 -    payload = build_translate_payload(model, prompt)
+-    try:
+-        async with httpx.AsyncClient(timeout=timeout) as client:
 +    payload = build_translate_payload(
 +        model,
 +        prompt,
 +        max_tokens=max_tokens,
 +    )
-     try:
-         async with httpx.AsyncClient(timeout=timeout) as client:
++    try:
++        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
              resp = await client.post(
 -                f"{ANTHROPIC_BASE_URL}/v1/messages",
 +                f"{base_url.rstrip('/')}/v1/messages",
                  headers=headers,
                  json=payload,
              )
-@@ -204,13 +251,64 @@
+@@ -164,7 +212,7 @@
+             "",
+             str(e),
+         ) from e
+-    except httpx.LocalProtocolError:
++    except (httpx.LocalProtocolError, UnicodeEncodeError):
+         # 金鑰含空白／換行 → h11 拒送；str(e) 內含金鑰，絕不可進 message／log
+         raise _log_and_build_error(
+             "auth_failed",
+@@ -204,13 +252,64 @@
      return extract_text(data)
  
  
@@ -173,7 +203,7 @@
 +    headers = build_headers(api_key)
 +    payload = build_vision_payload(model, system, user_text, image_data_uri)
 +    try:
-+        async with httpx.AsyncClient(timeout=timeout) as client:
++        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
 +            resp = await client.post(
 +                f"{base_url.rstrip('/')}/v1/messages",
 +                headers=headers,
@@ -183,7 +213,7 @@
 +        raise _log_and_build_error(
 +            "connection_timeout", None, "", str(e)
 +        ) from e
-+    except httpx.LocalProtocolError:
++    except (httpx.LocalProtocolError, UnicodeEncodeError):
 +        raise _log_and_build_error(
 +            "auth_failed",
 +            None,
@@ -214,13 +244,23 @@
      """GET /v1/models?limit=1000；回原始 dict；has_more 只 warning 不翻頁。"""
      headers = build_headers(api_key)
      try:
-         async with httpx.AsyncClient(timeout=timeout) as client:
+-        async with httpx.AsyncClient(timeout=timeout) as client:
++        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
              resp = await client.get(
 -                f"{ANTHROPIC_BASE_URL}/v1/models",
 +                f"{base_url.rstrip('/')}/v1/models",
                  headers=headers,
                  params={"limit": 1000},
              )
+@@ -221,7 +320,7 @@
+             "",
+             str(e),
+         ) from e
+-    except httpx.LocalProtocolError:
++    except (httpx.LocalProtocolError, UnicodeEncodeError):
+         # 金鑰含空白／換行 → h11 拒送；str(e) 內含金鑰，絕不可進 message／log
+         raise _log_and_build_error(
+             "auth_failed",
 --- /dev/null
 +++ b/core/ai_services/__init__.py
 @@ -0,0 +1,4 @@
@@ -230,9 +270,13 @@
 +"""
 --- /dev/null
 +++ b/core/ai_services/connections.py
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,135 @@
 +"""Connection defaults and one-time migration for independent AI services."""
 +from __future__ import annotations
++
++import ipaddress
++import socket
++from urllib.parse import urlsplit
 +
 +DEFAULT_BASE_URLS = {
 +    "ollama": "http://localhost:11434",
@@ -241,6 +285,69 @@
 +    "openai_official": "https://api.openai.com/v1",
 +    "openai": "",
 +}
++
++_BLOCKED_METADATA_HOSTS = frozenset({
++    "metadata.google.internal",
++    "metadata.goog",
++    "instance-data",
++    "metadata",
++})
++
++
++def _is_unsafe_ai_ip(addr) -> bool:
++    addr = getattr(addr, "ipv4_mapped", None) or addr
++    return (
++        addr.is_link_local
++        or addr.is_unspecified
++        or addr.is_multicast
++        or addr.is_reserved
++    )
++
++
++def validate_ai_base_url(url: str) -> str | None:
++    """Validate an AI/translate endpoint URL while allowing local loopback/LAN servers."""
++    raw = (url or "").strip()
++    if not raw:
++        return "invalid_url"
++    try:
++        parsed = urlsplit(raw)
++        scheme = parsed.scheme.lower()
++        host = parsed.hostname
++        _ = parsed.port
++    except (ValueError, AttributeError, TypeError):
++        return "invalid_url"
++    if scheme not in ("http", "https") or not host:
++        return "invalid_url"
++    if not host.isascii():
++        return "invalid_url"
++    if parsed.username or parsed.password or parsed.query or parsed.fragment:
++        return "invalid_url"
++    if "\\" in parsed.netloc:
++        return "invalid_url"
++    host_lower = host.rstrip(".").lower()
++    if host_lower in _BLOCKED_METADATA_HOSTS:
++        return "invalid_url"
++    try:
++        literal = ipaddress.ip_address(host_lower)
++    except ValueError:
++        literal = None
++    if literal is not None:
++        return "invalid_url" if _is_unsafe_ai_ip(literal) else None
++    if host_lower in ("localhost",) or host_lower.endswith(".localhost"):
++        return None
++    try:
++        infos = socket.getaddrinfo(host_lower, None)
++    except (OSError, UnicodeError):
++        return None
++    for info in infos:
++        text = str(info[4][0]).split("%", 1)[0]
++        try:
++            addr = ipaddress.ip_address(text)
++        except ValueError:
++            continue
++        if _is_unsafe_ai_ip(addr):
++            return "invalid_url"
++    return None
 +
 +
 +def provider_base_url(provider: str, config: dict) -> str:
@@ -271,9 +378,12 @@
 +    """Query only the supplied connection; never read another feature's config."""
 +    import httpx
 +    from core import anthropic_client, gemini_client
++    from core.cloud_translate import build_error
++    if validate_ai_base_url(base_url) is not None:
++        raise ValueError("invalid_url")
 +    if provider == "claude":
 +        data = await anthropic_client.list_models(api_key, timeout=10, base_url=base_url)
-+        items = data.get("data", [])
++        items = data.get("data") or []
 +        return sorted({str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")})
 +    base = base_url.rstrip("/")
 +    if provider == "gemini":
@@ -282,13 +392,19 @@
 +    else:
 +        url = base + ("/api/tags" if provider == "ollama" else "/models")
 +        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-+    async with httpx.AsyncClient(timeout=10) as client:
-+        response = await client.get(url, headers=headers)
++    async with httpx.AsyncClient(timeout=10, follow_redirects=False) as client:
++        try:
++            response = await client.get(url, headers=headers)
++        except (httpx.LocalProtocolError, UnicodeEncodeError):
++            raise build_error(provider, "auth_failed", None, "invalid_api_key_format",
++                              "API key contains an invalid header character") from None
 +        response.raise_for_status()
 +    data = response.json()
++    if data is None:
++        return []
 +    field = "models" if provider in ("gemini", "ollama") else "data"
 +    key = "name" if field == "models" else "id"
-+    return sorted({str(item[key]).removeprefix("models/") for item in data.get(field, [])
++    return sorted({str(item[key]).removeprefix("models/") for item in (data.get(field) or [])
 +                   if isinstance(item, dict) and item.get(key)})
 --- /dev/null
 +++ b/core/ai_services/backfill_state.py
@@ -2866,7 +2982,7 @@
 +    return EmbeddingMatrixCache.get(state["model"], state["dim"], db_path)
 --- /dev/null
 +++ b/core/ai_services/post_ingest.py
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,466 @@
 +"""Best-effort AI post-processing after a video is written to the library.
 +
 +The ingest path must never fail because an optional AI service is unavailable.
@@ -3143,6 +3259,7 @@
 +    if issue is not None:
 +        return issue
 +
++    orig_by_path = {member.path: member for member in ctx.members}
 +    mappings = _path_mappings(ctx.cfg)
 +    with hold_nfo_write():
 +        repo = VideoRepository()
@@ -3153,7 +3270,8 @@
 +            return "stale_group"
 +        for member in fresh_group:
 +            fresh = repo.get_by_path(member.path)
-+            if _row_stale(fresh, member):
++            orig = orig_by_path.get(member.path)
++            if orig is None or _row_stale(fresh, orig):
 +                return "stale_row"
 +            result = apply_title_writeback(
 +                repo,
@@ -5678,7 +5796,7 @@
  )
  
  # CD-114c-2: U+2022 BULLET × 4 (not ASCII *, not U+25CF).
-@@ -34,6 +40,48 @@
+@@ -34,6 +40,101 @@
      if len(value) <= 4:
          return _MASK4
      return _MASK4 + value[-4:]
@@ -5724,6 +5842,59 @@
 +            return stored
 +        return ""
 +    return incoming
++
++
++def resolve_config_secret_for_url(
++    incoming: str,
++    stored: str,
++    target_url: str,
++    stored_url: str,
++) -> str:
++    """Resolve an opaque secret in config persistence (empty string clears)."""
++    if not incoming:
++        return ""
++    if is_masked_placeholder(incoming) or (stored and incoming == mask_secret(stored)):
++        target_origin = secret_origin(target_url)
++        stored_origin = secret_origin(stored_url)
++        if stored and target_origin is not None and target_origin == stored_origin:
++            return stored
++        return ""
++    return incoming
++
++
++def secret_effective_url(cfg: dict, dotted: str) -> str:
++    """Return the effective service base URL associated with a secret field."""
++    from core.ai_services.connections import provider_base_url
++
++    if not isinstance(cfg, dict):
++        return ""
++    translate = cfg.get("translate") or {}
++    ai_services = cfg.get("ai_services") or {}
++    if dotted == "translate.ollama.api_key":
++        return provider_base_url("ollama", translate.get("ollama") or {})
++    if dotted == "translate.gemini.api_key":
++        return provider_base_url("gemini", translate.get("gemini") or {})
++    if dotted == "translate.openai.api_key":
++        return provider_base_url("openai", translate.get("openai") or {})
++    if dotted == "translate.openai_official.api_key":
++        return provider_base_url("openai_official", translate.get("openai_official") or {})
++    if dotted == "translate.claude.api_key":
++        return provider_base_url("claude", translate.get("claude") or {})
++    if dotted == "metatube.token":
++        return str((cfg.get("metatube") or {}).get("url") or "").strip().rstrip("/")
++    if dotted == "ai_services.image_similar.api_key":
++        return str((ai_services.get("image_similar") or {}).get("url") or "").strip().rstrip("/")
++    if dotted == "ai_services.faces.api_key":
++        return str((ai_services.get("faces") or {}).get("url") or "").strip().rstrip("/")
++    if dotted == "ai_services.tags.api_key":
++        tags = ai_services.get("tags") or {}
++        provider = str(tags.get("provider") or "").strip()
++        raw_base = str(tags.get("base_url") or tags.get("url") or "")
++        return provider_base_url(
++            provider,
++            {"url": raw_base, "base_url": raw_base},
++        )
++    return ""
  
  
  def resolve_secret(incoming: str, stored: str) -> str:
@@ -6008,12 +6179,8 @@
 +        return self._rank_fused(target, top_k, vectors)
 --- /dev/null
 +++ b/core/user_tags_write.py
-@@ -0,0 +1,177 @@
-+"""user_tags_write.py — 共用 user_tags 寫入（DB + NFO），鎖內讀→算→寫。
-+
-+TASK-188b-T2a：從 web.routers.collection.post_user_tags 步驟 2–5 抽出。
-+燈箱／助理與之後 AI 標記共用同一條寫入路徑。
-+"""
+@@ -0,0 +1,187 @@
++"""Shared manual and AI user-tag edits for the database and its NFO sidecar."""
 +
 +from __future__ import annotations
 +
@@ -6021,21 +6188,29 @@
 +from contextlib import contextmanager
 +from dataclasses import dataclass, field
 +from pathlib import Path
-+from typing import Callable, List
 +
++from core.database import Video
++from core.favorite_scan import resolve_favorite_folder
 +from core.logger import get_logger
-+from core.nfo_utils import find_sidecar_nfos
-+from core.path_utils import uri_to_local_fs_path
-+from core.readonly_paths import resolve_owning_output_root
++from core.nfo_locator import (
++    checked_nfo,
++    locate_output_nfo,
++    resolve_library_media,
++    resolve_output_nfo_dir,
++    writable_nfo,
++)
++from core.readonly_paths import resolve_output_root
++from core.scrapers.utils import extract_number
++from core.video_extensions import get_video_extensions
 +
 +logger = get_logger(__name__)
 +
-+_LOCK = threading.Lock()
++_LOCK = threading.RLock()
 +
 +
 +@contextmanager
 +def hold_nfo_write():
-+    """持有 NFO 寫入鎖（與 apply_user_tags 同一把 _LOCK）；不可重入，勿在內層再呼叫 apply_user_tags。"""
++    """Serialize tag edits and NFO publication in this process."""
 +    with _LOCK:
 +        yield
 +
@@ -6044,68 +6219,46 @@
 +class ApplyResult:
 +    ok: bool
 +    error: str = ""
-+    user_tags: List[str] = field(default_factory=list)
-+    added: List[str] = field(default_factory=list)
++    user_tags: list[str] = field(default_factory=list)
++    added: list[str] = field(default_factory=list)
 +    nfo_updated: bool = False
 +    readonly_no_output: bool = False
 +    nfo_write_blocked: bool = False
++    invalid_path: bool = False
 +
 +
-+def _merge_user_tags(existing: List[str], add: List[str], remove: List[str]) -> List[str]:
-+    """去重合併（remove 優先），與今天 post_user_tags 逐式相同。"""
-+    seen_add = set()
-+    unique_add = []
-+    for t in add:
-+        if t not in seen_add:
-+            seen_add.add(t)
-+            unique_add.append(t)
-+    after_add = existing + [t for t in unique_add if t not in existing]
-+    return [t for t in after_add if t not in remove]
++def _merge_user_tags(existing: list[str], add: list[str], remove: list[str]) -> list[str]:
++    unique_add = dict.fromkeys(add)
++    after_add = existing + [tag for tag in unique_add if tag not in existing]
++    return [tag for tag in after_add if tag not in remove]
 +
 +
-+def _write_nfo(
-+    *,
-+    nfo_writer: Callable,
-+    is_readonly: bool,
-+    video,
-+    local_fs_path: str,
-+    path_mappings: dict,
-+    merged: List[str],
-+) -> tuple[bool, bool]:
-+    """兩個 NFO 分支（唯讀輸出夾／一般 sidecar）。回 (nfo_updated, nfo_exists)。"""
-+    nfo_updated = False
-+    nfo_exists = False
-+    if is_readonly:
-+        # 樁列（從未成功 produce、輸出夾沒有東西）直接跳過，nfo_updated 維持 False
-+        if video.output_dir:
-+            try:
-+                out_fs = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-+                nfo_candidates = sorted(
-+                    (
-+                        p
-+                        for p in out_fs.iterdir()
-+                        if p.is_file() and p.suffix.lower() == ".nfo"
-+                    ),
-+                    key=lambda p: p.name.casefold(),
-+                )
-+                # 份數不是恰好一份時不猜（full-mode produce 是 holistic，正常恰有一份）
-+                if len(nfo_candidates) == 1:
-+                    nfo_updated = nfo_writer(str(nfo_candidates[0]), merged)
-+            except Exception as e:
-+                logger.warning("[user-tags] 唯讀輸出夾 NFO 寫入失敗（忽略）: %s", e)
-+    else:
-+        try:
-+            nfo_matches = find_sidecar_nfos(local_fs_path)
-+            nfo_path = (
-+                str(nfo_matches[0])
-+                if nfo_matches
-+                else str(Path(local_fs_path).with_suffix(".nfo"))
-+            )
-+            nfo_exists = Path(nfo_path).exists()
-+            nfo_updated = nfo_writer(nfo_path, merged)
-+        except Exception as e:
-+            logger.warning("[user-tags] NFO 寫入失敗（忽略）: %s", e)
-+    return nfo_updated, nfo_exists
++def _create_stub(repo, file_path: str, media: Path, local_fs_path: str) -> str:
++    if not media.is_file():
++        return "檔案不存在"
++    try:
++        stat = media.stat()
++        mtime, size_bytes = stat.st_mtime, stat.st_size
++    except OSError:
++        mtime, size_bytes = 0.0, 0
++
++    name = Path(local_fs_path)
++    try:
++        repo.upsert(Video(
++            path=file_path,
++            number=extract_number(name.name) or "",
++            title=name.stem,
++            mtime=mtime,
++            size_bytes=size_bytes,
++        ))
++    except Exception as e:
++        logger.warning("[user-tags] 建立 stub 紀錄失敗: %s", e)
++        return "建立 DB 紀錄失敗"
++    return ""
++
++
++def _invalid_path() -> ApplyResult:
++    return ApplyResult(ok=False, error="路徑不在允許的資料夾範圍內", invalid_path=True)
 +
 +
 +def apply_user_tags(
@@ -6119,76 +6272,104 @@
 +    ai_tagged=False,
 +    nfo_writer=None,
 +    add_filter=None,
++    create_stub=False,
++    repo_factory=None,
++    resolve_favorites=resolve_favorite_folder,
 +) -> ApplyResult:
-+    """讀現有標籤→合併→寫 DB→寫 NFO（鎖內）。
++    """Authorize, read, merge, and persist one tag edit under the NFO write lock.
 +
-+    nfo_writer：None → core.nfo_updater.update_nfo_user_tags；
-+    路由傳入 update_nfo_user_tags 以保住既有 patch 目標名。
-+    add_filter：None 或 callable(video) -> list[str]；鎖內以最新 video 呼叫，
-+    回傳值併入 add。它自己拋例外時原樣往外拋（此時尚未寫 DB）。
++    The manual route can defer opening the repository until path authorization
++    and allow insertion of a stub for a file it has not scanned yet.
 +    """
 +    if nfo_writer is None:
 +        from core.nfo_updater import update_nfo_user_tags as nfo_writer
 +
-+    path_mappings = config.get("gallery", {}).get("path_mappings", {}) or {}
++    path_mappings = (config.get("gallery") or {}).get("path_mappings") or {}
++    favorite = (config.get("search") or {}).get("favorite_folder")
++    with hold_nfo_write():
++        nfo = nfo_error = None
++        try:
++            favorite_root = resolve_favorites(config) if isinstance(favorite, str) and favorite.strip() else ""
++            media, root, source = resolve_library_media(
++                local_fs_path, config, path_mappings, favorite_root=favorite_root,
++                allow_unconfigured=not (create_stub or ai_tagged),
++            )
++            is_readonly = bool(source and source.readonly)
++            if not is_readonly:
++                nfo, nfo_error = writable_nfo(media, root, get_video_extensions(config))
++        except (ValueError, OSError, RuntimeError):
++            return _invalid_path()
 +
-+    with _LOCK:
++        if repo_factory is not None:
++            repo = repo_factory()
 +        video = repo.get_by_path(file_path)
++        if is_readonly and video is not None and video.output_dir:
++            output_root = resolve_output_root(source, config)
++            if output_root:
++                try:
++                    folder, output_root = resolve_output_nfo_dir(video.output_dir, (output_root,), path_mappings)
++                    nfo, nfo_error = locate_output_nfo(
++                        video, Path(local_fs_path).name, folder, output_root,
++                        repo=repo, file_path=file_path, mappings=path_mappings,
++                    )
++                except (ValueError, OSError, RuntimeError):
++                    return _invalid_path()
++
 +        if video is None:
-+            return ApplyResult(ok=False, error="找不到影片紀錄")
++            if not create_stub:
++                return ApplyResult(ok=False, error="找不到影片紀錄")
++            error = _create_stub(repo, file_path, media, local_fs_path)
++            if error:
++                return ApplyResult(ok=False, error=error)
++            video = repo.get_by_path(file_path)
++            if video is None:
++                return ApplyResult(ok=False, error="建立 DB 紀錄失敗")
 +
 +        existing = list(video.user_tags)
-+        to_add = list(add) + (list(add_filter(video)) if add_filter is not None else [])
++        to_add = list(add)
++        if add_filter is not None:
++            to_add.extend(add_filter(video))
 +        merged = _merge_user_tags(existing, to_add, remove)
-+        added = [t for t in merged if t not in existing]
-+
-+        updated = repo.update_user_tags(file_path, merged, ai_tagged=ai_tagged)
-+        if not updated:
++        added = [tag for tag in merged if tag not in existing]
++        # Saving tags takes precedence over tags in the sidecar seen by this edit,
++        # even if replacing that sidecar fails. Leave the metadata mtime alone.
++        options = {"ai_tagged": True} if ai_tagged else {}
++        if nfo is not None and nfo_error is None:
++            try:
++                options["nfo_user_tags_mtime"] = nfo.stat().st_mtime
++            except OSError:
++                pass
++        if not repo.update_user_tags(file_path, merged, **options):
 +            return ApplyResult(ok=False, error="DB 更新失敗")
-+
 +        if ai_tagged and merged == existing:
-+            return ApplyResult(
-+                ok=True,
-+                user_tags=merged,
-+                added=[],
-+                nfo_updated=False,
-+                readonly_no_output=False,
-+                nfo_write_blocked=False,
-+            )
++            return ApplyResult(ok=True, user_tags=merged)
 +
-+        # Surgical NFO update — 唯讀來源改寫輸出夾那份，來源零寫入（CD-143-4）
-+        is_readonly = resolve_owning_output_root(file_path, config) is not None
-+        nfo_updated, nfo_exists = _write_nfo(
-+            nfo_writer=nfo_writer,
-+            is_readonly=is_readonly,
-+            video=video,
-+            local_fs_path=local_fs_path,
-+            path_mappings=path_mappings,
-+            merged=merged,
++        nfo_updated = False
++        if nfo is not None and nfo_error is None:
++            try:
++                target = checked_nfo(nfo, nfo.parent)
++                nfo_updated = nfo_writer(str(target), merged)
++            except Exception as e:
++                logger.warning("[user-tags] NFO 寫入失敗（忽略）: %s", e)
++            if nfo_updated:
++                try:
++                    repo.record_nfo_user_tags_mtime(file_path, target.stat().st_mtime)
++                except Exception as e:
++                    logger.warning("[user-tags] NFO 標籤時間戳更新失敗: %s", e)
++        nfo_exists = nfo_error in ("nfo_ambiguous", "nfo_unreadable") or (
++            nfo is not None and nfo_error is None
 +        )
-+
-+        # readonly_no_output 是**導出的**，不是逐個失敗分支去設的（Codex PR #179 round 2）。
-+        # 上一輪的修法是「例外路徑補一個 readonly_no_output = True」，下一輪就被找到第四種
-+        # 失敗形狀：輸出夾恰有一份 NFO 但它壞掉／glob 之後消失時，`update_nfo_user_tags`
-+        # 是 **catch 後回 False**（`core/nfo_updater.py:50`）不是 raise ⇒ 三個分支一個都沒中，
-+        # 而標籤其實只進了 DB。列舉失敗分支這個形狀本身會一直生出下一個洞。
-+        #
-+        # 這個旗標要講的事情只有一句：**唯讀來源的片，媒體伺服器讀的那份 NFO 這次沒有更新。**
-+        # 那就直接從結果導出。`update_nfo_user_tags` 的 False 只有「檔案不存在」與「解析／
-+        # 寫入失敗」兩種來源（沒有「不需要改所以回 False」），所以不會誤報。
-+        readonly_no_output = is_readonly and not nfo_updated
-+        nfo_write_blocked = (not is_readonly) and nfo_exists and not nfo_updated
 +        return ApplyResult(
 +            ok=True,
 +            user_tags=merged,
 +            added=added,
 +            nfo_updated=nfo_updated,
-+            readonly_no_output=readonly_no_output,
-+            nfo_write_blocked=nfo_write_blocked,
++            readonly_no_output=is_readonly and not nfo_updated,
++            nfo_write_blocked=not is_readonly and nfo_exists and not nfo_updated,
 +        )
 --- /dev/null
 +++ b/web/routers/ai_services.py
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,335 @@
 +"""AI services endpoints for embeddings samples and consistency test (186-T3 / 187-T1).
 +
 +- GET  /api/ai/sample/embeddings
@@ -6215,6 +6396,7 @@
 +from pydantic import BaseModel, Field
 +
 +from core.ai_services import faces_recompute, faces_state, similar_index, similar_state
++from core.ai_services.connections import validate_ai_base_url
 +from core.ai_services.samples import (
 +    DIFF_MAX,
 +    DIM_MAX,
@@ -6361,6 +6543,8 @@
 +        except ValueError:
 +            last = None
 +    degraded = bool(snap["degraded"])
++    faces_cfg = (config.get("ai_services") or {}).get("faces") or {}
++    out["provider"] = str(faces_cfg.get("provider") or "endpoint")
 +    out["using"] = "external" if (active and not degraded) else "local"
 +    out["observed"] = snap["observed_model"] is not None or last is not None
 +    out["last_success_at"] = last
@@ -6397,6 +6581,8 @@
 +    req = body or SimilarTestRequest()
 +    config = await asyncio.to_thread(load_config)
 +    cfg = _resolve_similar_cfg(req, config)
++    if validate_ai_base_url(cfg.url) is not None:
++        return {"ok": False, "elapsed_ms": 0, "kind": "connection", "check": "url"}
 +    result = await asyncio.to_thread(run_consistency_test, cfg)
 +    if _is_stored_target(cfg, config):
 +        await asyncio.to_thread(_observe_test_result, result)
@@ -6461,6 +6647,8 @@
 +    req = body or FacesTestRequest()
 +    config = await asyncio.to_thread(load_config)
 +    cfg = _resolve_faces_cfg(req, config)
++    if validate_ai_base_url(cfg.url) is not None:
++        return {"ok": False, "elapsed_ms": 0, "kind": "connection", "check": "url", "boxes": [], "detection_verified": False}
 +    kwargs = {"image_data_uri": req.image_data_uri} if req.image_data_uri else {}
 +    result = await asyncio.to_thread(run_faces_test, cfg, **kwargs)
 +    if _is_stored_faces_target(cfg, config):
@@ -6483,6 +6671,8 @@
 +    from core.ai_services.cloud_protocols import endpoint_url
 +    cfg = _resolve_faces_cfg(body, await asyncio.to_thread(load_config))
 +    if cfg.provider != "openai":
++        return {"success": False, "models": []}
++    if validate_ai_base_url(cfg.url) is not None:
 +        return {"success": False, "models": []}
 +    try:
 +        base = endpoint_url(cfg.url, "/chat/completions").removesuffix("/chat/completions")
@@ -6517,7 +6707,7 @@
 +    return await asyncio.to_thread(faces_recompute.start_rebuild)
 --- /dev/null
 +++ b/web/routers/ai_tags.py
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,349 @@
 +"""AI tags HTTP endpoints (TASK-188b-T9a / CD-188b-15)."""
 +
 +from __future__ import annotations
@@ -6596,20 +6786,30 @@
 +    base_url: Optional[str] = None
 +
 +
++def _tags_conn_url(provider: str, tags: dict) -> str:
++    from core.ai_services.connections import provider_base_url
++
++    raw = str(tags.get("base_url") or tags.get("url") or "")
++    return provider_base_url(provider, {"url": raw, "base_url": raw})
++
++
 +def _tags_connection_config(body: TagsTestRequest):
-+    from core.ai_services.connections import migrate_tags_connection, provider_base_url
++    from core.ai_services.connections import migrate_tags_connection
++
 +    config = copy.deepcopy(load_config())
 +    migrate_tags_connection(config)
 +    tags = config["ai_services"]["tags"]
 +    stored_provider = str(tags.get("provider") or "")
-+    stored_url = provider_base_url(stored_provider, tags)
++    stored_url = _tags_conn_url(stored_provider, tags)
 +    stored_key = str(tags.get("api_key") or "")
 +    for name in ("provider", "model", "base_url"):
 +        value = getattr(body, name)
 +        if value is not None:
 +            tags[name] = value
 +    target_provider = str(tags.get("provider") or "")
-+    target_url = provider_base_url(target_provider, tags)
++    target_url = _tags_conn_url(target_provider, tags)
++    if target_url:
++        tags["base_url"] = target_url
 +    tags["api_key"] = resolve_secret_for_url(
 +        "" if body.api_key is None else body.api_key,
 +        stored_key,
@@ -6626,13 +6826,15 @@
 +
 +@router.post("/tags/models")
 +async def tags_models(body: TagsTestRequest):
-+    from core.ai_services.connections import fetch_provider_models
++    from core.ai_services.connections import fetch_provider_models, validate_ai_base_url
 +    from core.cloud_translate import TranslateError, settings_error_key
 +    import httpx
 +    try:
 +        config = _tags_connection_config(body)
 +        config["ai_services"]["tags"]["model"] = "__model_list__"
 +        conn = resolve_vision_conn(config)
++        if validate_ai_base_url(conn.base_url) is not None:
++            return {"success": False, "error": "connection_failed"}
 +        models = await fetch_provider_models(conn.provider, conn.base_url, conn.api_key)
 +        return {"success": True, "models": models}
 +    except TaggingFailure:
@@ -6788,6 +6990,8 @@
 +@router.post("/tags/test")
 +async def post_tags_test(body: TagsTestRequest | None = None):
 +    """Probe vision with current (or overridden) settings; no config/DB writes."""
++    from core.ai_services.connections import validate_ai_base_url
++
 +    req = body or TagsTestRequest()
 +    try:
 +        conn, vocab, sample_uri = await asyncio.to_thread(_prepare_tags_test, req)
@@ -6799,6 +7003,8 @@
 +                "detail": exc.detail,
 +            }
 +        raise
++    if validate_ai_base_url(conn.base_url) is not None:
++        return {"ok": False, "outcome": "connection_failed", "detail": "invalid_url"}
 +    return await run_vision_test(conn, vocab, sample_uri)
 +
 +
@@ -6945,7 +7151,7 @@
 + * 生命週期由面板自己掛：面板的初始化方法末行呼叫 bfOnInit()，銷毀方法呼叫 bfOnDestroy()
 + *（mixin 本身不定義這兩個生命週期方法）。
 + *
-+ * 外求（面板 this 上由父層提供）只有 aiTab、isDirty；功能獨有的讀取（開關、表單、toast）經 hooks 傳 vm。
++ * 外求（面板 this 上由父層提供）包括 settingsTab、aiTab、isDirty；功能獨有的讀取（開關、表單、toast）經 hooks 傳 vm。
 + * hooks（皆收 vm＝面板 this）：enabled(vm)（缺省 true）、testPassed(vm)（缺省 false）、
 + *   blocked(vm)（缺省 null）、afterPost(vm, kind, {ok, data, failed})（缺省不做事；kind ∈ 'start'|'rebuild'）。
 + * 可選尾巴 hooks（缺省＝無尾巴／沿用 adapter，行為逐字不變）：progressSuffix(vm)（接在進度行尾，僅進度行非空時）、
@@ -7039,26 +7245,25 @@
 +        },
 +
 +        bfOnInit() {
-+            this.$watch('aiTab', (val) => {
-+                if (this.bfDestroyed) return;
-+                if (val === adapter.tab) {
-+                    this.bfRefresh();
-+                } else {
-+                    this._bfStopPoll();
-+                }
-+            });
-+            if (this.aiTab === adapter.tab) {
-+                this.bfRefresh();
-+            }
++            const refresh = () => this.bfRefresh();
++            this.$watch('aiTab', refresh);
++            this.$watch('settingsTab', refresh);
++            refresh();
++        },
++
++        _bfActive() {
++            return !this.bfDestroyed && this.aiTab === adapter.tab &&
++                (this.settingsTab === undefined || this.settingsTab === 'ai');
 +        },
 +
 +        bfOnDestroy() {
 +            this._bfStopPoll();
 +            this.bfDestroyed = true;
-+            this.bfGen++;
 +        },
 +
 +        _bfStopPoll() {
++            this.bfGen++;
++            syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, false);
 +            if (this.bfPollTimer !== null) {
 +                clearTimeout(this.bfPollTimer);
 +                this.bfPollTimer = null;
@@ -7070,17 +7275,13 @@
 +            if (this.bfPollTimer !== null) return;
 +            this.bfPollTimer = setTimeout(() => {
 +                this.bfPollTimer = null;
-+                if (this.bfDestroyed || this.aiTab !== adapter.tab) {
-+                    this._bfStopPoll();
-+                    return;
-+                }
 +                this.bfRefresh();
 +            }, POLL_MS);
 +        },
 +
 +        async bfRefresh() {
 +            if (this.bfDestroyed) return;
-+            if (this.aiTab !== adapter.tab) {
++            if (!this._bfActive()) {
 +                this._bfStopPoll();
 +                return;
 +            }
@@ -7092,10 +7293,10 @@
 +            } catch {
 +                data = null;
 +            }
-+            if (gen !== this.bfGen || this.bfDestroyed) return;
++            if (gen !== this.bfGen || !this._bfActive()) return;
 +            if (!data) {
 +                // 補完中短暫斷線：保留舊狀態，繼續排下一次；連續失敗滿 POLL_FAIL_MAX 才停
-+                if (this.bfStatus?.running && this.aiTab === adapter.tab) {
++                if (this.bfStatus?.running) {
 +                    this.bfFailCount += 1;
 +                    if (this.bfFailCount < POLL_FAIL_MAX) {
 +                        this._bfEnsurePoll();
@@ -7107,9 +7308,8 @@
 +            }
 +            this.bfFailCount = 0;
 +            this.bfStatus = data;
-+            syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, Boolean(data.running));
-+            // 請求在途時離開分頁：只更新狀態，不再排下一次
-+            if (data.running && this.aiTab === adapter.tab) {
++            if (data.running) {
++                syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, true);
 +                this._bfEnsurePoll();
 +            } else {
 +                this._bfStopPoll();
@@ -7118,6 +7318,7 @@
 +
 +        /** start／rebuild 共用單一出口：POST → bfBusy 歸位 → afterPost hook → bfRefresh。 */
 +        async _bfPost(kind) {
++            const gen = this.bfGen;
 +            const url = kind === 'rebuild' ? adapter.urls.rebuild : adapter.urls.start;
 +            let result = { ok: false, data: null, failed: true };
 +            this.bfBusy = true;
@@ -7131,7 +7332,12 @@
 +            } finally {
 +                this.bfBusy = false;
 +            }
-+            if (result.ok && kind === 'start') {
++            if (!this._bfActive()) return;
++            const data = result.data;
++            if (kind === 'start' && gen === this.bfGen && result.ok &&
++                (data?.started === true || (data?.ok === true && data.status === 'started'))) {
++                this.bfStatus = { ...this.bfStatus, running: true };
++                this.bfFailCount = 0;
 +                syncTaskKeepAlive(`ai-backfill:${adapter.tab}`, true);
 +            }
 +            if (hooks && typeof hooks.afterPost === 'function') hooks.afterPost(this, kind, result);
@@ -7276,7 +7482,7 @@
 +}
 --- /dev/null
 +++ b/web/static/js/pages/settings/ai-faces-logic.js
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,177 @@
 +/**
 + * ai-faces-logic.js — 人臉分頁純函式（TASK-187a-T5）
 + *
@@ -7308,11 +7514,11 @@
 +    return form.aiFacesEnabled ? 'fields' : 'empty';
 +}
 +
-+/** 重算鈕動作：stop／resume／none。target_model 空時不顯示繼續（後端會 no_target）。 */
++/** 重算鈕動作：stop／resume／none。target_model 空時（除 openai 雲端視覺外）不顯示繼續。 */
 +export function recomputeAction(status) {
 +    if (!status) return 'none';
 +    if (status.running) return 'stop';
-+    if ((status.pending || 0) > 0 && status.target_model) return 'resume';
++    if ((status.pending || 0) > 0 && (status.target_model || status.provider === 'openai')) return 'resume';
 +    return 'none';
 +}
 +
@@ -7379,8 +7585,8 @@
 +            extra: null,
 +        };
 +    }
-+    // 尚未有目標模型（開關剛開未存）時 pending 會是全部候選——不顯示未完成／已停止。
-+    if (!status.target_model) return null;
++    // 尚未有目標模型（開關剛開未存）時 pending 會是全部候選——不顯示未完成／已停止（openai 雲端視覺例外）。
++    if (!status.target_model && status.provider !== 'openai') return null;
 +    if (status.stopped_reason === 'connection_changed') {
 +        return {key:'settings.ai.cloud.connection_changed',params:{},extra:null};
 +    }
@@ -7421,14 +7627,15 @@
 +        stop: '/api/ai/faces/recompute/stop',
 +    },
 +    normalize(raw) {
-+        const pending = raw.target_model ? (raw.pending || 0) : 0;
++        const hasTarget = Boolean(raw.target_model || raw.provider === 'openai');
++        const pending = hasTarget ? (raw.pending || 0) : 0;
 +        return {
 +            running: Boolean(raw.running),
 +            processed: raw.processed || 0,
 +            total: raw.total || 0,
 +            pending,
 +            // 上一輪因失敗／被關閉而停下（stopped_reason 在下一輪開工前一直保留）且還有待處理
-+            resumable: pending > 0 && Boolean(raw.target_model) && Boolean(raw.stopped_reason),
++            resumable: pending > 0 && hasTarget && Boolean(raw.stopped_reason),
 +            lastSuccessAt: raw.last_success_at ?? null,
 +            unreachable: Boolean(raw.unreachable),
 +            stopReason: raw.stopped_reason ?? null,
@@ -7455,7 +7662,7 @@
 +};
 --- /dev/null
 +++ b/web/static/js/pages/settings/ai-faces-panel.js
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,287 @@
 +/**
 + * ai-faces-panel.js — 人臉分頁獨立 Alpine 元件（TASK-187a-T5；補跑邏輯 189a-T11b 起改走共用 mixin）
 + *
@@ -7481,6 +7688,16 @@
 +    afterPost(vm, kind, { ok, data, failed }) {
 +        if (kind === 'start') {
 +            if (failed || !ok) {
++                vm.showToast(window.t('settings.ai.faces.recompute_http_error'), 'error');
++            } else if (data && data.started === false && data.reason === 'test_failed') {
++                vm.aiFacesTestPassed = false;
++                vm.aiFacesTestResultHtml = vm._formatTestResult({
++                    ok: false,
++                    kind: data.kind,
++                    check: data.check,
++                });
++                vm.showToast(window.t('settings.ai.faces.test_failed_generic'), 'error');
++            } else if (data && data.started === false) {
 +                vm.showToast(window.t('settings.ai.faces.recompute_http_error'), 'error');
 +            }
 +            return;

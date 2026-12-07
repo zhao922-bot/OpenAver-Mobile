@@ -9,9 +9,11 @@ Routes:
     TD-1     : current_age computed from text.birth, never read from source
 """
 
+import time
 import unicodedata
 from collections import namedtuple
 from datetime import datetime
+from threading import Lock
 from typing import Optional, Dict
 
 from core.logger import get_logger
@@ -103,6 +105,7 @@ def _has_meaningful_text(result: Optional[Dict]) -> bool:
 
 # Cache 結構（模組層級變數）
 _cache = {}          # key: str (正規化女優名), value: dict (profile + timestamp)
+_cache_lock = Lock()
 _CACHE_TTL = 3600    # 1 小時
 _FETCH_BUDGET_S = 5  # 五路並行抓取的共享預算（秒）；於 _fetch_all_sources 函式體內讀取
 
@@ -135,17 +138,18 @@ def _compute_age_from_birth(birth: Optional[str]) -> Optional[int]:
 
 def get_cached_profile(name: str) -> Optional[dict]:
     """公開 cache 讀取 — 回傳 cached profile dict 或 None（不觸發 scrape）"""
-    import time
     key = _normalize_name(name)
-    entry = _cache.get(key)
-    if entry and (time.time() - entry["timestamp"]) < _CACHE_TTL:
-        return entry["data"]
+    with _cache_lock:
+        entry = _cache.get(key)
+        if entry is not None:
+            if time.monotonic() - entry['timestamp'] < _CACHE_TTL:
+                return entry['data']
+            del _cache[key]
     return None
 
 
 def _fetch_all_sources(name: str, makers: list = None) -> dict:
     """Fetch five raw sources in parallel within a shared five-second budget."""
-    import time
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
     from core.scrapers.actress.xcity import scrape_xcity
     from core.scrapers.actress.wiki_ja import scrape_wiki_ja
@@ -241,16 +245,9 @@ def _sources_to_photo_candidates(sources: dict) -> list:
 
 def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
     """Return a merged actress profile and preserve the legacy return shape."""
-    import time
-
-    # Cache 檢查
-    cache_key = _normalize_name(name)
-    if cache_key in _cache:
-        cached = _cache[cache_key]
-        if time.time() - cached['timestamp'] < _CACHE_TTL:
-            return ProfileResult(data=cached['data'], timed_out=False)
-        else:
-            del _cache[cache_key]  # 過期清理
+    cached = get_cached_profile(name)
+    if cached is not None:
+        return ProfileResult(data=cached, timed_out=False)
 
     sources = _fetch_all_sources(name, makers)
     xcity_result = sources["xcity"]
@@ -323,10 +320,8 @@ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
         "hobby":    (text or {}).get("hobby"),
     }
 
-    # Cache 寫入
-    _cache[cache_key] = {
-        'data': result,
-        'timestamp': time.time()
-    }
+    if not sources.timed_out:
+        with _cache_lock:
+            _cache[_normalize_name(name)] = {'data': result, 'timestamp': time.monotonic()}
 
-    return ProfileResult(data=result, timed_out=False)
+    return ProfileResult(data=result, timed_out=sources.timed_out)

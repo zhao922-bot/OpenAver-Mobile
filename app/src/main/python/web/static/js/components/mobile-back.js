@@ -155,7 +155,9 @@
 
     function closeSearch(page) {
         if (!page) return false;
-        var overlayHandled = closeFlag(page, 'rescrapeOpen', 'closeRescrape')
+        var overlayHandled = closeFlag(page, 'imgSearchResultsOpen', 'imgSearchCancel')
+            || closeFlag(page, 'imgSearchPrivacyOpen', 'imgSearchDeclinePrivacy')
+            || closeFlag(page, 'rescrapeOpen', 'closeRescrape')
             || closeFlag(page, 'browseDirOpen', 'closeBrowseDir')
             || closeFlag(page, 'duplicateModalOpen', 'closeDuplicateModal')
             || closeFlag(page, 'sampleGalleryOpen', 'closeSampleGallery')

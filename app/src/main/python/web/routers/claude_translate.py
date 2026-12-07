@@ -23,7 +23,7 @@ from core.anthropic_client import (
 )
 from core.cloud_translate import settings_error_key
 from core.config import load_config
-from core.ai_services.connections import provider_base_url, requires_api_key
+from core.ai_services.connections import provider_base_url, requires_api_key, validate_ai_base_url
 from core.logger import get_logger
 from core.secret_fields import read_secret, resolve_secret_for_url
 from core.translate_service import build_cloud_translate_prompt
@@ -81,8 +81,16 @@ async def fetch_claude_models(request: ModelsRequest):
             error="missing_key",
         )
 
+    target_url = provider_base_url("claude", {"base_url": request.base_url})
+    if validate_ai_base_url(target_url) is not None:
+        return ModelsResponse(
+            success=False,
+            default_model=default_model,
+            error="connection_failed",
+        )
+
     try:
-        data = await list_models(key, timeout=10, base_url=provider_base_url("claude", {"base_url": request.base_url}))
+        data = await list_models(key, timeout=10, base_url=target_url)
         models = pick_translate_models(data)
         latest_haiku = next((m for m in models if "haiku" in m.lower()), "")
         return ModelsResponse(
@@ -124,10 +132,13 @@ async def test_claude_translate(request: TestTranslateRequest):
 
     test_title = "新人女優デビュー"
     prompt = build_cloud_translate_prompt(test_title, locale)
+    target_url = provider_base_url("claude", {"base_url": request.base_url})
+    if validate_ai_base_url(target_url) is not None:
+        return TestTranslateResponse(success=False, error="translate_failed")
 
     try:
         translation = await request_translation(
-            key, request.model, prompt, timeout=15, base_url=provider_base_url("claude", {"base_url": request.base_url})
+            key, request.model, prompt, timeout=15, base_url=target_url
         )
         return TestTranslateResponse(success=True, translation=translation)
     except AnthropicError as e:
