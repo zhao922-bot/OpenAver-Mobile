@@ -375,6 +375,11 @@ def test_r2_h9_ai_tags_ollama_url_and_validation(monkeypatch):
 
 def test_r2_h10_fetch_safe_image_blocks_ssrf_redirects_and_oversize(monkeypatch):
     visited: list[tuple[str, object]] = []
+    fixture_hosts = {"redir.example", "big.example", "ok.example"}
+    monkeypatch.setattr(
+        "core.public_target.resolve_host",
+        lambda host: ["93.184.216.34"] if host in fixture_hosts else [],
+    )
 
     class FakeResp:
         def __init__(self, status_code: int, headers: dict, chunks: list[bytes]):
@@ -399,11 +404,11 @@ def test_r2_h10_fetch_safe_image_blocks_ssrf_redirects_and_oversize(monkeypatch)
                 return FakeResp(200, {"Content-Type": "image/png"}, [b"x" * 200])
             return FakeResp(200, {"Content-Type": "image/png"}, [_make_png_bytes()])
 
-    with pytest.raises(SafeImageFetchError):
+    with pytest.raises(SafeImageFetchError, match="blocked_image_url"):
         fetch_safe_image("https://redir.example/a.png", req_mod=FakeReq())
     assert visited == [("https://redir.example/a.png", False)]
 
-    with pytest.raises(SafeImageFetchError):
+    with pytest.raises(SafeImageFetchError, match="image_too_large"):
         fetch_safe_image("https://big.example/a.png", max_bytes=50, req_mod=FakeReq())
 
     data, ctype, final_url = fetch_safe_image("https://ok.example/a.png", req_mod=FakeReq())
