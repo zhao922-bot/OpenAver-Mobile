@@ -184,8 +184,15 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               _taskInt(stats['deleted']) ?? 0,
             );
           }
+          final allFailed = kind == TaskKind.metadataBackfill &&
+              filled == 0 && (failed ?? 0) > 0;
+          final status = switch ((cancelled, allFailed)) {
+            (true, _) => TaskStatus.cancelled,
+            (_, true) => TaskStatus.failed,
+            _ => TaskStatus.succeeded,
+          };
           job?.report(
-            status: cancelled ? TaskStatus.cancelled : TaskStatus.succeeded,
+            status: status,
             message: doneLine,
             current: cancelled ? null : total ?? job.total,
             total: total,
@@ -201,8 +208,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           _finishTask(
             doneLine.isNotEmpty ? doneLine :
                 (cancelled ? strings.taskCancelled : strings.taskDone),
-            marker: cancelled ? '■' : '',
-            succeeded: !cancelled,
+            marker: switch (status) {
+              TaskStatus.cancelled => '■',
+              TaskStatus.failed => '✖',
+              _ => '',
+            },
+            succeeded: status == TaskStatus.succeeded,
           );
         } else if (event.type == 'error') {
           final message = msg.isNotEmpty ? msg : strings.taskFailed;

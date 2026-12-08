@@ -406,6 +406,19 @@ void main() {
       expect(api.streamRequests, hasLength(2));
       expect(api.streamRequests.last.$1, method);
       expect(api.streamRequests.last.$2, body);
+      _finish(api.streams.last.$3, {
+        'type': 'done',
+        'summary': {'total': 3, 'success': 0, 'failed': 3, 'skipped': 0},
+      });
+      await tester.pumpAndSettle();
+      final failed = TaskCenter.forApi(api).jobs.first;
+      expect(failed.status, TaskStatus.failed);
+      expect(failed.message, _strings.metadataSummary(0, 3, 0));
+      expect(failed.failureCount, 3);
+      expect(failed.canRetry, isTrue);
+      await failed.retry();
+      await tester.pump();
+      expect(api.streamRequests, hasLength(3));
       await tester.tap(find.text(_strings.cancel));
       await tester.pumpAndSettle();
       expect(TaskCenter.forApi(api).jobs.first.status, TaskStatus.cancelled);
@@ -413,7 +426,7 @@ void main() {
         bridgeCalls
             .where((c) => c.method == 'setTaskKeepAlive')
             .map((c) => c.arguments['active']),
-        [true, false, true, false],
+        [true, false, true, false, true, false],
       );
       expect(api.reads.containsKey('/api/gallery/missing-check'), isFalse);
     },

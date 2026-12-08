@@ -1424,8 +1424,11 @@ def _stream_cancelable_generator(
             mark_generate_done(cancel_event)
             _enqueue((False, sentinel))
 
+    # Preserve the request scope when moving the generator off the event loop.
+    request_context = contextvars.copy_context()
     worker_thread = threading.Thread(
-        target=_pump,
+        target=request_context.run,
+        args=(_pump,),
         name="sse-cancelable-worker",
         daemon=True,
     )

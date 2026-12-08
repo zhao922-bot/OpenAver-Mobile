@@ -3,10 +3,13 @@ import json
 import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from core import element_backfill as fill, element_sources as catalog
 from core.database import Video, VideoRepository, init_db
@@ -53,6 +56,7 @@ def library(tmp_path, monkeypatch):
     def run(sources, cancel=None):
         return list(fill.backfill_events(db, config, sources, cancel or threading.Event()))
 
+    monkeypatch.setattr(catalog, 'custom_source_views', lambda: [])
     monkeypatch.setattr(fill, 'search_jav_single_source', search)
     monkeypatch.setattr(fill.enricher, 'download_image', download)
     return SimpleNamespace(media=media, db=db, repo=repo, config=config, calls=calls,
@@ -245,6 +249,51 @@ def test_router_rejects_entire_invalid_selection_before_any_write(library, monke
     events = [json.loads(line.removeprefix('data: ')) for line in scanner._element_backfill_generator(threading.Event(), selection, {})]
     assert [e['type'] for e in events] == ['error']
     assert library.calls == [] and not file.with_suffix('.nfo').exists()
+
+
+@pytest.mark.parametrize('operation', ['backfill', 'rescrape'])
+def test_element_requests_preserve_context_in_worker(library, monkeypatch, operation):
+    file, uri = library.add(tags=['Old'] if operation == 'rescrape' else [])
+    request_scope = ContextVar('source_test_scope', default=None)
+    monkeypatch.setattr(scanner, 'load_config', lambda: library.config)
+    monkeypatch.setattr(scanner, 'get_db_path', lambda: library.db)
+    app = FastAPI()
+    app.include_router(scanner.router)
+
+    @app.middleware('http')
+    async def scope_request(request, call_next):
+        token = request_scope.set(operation)
+        try:
+            return await call_next(request)
+        finally:
+            request_scope.reset(token)
+
+    def search(number, source, **kwargs):
+        assert request_scope.get() == operation
+        return library.search(number, source, **kwargs)
+
+    monkeypatch.setattr(fill, 'search_jav_single_source', search)
+    payload = {'sources': {'samples': 'fc2', 'tags': 'fc2'}}
+    if operation == 'rescrape':
+        payload['file_path'] = uri
+    with TestClient(app) as client:
+        source_response = client.get('/api/gallery/backfill-elements/sources')
+        assert source_response.status_code == 200
+        options = source_response.json()['sources']
+        for field in payload['sources']:
+            assert 'fc2' in {item['id'] for item in options[field]}
+        response = client.post(f'/api/gallery/{operation}-elements', json=payload)
+
+    assert response.status_code == 200
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+    summary = events[-1]['summary']
+    assert (summary['success'], summary['failed']) == (2, 0), summary
+    assert library.calls == [('ABC-123', 'fc2')]
+    row = library.repo.get_by_path(uri)
+    assert row.tags == ['fc2-tag']
+    assert ET.parse(file.with_suffix('.nfo')).getroot().findtext('genre') == 'fc2-tag'
+    sample, = row.sample_images
+    assert Path(uri_to_local_fs_path(sample, {})).read_bytes() == JPEG
 
 
 def test_unrelated_generic_cover_is_preserved_and_null_db_path_is_repaired(library):
