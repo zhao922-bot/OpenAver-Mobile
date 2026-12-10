@@ -3579,14 +3579,16 @@
                  "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",
 --- /dev/null
 +++ b/core/element_backfill.py
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,511 @@
 +"""Fill explicitly selected library fields from a single source per field."""
 +from collections import Counter
 +from pathlib import Path
 +from threading import RLock
++import time
 +
-+from core import enricher, thumbnail_cache
++from core import cf_handoff, enricher, thumbnail_cache
 +from core.android_storage import AndroidStoragePermissionError
++from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 +from core.config import get_configured_gallery_dirs
 +from core.cover_layout import resolve_cover_target
 +from core.database import VideoRepository
@@ -3605,7 +3607,7 @@
 +from core.plot_writeback import fill_empty_nfo_plot
 +from core.readonly_paths import _build_old_base, _resolve_movie_dir, _format_data, resolve_owning_output_root
 +from core.video_extensions import get_video_extensions
-+from core.scraper import search_jav_single_source
++from core.scraper import search_jav_single_source, source_display_name
 +from core.title_language import plot_needs_translation
 +from core.title_writeback import strip_illegal_xml_chars
 +
@@ -3613,6 +3615,8 @@
 +# Two simultaneous fill requests may choose different sources. Recheck the
 +# live row and filesystem under this lock before committing either result.
 +_WRITE_LOCK = RLock()
++_CF_WAIT_SECONDS = 300.0
++_CF_POLL_SECONDS = 0.5
 +
 +
 +_FIELD_VALUES = {
@@ -3656,6 +3660,8 @@
 +        raise _FieldError('scanner.source_rename_missing_number')
 +    try:
 +        card = search_jav_single_source(number, source=source, surface_access_errors=True)
++    except (CfChallengeRequired, CfTransportUnavailable):
++        raise
 +    except Exception as exc:
 +        logger.warning('Element lookup failed for %s at %s (%s)', number, source, type(exc).__name__)
 +        raise _FieldError('plots.error_search_failed') from exc
@@ -3935,6 +3941,44 @@
 +    pass
 +
 +
++def _wait_for_cf(source, index, total, identity, cancel, locale):
++    """Trigger the CF solve overlay and wait until ready, unavailable, timed out, or cancelled."""
++    name = source_display_name(source)
++    transport = get_cf_transport()
++    origin = cf_handoff.CF_SITE_ORIGINS.get(source)
++    if transport is None or origin is None:
++        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
++    try:
++        transport.begin_solve(origin, source)
++    except Exception:
++        logger.exception('Element backfill CF begin_solve failed for %s', source)
++        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
++
++    cf_status = t('runtime.scanner.tag_source_cf_required', locale, source=name)
++    yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': cf_status}
++    yield {'type': 'log', 'level': 'info', 'message': cf_status}
++    deadline = time.monotonic() + _CF_WAIT_SECONDS
++    ready = False
++    cf_error = ''
++    while time.monotonic() < deadline:
++        if cancel.is_set():
++            return False, ''
++        try:
++            ready = bool(transport.is_ready(source))
++        except CfTransportUnavailable:
++            cf_error = 'unavailable'
++            break
++        except Exception:
++            logger.warning('Element backfill CF readiness check failed for %s', source, exc_info=True)
++        if ready:
++            yield {'type': 'log', 'level': 'info', 'message': t('runtime.scanner.tag_source_cf_ready', locale, source=name)}
++            return True, ''
++        if cancel.wait(timeout=min(_CF_POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
++            return False, ''
++    key = 'scanner.tag_source_cf_unavailable' if cf_error == 'unavailable' else 'scanner.tag_source_cf_timeout'
++    return False, t('runtime.' + key, locale, source=name)
++
++
 +def backfill_events(db_path, config, sources, cancel, *, file_path=None):
 +    locale = get_config_locale(config)
 +    summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
@@ -3961,6 +4005,7 @@
 +        scanner = VideoScanner(mappings)
 +    folders = Counter(group.members[0].path.rsplit('/', 1)[0] for group in groups)
 +    total = len(groups)
++    failed_cf_sources = {}
 +    for index, group in enumerate(groups, 1):
 +        if cancel.is_set():
 +            break
@@ -3975,21 +4020,51 @@
 +            for row in group.members:
 +                if cancel.is_set():
 +                    break
-+                try:
-+                    changed |= movie.fill_member(element, source, row.path)
-+                except enricher.SampleBackfillCancelled:
++                if source in failed_cf_sources:
++                    failures.append(failed_cf_sources[source])
 +                    break
-+                except _PartialSamples as exc:
-+                    changed = True
-+                    failures.append(f'{row.path}: {exc} × ' + t('runtime.samples.error_sample_write_failed', locale))
-+                except (OSError, _FieldError) as exc:
-+                    key = str(exc) if isinstance(exc, _FieldError) else 'scanner.generate_failed'
-+                    if isinstance(exc, AndroidStoragePermissionError):
-+                        key = 'samples.error_storage_permission_required'
-+                    failures.append(t('runtime.' + key, locale, number=movie.number))
-+                except Exception:
-+                    logger.exception('Failed to fill %s for %s', element, row.path)
-+                    failures.append(t('runtime.scanner.generate_failed', locale))
++                retried_after_cf = False
++                while True:
++                    try:
++                        changed |= movie.fill_member(element, source, row.path)
++                        break
++                    except enricher.SampleBackfillCancelled:
++                        break
++                    except _PartialSamples as exc:
++                        changed = True
++                        failures.append(f'{row.path}: {exc} × ' + t('runtime.samples.error_sample_write_failed', locale))
++                        break
++                    except CfTransportUnavailable:
++                        msg = t('runtime.scanner.tag_source_cf_unavailable', locale, source=source_display_name(source))
++                        failed_cf_sources[source] = msg
++                        failures.append(msg)
++                        break
++                    except CfChallengeRequired:
++                        if retried_after_cf:
++                            msg = t('runtime.scanner.tag_source_cf_rejected', locale, source=source_display_name(source))
++                            failed_cf_sources[source] = msg
++                            failures.append(msg)
++                            break
++                        retried_after_cf = True
++                        ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
++                        if ready:
++                            continue
++                        if cf_msg:
++                            failed_cf_sources[source] = cf_msg
++                            failures.append(cf_msg)
++                        break
++                    except (OSError, _FieldError) as exc:
++                        key = str(exc) if isinstance(exc, _FieldError) else 'scanner.generate_failed'
++                        if isinstance(exc, AndroidStoragePermissionError):
++                            key = 'samples.error_storage_permission_required'
++                        failures.append(t('runtime.' + key, locale, number=movie.number))
++                        break
++                    except Exception:
++                        logger.exception('Failed to fill %s for %s', element, row.path)
++                        failures.append(t('runtime.scanner.generate_failed', locale))
++                        break
++                if cancel.is_set():
++                    break
 +            if element == 'plot':
 +                previous_batch_size = len(batch.items)
 +                try:
@@ -4261,7 +4336,7 @@
 +# still be absent on a particular release.
 +_BUILTIN = {
 +    'dmm': ELEMENTS, 'jav321': ELEMENTS, 'd2pass': ELEMENTS, 'heyzo': ELEMENTS,
-+    'fc-javten': ELEMENTS, 'jable': ELEMENTS,
++    'fc-javten': ELEMENTS, 'jable': ('cover', 'plot', 'tags'),
 +    'javbus': ('cover', 'samples', 'tags'), 'javdb': ('cover', 'samples', 'tags'),
 +    'fc2': ('cover', 'samples', 'tags'), 'javlibrary': ('cover', 'samples', 'tags'),
 +    'avsox': ('cover', 'tags'),

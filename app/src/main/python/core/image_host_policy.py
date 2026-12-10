@@ -228,7 +228,7 @@ class ProxyVerdict:
     reason: str | None
 
 
-def proxy_verdict(url: str) -> ProxyVerdict:
+def proxy_verdict(url: str, *, resolve_dns: bool = True) -> ProxyVerdict:
     """這個**完整 URL** 能不能經 `/api/proxy-image` 取得？
 
     兩個呼叫端問的是同一個問題，只是拿來做不同的事：
@@ -279,7 +279,7 @@ def proxy_verdict(url: str) -> ProxyVerdict:
         return ProxyVerdict(False, host, scheme, "scheme 不符")
     if _effective_port(parsed) != (443 if scheme == "https" else 80):
         return ProxyVerdict(False, host, scheme, "port 不符")
-    violation = check_public(url)
+    violation = check_public(url, resolve_dns=resolve_dns)
     if violation is not None:
         return ProxyVerdict(False, host, scheme, f"非公網目標（{violation.reason}）")
     return ProxyVerdict(True, host, scheme, None)
@@ -469,10 +469,12 @@ def fetch_safe_image(
 
     http = req_mod or requests
     extra_kwargs = dict(request_kwargs or {})
+    proxies = extra_kwargs.get("proxies")
+    has_proxy = isinstance(proxies, dict) and any(bool(v) for v in proxies.values())
     current_url = (url or "").strip()
 
     for _hop in range(max_redirects + 1):
-        verdict = proxy_verdict(current_url)
+        verdict = proxy_verdict(current_url) if not has_proxy else proxy_verdict(current_url, resolve_dns=False)
         if not verdict.allowed:
             raise SafeImageFetchError(f"blocked_image_url:{verdict.reason or 'denied'}")
 

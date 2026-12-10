@@ -66,7 +66,7 @@ def _connect_host_differs(url, host):
     return (other or "").strip("[]").lower() != host.strip("[]").lower()
 
 
-def check_public(url):
+def check_public(url, *, resolve_dns: bool = True):
     """通過回 None；違規回 Violation（不 raise、不含 URL 任何部分）。"""
     try:
         parsed = urlparse(url)
@@ -92,6 +92,12 @@ def check_public(url):
     if literal is not None:
         if not _is_public(literal):
             return Violation("non_public")
+        return None
+    if not resolve_dns:
+        # Proxied hops let the upstream proxy resolve DNS, so only reject bare or local-only names here.
+        name = host.rstrip(".").lower()
+        if "." not in name or name == "home.arpa" or name.endswith((".lan", ".home.arpa")):
+            return Violation("bad_host", "blocked_name")
         return None
     resolved = resolve_host(host)
     if not resolved:

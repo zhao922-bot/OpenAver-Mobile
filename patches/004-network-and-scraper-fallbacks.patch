@@ -147,7 +147,25 @@
  
  from core.public_target import check_public
  
-@@ -436,3 +436,112 @@
+@@ -228,7 +228,7 @@
+     reason: str | None
+ 
+ 
+-def proxy_verdict(url: str) -> ProxyVerdict:
++def proxy_verdict(url: str, *, resolve_dns: bool = True) -> ProxyVerdict:
+     """這個**完整 URL** 能不能經 `/api/proxy-image` 取得？
+ 
+     兩個呼叫端問的是同一個問題，只是拿來做不同的事：
+@@ -279,7 +279,7 @@
+         return ProxyVerdict(False, host, scheme, "scheme 不符")
+     if _effective_port(parsed) != (443 if scheme == "https" else 80):
+         return ProxyVerdict(False, host, scheme, "port 不符")
+-    violation = check_public(url)
++    violation = check_public(url, resolve_dns=resolve_dns)
+     if violation is not None:
+         return ProxyVerdict(False, host, scheme, f"非公網目標（{violation.reason}）")
+     return ProxyVerdict(True, host, scheme, None)
+@@ -436,3 +436,114 @@
              return False
          return True
      return False
@@ -184,10 +202,12 @@
 +
 +    http = req_mod or requests
 +    extra_kwargs = dict(request_kwargs or {})
++    proxies = extra_kwargs.get("proxies")
++    has_proxy = isinstance(proxies, dict) and any(bool(v) for v in proxies.values())
 +    current_url = (url or "").strip()
 +
 +    for _hop in range(max_redirects + 1):
-+        verdict = proxy_verdict(current_url)
++        verdict = proxy_verdict(current_url) if not has_proxy else proxy_verdict(current_url, resolve_dns=False)
 +        if not verdict.allowed:
 +            raise SafeImageFetchError(f"blocked_image_url:{verdict.reason or 'denied'}")
 +
@@ -536,6 +556,30 @@
  
  
  # ---------------------------------------------------------------------------
+--- a/core/public_target.py
++++ b/core/public_target.py
+@@ -66,7 +66,7 @@
+     return (other or "").strip("[]").lower() != host.strip("[]").lower()
+ 
+ 
+-def check_public(url):
++def check_public(url, *, resolve_dns: bool = True):
+     """通過回 None；違規回 Violation（不 raise、不含 URL 任何部分）。"""
+     try:
+         parsed = urlparse(url)
+@@ -93,6 +93,12 @@
+         if not _is_public(literal):
+             return Violation("non_public")
+         return None
++    if not resolve_dns:
++        # Proxied hops let the upstream proxy resolve DNS, so only reject bare or local-only names here.
++        name = host.rstrip(".").lower()
++        if "." not in name or name == "home.arpa" or name.endswith((".lan", ".home.arpa")):
++            return Violation("bad_host", "blocked_name")
++        return None
+     resolved = resolve_host(host)
+     if not resolved:
+         return Violation("unresolvable")
 --- a/core/scrapers/__init__.py
 +++ b/core/scrapers/__init__.py
 @@ -11,6 +11,7 @@
@@ -1312,6 +1356,34 @@
              raise ValueError(f"Invalid number format: {number}")
  
          try:
+--- a/core/scrapers/javdb_api.py
++++ b/core/scrapers/javdb_api.py
+@@ -331,7 +331,7 @@
+     return True
+ 
+ 
+-def _assert_image_urls_proxyable(video: Video) -> None:
++def _assert_image_urls_proxyable(video: Video, *, resolve_dns: bool = True) -> None:
+     """CD-132b-7：cover / sample 的網址必須是**圖片代理收得下**的形狀。
+ 
+     問的不是「host 有沒有登記」而是 `proxy_verdict()`（review round-2 P2）。
+@@ -348,7 +348,7 @@
+     urls.extend(u for u in (video.sample_images or []) if u)
+ 
+     for url in urls:
+-        verdict = proxy_verdict(url)
++        verdict = proxy_verdict(url) if resolve_dns else proxy_verdict(url, resolve_dns=False)
+         if not verdict.allowed:
+             raise ValueError(
+                 f"javdb: 圖片網址不可代理（{verdict.reason}）: "
+@@ -373,6 +373,6 @@
+     detail = api_movie_detail(str(movie["id"]), **_pk)
+     video = to_video(detail, number)
+     if video.title or video.cover_url:
+-        _assert_image_urls_proxyable(video)
++        _assert_image_urls_proxyable(video, resolve_dns=not bool(proxies))
+         return video
+     return None
 --- a/core/scrapers/javlibrary.py
 +++ b/core/scrapers/javlibrary.py
 @@ -321,7 +321,7 @@

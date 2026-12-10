@@ -331,7 +331,7 @@ def _match_movie(movie: dict, number: str) -> bool:
     return True
 
 
-def _assert_image_urls_proxyable(video: Video) -> None:
+def _assert_image_urls_proxyable(video: Video, *, resolve_dns: bool = True) -> None:
     """CD-132b-7：cover / sample 的網址必須是**圖片代理收得下**的形狀。
 
     問的不是「host 有沒有登記」而是 `proxy_verdict()`（review round-2 P2）。
@@ -348,7 +348,7 @@ def _assert_image_urls_proxyable(video: Video) -> None:
     urls.extend(u for u in (video.sample_images or []) if u)
 
     for url in urls:
-        verdict = proxy_verdict(url)
+        verdict = proxy_verdict(url) if resolve_dns else proxy_verdict(url, resolve_dns=False)
         if not verdict.allowed:
             raise ValueError(
                 f"javdb: 圖片網址不可代理（{verdict.reason}）: "
@@ -373,6 +373,6 @@ def fetch_video(number: str, proxies: Optional[dict] = None) -> Optional[Video]:
     detail = api_movie_detail(str(movie["id"]), **_pk)
     video = to_video(detail, number)
     if video.title or video.cover_url:
-        _assert_image_urls_proxyable(video)
+        _assert_image_urls_proxyable(video, resolve_dns=not bool(proxies))
         return video
     return None

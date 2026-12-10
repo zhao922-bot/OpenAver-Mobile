@@ -11,7 +11,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from core import element_backfill as fill, element_sources as catalog
+from core import cf_handoff, element_backfill as fill, element_sources as catalog
+from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
 from core.database import Video, VideoRepository, init_db
 from core.path_utils import to_file_uri, uri_to_local_fs_path
 from core.plot_backfill import PlotTranslationBatch
@@ -239,6 +240,10 @@ def test_catalog_filters_capabilities_disabled_and_unavailable_sources(library, 
     assert 'custom:test' not in ids['cover'] and 'avsox' not in ids['samples']
     assert not any(s in ids['tags'] for s in ('auto', 'jable', 'heyzo', 'metatube:offline'))
     assert all(set(item) == {'id', 'label'} and item['label'] for group in options.values() for item in group)
+    with_jable = catalog.element_sources(library.config, {'available': True, 'sites': ['jable']})
+    jable_ids = {e: [option['id'] for option in choices] for e, choices in with_jable.items()}
+    assert 'jable' in jable_ids['cover'] and 'jable' in jable_ids['plot'] and 'jable' in jable_ids['tags']
+    assert 'jable' not in jable_ids['samples']
 
 
 @pytest.mark.parametrize('selection', [{}, {'tags': 'dmm', 'plot': 'javbus'}, {'cover': 'auto'}, {'title': 'jav321'}])
@@ -507,3 +512,106 @@ def test_detail_rejects_shared_cover_reference(library):
     library.add(name='Other', directory=library.media / 'Other', cover_path=to_file_uri(str(cover)))
     assert detail(library, uri, {'cover':'javbus'})[-1]['summary']['failed'] == 1
     assert cover.read_bytes() == b'legacy shared cover'
+
+
+@pytest.mark.parametrize('mode', ['batch', 'detail'])
+def test_element_cf_challenge_prompts_and_retries(library, monkeypatch, mode):
+    file, uri = library.add(directory=library.media / 'ABC-123', tags=['Old'] if mode == 'detail' else [])
+    file2, uri2 = library.add(name='DEF-456', directory=library.media / 'DEF-456', number='DEF-456')
+    calls = {'begin': [], 'ready': 0, 'search': []}
+
+    class FakeTransport:
+        def begin_solve(self, origin, key):
+            calls['begin'].append((origin, key))
+
+        def is_ready(self, key):
+            calls['ready'] += 1
+            return calls['ready'] >= 2
+
+    def search(number, source, **kwargs):
+        calls['search'].append((number, source))
+        if source == 'javlibrary' and len([c for c in calls['search'] if c[1] == 'javlibrary']) == 1:
+            raise CfChallengeRequired('verification required')
+        return library.search(number, source, **kwargs)
+
+    monkeypatch.setattr(fill, '_CF_POLL_SECONDS', 0.005)
+    monkeypatch.setattr(fill, '_CF_WAIT_SECONDS', 0.5)
+    monkeypatch.setattr(fill, 'get_cf_transport', lambda: FakeTransport())
+    monkeypatch.setattr(fill, 'search_jav_single_source', search)
+
+    sources = {'tags': 'javlibrary', 'samples': 'fc2'}
+    events = detail(library, uri, sources) if mode == 'detail' else library.run(sources)
+    assert calls['begin'] == [(cf_handoff.CF_SITE_ORIGINS['javlibrary'], 'javlibrary')]
+    assert calls['ready'] == 2
+    assert any(e['type'] == 'progress' and 'JavLibrary' in e.get('message', '') for e in events)
+    assert any(e['type'] == 'log' and 'JavLibrary' in e.get('message', '') for e in events)
+    summary = events[-1]['summary']
+    expected_success = 2 if mode == 'detail' else 4
+    assert (summary['success'], summary['failed'], summary['failed_items']) == (expected_success, 0, [])
+    assert library.repo.get_by_path(uri).tags == ['javlibrary-tag']
+    assert ET.parse(file.with_suffix('.nfo')).getroot().findtext('genre') == 'javlibrary-tag'
+    if mode == 'batch':
+        assert library.repo.get_by_path(uri2).tags == ['javlibrary-tag']
+        assert ET.parse(file2.with_suffix('.nfo')).getroot().findtext('genre') == 'javlibrary-tag'
+
+
+@pytest.mark.parametrize('failure_mode', ['timeout', 'unavailable', 'rejected'])
+def test_element_cf_failure_preserves_other_sources_and_stops_reprompting(library, monkeypatch, failure_mode):
+    library.add(directory=library.media / 'ABC-123')
+    _, uri2 = library.add(name='DEF-456', directory=library.media / 'DEF-456', number='DEF-456')
+    calls = {'begin': 0, 'ready': 0}
+
+    class FakeTransport:
+        def begin_solve(self, origin, key):
+            calls['begin'] += 1
+
+        def is_ready(self, key):
+            calls['ready'] += 1
+            return failure_mode == 'rejected'
+
+    def search(number, source, **kwargs):
+        if source == 'jable':
+            if failure_mode == 'unavailable':
+                raise CfTransportUnavailable('no shell')
+            raise CfChallengeRequired('verification required')
+        return library.search(number, source, **kwargs)
+
+    monkeypatch.setattr(fill, '_CF_POLL_SECONDS', 0.005)
+    monkeypatch.setattr(fill, '_CF_WAIT_SECONDS', 0.025)
+    monkeypatch.setattr(fill, 'get_cf_transport', lambda: FakeTransport())
+    monkeypatch.setattr(fill, 'search_jav_single_source', search)
+
+    events = library.run({'tags': 'jable', 'samples': 'fc2'})
+    summary = events[-1]['summary']
+    assert (summary['success'], summary['failed']) == (2, 2)
+    assert all(item['element'] == 'tags' and item['source'] == 'jable' and item['error'] for item in summary['failed_items'])
+    assert len(library.repo.get_by_path(uri2).sample_images) == 1
+    expected_begins = 0 if failure_mode == 'unavailable' else 1
+    assert calls['begin'] == expected_begins
+
+
+def test_element_cf_wait_cancellation_exits_cleanly(library, monkeypatch):
+    library.add()
+    cancel = threading.Event()
+    calls = {'begin': 0}
+
+    class FakeTransport:
+        def begin_solve(self, origin, key):
+            calls['begin'] += 1
+
+        def is_ready(self, key):
+            cancel.set()
+            return False
+
+    def search(number, source, **kwargs):
+        raise CfChallengeRequired('verification required')
+
+    monkeypatch.setattr(fill, '_CF_POLL_SECONDS', 0.05)
+    monkeypatch.setattr(fill, '_CF_WAIT_SECONDS', 1.0)
+    monkeypatch.setattr(fill, 'get_cf_transport', lambda: FakeTransport())
+    monkeypatch.setattr(fill, 'search_jav_single_source', search)
+
+    events = library.run({'tags': 'jable'}, cancel=cancel)
+    assert calls['begin'] == 1
+    assert events[-1]['cancelled'] is True
+    assert events[-1]['summary']['total'] == 0

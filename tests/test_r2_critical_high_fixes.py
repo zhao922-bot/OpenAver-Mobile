@@ -436,6 +436,60 @@ def test_r2_h10_fetch_safe_image_blocks_ssrf_redirects_and_oversize(monkeypatch)
     assert embedded == ssrf_url
 
 
+@pytest.mark.parametrize("dns_result", [[], ["127.0.0.1"], ["10.0.0.5"]])
+def test_r2_h10_fetch_safe_image_proxied_skips_local_dns_while_blocking_ssrf(monkeypatch, dns_result):
+    monkeypatch.setattr("core.public_target.resolve_host", lambda _host: list(dns_result))
+    proxy_cfg = {"proxies": {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}}
+
+    class FakeResp:
+        def __init__(self, status_code: int, headers: dict, chunks: list[bytes]):
+            self.status_code = status_code
+            self.headers = headers
+            self._chunks = chunks
+
+        def iter_content(self, chunk_size: int = 8192):
+            yield from self._chunks
+
+        def close(self):
+            pass
+
+    class FakeReq:
+        @staticmethod
+        def get(url: str, **kwargs):
+            if "redir.example" in url:
+                return FakeResp(302, {"Location": "http://127.0.0.1/secret.jpg"}, [])
+            return FakeResp(200, {"Content-Type": "image/png"}, [_make_png_bytes()])
+
+    # Direct access still blocks unresolvable or privately resolved hosts.
+    with pytest.raises(SafeImageFetchError, match="blocked_image_url"):
+        fetch_safe_image("https://cdn.example/a.png", req_mod=FakeReq())
+
+    # Proxied downloads allow public domain names when local DNS fails or is poisoned.
+    data, ctype, final_url = fetch_safe_image(
+        "https://cdn.example/a.png",
+        req_mod=FakeReq(),
+        request_kwargs=proxy_cfg,
+    )
+    assert len(data) > 0 and "image" in ctype and final_url == "https://cdn.example/a.png"
+
+    # Private IPs, localhost/local names, bare hosts, non-default ports, and local redirects stay blocked.
+    for blocked in (
+        "http://127.0.0.1/a.png",
+        "http://169.254.169.254/a.png",
+        "http://10.0.0.1/a.png",
+        "http://localhost/a.png",
+        "http://printer.local/a.png",
+        "http://host.internal/a.png",
+        "http://device.lan/a.png",
+        "http://router.home.arpa/a.png",
+        "http://nas/a.png",
+        "https://cdn.example:8443/a.png",
+        "https://redir.example/a.png",
+    ):
+        with pytest.raises(SafeImageFetchError, match="blocked_image_url"):
+            fetch_safe_image(blocked, req_mod=FakeReq(), request_kwargs=proxy_cfg)
+
+
 def test_r2_h11_thumb_and_embed_enforce_directory_whitelist(tmp_path, monkeypatch):
     outside = tmp_path / "outside.jpg"
     outside.write_bytes(_make_png_bytes())

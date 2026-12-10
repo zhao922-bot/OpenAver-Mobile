@@ -10401,7 +10401,7 @@
      meta: dict = {}
      result = _run_maker_search(maker_key, maker, spellings, offset, cursor=cursor, meta=meta)
      extras = _maker_result_extras(maker_key, result.results, result)
-@@ -217,13 +248,23 @@
+@@ -217,21 +248,31 @@
              "actress_profile": None, **extras, **_cursor_fields(meta),
          }
      return {
@@ -10428,12 +10428,20 @@
  
  # 載入片商前綴對照表（啟動時一次性載入）
  _MAKER_MAPPING = load_prefix_mapping()
-@@ -251,6 +292,16 @@
-     本函式現在只剩 log——403 的原因字串仍由這裡輸出，格式不變。
-     """
+ 
+ 
+-def _image_verdict(url: str):
++def _image_verdict(url: str, *, resolve_dns: bool = True):
+     """問 `proxy_verdict()` 一次並在拒絕時記 log；回傳 verdict 本體。"""
+-    verdict = proxy_verdict(url)
++    verdict = proxy_verdict(url) if resolve_dns else proxy_verdict(url, resolve_dns=False)
+     if not verdict.allowed:
+         logger.warning(
+             "proxy_image 拒絕: host=%s scheme=%s 原因=%s",
+@@ -253,12 +294,25 @@
      return _image_verdict(url).allowed
-+
-+
+ 
+ 
 +_PROXY_MAX_BYTES = 20 * 1024 * 1024
 +
 +
@@ -10442,10 +10450,22 @@
 +        # Requests otherwise consumes the redirect body to build Response.next,
 +        # even with stream=True and allow_redirects=False.
 +        return None
- 
- 
++
++
  @router.get("/proxy-image")
-@@ -278,32 +329,43 @@
+ def proxy_image(url: str = Query(..., description="圖片 URL")):
+     """
+     圖片代理 - 解決防盜鏈問題
+     """
+-    verdict = _image_verdict(url)
++    img_proxy_kwargs = proxy_kwargs('image', url=url)
++    proxies = img_proxy_kwargs.get('proxies')
++    has_proxy = isinstance(proxies, dict) and any(bool(v) for v in proxies.values())
++    verdict = _image_verdict(url, resolve_dns=False) if has_proxy else _image_verdict(url)
+     if not verdict.allowed:
+         return Response(status_code=403)
+     try:
+@@ -278,32 +332,43 @@
  
          # SSRF guard: 不跟隨 redirect（CD-113c-7）。白名單只驗原始 URL，
          # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
@@ -10476,7 +10496,7 @@
 -                    headers={"Cache-Control": "public, max-age=86400"},
 +        with _ImageProxySession() as session, session.get(
 +            url, headers=headers, timeout=10, stream=True,
-+            allow_redirects=False, **proxy_kwargs('image', url=url),
++            allow_redirects=False, **img_proxy_kwargs,
 +        ) as resp:
 +            if 300 <= resp.status_code < 400:
 +                location = resp.headers.get("Location", "")
@@ -10514,7 +10534,7 @@
      except Exception:
          # CD-113c-8 的同一條原則（圖片 URL 常帶簽名／token，不記完整 URL）套用到
          # 例外路徑：原本這行記的是**完整 url**——含 query 的 token，以及 T3b 之後
-@@ -331,6 +393,10 @@
+@@ -331,6 +396,10 @@
      maker: Optional[str] = Query(None, description="片商顯示名"),
      spellings: Annotated[Optional[List[str]], Query(description="片商的片庫寫法（可重複）")] = None,
      cursor: CursorParam = None,
@@ -10525,7 +10545,7 @@
  ) -> dict:
      """
      搜尋 JAV 資訊
-@@ -350,31 +416,40 @@
+@@ -350,31 +419,40 @@
      - **limit**: 每頁結果數（預設 20，最大 50）
      - **offset**: 跳過前 N 個結果，用於載入更多
      """
@@ -10573,7 +10593,7 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      # discovery 僅在明確指定 actress/partial/prefix 模式時生效
-@@ -401,6 +476,7 @@
+@@ -401,6 +479,7 @@
              try:
                  data = search_jav_single_source(
                      q, source, surface_access_errors=True,
@@ -10581,7 +10601,7 @@
                  )
              # CD-70c-4: search entry does NOT wire the interactive CF flow (no begin_solve,
              # no cf_needed). The JavLibrary pill is hidden in search context when
-@@ -412,7 +488,11 @@
+@@ -412,7 +491,11 @@
                  logger.warning("search: CfChallengeRequired for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10594,7 +10614,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -423,7 +503,11 @@
+@@ -423,7 +506,11 @@
                  logger.warning("search: CfTransportUnavailable for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10607,7 +10627,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -435,7 +519,7 @@
+@@ -435,7 +522,7 @@
                  logger.warning("search: parse_empty source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10616,7 +10636,7 @@
                      "custom_error": "parse_empty",
                      "source": source,
                      "data": [],
-@@ -445,7 +529,7 @@
+@@ -445,7 +532,7 @@
                      "actress_profile": None,
                  }
              except (SourceBlocked, SourceUnreachable) as e:
@@ -10625,7 +10645,7 @@
                  logger.warning("search: %s source=%s q=%s", info["access_error"], source, q)
                  return {
                      "success": False,
-@@ -509,7 +593,7 @@
+@@ -509,7 +596,7 @@
  
      base_response = {
          "success": False,
@@ -10634,7 +10654,7 @@
          "data": [],
          "total": 0,
          "mode": detected_mode,
-@@ -721,10 +805,16 @@
+@@ -721,10 +808,16 @@
      ))
  
      if not numbers:
@@ -10653,7 +10673,7 @@
  
      results = {}
  
-@@ -762,6 +852,7 @@
+@@ -762,6 +855,7 @@
  
  @router.get("/search/stream")
  async def search_stream(
@@ -10661,7 +10681,7 @@
      q: Optional[str] = Query(None, description="番號、局部番號、或女優名"),
      limit: int = Query(20, description="每頁結果數", ge=1, le=50),
      offset: int = Query(0, description="跳過前 N 個結果（用於分頁）", ge=0),
-@@ -779,18 +870,19 @@
+@@ -779,18 +873,19 @@
      """
      mark_manual_activity()
      cursor = _cursor_arg(cursor)
@@ -10685,7 +10705,7 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      status_queue = Queue()
-@@ -828,121 +920,118 @@
+@@ -828,121 +923,118 @@
          yield f"data: {json.dumps({'type': 'mode', 'mode': mode})}\n\n"
  
          # 啟動搜尋線程
@@ -10896,7 +10916,7 @@
      for source_id in switchable_ids:
          sources.append({
              "id": source_id,
-@@ -974,6 +1063,7 @@
+@@ -974,6 +1066,7 @@
      from core.favorite_scan import list_favorite_video_files, resolve_favorite_folder
  
      config = load_config()
@@ -10904,7 +10924,7 @@
      original_folder = config.get('search', {}).get('favorite_folder', '').strip()
  
      # 處理資料夾路徑
-@@ -983,7 +1073,7 @@
+@@ -983,7 +1076,7 @@
          logger.error("路徑轉換失敗: %s", e)
          return {
              "success": False,
@@ -10913,7 +10933,7 @@
              "folder": original_folder
          }
  
-@@ -994,7 +1084,11 @@
+@@ -994,7 +1087,11 @@
      if not folder_path.exists():
          return {
              "success": False,
@@ -10926,7 +10946,7 @@
              "folder": original_folder or folder
          }
  
-@@ -1004,14 +1098,14 @@
+@@ -1004,14 +1101,14 @@
      except PermissionError:
          return {
              "success": False,
@@ -10943,7 +10963,7 @@
              "folder": folder
          }
  
-@@ -1159,8 +1253,13 @@
+@@ -1159,8 +1256,13 @@
              "total_rejected": 0
          }
      """
@@ -10959,7 +10979,7 @@
      return await asyncio.to_thread(_filter_files_sync, paths)
  
  
-@@ -1173,7 +1272,17 @@
+@@ -1173,7 +1275,17 @@
  
      Returns:
          {
@@ -10978,7 +10998,7 @@
              "ABW-001": { "exists": false }
          }
  
-@@ -1195,23 +1304,72 @@
+@@ -1195,23 +1307,72 @@
      init_db()  # 確保 DB 存在
      repo = VideoRepository()
      videos_by_number = repo.get_by_numbers(number_list)

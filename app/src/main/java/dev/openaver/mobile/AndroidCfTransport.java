@@ -277,6 +277,9 @@ public final class AndroidCfTransport {
             if (site.isDestroyed()) {
                 return;
             }
+            if (SITE_JAVLIBRARY.equals(cacheKey)) {
+                CookieManager.getInstance().setCookie("https://www.javlibrary.com/", "over18=18; path=/");
+            }
             showSite(site);
             statusText.setText("请在下方完成 Cloudflare 验证");
             try {
@@ -307,6 +310,9 @@ public final class AndroidCfTransport {
     public String fetch(String url, String cacheKey) throws TransportException {
         requireAllowedUrl(cacheKey, url);
         SiteView site = requireSite(cacheKey);
+        if (SITE_JAVLIBRARY.equals(cacheKey)) {
+            primeJavLibraryCookie(site);
+        }
         ensurePageForUrl(site, url);
         if (!evaluateReady(site)) {
             if (site.isDestroyed()) {
@@ -432,6 +438,15 @@ public final class AndroidCfTransport {
             long generation = site.load(url);
             site.awaitPage(generation, PAGE_TIMEOUT_MS);
         }
+    }
+
+    private void primeJavLibraryCookie(SiteView site) {
+        mainHandler.post(() -> {
+            if (site.isDestroyed()) {
+                return;
+            }
+            CookieManager.getInstance().setCookie("https://www.javlibrary.com/", "over18=18; path=/");
+        });
     }
 
     private void setJavLibraryCookie(SiteView site) {
@@ -1057,6 +1072,10 @@ public final class AndroidCfTransport {
         public void onReceivedHttpError(WebView view, WebResourceRequest request,
                                         WebResourceResponse errorResponse) {
             if (request.isForMainFrame()) {
+                int status = errorResponse != null ? errorResponse.getStatusCode() : 0;
+                if (status == 403 || status == 404 || status == 503) {
+                    return;
+                }
                 close("Main document returned an HTTP error");
             }
         }

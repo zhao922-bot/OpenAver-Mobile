@@ -270,9 +270,9 @@ def _cf_error_subject(source, locale=None) -> str:
 _MAKER_MAPPING = load_prefix_mapping()
 
 
-def _image_verdict(url: str):
+def _image_verdict(url: str, *, resolve_dns: bool = True):
     """問 `proxy_verdict()` 一次並在拒絕時記 log；回傳 verdict 本體。"""
-    verdict = proxy_verdict(url)
+    verdict = proxy_verdict(url) if resolve_dns else proxy_verdict(url, resolve_dns=False)
     if not verdict.allowed:
         logger.warning(
             "proxy_image 拒絕: host=%s scheme=%s 原因=%s",
@@ -309,7 +309,10 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
     """
     圖片代理 - 解決防盜鏈問題
     """
-    verdict = _image_verdict(url)
+    img_proxy_kwargs = proxy_kwargs('image', url=url)
+    proxies = img_proxy_kwargs.get('proxies')
+    has_proxy = isinstance(proxies, dict) and any(bool(v) for v in proxies.values())
+    verdict = _image_verdict(url, resolve_dns=False) if has_proxy else _image_verdict(url)
     if not verdict.allowed:
         return Response(status_code=403)
     try:
@@ -331,7 +334,7 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
         # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
         with _ImageProxySession() as session, session.get(
             url, headers=headers, timeout=10, stream=True,
-            allow_redirects=False, **proxy_kwargs('image', url=url),
+            allow_redirects=False, **img_proxy_kwargs,
         ) as resp:
             if 300 <= resp.status_code < 400:
                 location = resp.headers.get("Location", "")

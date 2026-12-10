@@ -105,6 +105,7 @@ DOUBLES = {
         public class WebResourceResponse {
             public final int status;
             public WebResourceResponse(String mime,String encoding,int code,String reason,java.util.Map headers,java.io.InputStream body){status=code;}
+            public int getStatusCode(){return status;}
         }""",
     "android.webkit.WebChromeClient": "public class WebChromeClient {}",
     "android.webkit.CookieManager": """
@@ -177,7 +178,7 @@ def java_command(tmp_path_factory):
 @pytest.mark.parametrize("case", [
     "queued-close", "creating-close", "interrupted-create", "navigation-policy", "wrong-start",
     "wrong-finish", "wrong-evaluation", "queued-cookie", "wrong-cookie-document", "isolated-teardown",
-    "timed-out-create", "failed-main-document",
+    "timed-out-create", "failed-main-document", "cloudflare-http-error",
 ])
 def test_transport_boundary(java_command, case):
     subprocess.run([*java_command, case], check=True, timeout=20)

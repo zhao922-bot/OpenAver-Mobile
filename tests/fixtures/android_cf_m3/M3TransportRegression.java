@@ -6,6 +6,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.webkit.CookieManager;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -218,6 +219,50 @@ public final class M3TransportRegression {
         client.onPageFinished(view, DOCUMENT);
         drain();
         check(result.isCompletedExceptionally() && view.disposals == 1, "failed main document remained active");
+
+        WebView serverErrorView = create("jable");
+        WebViewClient serverErrorClient = serverErrorView.client;
+        serverErrorView.url = "https://jable.tv/videos/ssis-001/";
+        serverErrorClient.onPageStarted(serverErrorView, serverErrorView.url, null);
+        var serverResult = pending(serverErrorView);
+        serverErrorClient.onReceivedHttpError(
+                serverErrorView,
+                request(serverErrorView.url, true),
+                new WebResourceResponse("text/html", "UTF-8", 500, "Server Error", null, null)
+        );
+        serverErrorClient.onPageFinished(serverErrorView, serverErrorView.url);
+        drain();
+        check(serverResult.isCompletedExceptionally() && serverErrorView.disposals == 1,
+                "500 main document remained active");
+    }
+
+    private void cloudflareHttpError() throws Exception {
+        String[][] cases = {
+                {"javlibrary", "https://www.javlibrary.com/", "403"},
+                {"fc-javten", "https://javten.com/search?kw=1", "503"},
+                {"jable", "https://jable.tv/videos/ssis-404/", "404"},
+        };
+        for (String[] entry : cases) {
+            String key = entry[0];
+            String page = entry[1];
+            int status = Integer.parseInt(entry[2]);
+            WebView view = create(key);
+            WebViewClient client = view.client;
+            view.url = page;
+            client.onPageStarted(view, page, null);
+            var result = pending(view);
+            client.onReceivedHttpError(
+                    view,
+                    request(page, true),
+                    new WebResourceResponse("text/html", "UTF-8", status, "Challenge", null, null)
+            );
+            client.onPageFinished(view, page);
+            drain();
+            check(view.disposals == 0 && !result.isDone(),
+                    "CF/404 status closed WebView: " + status);
+        }
+        transport.destroy();
+        drain();
     }
 
     private void isolatedTeardown() throws Exception {
@@ -245,6 +290,7 @@ public final class M3TransportRegression {
             case "queued-cookie": test.queuedCookie(false); break;
             case "wrong-cookie-document": test.queuedCookie(true); break;
             case "failed-main-document": test.failedMainDocument(); break;
+            case "cloudflare-http-error": test.cloudflareHttpError(); break;
             case "isolated-teardown": test.isolatedTeardown(); break;
             default: throw new AssertionError(args[0]);
         }

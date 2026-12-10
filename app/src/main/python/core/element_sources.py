@@ -9,7 +9,7 @@ ELEMENTS = ('cover', 'plot', 'samples', 'tags')
 # still be absent on a particular release.
 _BUILTIN = {
     'dmm': ELEMENTS, 'jav321': ELEMENTS, 'd2pass': ELEMENTS, 'heyzo': ELEMENTS,
-    'fc-javten': ELEMENTS, 'jable': ELEMENTS,
+    'fc-javten': ELEMENTS, 'jable': ('cover', 'plot', 'tags'),
     'javbus': ('cover', 'samples', 'tags'), 'javdb': ('cover', 'samples', 'tags'),
     'fc2': ('cover', 'samples', 'tags'), 'javlibrary': ('cover', 'samples', 'tags'),
     'avsox': ('cover', 'tags'),
