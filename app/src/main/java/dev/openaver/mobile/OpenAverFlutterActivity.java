@@ -32,6 +32,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -300,7 +301,12 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 break;
             }
             case "getStorageTreeInfo": {
-                result.success(StorageBridge.treeInfo());
+                readStorageInfo(StorageBridge::treeInfo, result);
+                break;
+            }
+            case "directoryAccess": {
+                List<String> paths = call.argument("paths");
+                readStorageInfo(() -> StorageBridge.directoryAccess(paths), result);
                 break;
             }
             case "openStoragePermission": {
@@ -500,6 +506,34 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         }
     }
 
+    private void readStorageInfo(Callable<?> read, MethodChannel.Result result) {
+        synchronized (inFlightIoResults) {
+            inFlightIoResults.add(result);
+        }
+        try {
+            ioExecutor.execute(() -> {
+                Object value;
+                try {
+                    value = read.call();
+                } catch (Exception ignored) {
+                    value = null;
+                }
+                Object reply = value;
+                runOnUiThread(() -> {
+                    synchronized (inFlightIoResults) {
+                        if (!inFlightIoResults.remove(result)) return;
+                    }
+                    result.success(reply);
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            synchronized (inFlightIoResults) {
+                inFlightIoResults.remove(result);
+            }
+            result.success(null);
+        }
+    }
+
     private void updateStorageTree(Uri tree, MethodChannel.Result result) {
         synchronized (inFlightIoResults) {
             inFlightIoResults.add(result);
@@ -508,6 +542,10 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             ioExecutor.execute(() -> {
                 String error = tree == null ? StorageBridge.clearTreeUri()
                         : StorageBridge.setTreeUri(this, tree);
+                Map<String, Object> info = tree == null ? null : StorageBridge.treeInfo();
+                if (info != null && error != null) {
+                    info.put("error", error);
+                }
                 runOnUiThread(() -> {
                     synchronized (inFlightIoResults) {
                         if (!inFlightIoResults.remove(result)) {
@@ -518,15 +556,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                         Toast.makeText(this, tree == null ? R.string.storage_tree_unlink_failed
                                 : R.string.storage_tree_authorize_failed, Toast.LENGTH_LONG).show();
                     }
-                    if (tree == null) {
-                        result.success(null);
-                    } else {
-                        Map<String, Object> info = StorageBridge.treeInfo();
-                        if (error != null) {
-                            info.put("error", error);
-                        }
-                        result.success(info);
-                    }
+                    result.success(info);
                 });
             });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {

@@ -202,7 +202,7 @@ def startup_reconnect(config: dict) -> tuple[list[str], int] | None:
 
         # Reconnect runtime state — capture the generation set under state's lock
         names = list(providers.keys())
-        gen = state.connect(url, token, names)
+        gen = state.connect(url, token, names, reserve_probe=True)
         logger.info(
             "startup_reconnect: reconnected to %s with %d providers",
             redact_metatube_url(url), len(names),
@@ -215,11 +215,12 @@ def startup_reconnect(config: dict) -> tuple[list[str], int] | None:
 # so asyncio.get_running_loop() works)
 # ---------------------------------------------------------------------------
 
-def _fire_probe(base_url: str, token: str, names: list[str], generation: int) -> None:
+def _fire_probe(base_url: str, token: str, names: list[str], generation: int, *, initial: bool = True) -> bool:
     """Schedule a background probe via the running event loop's executor."""
     def _run_probe():
-        state.set_probe_started(generation=generation)
         try:
+            if generation != state.generation:
+                return
             probe_all(
                 base_url,
                 token,
@@ -233,7 +234,15 @@ def _fire_probe(base_url: str, token: str, names: list[str], generation: int) ->
         finally:
             state.set_probe_done(generation=generation)
 
-    asyncio.get_running_loop().run_in_executor(None, _run_probe)
+    # Publish progress before the client can poll, even when the executor is busy.
+    if not state.set_probe_started(generation=generation, initial=initial):
+        return False
+    try:
+        asyncio.get_running_loop().run_in_executor(None, _run_probe)
+        return True
+    except Exception:
+        state.set_probe_done(generation=generation)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -306,7 +315,7 @@ def _connect_sync_impl(url: str, token: str, allow_lan: bool) -> dict:
     # 66 Codex P2：capture THIS connect 設的 generation 一路帶回給 _fire_probe，
     # 不可在 await 後重讀 state.generation（並發 connect/disconnect 會推進它 → 探測
     # 會用錯的 generation 蓋掉現役連線的 availability）
-    gen = state.connect(url, token, names)
+    gen = state.connect(url, token, names, reserve_probe=True)
 
     # Step 5: persist to config.json (CD-63b-3 merge)
     # 鎖序：caller _connect_sync 已持 _connect_lock（外）→ mutate_config 取
@@ -397,17 +406,16 @@ async def connect(req: ConnectRequest):
             return {"success": False, "error": "設定儲存失敗，請重試。"}
         return {"success": True, "provider_count": state.provider_count}
 
-    # Step 3–5: run blocking I/O (HTTP + config) in threadpool
-    result = await asyncio.to_thread(_connect_sync, req.url, token, req.allow_lan)
-    if not result["ok"]:
-        return {"success": False, "error": result["error"]}
+    async def _connect_and_probe():
+        result = await asyncio.to_thread(_connect_sync, req.url, token, req.allow_lan)
+        if not result["ok"]:
+            return {"success": False, "error": result["error"]}
+        _fire_probe(req.url, token, result["names"], result["generation"])
+        return {"success": True, "provider_count": len(result["names"])}
 
-    # Step 6: fire background probe (must stay on loop — uses asyncio.get_running_loop())
-    # 66 Codex P2：用 _connect_sync 回傳的 generation（此次 connect 設的），不重讀
-    # state.generation（avoid stale/superseded generation under concurrent connects）
-    _fire_probe(req.url, token, result["names"], result["generation"])
-
-    return {"success": True, "provider_count": len(result["names"])}
+    # Cancellation cannot stop a running config write. Finish the associated
+    # handoff on the loop so a saved connection never stays reserved forever.
+    return await asyncio.shield(_connect_and_probe())
 
 
 # ---------------------------------------------------------------------------
@@ -446,5 +454,10 @@ async def status():
 async def test_connection():
     """Re-probe all currently known providers in the background."""
     names, gen, base_url, token = state.probe_snapshot()
-    _fire_probe(base_url, token, names, gen)
-    return {"success": True, "message": "probe started"}
+    if not base_url or not names:
+        return {"success": False, "error": "no_connected_providers"}
+    if _fire_probe(base_url, token, names, gen, initial=False):
+        return {"success": True, "message": "probe started"}
+    if state.generation != gen:
+        return {"success": False, "error": "connection_changed"}
+    return {"success": True, "message": "probe already pending"}

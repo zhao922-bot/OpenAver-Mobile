@@ -2543,7 +2543,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +145,53 @@
+@@ -65,11 +145,52 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -2552,7 +2552,6 @@
 +_rename_plan_cache: dict[str, tuple[float, dict]] = {}
 +_RENAME_PLAN_TTL_SECONDS = 30 * 60
 +_MAINTENANCE_MANUAL_SOURCES = frozenset({'javlibrary', 'fc-javten', 'jable'})
-+_TAG_SOURCE_MANUAL_ALLOWLIST = _MAINTENANCE_MANUAL_SOURCES
 +_TAG_SOURCE_CF_WAIT_SECONDS = 300.0
 +_TAG_SOURCE_CF_POLL_SECONDS = 0.5
 +
@@ -2597,7 +2596,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +219,36 @@
+@@ -97,21 +218,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -2646,7 +2645,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +279,7 @@
+@@ -142,7 +278,7 @@
          summary["partial"] += 1
  
  
@@ -2655,7 +2654,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +290,39 @@
+@@ -153,25 +289,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -2701,7 +2700,7 @@
              })
  
  
-@@ -188,6 +339,7 @@
+@@ -188,6 +338,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -2709,7 +2708,7 @@
  
      def _work():
          try:
-@@ -206,39 +358,58 @@
+@@ -206,39 +357,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -2779,7 +2778,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +417,385 @@
+@@ -246,29 +416,385 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -3175,7 +3174,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +814,12 @@
+@@ -287,7 +813,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3189,7 +3188,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,26 +827,75 @@
+@@ -295,26 +826,75 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3272,7 +3271,7 @@
  
          # 初始化掃描器
          scanner = VideoScanner(path_mappings=path_mappings, nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'))
-@@ -323,6 +904,7 @@
+@@ -323,6 +903,7 @@
          total_inserted = 0
          total_updated = 0
          total_deleted = 0
@@ -3280,7 +3279,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +951,39 @@
+@@ -369,161 +950,39 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3468,7 +3467,7 @@
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1006,46 @@
+@@ -546,13 +1005,46 @@
              except ValueError:
                  continue
  
@@ -3519,7 +3518,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1055,7 @@
+@@ -562,6 +1054,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -3527,7 +3526,7 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -593,19 +1087,57 @@
+@@ -593,19 +1086,57 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -3590,7 +3589,7 @@
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1147,16 @@
+@@ -615,7 +1146,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -3608,7 +3607,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1168,9 @@
+@@ -627,7 +1167,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -3619,7 +3618,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1184,13 @@
+@@ -641,12 +1183,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -3635,7 +3634,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1248,7 @@
+@@ -704,7 +1247,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -3644,7 +3643,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1267,73 @@
+@@ -723,28 +1266,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -3726,7 +3725,7 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1343,7 @@
+@@ -754,6 +1342,7 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
@@ -3734,7 +3733,7 @@
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1362,15 @@
+@@ -772,10 +1361,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -3752,7 +3751,7 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -786,6 +1381,141 @@
+@@ -786,6 +1380,141 @@
  # `request.is_disconnected()`，非搶 iterate_in_threadpool 的同一組 receive
  # channel（該輪詢與 StreamingResponse 內部行為互不干擾，spike 已驗證）。
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
@@ -3894,7 +3893,7 @@
  
  
  @router.get("/generate")
-@@ -803,52 +1533,29 @@
+@@ -803,52 +1532,29 @@
      # 反方向——若設定頁正在切換模式（purge 窗口中），回 False → 拒絕開始產生，避免背景
      # producer 讀到舊唯讀來源、把剛被 purge 的卡 _upsert 補回（切模式後殭屍卡）。
      if not try_mark_generate_active(cancel_event):
@@ -3961,7 +3960,7 @@
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1568,7 @@
+@@ -861,6 +1567,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -3969,7 +3968,7 @@
      return response
  
  
-@@ -874,7 +1582,15 @@
+@@ -874,7 +1581,15 @@
              return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
  
          repo = VideoRepository(db_path)
@@ -3986,7 +3985,7 @@
  
          return {
              "success": True,
-@@ -887,7 +1603,10 @@
+@@ -887,7 +1602,10 @@
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -3998,7 +3997,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1616,21 @@
+@@ -897,9 +1615,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4021,7 +4020,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1638,17 @@
+@@ -907,10 +1637,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4041,7 +4040,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1697,853 @@
+@@ -959,6 +1696,876 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -4166,6 +4165,9 @@
 +    }
 +
 +
++_TAG_RESULT_PRIORITY = {"skipped": 0, "unchanged": 1, "changed": 2, "failed": 3}
++
++
 +def _normalize_tag_source_summary(summary: dict, groups: list) -> dict:
 +    """Collapse physical tag-source results into logical-video results."""
 +    path_to_group = {}
@@ -4192,7 +4194,6 @@
 +    logical_items = []
 +    failed_items = []
 +    changed_numbers = []
-+    success_count = 0
 +    changed_count = 0
 +    unchanged_count = 0
 +    skipped_count = 0
@@ -4211,28 +4212,24 @@
 +        if not member_items:
 +            continue
 +
-+        representative = {
-+            **member_items[0],
-+            "member_paths": member_paths,
-+        }
-+        if any(item.get("status") == "changed" for item in member_items):
-+            representative["status"] = "changed"
++        # Keep the diff and NFO path from the member that determined the result.
++        best = max(member_items, key=lambda item: _TAG_RESULT_PRIORITY.get(item.get("status"), 0))
++        representative = {**best, "member_paths": member_paths}
++        if best.get("status") == "changed":
 +            changed_count += 1
 +            if representative.get("number"):
 +                changed_numbers.append(representative["number"])
-+        elif any(item.get("status") == "unchanged" for item in member_items):
-+            representative["status"] = "unchanged"
++        elif best.get("status") == "unchanged":
 +            unchanged_count += 1
 +        else:
 +            skipped_count += 1
-+        success_count += 1
-+        if any(not item.get("nfo_path") for item in member_items):
++        if any(item.get("status") in ("changed", "unchanged") and not item.get("nfo_path") for item in member_items):
 +            no_nfo_count += 1
 +        logical_items.append(representative)
 +
 +    summary.update({
 +        "total": len(groups),
-+        "success": success_count,
++        "success": changed_count + unchanged_count,
 +        "changed": changed_count,
 +        "unchanged": unchanged_count,
 +        "skipped": skipped_count,
@@ -4307,14 +4304,26 @@
 +    config: dict,
 +    *,
 +    locale: str | None = None,
++    shell: dict | None = None,
 +) -> Optional[str]:
-+    return _validate_batch_source(
-+        source,
-+        config,
-+        action_key="batch_action_tag",
-+        locale=locale,
-+        allow_manual_only=_TAG_SOURCE_MANUAL_ALLOWLIST,
-+    )
++    from core.element_sources import element_sources
++
++    # HTTP callers supply the requesting shell's snapshot. Direct callers
++    # retain explicit manual selection and check the transport at lookup.
++    if shell is None:
++        shell = {"available": True, "sites": None}
++    if any(item["id"] == source for item in element_sources(config, shell)["tags"]):
++        return None
++    locale = _active_locale(config) if locale is None else locale
++    if source.startswith("custom:"):
++        return _runtime_text("scanner", "tag_custom_unavailable", locale)
++    if source in _MAINTENANCE_MANUAL_SOURCES:
++        return _runtime_text("scanner", "tag_source_cf_unavailable", locale, source=source_display_name(source))
++    if source.startswith("metatube:"):
++        return _runtime_text("scanner", "tag_metatube_unavailable", locale)
++    if source == "auto" or not validate_source_id(source):
++        return _runtime_text("scanner", "batch_unknown_source", locale)
++    return _runtime_text("scanner", "batch_source_disabled", locale)
 +
 +
 +def _resolve_tag_update_nfo_path(
@@ -4368,6 +4377,7 @@
 +    *,
 +    dry_run: bool = False,
 +    numbers: Optional[set[str]] = None,
++    shell: dict | None = None,
 +) -> Generator[str, None, None]:
 +    """Preview or replace only ordinary NFO/DB tags from one selected source."""
 +    locale = _active_locale()
@@ -4388,7 +4398,7 @@
 +    try:
 +        config = load_config()
 +        locale = _active_locale(config)
-+        source_error = _validate_batch_tag_source(source, config, locale=locale)
++        source_error = _validate_batch_tag_source(source, config, locale=locale, shell=shell)
 +        if source_error:
 +            yield _sse_event({"type": "error", "message": source_error})
 +            return
@@ -4407,7 +4417,7 @@
 +        all_videos = repo.get_all()
 +        videos = [
 +            video for video in all_videos
-+            if video.number and (not numbers or video.number in numbers)
++            if video.number and (numbers is None or video.number in numbers)
 +        ]
 +        gallery_config = config.get("gallery", {})
 +        path_mappings = gallery_config.get("path_mappings", {})
@@ -4437,6 +4447,18 @@
 +        javbus_lang = get_javbus_lang()
 +        started_at = time.monotonic()
 +        seen_group_progress = set()
++        group_status = {}
++
++        def record_group(group_index, status):
++            # SSE progress has the same logical-video denominator as the final summary.
++            previous = group_status.get(group_index)
++            if previous is not None:
++                if _TAG_RESULT_PRIORITY[previous] >= _TAG_RESULT_PRIORITY[status]:
++                    return
++                summary[previous] -= 1
++            group_status[group_index] = status
++            summary[status] += 1
++            summary["success"] = summary["changed"] + summary["unchanged"]
 +
 +        for index, video in enumerate(videos, start=1):
 +            if cancel_event is not None and cancel_event.is_set():
@@ -4610,7 +4632,7 @@
 +                    })
 +                    return
 +                except Exception as exc:
-+                    summary["failed"] += 1
++                    record_group(group_index, "failed")
 +                    summary["failed_items"].append({
 +                        "path": video.path,
 +                        "number": video.number,
@@ -4641,8 +4663,10 @@
 +            if fetch_failed:
 +                continue
 +
-+            if not metadata:
-+                summary["failed"] += 1
++            if not metadata or any(
++                metadata.get(key) and metadata[key] != source for key in ("source", "_source")
++            ):
++                record_group(group_index, "failed")
 +                summary["failed_items"].append({
 +                    "path": video.path,
 +                    "number": video.number,
@@ -4674,7 +4698,7 @@
 +                if tag is not None and str(tag).strip()
 +            ]
 +            if not source_tags:
-+                summary["skipped"] += 1
++                record_group(group_index, "skipped")
 +                summary["items"].append({
 +                    "path": video.path,
 +                    "number": video.number,
@@ -4729,8 +4753,7 @@
 +            }
 +
 +            if dry_run:
-+                summary["success"] += 1
-+                summary["changed" if changed else "unchanged"] += 1
++                record_group(group_index, item["status"])
 +                if changed:
 +                    summary["changed_numbers"].append(video.number)
 +                if not nfo_path:
@@ -4751,7 +4774,7 @@
 +                continue
 +
 +            if nfo_path and not replace_nfo_tags(nfo_path, merged_tags):
-+                summary["failed"] += 1
++                record_group(group_index, "failed")
 +                summary["failed_items"].append({
 +                    "path": video.path,
 +                    "number": video.number,
@@ -4777,7 +4800,7 @@
 +            try:
 +                db_changed = repo.update_tags_if_changed(video.path, merged_tags)
 +            except Exception as exc:
-+                summary["failed"] += 1
++                record_group(group_index, "failed")
 +                summary["failed_items"].append({
 +                    "path": video.path,
 +                    "number": video.number,
@@ -4822,8 +4845,7 @@
 +            else:
 +                summary["no_nfo"] += 1
 +
-+            summary["success"] += 1
-+            summary["changed" if changed else "unchanged"] += 1
++            record_group(group_index, item["status"])
 +            if changed:
 +                summary["changed_numbers"].append(video.number)
 +            summary["items"].append(item)
@@ -4895,7 +4917,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +2556,293 @@
+@@ -971,73 +2578,293 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -5221,7 +5243,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2851,2255 @@
+@@ -1046,125 +2873,2266 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -7436,6 +7458,13 @@
      )
 +
 +
++def _tag_number_filter(numbers: Optional[str]) -> Optional[set[str]]:
++    # Only omission requests the full library. An empty retry must do no work.
++    if numbers is None:
++        return None
++    return {value.strip() for value in numbers.split(",") if value.strip()}
++
++
 +@router.get("/tag-source-update")
 +async def run_tag_source_update(
 +    request: Request,
@@ -7443,14 +7472,16 @@
 +    numbers: Optional[str] = Query(default=None),
 +):
 +    """Batch replace ordinary tags using one explicitly selected source."""
-+    selected_numbers = {
-+        value.strip() for value in (numbers or "").split(",") if value.strip()
-+    } or None
++    selected_numbers = _tag_number_filter(numbers)
++    from web.shell_identity import cf_availability_here
++
++    shell = cf_availability_here(request)
 +    return await _cancelable_sse_response(
 +        request,
 +        lambda cancel_event: generate_tag_source_update(
 +            source,
 +            cancel_event,
++            shell=shell,
 +            numbers=selected_numbers,
 +        ),
 +    )
@@ -7463,14 +7494,16 @@
 +    numbers: Optional[str] = Query(default=None),
 +):
 +    """Preview tag changes without writing the database or NFO files."""
-+    selected_numbers = {
-+        value.strip() for value in (numbers or "").split(",") if value.strip()
-+    } or None
++    selected_numbers = _tag_number_filter(numbers)
++    from web.shell_identity import cf_availability_here
++
++    shell = cf_availability_here(request)
 +    return await _cancelable_sse_response(
 +        request,
 +        lambda cancel_event: generate_tag_source_update(
 +            source,
 +            cancel_event,
++            shell=shell,
 +            dry_run=True,
 +            numbers=selected_numbers,
 +        ),
@@ -7548,7 +7581,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +5112,25 @@
+@@ -1177,12 +5145,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7576,7 +7609,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +5139,43 @@
+@@ -1191,30 +5172,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7638,7 +7671,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +5185,29 @@
+@@ -1224,17 +5218,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7670,7 +7703,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +5219,31 @@
+@@ -1246,13 +5252,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7704,7 +7737,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +5252,129 @@
+@@ -1261,45 +5285,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7851,7 +7884,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5418,13 @@
+@@ -1343,6 +5451,13 @@
      return result
  
  
@@ -7865,7 +7898,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5441,21 @@
+@@ -1359,348 +5474,21 @@
  
  
  @router.get("/jellyfin-update")
@@ -11109,7 +11142,48 @@
          except MetatubeError:
              logger.warning(
                  "startup_reconnect: list_providers failed for target=%s",
-@@ -268,7 +268,8 @@
+@@ -202,7 +202,7 @@
+ 
+         # Reconnect runtime state — capture the generation set under state's lock
+         names = list(providers.keys())
+-        gen = state.connect(url, token, names)
++        gen = state.connect(url, token, names, reserve_probe=True)
+         logger.info(
+             "startup_reconnect: reconnected to %s with %d providers",
+             redact_metatube_url(url), len(names),
+@@ -215,11 +215,12 @@
+ # so asyncio.get_running_loop() works)
+ # ---------------------------------------------------------------------------
+ 
+-def _fire_probe(base_url: str, token: str, names: list[str], generation: int) -> None:
++def _fire_probe(base_url: str, token: str, names: list[str], generation: int, *, initial: bool = True) -> bool:
+     """Schedule a background probe via the running event loop's executor."""
+     def _run_probe():
+-        state.set_probe_started(generation=generation)
+         try:
++            if generation != state.generation:
++                return
+             probe_all(
+                 base_url,
+                 token,
+@@ -233,7 +234,15 @@
+         finally:
+             state.set_probe_done(generation=generation)
+ 
+-    asyncio.get_running_loop().run_in_executor(None, _run_probe)
++    # Publish progress before the client can poll, even when the executor is busy.
++    if not state.set_probe_started(generation=generation, initial=initial):
++        return False
++    try:
++        asyncio.get_running_loop().run_in_executor(None, _run_probe)
++        return True
++    except Exception:
++        state.set_probe_done(generation=generation)
++        raise
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -268,7 +277,8 @@
      """
      # Step 3: fetch provider list from the metatube server
      try:
@@ -11119,7 +11193,16 @@
      except MetatubeError:
          logger.exception(
              "metatube connect: list_providers failed for target=%s",
-@@ -370,14 +371,20 @@
+@@ -305,7 +315,7 @@
+     # 66 Codex P2：capture THIS connect 設的 generation 一路帶回給 _fire_probe，
+     # 不可在 await 後重讀 state.generation（並發 connect/disconnect 會推進它 → 探測
+     # 會用錯的 generation 蓋掉現役連線的 availability）
+-    gen = state.connect(url, token, names)
++    gen = state.connect(url, token, names, reserve_probe=True)
+ 
+     # Step 5: persist to config.json (CD-63b-3 merge)
+     # 鎖序：caller _connect_sync 已持 _connect_lock（外）→ mutate_config 取
+@@ -370,14 +380,20 @@
      and fires a background probe of all providers.
      """
      # Step 1: SSRF validation
@@ -11142,6 +11225,47 @@
  
      # Step 2: dedup — already connected to same URL and token.
      # Even on dedup hit we still need to persist allow_lan in case the user
+@@ -390,17 +406,16 @@
+             return {"success": False, "error": "設定儲存失敗，請重試。"}
+         return {"success": True, "provider_count": state.provider_count}
+ 
+-    # Step 3–5: run blocking I/O (HTTP + config) in threadpool
+-    result = await asyncio.to_thread(_connect_sync, req.url, token, req.allow_lan)
+-    if not result["ok"]:
+-        return {"success": False, "error": result["error"]}
+-
+-    # Step 6: fire background probe (must stay on loop — uses asyncio.get_running_loop())
+-    # 66 Codex P2：用 _connect_sync 回傳的 generation（此次 connect 設的），不重讀
+-    # state.generation（avoid stale/superseded generation under concurrent connects）
+-    _fire_probe(req.url, token, result["names"], result["generation"])
+-
+-    return {"success": True, "provider_count": len(result["names"])}
++    async def _connect_and_probe():
++        result = await asyncio.to_thread(_connect_sync, req.url, token, req.allow_lan)
++        if not result["ok"]:
++            return {"success": False, "error": result["error"]}
++        _fire_probe(req.url, token, result["names"], result["generation"])
++        return {"success": True, "provider_count": len(result["names"])}
++
++    # Cancellation cannot stop a running config write. Finish the associated
++    # handoff on the loop so a saved connection never stays reserved forever.
++    return await asyncio.shield(_connect_and_probe())
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -439,5 +454,10 @@
+ async def test_connection():
+     """Re-probe all currently known providers in the background."""
+     names, gen, base_url, token = state.probe_snapshot()
+-    _fire_probe(base_url, token, names, gen)
+-    return {"success": True, "message": "probe started"}
++    if not base_url or not names:
++        return {"success": False, "error": "no_connected_providers"}
++    if _fire_probe(base_url, token, names, gen, initial=False):
++        return {"success": True, "message": "probe started"}
++    if state.generation != gen:
++        return {"success": False, "error": "connection_changed"}
++    return {"success": True, "message": "probe already pending"}
 --- a/web/routers/showcase.py
 +++ b/web/routers/showcase.py
 @@ -7,22 +7,28 @@

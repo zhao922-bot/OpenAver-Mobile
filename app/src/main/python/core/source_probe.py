@@ -13,11 +13,13 @@ scraper 類別在 `scraper_class_for()` 內才 import（BE-LINT-09 循環面）�
 
 JavLibrary／FC2-javten（需要驗證視窗的來源）不再一律 skipped：依桌面種類（`desktop_kind()`）、
 個別視窗可用性（`get_cf_available_sites()`）與請求體代理規格（`cf_window_proxy(snap)`）決定
-實測或標未測；實測時拿到 Cloudflare 驗證頁算通（`ProbeTarget.cf_challenge_ok`）。
+實測或標未測。只有完整回應通過來源的內容檢查才算 ok。
 """
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import sys
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Optional
 
@@ -42,7 +44,7 @@ REASON_CODES = frozenset({
     'proxy', 'timeout', 'tls', 'dns', 'network', 'error',
     'windows_verifier', 'self_hosted', 'unknown', 'unprobeable',
     'proxy_auth_unsupported', 'mac_system_proxy', 'verifier_not_started',
-    'custom_use_verify',
+    'custom_use_verify', 'mobile_verifier', 'http_reachable', 'body_truncated',
 })
 
 MANUAL_ONLY_IDS = frozenset({'javlibrary', 'fc-javten', 'jable'})
@@ -58,7 +60,7 @@ VERIFIER_PROBE_HEADERS = {
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'ja-JP,ja;q=0.9,en;q=0.6',
 }
-_STATE_RANK = {'ok': 0, 'blocked': 1, 'unreachable': 2}
+_STATE_RANK = {'ok': 0, 'reachable': 1, 'unverified': 2, 'blocked': 3, 'unreachable': 4}
 
 
 @dataclass(frozen=True)
@@ -122,7 +124,7 @@ def classify_http(status: int, headers: dict, head: bytes, ok_404: bool) -> tupl
     if status in (403, 503) and _has_cf_marker(headers, head):
         return 'blocked', 'cf_challenge'
     if status < 400 or (ok_404 and status in (404, 410)):
-        return 'ok', 'ok'
+        return 'reachable', 'http_reachable'
     return 'blocked', 'http_status'
 
 
@@ -148,7 +150,7 @@ def classify_exception(exc: BaseException) -> str:
 
 
 def merge_outcomes(mode: str, outcomes: list) -> ProbeOutcome:
-    """any → 取最佳（ok > blocked > unreachable）；all → 取最差。同級取先出現者。"""
+    """any → 取最佳；all → 取最差。同級取先出現者。"""
     if mode == 'all':
         return max(outcomes, key=lambda o: _STATE_RANK[o.state])
     return min(outcomes, key=lambda o: _STATE_RANK[o.state])
@@ -163,12 +165,12 @@ def _needs_head(status: int, headers: dict) -> bool:
 
 def _read_body(resp: requests.Response, limit: int) -> tuple:
     """讀到 >= limit 立即停（不多要一塊）；回 (bytes, complete)。"""
-    buf = b''
+    buf = bytearray()
     for chunk in resp.iter_content(chunk_size=8192):
-        buf += chunk
-        if len(buf) >= limit:
-            return buf[:limit], False
-    return buf, True
+        buf.extend(chunk[:limit - len(buf)])
+        if len(buf) == limit:
+            return bytes(buf), False
+    return bytes(buf), True
 
 
 def read_response(resp: requests.Response, read: str, ok_404: bool = False) -> ProbeResponse:
@@ -178,7 +180,7 @@ def read_response(resp: requests.Response, read: str, ok_404: bool = False) -> P
     status = resp.status_code
     buf, complete = b'', False
     try:
-        if read == 'full_capped' and classify_http(status, headers, b'', ok_404)[0] == 'ok':
+        if read == 'full_capped' and classify_http(status, headers, b'', ok_404)[0] == 'reachable':
             buf, complete = _read_body(resp, FULL_LIMIT)  # 只有正常 2xx 才讀完整 body；失敗照實拋出
         elif _needs_head(status, headers):
             try:
@@ -196,13 +198,15 @@ def probe_target(target: ProbeTarget) -> ProbeOutcome:
         pr = read_response(target.send(), target.read, target.ok_404)
         state, reason = classify_http(pr.status, pr.headers_subset, pr.head, target.ok_404)
         if target.cf_challenge_ok and reason == 'cf_challenge' and _is_challenge_signal(pr.headers_subset, pr.head):
-            state, reason = 'ok', 'ok'
-        if (
-            state == 'ok' and target.check is not None
-            and target.read == 'full_capped' and pr.body_complete
-            and not target.check(pr)
-        ):
-            state, reason = 'blocked', 'app_rejected'
+            state = 'reachable'  # Keep the challenge reason, never report a verified API.
+        if state == 'reachable' and target.read == 'full_capped':
+            if not pr.body_complete:
+                state, reason = 'unverified', 'body_truncated'
+            elif target.check is not None:
+                if target.check(pr):
+                    state, reason = 'ok', 'ok'
+                else:
+                    state, reason = 'blocked', 'app_rejected'
         return ProbeOutcome(state, reason, host, pr.status)
     except requests.exceptions.RequestException as exc:
         return ProbeOutcome('unreachable', classify_exception(exc), host, None)
@@ -242,6 +246,8 @@ def _verifier_skip_reason(source_id: str, snap: ProxySettings) -> Optional[str]:
     兩個獨立問題不得互推：桌面種類只問 `desktop_kind()`，這一家視窗現在能不能用只問
     `get_cf_available_sites()`（`None`＝判不出來，視為不可用）。`snap` 一律用請求體快照。
     """
+    if sys.platform == 'android' or os.environ.get('OPENAVER_MOBILE') == '1':
+        return 'mobile_verifier'
     kind = desktop_kind()
     if kind is None:
         return 'windows_verifier'

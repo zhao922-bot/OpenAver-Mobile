@@ -39,7 +39,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   double _rate = 1.0;
   bool _landscape = false;
   bool _playbackFailed = false;
-  bool _acceptPlayerErrors = false;
+  String? _activeStreamUrl;
   bool _disposed = false;
   bool _externalHandoffPending = false;
   int _loadGeneration = 0;
@@ -59,11 +59,10 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _controller = VideoController(_player);
     _completedSub = _player.stream.completed.listen(_onCompleted);
     _errorSub = _player.stream.error.listen((err) {
-      if (_player.state.playing || _player.state.duration > Duration.zero) {
-        debugPrint('BuiltInPlayer non-fatal mpv error: $err');
-        return;
+      if (isPlaybackOpenFailure(err, _player.state, _activeStreamUrl)) {
+        debugPrint('BuiltInPlayer: could not open the current video');
+        _showPlaybackFailure();
       }
-      if (_acceptPlayerErrors) _showPlaybackFailure();
     });
     _lifecycleListener = AppLifecycleListener(onHide: _onAppHide);
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -76,7 +75,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _savePosition();
     final generation = ++_loadGeneration;
     _loadedPath = null;
-    _acceptPlayerErrors = false;
+    _activeStreamUrl = null;
     setState(() {
       _currentPart = index;
       _playbackFailed = widget.partPaths.isEmpty;
@@ -92,9 +91,10 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     final streamUrl = widget.api.resolveUrl(
       '/api/gallery/video?path=${Uri.encodeQueryComponent(path)}',
     );
-    _acceptPlayerErrors = true;
     try {
-      await _player.open(Media(streamUrl, httpHeaders: widget.api.authHeaders));
+      final media = Media(streamUrl, httpHeaders: widget.api.authHeaders);
+      _activeStreamUrl = media.uri;
+      await _player.open(media);
       if (!_ownsLoad(generation)) return;
 
       final restored =
@@ -302,7 +302,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     }
     _loadGeneration++;
     _loadedPath = null;
-    _acceptPlayerErrors = false;
+    _activeStreamUrl = null;
   }
 
   @override
@@ -492,6 +492,22 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       child: page,
     );
   }
+}
+
+@visibleForTesting
+bool isPlaybackOpenFailure(String error, PlayerState state, String? activeUrl) {
+  if (activeUrl == null ||
+      state.duration > Duration.zero ||
+      state.position > Duration.zero) {
+    return false;
+  }
+  // media_kit sets playing before mpv opens the file. Match only this part,
+  // since a delayed error from the previous one can arrive during a switch.
+  if (error.startsWith('Failed to open ')) {
+    return error == 'Failed to open $activeUrl.' ||
+        error == 'Failed to open $activeUrl';
+  }
+  return !state.playing;
 }
 
 @visibleForTesting

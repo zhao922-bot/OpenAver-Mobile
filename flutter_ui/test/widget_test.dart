@@ -908,7 +908,7 @@ void main() {
           sourcesProbed = true;
           return _jsonResponse({
             'results': {
-              'javbus': {'state': 'ok', 'reason': 'ok', 'status': 200},
+              'javbus': {'state': 'reachable', 'reason': 'http_reachable', 'status': 200},
             },
           });
         }
@@ -965,6 +965,7 @@ void main() {
         await tester.pump();
       }
       await tester.ensureVisible(item.first);
+      await tester.pumpAndSettle();
     }
 
     await showScannerItem(find.text('Metadata Backfill'));
@@ -1128,7 +1129,7 @@ void main() {
     expect(find.text('/storage/downloads'), findsOneWidget);
     await tapSettingsAction('Test Sources');
     expect(sourcesProbed, true);
-    expect(find.text('OK'), findsWidgets);
+    expect(find.textContaining('Site reachable · HTTP 200'), findsWidgets);
     await tapSettingsAction('Connect');
     expect(metatubeConnected, true);
     // Unsaved bar remains visible because Connect did not wipe other unsaved drafts

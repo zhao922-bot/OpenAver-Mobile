@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -87,6 +88,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       metadataBackfillPath => TaskKind.metadataBackfill,
       _ => null,
     };
+    final isBatchTag = kind == TaskKind.batchTag || kind == TaskKind.batchTagPreview;
+    var partialFields = 0;
     final cancel = CancelToken();
     setState(() {
       _taskCancel = cancel;
@@ -109,6 +112,33 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       if (job == null) return;
       job.setRetry(
         () async {
+          if (isBatchTag) {
+            // Availability can change during a MetaTube outage. Keep this
+            // job and its failed numbers until the original source returns.
+            _choosingSources = true;
+            center.actionsChanged();
+            try {
+              final sources = await loadMetadataSources(
+                api, strings, fields: const [MetadataField.tags],
+              );
+              if (!mounted || _runningTask || !identical(api, ref.read(apiClientProvider))) {
+                return;
+              }
+              final source = queryParameters?['source'];
+              if (!sources[MetadataField.tags]!.containsKey(source)) {
+                _toast('${taskSubject ?? source} · ${strings.metatubeUnavailable}');
+                return;
+              }
+            } catch (e) {
+              if (mounted && identical(api, ref.read(apiClientProvider))) {
+                _toast(strings.requestFailed('$e'));
+              }
+              return;
+            } finally {
+              _choosingSources = false;
+              center.actionsChanged();
+            }
+          }
           unawaited(_runSseTask(
             label: label,
             path: path,
@@ -123,6 +153,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         available: () => mounted && !_runningTask && !_choosingSources &&
             identical(api, ref.read(apiClientProvider)),
       );
+    }
+
+    void offerTargetedRetry() {
+      if (kind == TaskKind.batchTag && queryParameters?['numbers'] != null) {
+        offerRetry();
+      }
     }
 
     if (kind == TaskKind.scan ||
@@ -155,8 +191,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           final failed = _taskInt(summary['failed']);
           final failedItems = summary['failed_items'];
           final items = failedItems is List ? failedItems.whereType<Map>() : null;
-          if (items != null && (failed ?? 0) > 0 &&
-              (kind == TaskKind.batchTag || kind == TaskKind.batchTagPreview)) {
+          final hasFailures = failed != null && failed > 0;
+          if (items != null && hasFailures && isBatchTag) {
             final numbers = items
                 .map((item) => _taskText(item['number']))
                 .where((number) => number.isNotEmpty && !number.contains(','))
@@ -168,11 +204,28 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
             }
           }
           var doneLine = msg;
-          final filled = _taskInt(summary['success']);
-          if (!cancelled && kind == TaskKind.metadataBackfill && filled != null) {
-            doneLine = strings.metadataSummary(
-              filled, failed ?? 0, _taskInt(summary['skipped']) ?? 0,
-            );
+          final skipped = _taskInt(summary['skipped']) ?? 0;
+          final success = _taskInt(summary['success']);
+          var allFailed = false;
+          if (!cancelled && kind == TaskKind.metadataBackfill) {
+            // Partial writes count in fields_filled and failed, but not success.
+            // Use the result events as a fallback, never add them twice.
+            final counts = summary['fields_filled'];
+            final saved = counts is Map
+                ? MetadataField.values.fold<int>(0, (sum, field) =>
+                    sum + (_taskInt(counts[field.name]) ?? 0))
+                : 0;
+            final updated = math.max(saved, (success ?? 0) + partialFields);
+            allFailed = hasFailures && updated == 0;
+            if (updated > (success ?? 0)) {
+              doneLine = strings.rescrapeSummary(updated, failed ?? 0, skipped);
+            } else if (success != null) {
+              doneLine = strings.metadataSummary(success, failed ?? 0, skipped);
+            }
+          } else if (!cancelled && isBatchTag && hasFailures) {
+            // Older servers counted skipped items as successes.
+            allFailed = success == 0 || failed + skipped == total;
+            if (allFailed && (success ?? 0) > 0) doneLine = strings.taskFailed;
           }
           if (!cancelled && doneLine.isEmpty &&
               (event.data['video_count'] is num || event.data['stats'] is Map)) {
@@ -184,8 +237,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               _taskInt(stats['deleted']) ?? 0,
             );
           }
-          final allFailed = kind == TaskKind.metadataBackfill &&
-              filled == 0 && (failed ?? 0) > 0;
           final status = switch ((cancelled, allFailed)) {
             (true, _) => TaskStatus.cancelled,
             (_, true) => TaskStatus.failed,
@@ -206,16 +257,21 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
             }),
           );
           _finishTask(
-            doneLine.isNotEmpty ? doneLine :
-                (cancelled ? strings.taskCancelled : strings.taskDone),
+            doneLine.isNotEmpty ? doneLine : switch (status) {
+              TaskStatus.cancelled => strings.taskCancelled,
+              TaskStatus.failed => strings.taskFailed,
+              _ => hasFailures ? strings.taskCenterCompletedWithFailures : strings.taskDone,
+            },
             marker: switch (status) {
               TaskStatus.cancelled => '■',
               TaskStatus.failed => '✖',
-              _ => '',
+              _ => hasFailures ? '⚠' : '✔',
             },
-            succeeded: status == TaskStatus.succeeded,
+            completed: status == TaskStatus.succeeded,
           );
         } else if (event.type == 'error') {
+          // The server can still reject a targeted update after the check.
+          offerTargetedRetry();
           final message = msg.isNotEmpty ? msg : strings.taskFailed;
           job?.report(status: TaskStatus.failed, message: message);
           _finishTask(message, marker: '✖');
@@ -223,6 +279,10 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           final current = _taskInt(event.data['current']);
           final total = _taskInt(event.data['total']);
           final errorText = _taskText(event.data['error']);
+          if (kind == TaskKind.metadataBackfill && event.type == 'result-item' &&
+              event.data['partial'] == true) {
+            partialFields++;
+          }
           if (current != null && total != null && total > 0) {
             keepAlive.updateProgress(current, total);
           }
@@ -259,12 +319,14 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         }
       }
       if (mounted && !cancel.isCancelled && !_taskFinished) {
+        offerTargetedRetry();
         job?.report(status: TaskStatus.interrupted, message: strings.taskStreamInterrupted);
         _finishTask(strings.taskStreamInterrupted, marker: '✖');
       }
     } catch (e) {
       if (mounted && !cancel.isCancelled && !_taskFinished) {
         debugPrint('Scanner SSE error: ${e.runtimeType}');
+        offerTargetedRetry();
         job?.report(status: TaskStatus.interrupted, message: strings.taskStreamInterrupted);
         _finishTask(strings.requestFailed('$e'), marker: '✖');
       }
@@ -304,13 +366,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   static int? _taskInt(Object? value) => value is num ? value.toInt() : null;
 
 
-  void _finishTask(String message, {String marker = '', bool succeeded = false}) {
+  void _finishTask(String message, {String marker = '', bool completed = false}) {
     setState(() {
       _taskFinished = true;
-      if (succeeded) _progress = 1.0;
+      if (completed) _progress = 1.0;
       _statusLine = message;
-      final logMarker = succeeded ? '✔' : marker;
-      _appendTaskLog(logMarker.isEmpty ? message : '$logMarker $message');
+      _appendTaskLog(marker.isEmpty ? message : '$marker $message');
     });
   }
 
@@ -385,153 +446,30 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   }
 
   Future<void> _openTagSourceSheet() async {
+    if (_runningTask || _choosingSources) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-
-    const reserved = <(String, String)>[
-      ('javlibrary', 'JavLibrary'),
-      ('fc-javten', 'FC2-javten'),
-      ('jable', 'Jable'),
-    ];
-    const fallbackEnabled = <(String, String)>[
-      ('javbus', 'JavBus'),
-      ('javdb', 'JavDB'),
-      ('dmm', 'DMM'),
-      ('jav321', 'Jav321'),
-    ];
-
-    final options = <(String, String)>[];
-    final seen = <String>{'auto', ...reserved.map((e) => e.$1)};
+    _choosingSources = true;
     try {
-      final resp = await api.getJson('/api/config');
-      final cfgData = (resp['data'] as Map?)?.cast<String, dynamic>() ?? resp;
-      final rawSources = (cfgData['sources'] as List?) ?? const [];
-      final enabledRows = rawSources
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .where((s) => s['enabled'] == true && s['manual_only'] != true)
-          .toList()
-        ..sort((a, b) => ((a['order'] as num?)?.toInt() ?? 0).compareTo((b['order'] as num?)?.toInt() ?? 0));
-      for (final s in enabledRows) {
-        final id = (s['id'] ?? '').toString().trim();
-        if (id.isEmpty || seen.contains(id)) continue;
-        seen.add(id);
-        final rawName = (s['display_name_raw'] ?? '').toString().trim();
-        final keyName = (s['display_name_key'] ?? '').toString().trim();
-        final label = rawName.isNotEmpty ? rawName : (keyName.isNotEmpty ? keyName : id);
-        options.add((id, label));
+      final selection = await showModalBottomSheet<_TagSelection>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => _TagSourceSheet(api: api, strings: strings),
+      );
+      if (selection == null || !mounted || !identical(api, ref.read(apiClientProvider))) {
+        return;
       }
-    } catch (e) {
-      debugPrint('openTagSourceSheet config error: $e');
+      final title = selection.preview ? strings.batchTagSourcePreviewBtn : strings.batchTagSourceTitle;
+      unawaited(_runSseTask(
+        label: '$title (${selection.label})',
+        path: selection.preview ? '/api/gallery/tag-source-preview' : '/api/gallery/tag-source-update',
+        queryParameters: {'source': selection.id},
+        taskSubject: selection.label,
+      ));
+    } finally {
+      _choosingSources = false;
     }
-
-    if (options.isEmpty) {
-      for (final item in fallbackEnabled) {
-        if (seen.add(item.$1)) options.add(item);
-      }
-    }
-    options.addAll(reserved);
-    if (!mounted) return;
-
-    var selectedId = options.first.$1;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) => StatefulBuilder(
-        builder: (sheetCtx, setSheetState) {
-          final palette = OpenAverPalette.of(sheetCtx);
-          final selectedLabel = options
-              .firstWhere((o) => o.$1 == selectedId, orElse: () => (selectedId, selectedId))
-              .$2;
-          return ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.85),
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.sell_outlined, color: palette.accent),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          strings.batchTagSourceTitle,
-                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.close_rounded),
-                        onPressed: () => Navigator.of(sheetCtx).pop(),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    strings.batchTagSourceSelectHint,
-                    style: TextStyle(fontSize: 12.5, color: palette.textMuted),
-                  ),
-                  const SizedBox(height: 14),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: options.map((opt) {
-                      return ChoiceChip(
-                        label: Text(opt.$2),
-                        selected: selectedId == opt.$1,
-                        onSelected: (_) => setSheetState(() => selectedId = opt.$1),
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: _runningTask
-                              ? null
-                              : () {
-                                  Navigator.of(sheetCtx).pop();
-                                  _runSseTask(
-                                    label: '${strings.batchTagSourcePreviewBtn} ($selectedLabel)',
-                                    path: '/api/gallery/tag-source-preview',
-                                    queryParameters: {'source': selectedId},
-                                    taskSubject: selectedLabel,
-                                  );
-                                },
-                          icon: const Icon(Icons.visibility_outlined, size: 18),
-                          label: Text(strings.batchTagSourcePreviewBtn),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: FilledButton.icon(
-                          onPressed: _runningTask
-                              ? null
-                              : () {
-                                  Navigator.of(sheetCtx).pop();
-                                  _runSseTask(
-                                    label: '${strings.batchTagSourceTitle} ($selectedLabel)',
-                                    path: '/api/gallery/tag-source-update',
-                                    queryParameters: {'source': selectedId},
-                                    taskSubject: selectedLabel,
-                                  );
-                                },
-                          icon: const Icon(Icons.sell_outlined, size: 18),
-                          label: Text(strings.batchTagSourceRunBtn),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      ),
-    );
   }
 
   Future<void> _openRenameSheet() async {
@@ -1092,6 +1030,136 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                 ),
               ],
             ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+typedef _TagSelection = ({String id, String label, bool preview});
+
+class _TagSourceSheet extends StatefulWidget {
+  const _TagSourceSheet({required this.api, required this.strings});
+
+  final ApiClient api;
+  final AppStrings strings;
+
+  @override
+  State<_TagSourceSheet> createState() => _TagSourceSheetState();
+}
+
+class _TagSourceSheetState extends State<_TagSourceSheet> {
+  Map<String, String>? _options;
+  String? _selectedId;
+  String? _error;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final sources = await loadMetadataSources(
+        widget.api, widget.strings, fields: const [MetadataField.tags],
+      );
+      if (!mounted) return;
+      _options = sources[MetadataField.tags]!;
+      _selectedId = _options!.keys.firstOrNull;
+    } catch (e) {
+      if (mounted) _error = widget.strings.requestFailed('$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _submit(bool preview) {
+    final id = _selectedId;
+    final label = _options?[id];
+    if (!mounted || id == null || label == null || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    Navigator.pop(context, (id: id, label: label, preview: preview));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = widget.strings;
+    final palette = OpenAverPalette.of(context);
+    final options = _options;
+    return SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.sell_outlined, color: palette.accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    strings.batchTagSourceTitle,
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                const CloseButton(),
+              ],
+            ),
+            const SizedBox(height: 6),
+            if (_loading)
+              const LinearProgressIndicator()
+            else if (options == null || options.isEmpty) ...[
+              Semantics(liveRegion: true, child: Text(_error ?? strings.noMetadataSources)),
+              TextButton(onPressed: _load, child: Text(strings.retry)),
+            ] else ...[
+              Text(
+                strings.batchTagSourceSelectHint,
+                style: TextStyle(fontSize: 12.5, color: palette.textMuted),
+              ),
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final option in options.entries)
+                    ChoiceChip(
+                      label: Text(option.value),
+                      selected: _selectedId == option.key,
+                      onSelected: (_) => setState(() => _selectedId = option.key),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => _submit(true),
+                      icon: const Icon(Icons.visibility_outlined, size: 18),
+                      label: Text(strings.batchTagSourcePreviewBtn),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => _submit(false),
+                      icon: const Icon(Icons.sell_outlined, size: 18),
+                      label: Text(strings.batchTagSourceRunBtn),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ],
         ),
       ),

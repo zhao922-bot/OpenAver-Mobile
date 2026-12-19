@@ -10,7 +10,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from threading import Event
 from typing import List, NamedTuple, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
 from core.config import STEM_IMAGE_MODES
 from core.cover_attributes import effective_tags
@@ -349,7 +349,12 @@ def _write_cover(
         return False
 
     cover_path = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager)
-    if should_preserve_cover(write_cover, overwrite_existing, os.path.exists(cover_path)):
+    # A zero-byte placeholder is safe to repair through the atomic downloader.
+    # Never follow a link or replace a non-file in a fill-only operation.
+    target = Path(cover_path)
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        return False
+    if should_preserve_cover(write_cover, overwrite_existing, target.exists() and target.stat().st_size > 0):
         return False
 
     # CD-126-3／10：原址優先，取不到才退代理。gate **只看 preview 非空**，
@@ -359,8 +364,10 @@ def _write_cover(
     # 來源「逐字元相同」，而既有測試的 stub 簽名就是 (url, dest)——多一個 kwarg 會讓
     # 它們 TypeError。這不是為了配合測試，是那些測試正確地把 AC-5 焊死了。
     if preview_cover_url:
-        return download_image(cover_url, cover_path, fallback_url=preview_cover_url)
-    return download_image(cover_url, cover_path)
+        written = download_image(cover_url, cover_path, fallback_url=preview_cover_url)
+    else:
+        written = download_image(cover_url, cover_path)
+    return written and _is_valid_sample_file(cover_path)
 
 
 def _write_external_images(
@@ -485,6 +492,37 @@ def _is_valid_sample_file(path: str) -> bool:
         return False
 
 
+def _sample_identity(url):
+    """Ignore expiring signatures for matching only. Keep image IDs in the query."""
+    parsed = urlparse(url)
+    params = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+              if key.lower() not in {'token', 'access_token', 'sig', 'signature', 'expires',
+                                     'policy', 'key-pair-id', 'auth_key', 'authkey'}
+              and not key.lower().startswith(('x-amz-', 'x-goog-'))]
+    return parsed._replace(query=urlencode(params), fragment='').geturl()
+
+
+def _sample_pairs(sample_images, preview_sample_images=None, base_url=''):
+    """Keep the original preview index until after filtering and deduplication."""
+    previews = preview_sample_images if isinstance(preview_sample_images, (list, tuple)) else []
+    pairs = []
+    seen = set()
+    for index, raw in enumerate(sample_images or []):
+        primary = _normalize_image_url(raw, base_url)
+        fallback = _normalize_image_url(previews[index], base_url) if index < len(previews) else ''
+        key = primary or fallback
+        if not key and (not isinstance(raw, str) or not raw.strip()):
+            continue
+        identity = _sample_identity(key)
+        if identity and identity in seen:
+            continue
+        seen.add(identity)
+        # Keep malformed, non-empty URLs as failed slots. Dropping one silently
+        # shifts all subsequent images and makes a partial gallery look complete.
+        pairs.append((key, fallback if primary else ''))
+    return pairs
+
+
 def _write_extrafanart(
     fs_path: str,
     sample_images: List[str],
@@ -497,31 +535,34 @@ def _write_extrafanart(
     if not write_extrafanart or not sample_images:
         return ExtrafanartResult([], 0, 0, len(sample_images or []), 0)
 
-    parent = Path(fs_path).parent
-    extrafanart_dir = parent / "extrafanart"
-    ensure_directory(extrafanart_dir)
+    pairs = _sample_pairs(sample_images, preview_sample_images, base_url)
+    return _write_sample_pairs(fs_path, pairs, path_mappings, base_url, cancel_event)
 
-    # CD-126-2：逐張配對用 index，**不用裸 zip()**——zip 在長度不等時會靜默截斷，
-    # 等於少下載幾張圖。長度不等的正確語意是「那幾格沒有代理」，不是「少下載」。
-    previews = preview_sample_images or []
+
+def _write_sample_pairs(fs_path, pairs, path_mappings, base_url='', cancel_event=None,
+                        *, existing_slots=None, on_download=None) -> ExtrafanartResult:
+    extrafanart_dir = Path(fs_path).parent / 'extrafanart'
+    if extrafanart_dir.is_symlink():
+        raise OSError('Unsafe sample directory')
+    ensure_directory(extrafanart_dir)
     uris: List[str] = []
     downloaded = 0
     skipped_existing = 0
     failed = 0
     errors = []
-    seen = set()
-    for i, url in enumerate(sample_images):
+    for i, (primary_url, fallback) in enumerate(pairs):
         _raise_if_cancelled(cancel_event)
-        dest = str(extrafanart_dir / f"fanart{i+1}.jpg")
-        primary_url = _normalize_image_url(url, base_url)
-        fallback = _normalize_image_url(
-            previews[i] if i < len(previews) else "", base_url
-        )
-        candidate_key = primary_url or fallback
-        if candidate_key and candidate_key in seen:
+        # A user may have filled this slot with a PNG or another image type.
+        # Only write to the canonical destination, never to an alternate path.
+        existing = existing_slots.get(i + 1) if existing_slots else None
+        if existing and not existing.is_symlink() and _is_valid_sample_file(str(existing)):
+            uris.append(to_file_uri(str(existing), path_mappings))
+            skipped_existing += 1
             continue
-        if candidate_key:
-            seen.add(candidate_key)
+        target = extrafanart_dir / f'fanart{i+1}.jpg'
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise OSError('Unsafe sample destination')
+        dest = str(target)
         # CD-127c-1：既有劇照永遠不被程式覆蓋。跳過的那格仍要 append——
         # uris 是「磁碟真相」，少一格會讓 _db_upsert 把那張劇照從 DB 洗掉。
         if os.path.exists(dest):
@@ -529,10 +570,12 @@ def _write_extrafanart(
                 uris.append(to_file_uri(dest, path_mappings))
                 skipped_existing += 1
                 continue
-            delete_file(dest)
-            logger.warning(
-                "extrafanart %d 既有檔案不是圖片，已刪除重抓", i + 1
-            )
+            # Never unlink the existing file before a successful download. An
+            # unreadable or unrecognised non-empty file could be user media.
+            if target.stat().st_size:
+                failed += 1
+                errors.append({'index': i + 1, 'reason': 'not_image', 'host': '', 'http_status': None})
+                continue
         if not primary_url and not fallback:
             failed += 1
             logger.warning("extrafanart %d 下載失敗: 無效圖片網址", i + 1)
@@ -543,8 +586,6 @@ def _write_extrafanart(
                 "http_status": None,
             })
             continue
-        if not primary_url:
-            primary_url, fallback = fallback, ""
         diagnostics = {}
         try:
             # 同 _write_cover：preview 為空時不傳 kwarg（AC-5 逐字元相同）
@@ -559,10 +600,11 @@ def _write_extrafanart(
                     diagnostics=diagnostics,
                 )
             )
-            _raise_if_cancelled(cancel_event)
             if ok and _is_valid_sample_file(dest):
                 uris.append(to_file_uri(dest, path_mappings))
                 downloaded += 1
+                if on_download:
+                    on_download(target)
             else:
                 failed += 1
                 if ok:
@@ -604,11 +646,12 @@ def _write_extrafanart(
                 "http_status": None,
                 "detail": f"{type(e).__name__}: {e}",
             })
+        _raise_if_cancelled(cancel_event)
     return ExtrafanartResult(
         uris,
         downloaded,
         skipped_existing,
-        len(sample_images),
+        len(pairs),
         failed,
         tuple(errors),
     )
@@ -957,6 +1000,8 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
             reason="error",
         )
 
+    if cover_written or extrafanart_res.downloaded:
+        _record_source_image(source, source_used)
     return enrich_success(
         nfo_written=nfo_written,
         cover_written=cover_written,
@@ -1080,6 +1125,13 @@ def sync_sample_images(repo: VideoRepository, path_uri: str, sample_images: list
         raise RuntimeError("Sample image update matched no video row")
 
 
+def _record_source_image(requested, actual):
+    # Auto merges can take metadata and images from different providers.
+    if requested == actual and actual not in ('', None, 'auto', 'db', 'nfo', 'scraper'):
+        from core.source_activity import record_image
+        record_image(actual)
+
+
 def fetch_samples_only_detailed(
     file_path: str,
     number: str,
@@ -1160,12 +1212,9 @@ def fetch_samples_only_detailed(
 
     source_used = meta.get("source", "")
     diagnostics["source"] = source_used
-    sample_images = [
-        url for url in (meta.get("sample_images") or [])
-        if isinstance(url, str) and url.strip()
-    ]
-    diagnostics["sample_urls_found"] = len(sample_images)
-    if not sample_images:
+    sample_images = meta.get('sample_images') or []
+    diagnostics['sample_urls_found'] = sum(isinstance(url, str) and bool(url.strip()) for url in sample_images)
+    if not diagnostics['sample_urls_found']:
         logger.warning("[fetch_samples_only] %s 的來源 %s 沒有劇照 URL", number, source_used)
         _empty.error = _sample_text(locale, "error_no_sample_images")
         _empty.source_used = source_used
@@ -1245,11 +1294,13 @@ def fetch_samples_only_detailed(
         number, extrafanart_res.downloaded, extrafanart_res.skipped_existing,
         len(extrafanart_res.uris),
     )
-    if not extrafanart_res.uris:
+    if not extrafanart_res.uris or (extrafanart_res.failed and not extrafanart_res.downloaded):
         _empty.error = _sample_text(locale, "error_sample_download_failed")
         diagnostics["error_code"] = "sample_download_failed"
         return _empty, diagnostics
 
+    if extrafanart_res.downloaded:
+        _record_source_image(source, source_used)
     return (
         enrich_success(
             nfo_written=False,

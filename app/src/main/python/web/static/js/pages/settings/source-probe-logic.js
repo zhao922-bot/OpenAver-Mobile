@@ -8,6 +8,9 @@
 
 export const REASON_KEY_MAP = {
     ok: 'settings.sources.probe_reason_ok',
+    http_reachable: 'settings.sources.probe_reason_http_reachable',
+    body_truncated: 'settings.sources.probe_reason_body_truncated',
+    mobile_verifier: 'settings.sources.probe_reason_mobile_verifier',
     cf_challenge: 'settings.sources.probe_reason_cf_challenge',
     http_status: 'settings.sources.probe_reason_http_status',
     app_rejected: 'settings.sources.probe_reason_app_rejected',
@@ -31,6 +34,8 @@ export const REASON_KEY_GENERIC = 'settings.sources.probe_reason_generic';
 
 export const STATE_KEY_MAP = {
     ok: 'settings.sources.probe_state_ok',
+    reachable: 'settings.sources.probe_state_reachable',
+    unverified: 'settings.sources.probe_state_unverified',
     blocked: 'settings.sources.probe_state_blocked',
     unreachable: 'settings.sources.probe_state_unreachable',
     skipped: 'settings.sources.probe_state_skipped',
@@ -43,7 +48,7 @@ export function acceptProbeResponse(startGen, currentGen) {
 
 /** 設定快照鍵（字串，供 $watch 按值比較）：Proxy 欄(trim)、範圍、啟用 id 集合(排序，與膠囊順序無關)。 */
 export function buildProbeKey(proxyUrl, proxyScope, sources) {
-    const ids = sources.filter((s) => s.enabled).map((s) => s.id).sort();
+    const ids = pickProbeIds(sources).sort();
     return JSON.stringify([String(proxyUrl ?? '').trim(), proxyScope, ids]);
 }
 
@@ -60,7 +65,8 @@ export function summarizeProbe(results) {
     for (const r of Object.values(results || {})) {
         if (r.state === 'skipped') continue;
         total += 1;
-        if (r.state === 'ok') ok += 1;
+        // The existing summary shows how many endpoints were reachable.
+        if (r.state === 'ok' || r.state === 'reachable') ok += 1;
     }
     return { ok, total };
 }
@@ -69,6 +75,8 @@ export function summarizeProbe(results) {
 
 export const PROBE_ICON_MAP = {
     ok: 'bi-check-circle-fill',
+    reachable: 'bi-globe',
+    unverified: 'bi-question-circle',
     blocked: 'bi-exclamation-triangle-fill',
     unreachable: 'bi-x-octagon-fill',
     skipped: 'bi-dash-circle',
@@ -81,7 +89,7 @@ export const ADVICE_KEY_MAP = {
     jp_ip: 'settings.sources.probe_advice_jp_ip',
 };
 
-/** 結果 → 檢視資料；非四態回 null（不折成任何一態，BE-DATA-11）。 */
+/** 結果 → 檢視資料；未知狀態回 null（不折成任何一態，BE-DATA-11）。 */
 export function describeProbe(result) {
     const r = result || {};
     if (!Object.hasOwn(PROBE_ICON_MAP, r.state)) return null;
@@ -92,6 +100,6 @@ export function describeProbe(result) {
         reasonKey: REASON_KEY_MAP[r.reason] ?? REASON_KEY_GENERIC,
         status: Number.isInteger(r.status) ? r.status : null,
         adviceKey: ADVICE_KEY_MAP[r.advice] ?? null,
-        host: (r.state === 'blocked' || r.state === 'unreachable') && r.host ? String(r.host) : null,
+        host: r.host ? String(r.host) : null,
     };
 }

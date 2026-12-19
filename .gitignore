@@ -30,6 +30,7 @@ signing.properties
 outputs/
 
 # Local state and logs
+/app/src/main/python/output/
 *.log
 **/web/config.json
 **/web/config.local.json
@@ -62,6 +63,8 @@ tools/*
 !tools/run_android_smoke.py
 !tools/verify_python_sync.py
 !tools/verify_python_payload.py
+!tools/build_freetype.py
+!tools/verify_apk_alignment.py
 !tools/echarts-build/
 !tools/echarts-build/**
 

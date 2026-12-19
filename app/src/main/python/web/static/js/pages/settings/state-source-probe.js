@@ -8,6 +8,12 @@ import {
     summarizeProbe,
 } from '@/settings/source-probe-logic.js';
 
+function formatCheckTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return '';
+    const date = new Date(seconds * 1000);
+    return Number.isFinite(date.getTime()) ? date.toLocaleString() : '';
+}
+
 /**
  * 測試連線分片（163b-T4a，CD-8）。
  * 讀 host 的 form / sources / showToast；不定義 init()，不碰 $watch（watcher 掛在模板）。
@@ -38,9 +44,25 @@ export function stateSourceProbe() {
             const d = describeProbe(this.srcProbeResults[id]);
             if (!d) return '';
             const state = window.t(d.stateKey);
-            const reason = (d.reasonKey === REASON_KEY_MAP.http_status && d.status !== null)
-                ? window.t(REASON_KEY_HTTP_STATUS_CODE, { status: d.status })
-                : window.t(d.reasonKey);
+            let reason = window.t(d.reasonKey);
+            if (d.status !== null) {
+                reason = d.reasonKey === REASON_KEY_MAP.http_status
+                    ? window.t(REASON_KEY_HTTP_STATUS_CODE, { status: d.status })
+                    : `${reason} (HTTP ${d.status})`;
+            }
+            if (d.reasonKey === REASON_KEY_MAP.self_hosted && this.metatubeConnected) {
+                const src = this.sources.find(s => s.id === id);
+                if (src?.retryable) reason += ' · ' + window.t('settings.sources.mt_retry_label', { name: 'MetaTube' });
+                const when = formatCheckTime(src?.checked_at);
+                if (when) {
+                    const key = src.available ? 'settings.sources.mt_last_success' : 'settings.sources.mt_last_failure';
+                    reason += ' · ' + window.t(key, { when });
+                }
+            }
+            const detail = formatCheckTime(this.srcProbeResults[id].last_detail_at);
+            const image = formatCheckTime(this.srcProbeResults[id].last_image_at);
+            if (detail) reason += ' · ' + window.t('settings.sources.probe_last_detail', { when: detail });
+            if (image) reason += ' · ' + window.t('settings.sources.probe_last_image', { when: image });
             const advice = d.adviceKey ? window.t(d.adviceKey) : '';
             if (d.host && d.adviceKey) {
                 return window.t('settings.sources.probe_line_host_advice', { state, host: d.host, reason, advice });
@@ -78,6 +100,13 @@ export function stateSourceProbe() {
         async runSrcProbe() {
             this.clearSrcProbe();
             const gen = this.srcProbeGen;
+            const key = this.srcProbeKey;
+            const stale = () => {
+                if (!acceptProbeResponse(gen, this.srcProbeGen)) return true;
+                if (key === this.srcProbeKey) return false;
+                this.clearSrcProbe();
+                return true;
+            };
             this.srcProbeStatus = 'running';
             const ids = pickProbeIds(this.sources);
             try {
@@ -92,15 +121,15 @@ export function stateSourceProbe() {
                 });
                 if (!res.ok) throw new Error('probe http ' + res.status);
                 const data = await res.json();
-                if (!acceptProbeResponse(gen, this.srcProbeGen)) return;
-                if (!data || typeof data.results !== 'object' || data.results === null) {
+                if (stale()) return;
+                if (!data?.results || typeof data.results !== 'object' || Array.isArray(data.results) ||
+                    ids.some(id => !describeProbe(data.results[id]))) {
                     throw new Error('probe response missing results');
                 }
-                this.srcProbeResults = data.results;
+                this.srcProbeResults = Object.fromEntries(ids.map(id => [id, data.results[id]]));
                 this.srcProbeStatus = 'idle';
             } catch (e) {
-                const stale = !acceptProbeResponse(gen, this.srcProbeGen);
-                if (stale) return;
+                if (stale()) return;
                 this.srcProbeResults = {};
                 this.srcProbeStatus = 'idle';
                 this.showToast(window.t('settings.sources.probe_failed'), 'error');

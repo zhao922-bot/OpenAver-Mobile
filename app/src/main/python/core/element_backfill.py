@@ -1,6 +1,11 @@
 """Fill explicitly selected library fields from a single source per field."""
 from collections import Counter
+from contextlib import closing
+from hashlib import sha256
+import json
 from pathlib import Path
+import re
+import sqlite3
 from threading import RLock
 import time
 
@@ -9,15 +14,15 @@ from core.android_storage import AndroidStoragePermissionError
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 from core.config import get_configured_gallery_dirs
 from core.cover_layout import resolve_cover_target
-from core.database import VideoRepository
+from core.database import VideoRepository, get_connection
 from core.element_sources import ELEMENTS
 from core.gallery_scanner import VideoScanner
 from core.i18n import get_config_locale, t
 from core.library_titles import rows_in_library_dirs
-from core.media_io import ensure_directory
+from core.media_io import ensure_directory, write_bytes
 from core.logger import get_logger
 from core.multipart_group import VideoGroup, logical_video_groups
-from core.nfo_locator import locate_nfo_for_video
+from core.nfo_locator import locate_nfo_for_video, managed_output_peers
 from core.nfo_read import nfo_merged_tags
 from core.nfo_updater import parse_nfo, replace_nfo_tags
 from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
@@ -26,6 +31,7 @@ from core.plot_writeback import fill_empty_nfo_plot
 from core.readonly_paths import _build_old_base, _resolve_movie_dir, _format_data, resolve_owning_output_root
 from core.video_extensions import get_video_extensions
 from core.scraper import search_jav_single_source, source_display_name
+from core.source_activity import record_detail, record_image
 from core.title_language import plot_needs_translation
 from core.title_writeback import strip_illegal_xml_chars
 
@@ -60,12 +66,23 @@ def _strings(values):
     return list(dict.fromkeys(filter(None, cleaned)))
 
 
+def _tags(values):
+    # Match replace_nfo_tags so the index and the sidecar keep the same spelling.
+    tags = {}
+    for tag in _strings(values):
+        tags.setdefault(tag.lower(), tag)
+    return list(tags.values())
+
+
 def _card_value(card, key, error):
     if card is None:
         raise _NeedCard
     value = card.get(key)
-    if key in ('tags', 'sample_images'):
-        value = _strings(value)
+    if key == 'sample_images':
+        value = enricher._sample_pairs(value if isinstance(value, list) else [],
+                                       card.get('preview_sample_images'), card.get('url', ''))
+    elif key == 'tags':
+        value = _tags(value)
     elif key == '_summary':
         value = strip_illegal_xml_chars(clean_summary_text(value))
     if not value:
@@ -88,7 +105,51 @@ def _lookup(number, source):
     ids = {card[key] for key in ('source', '_source') if card.get(key)}
     if ids != {source}:
         raise _FieldError('scanner.batch_unknown_source')
+    record_detail(source)
     return card
+
+
+def _existing_nfo(nfo):
+    """Match legacy Android provider names before a .nfo write can migrate one."""
+    if nfo.exists() or not nfo.parent.is_dir():
+        return nfo
+    aliases = re.compile(re.escape(nfo.name) + r'(?: \((?:[1-9]|[12][0-9]|3[0-2])\))?\.xml', re.IGNORECASE)
+    matches = [path for path in nfo.parent.iterdir() if aliases.fullmatch(path.name)]
+    if not matches:
+        return nfo
+    if len(matches) != 1 or matches[0].is_symlink() or not matches[0].is_file():
+        raise _FieldError('plots.error_nfo_unreadable')
+    return matches[0]
+
+
+def _fingerprint(text):
+    return sha256(text.encode('utf-8')).hexdigest()[:32]
+
+
+def _order_samples(pairs, previous, occupied):
+    """Keep matching URLs in the same numbered slots when a retry changes order."""
+    if not previous:
+        return pairs
+    positions = {key: i for i, key in enumerate(previous) if key}
+    ordered = [None] * max(len(pairs), len(previous))
+    remaining = []
+    for pair in pairs:
+        index = positions.get(_fingerprint(enricher._sample_identity(pair[0]))) if pair[0] else None
+        if index is None:
+            remaining.append(pair)
+        else:
+            ordered[index] = pair
+    # A truncated response must not hide an earlier failure or move a later
+    # success into a hole. A missing URL still counts as a failed slot.
+    remaining = iter(remaining)
+    for i, pair in enumerate(ordered):
+        if pair is None:
+            # Never assign a new URL to an existing file of known identity.
+            # Empty pairs retain the prior fingerprint and skip the local file.
+            reserved = i + 1 in occupied and i < len(previous) and previous[i]
+            ordered[i] = ('', '') if reserved else next(remaining, ('', ''))
+    ordered.extend(remaining)
+    return ordered
 
 
 class _Movie:
@@ -103,6 +164,9 @@ class _Movie:
         self.scanner = scanner
         self.cancel = cancel
         self.cards = {}
+        self.sample_source = ''
+        self.sample_attempts = set()
+        self.recovered_samples = set()
         self.plot_targets = {}
         self.updated_plot_nfos = set()
         self.updated_tag_nfos = set()
@@ -112,7 +176,7 @@ class _Movie:
         return to_file_uri(str(file), self.mappings)
 
     def require_value(self, row, element, card):
-        if element == 'tags' and _strings(row.tags):
+        if element == 'tags' and _tags(row.tags):
             return
         key, error = _FIELD_VALUES[element]
         _card_value(card, key, error)
@@ -160,6 +224,10 @@ class _Movie:
     def ensure_nfo(self, row, nfo, asset_path=None):
         if nfo.exists():
             return
+        existing = _existing_nfo(nfo)
+        if existing != nfo:
+            write_bytes(nfo, existing.read_bytes())
+            return
         # A new sidecar must survive a rescan without erasing cached metadata.
         # Seed solely from this row; never serialize the whole scraper card.
         asset_path = asset_path or nfo
@@ -180,8 +248,9 @@ class _Movie:
 
     def fill_text(self, element, row, nfo, card):
         root = None
-        if nfo.is_file():
-            _, root = parse_nfo(str(nfo))
+        existing = _existing_nfo(nfo)
+        if existing.is_file():
+            _, root = parse_nfo(str(existing))
             if root is None:
                 raise _FieldError('plots.error_nfo_unreadable')
         if element == 'plot':
@@ -203,8 +272,8 @@ class _Movie:
             self.sync_mtime(row, nfo)
             return changed
 
-        disk_tags = nfo_merged_tags(root) if root is not None else []
-        cached = _strings(row.tags)
+        disk_tags = _tags(nfo_merged_tags(root)) if root is not None else []
+        cached = _tags(row.tags)
         if disk_tags and cached:
             if nfo in self.updated_tag_nfos:
                 self.sync_mtime(row, nfo)
@@ -215,9 +284,9 @@ class _Movie:
             if not replace_nfo_tags(str(nfo), tags):
                 raise _FieldError('scanner.tag_source_nfo_failed')
             self.updated_tag_nfos.add(nfo)
-        if not cached and not self.repo.update_tags_if_changed(row.path, tags):
+        if row.tags != tags and not self.repo.update_tags_if_changed(row.path, tags):
             raise _FieldError('scanner.tag_source_db_failed')
-        self.sync_mtime(row, nfo)
+        self.sync_mtime(row, existing if disk_tags else nfo)
         return True
 
     def has_other_movies(self, folder):
@@ -240,58 +309,184 @@ class _Movie:
                 nfo.stem.casefold(), (nfo.stem + '-poster').casefold(), (nfo.stem + '-fanart').casefold(),
             }:
                 cover = self.scanner._resolve_thumb_path(thumb, nfo.parent) if thumb else ''
-        if not cover:
+        downloaded = False
+        if not cover or not Path(cover).is_file() or not Path(cover).stat().st_size:
             url = _card_value(card, 'cover', 'api.cover_not_found')
             cover = resolve_cover_target(str(nfo.with_suffix('')), self.manager)
-            if Path(cover).is_symlink() or not enricher._write_cover(str(nfo), url, True, False,
-                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', '')):
+            if (Path(cover).is_symlink() or not enricher._write_cover(str(nfo), url, True, False,
+                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', ''))
+                    or not Path(cover).is_file() or not Path(cover).stat().st_size):
                 raise _FieldError('api.cover_not_found')
+            downloaded = True
         uri = to_file_uri(cover, self.mappings)
         if not self.repo.update_cover_path_and_reset_focal(row.path, uri, row.cover_path):
             raise _FieldError('plots.error_db_write_failed')
+        if downloaded:
+            self.image_published(card)
         try:
             thumbnail_cache.invalidate(row.path)
         except OSError:
             logger.warning('Thumbnail cache invalidation failed for %s', row.path, exc_info=True)
         return True
 
+    @staticmethod
+    def image_published(card):
+        source = card.get('source') or card.get('_source')
+        if source:
+            record_image(source)
+
+    def _sample_key(self, folder):
+        identity = json.dumps([self._uri(folder), self.sample_source, self.number])
+        return 'samples.v1.' + _fingerprint(identity)
+
+    def _sample_plan(self, folder):
+        # The index only contains successful paths. It cannot distinguish a
+        # complete one-image gallery from a failed trailing download.
+        try:
+            with closing(get_connection(self.repo.db_path)) as conn:
+                row = conn.execute('SELECT value FROM app_meta WHERE key=?', (self._sample_key(folder),)).fetchone()
+            if row:
+                slots = json.loads(row[0])
+                if isinstance(slots, list) and all(isinstance(key, str) for key in slots):
+                    return slots
+        except (sqlite3.Error, ValueError, TypeError):
+            logger.warning('Could not read sample slot history', exc_info=True)
+        return []
+
+    def save_sample_plan(self, folder, pairs, previous=()):
+        # Retain URL fingerprints only. In particular, never persist proxy URLs.
+        slots = [_fingerprint(enricher._sample_identity(url)) if url else previous[i] if i < len(previous) else ''
+                 for i, (url, _) in enumerate(pairs)]
+        if slots == previous:
+            return
+        try:
+            with closing(get_connection(self.repo.db_path)) as conn:
+                conn.execute('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)',
+                             (self._sample_key(folder), json.dumps(slots)))
+                conn.commit()
+        except sqlite3.Error:
+            logger.warning('Could not save sample slot history', exc_info=True)
+
+    def _local_samples(self, row, folder, *, candidates=None):
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise _FieldError('samples.error_sample_write_failed')
+        images = {}
+        if folder.is_dir():
+            for path in folder.iterdir():
+                if path.is_symlink():
+                    raise _FieldError('samples.error_sample_write_failed')
+                if candidates is not None:
+                    candidates.add(path)  # includes zero-byte placeholders
+            for path in sorted(VideoScanner._iter_extrafanart_images(folder)):
+                if enricher._is_valid_sample_file(str(path)):
+                    images[path] = self._uri(path)
+        # Retain local user images outside extrafanart, including older relative
+        # index entries. Only the canonical numbered files are download targets.
+        base = Path(uri_to_local_fs_path(row.path, self.mappings)).parent
+        for uri in _strings(row.sample_images):
+            if uri.startswith(('https://', 'http://')):
+                continue
+            path = base / uri_to_local_fs_path(uri, self.mappings)
+            if candidates is not None:
+                candidates.add(path)
+            if path not in images and path.is_file() and enricher._is_valid_sample_file(str(path)):
+                images[path] = uri
+        return images
+
+    def _sync_samples(self, row, images, *, recovering=False):
+        uris = list(images.values())
+        indexed = set(_strings(row.sample_images))
+        if not uris or (len(uris) == len(row.sample_images or []) and set(uris) == indexed):
+            return False
+        # Do not count dropping stale entries as progress before a retry, or
+        # remove their references if the request fails without adding anything.
+        if recovering:
+            if indexed.issuperset(uris):
+                return False
+            # Keep the only evidence of a missing legacy slot until the lookup
+            # can account for it, even when recovering other local images.
+            base = Path(uri_to_local_fs_path(row.path, self.mappings)).parent
+            for uri in _strings(row.sample_images):
+                if uri.startswith(('https://', 'http://')):
+                    continue
+                path = base / uri_to_local_fs_path(uri, self.mappings)
+                if path not in images and not path.exists():
+                    uris.append(uri)
+        if not self.repo.update_sample_images(row.path, uris):
+            raise _FieldError('samples.error_db_write_failed')
+        self.recovered_samples.add(row.path)
+        row.sample_images = uris
+        return True
+
+    @staticmethod
+    def _sample_slots(candidates, images, folder):
+        # Look for explicit holes in pre-upgrade galleries too. Only use the
+        # slot numbers for comparison, never allocate based on a filename.
+        slots = {}
+        expected = set()
+        for path in sorted(candidates):
+            if path.parent != folder:
+                continue
+            match = re.fullmatch(r'fanart([1-9][0-9]*)\.(?:jpe?g|png|webp|gif|tbn)', path.name, re.IGNORECASE)
+            if match:
+                slot = int(match[1])
+                expected.add(slot)
+                if path in images:
+                    slots.setdefault(slot, path)
+        return slots, expected
+
     def fill_samples(self, row, nfo, readonly, card):
         if not readonly and self.has_other_movies(nfo.parent):
             raise _FieldError('samples.error_multi_video_folder')
+        if readonly and managed_output_peers(self.repo, row, nfo.parent.resolve(), self.mappings):
+            raise _FieldError('scanner.shared_detail_asset')
         folder = nfo.parent / 'extrafanart'
-        if folder.is_symlink():
-            raise _FieldError('samples.error_sample_write_failed')
-        def disk_images():
-            if not folder.is_dir():
-                return []
-            if any(p.is_symlink() for p in folder.iterdir()):
-                raise _FieldError('samples.error_sample_write_failed')
-            return [to_file_uri(str(p), self.mappings)
-                    for p in sorted(VideoScanner._iter_extrafanart_images(folder))
-                    if enricher._is_valid_sample_file(str(p))]
-
-        uris = disk_images()
-        failed = 0
-        if not uris:
-            urls = _card_value(card, 'sample_images', 'samples.error_no_sample_images')
-            try:
-                result = enricher._write_extrafanart(str(nfo), urls, True, self.mappings,
-                    preview_sample_images=card.get('preview_sample_images'), base_url=card.get('url', ''),
-                    cancel_event=self.cancel)
-                uris, failed = result.uris, result.failed
-            except enricher.SampleBackfillCancelled:
-                # The downloader may already have committed an image when the
-                # cancellation arrived. Make those images visible to the DB.
-                uris = disk_images()
-                if not uris:
-                    raise
-        if not uris:
+        candidates = set()
+        images = self._local_samples(row, folder, candidates=candidates)
+        previous = self._sample_plan(folder)
+        # Recover the local index even if an online retry later fails. Multipart
+        # members share the disk set and should only attempt each download once.
+        slots, expected = self._sample_slots(candidates, images, folder)
+        missing = expected.difference(slots)
+        complete = previous and not missing and all(i in slots for i in range(1, len(previous) + 1))
+        user_gallery = images and not expected and not previous and len(images) >= len(_strings(row.sample_images))
+        if folder in self.sample_attempts or complete or user_gallery:
+            return self._sync_samples(row, images)
+        changed = self._sync_samples(row, images, recovering=True) if card is None else False
+        pairs = _order_samples(_card_value(card, *_FIELD_VALUES['samples']), previous, slots)
+        # Preserve a missing tail even when a successful write replaces the
+        # legacy path index. Avoid allocating based on arbitrary file numbers.
+        while len(pairs) + 1 in missing:
+            pairs.append(('', ''))
+        self.sample_attempts.add(folder)
+        self.save_sample_plan(folder, pairs, previous)
+        downloaded = set()
+        try:
+            result = enricher._write_sample_pairs(str(nfo), pairs, self.mappings,
+                base_url=card.get('url', ''), cancel_event=self.cancel,
+                existing_slots=slots, on_download=downloaded.add)
+        finally:
+            # Cancellation or a storage error may follow a successful write.
+            # Index those files and stamp only confirmed, still-visible downloads.
+            if downloaded:
+                published = self._local_samples(row, folder)
+                self._sync_samples(row, published, recovering=any(i > len(pairs) for i in missing))
+                if downloaded.intersection(published):
+                    self.image_published(card)
+                    self.recovered_samples.add(row.path)
+                    changed = True
+                if not downloaded.issubset(published):
+                    raise _FieldError('samples.error_sample_write_failed')
+        if not result.uris:
             raise _FieldError('samples.error_sample_download_failed')
-        if not self.repo.update_sample_images(row.path, uris):
-            raise _FieldError('samples.error_db_write_failed')
+        failed = result.failed + sum(index > len(pairs) for index in missing)
         if failed:
-            raise _PartialSamples(failed)
-        return True
+            if changed:
+                raise _PartialSamples(failed)
+            raise _FieldError('samples.error_sample_download_failed')
+        if not downloaded:
+            changed |= self._sync_samples(row, images)
+        return changed
 
     def apply(self, element, path, card):
         with _WRITE_LOCK:
@@ -301,23 +496,16 @@ class _Movie:
             if row is None:
                 raise _FieldError('samples.error_file_not_found')
             if element == 'cover' and row.cover_path:
-                if Path(uri_to_local_fs_path(row.cover_path, self.mappings)).is_file():
+                cover = Path(uri_to_local_fs_path(row.cover_path, self.mappings))
+                if cover.is_file() and cover.stat().st_size:
                     return False
-            if element == 'samples':
-                base = Path(uri_to_local_fs_path(row.path, self.mappings)).parent
-                for uri in _strings(row.sample_images):
-                    if uri.startswith(('https://', 'http://')):
-                        continue
-                    sample = Path(uri_to_local_fs_path(uri, self.mappings))
-                    if (base / sample).is_file():
-                        return False
             nfo, readonly = self.paths(row, element, card)
             if readonly and not row.output_dir:
                 # The allocator selected an unused directory. Publish its first
                 # asset and the binding together, including partial sample sets.
                 from core.element_rescrape import publish_field
-                if element == 'tags' and _strings(row.tags):
-                    value = _strings(row.tags)
+                if element == 'tags' and _tags(row.tags):
+                    value = _tags(row.tags)
                 else:
                     value = _card_value(card, *_FIELD_VALUES[element])
                 return publish_field(self, row, element, value, card, nfo,
@@ -328,11 +516,14 @@ class _Movie:
                 return self.fill_samples(row, nfo, readonly, card)
             return self.fill_text(element, row, nfo, card)
 
-    def fill_member(self, element, source, path):
+    def fill_member(self, element, source, path, *, allow_lookup=True):
+        if element == 'samples':
+            self.sample_source = source
         try:
             return self.apply(element, path, None)
         except _NeedCard:
-            pass
+            if not allow_lookup:
+                raise
         if self.cancel.is_set():
             raise enricher.SampleBackfillCancelled()
         if source not in self.cards:
@@ -438,13 +629,14 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
             for row in group.members:
                 if cancel.is_set():
                     break
-                if source in failed_cf_sources:
-                    failures.append(failed_cf_sources[source])
-                    break
                 retried_after_cf = False
                 while True:
                     try:
-                        changed |= movie.fill_member(element, source, row.path)
+                        changed |= movie.fill_member(element, source, row.path,
+                                                     allow_lookup=source not in failed_cf_sources)
+                        break
+                    except _NeedCard:
+                        failures.append(failed_cf_sources[source])
                         break
                     except enricher.SampleBackfillCancelled:
                         break
@@ -481,6 +673,8 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                         logger.exception('Failed to fill %s for %s', element, row.path)
                         failures.append(t('runtime.scanner.generate_failed', locale))
                         break
+                if element == 'samples' and row.path in movie.recovered_samples:
+                    changed = True
                 if cancel.is_set():
                     break
             if element == 'plot':

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
@@ -10,6 +11,7 @@ import '../../core/l10n.dart';
 import '../../core/native_bridge.dart';
 import '../shared/browse_dir_sheet.dart';
 import 'ai_backfill_bar.dart';
+import 'source_feedback.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key});
@@ -18,7 +20,7 @@ class SettingsPage extends ConsumerStatefulWidget {
   ConsumerState<SettingsPage> createState() => _SettingsPageState();
 }
 
-class _SettingsPageState extends ConsumerState<SettingsPage> {
+class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBindingObserver {
   bool _loading = true;
   bool _saving = false;
   int _draftRevision = 0;
@@ -30,9 +32,16 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   Map<String, dynamic> _config = {};
   TreeAccessInfo _treeInfo = const TreeAccessInfo(granted: false, description: '');
-  bool _storageGranted = true;
+  bool? _storageGranted;
+  bool _permissionsPending = true;
+  int _loadRevision = 0;
+  int _storageRevision = 0;
+  Map<String, String>? _directoryAccess;
   bool _probingSources = false;
-  Map<String, String> _probeResults = const {};
+  int _probeRevision = 0;
+  DateTime? _probeTime;
+  bool _probeFailed = false;
+  Map<String, SourceFeedback> _probeResults = const {};
   int _presetRev = 0;
 
   int _translateConnectionRevision = 0;
@@ -58,6 +67,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   String? _tagsStatus;
   bool _tagsStatusOk = true;
 
+  int _metatubeRevision = 0;
+  Timer? _metatubeTimer;
+  bool _metatubeTesting = false;
+  bool _metatubeStatusFailed = false;
+  List<Map> _metatubeProviders = const [];
   bool _metatubeBusy = false;
   bool _metatubeConnected = false;
   int _metatubeProviderCount = 0;
@@ -66,23 +80,77 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadAll());
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadAll();
+    });
+  }
+
+  @override
+  void dispose() {
+    _metatubeTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_loading && _error == null) {
+      _refreshStorage();
+    }
+  }
+
+  static String _galleryPath(dynamic entry) =>
+      ((entry is Map ? entry['path'] : entry) ?? '').toString();
+
+  Future<void> _refreshStorage() async {
+    if (!mounted || _loading) return;
+    final revision = ++_storageRevision;
+    final dirs = _section('gallery')['directories'] as List? ?? const [];
+    final paths = dirs.map(_galleryPath).where((p) => p.startsWith('/')).toSet().toList();
+    setState(() {
+      _permissionsPending = true;
+      _directoryAccess = null;
+    });
+    final bridge = NativeBridge.instance;
+    Future<T?> check<T>(Future<T> operation) async {
+      try {
+        return await operation;
+      } catch (error) {
+        debugPrint('Storage check failed: ${error.runtimeType}');
+        return null;
+      }
+    }
+
+    final tree = await check(bridge.getStorageTreeInfo());
+    final granted = await check(bridge.hasStorageAccess());
+    if (!mounted || revision != _storageRevision) return;
+    setState(() {
+      _permissionsPending = false;
+      _treeInfo = tree ?? const TreeAccessInfo(granted: false, description: '', error: 'unavailable');
+      _storageGranted = granted;
+    });
+    final access = await check(bridge.directoryAccess(paths));
+    if (!mounted || revision != _storageRevision) return;
+    setState(() => _directoryAccess = access ?? const {});
   }
 
   Future<void> _loadAll({bool syncUiPrefs = false}) async {
     final strings = ref.read(stringsProvider);
+    final revision = ++_loadRevision;
     setState(() {
+      _storageRevision++;
       _loading = true;
       _error = null;
       _invalidateTranslateConnection();
+      _invalidateProbes();
+      _invalidateMetatube();
     });
     try {
       final api = ref.read(apiClientProvider);
       final resp = await api.getJson('/api/config');
       final mtStatus = await api.getJson('/api/settings/metatube/status').catchError((Object _) => <String, dynamic>{});
-      final tree = await NativeBridge.instance.getStorageTreeInfo();
-      final storage = await NativeBridge.instance.hasStorageAccess();
-      if (!mounted) return;
+      if (!mounted || revision != _loadRevision || ref.read(apiClientProvider) != api) return;
       final data = resp['data'];
       if (data is Map) {
         final decoded = jsonDecode(jsonEncode(data)) as Map<String, dynamic>;
@@ -105,13 +173,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         }
         setState(() {
           _config = decoded;
-          _metatubeConnected = mtStatus['connected'] == true;
-          _metatubeProviderCount = (mtStatus['providers'] as List?)?.length ?? 0;
-          _treeInfo = tree;
-          _storageGranted = storage;
+          _applyMetatubeStatus(mtStatus, api);
           _savedRevision = _draftRevision;
           _loading = false;
         });
+        _refreshStorage();
       } else {
         setState(() {
           _loading = false;
@@ -120,7 +186,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       }
     } catch (e) {
       debugPrint('Settings _loadAll error: $e');
-      if (!mounted) return;
+      if (!mounted || revision != _loadRevision) return;
       setState(() {
         _loading = false;
         _error = e.toString();
@@ -217,16 +283,90 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       dirs.add({'path': path, 'readonly': false, 'output_path': ''});
       gallery['directories'] = dirs;
     });
+    _refreshStorage();
+  }
+
+  void _invalidateMetatube() {
+    _metatubeRevision++;
+    _metatubeTimer?.cancel();
+    _metatubeBusy = false;
+    _metatubeConnected = false;
+    _metatubeTesting = false;
+    _metatubeStatusFailed = false;
+    _metatubeProviders = const [];
+    _metatubeProviderCount = 0;
+    _metatubeStatusText = null;
+  }
+
+  void _editMetatube(VoidCallback edit) {
+    _editSources(() {
+      edit();
+      _invalidateMetatube();
+    });
+  }
+
+  bool _ownsMetatube(int revision, ApiClient api) =>
+      mounted && revision == _metatubeRevision && ref.read(apiClientProvider) == api;
+
+  int _startMetatubeAction() {
+    setState(() {
+      _metatubeRevision++;
+      _metatubeTimer?.cancel();
+      _metatubeBusy = true;
+      _metatubeStatusText = null;
+    });
+    return _metatubeRevision;
+  }
+
+  void _applyMetatubeStatus(Map status, ApiClient api, {int remaining = 60}) {
+    _metatubeConnected = status['connected'] == true;
+    _metatubeProviders = (status['providers'] as List?)?.whereType<Map>().toList() ?? const [];
+    _metatubeProviderCount = _metatubeProviders.length;
+    _metatubeStatusFailed = status['connected'] is! bool;
+    _metatubeTesting = _metatubeConnected && status['probe_done'] == false;
+    if (_metatubeTesting) {
+      if (remaining > 0) {
+        _scheduleMetatubeRefresh(api, remaining: remaining - 1);
+      } else {
+        _metatubeTesting = false;
+        _metatubeStatusFailed = true;
+      }
+    }
+  }
+
+  // /test acknowledges a queued job. Only /status carries provider results.
+  void _scheduleMetatubeRefresh(ApiClient api, {int remaining = 60}) {
+    final revision = _metatubeRevision;
+    _metatubeTimer?.cancel();
+    _metatubeTimer = Timer(const Duration(seconds: 1), () {
+      if (_ownsMetatube(revision, api)) _readMetatubeStatus(api, remaining);
+    });
+  }
+
+  Future<void> _readMetatubeStatus(ApiClient api, int remaining) async {
+    _metatubeTimer?.cancel();
+    final revision = ++_metatubeRevision;
+    try {
+      final status = await api.getJson('/api/settings/metatube/status');
+      if (!_ownsMetatube(revision, api)) return;
+      if (status['connected'] is! bool) throw const FormatException();
+      setState(() => _applyMetatubeStatus(status, api, remaining: remaining));
+    } catch (_) {
+      if (!_ownsMetatube(revision, api)) return;
+      setState(() {
+        _metatubeTesting = false;
+        _metatubeStatusFailed = true;
+        _metatubeProviders = const [];
+      });
+    }
   }
 
   Future<void> _connectMetatube(Map<String, dynamic> metatube) async {
     final strings = ref.read(stringsProvider);
-    setState(() {
-      _metatubeBusy = true;
-      _metatubeStatusText = null;
-    });
+    final api = ref.read(apiClientProvider);
+    final revision = _startMetatubeAction();
     try {
-      final resp = await ref.read(apiClientProvider).postJson(
+      final resp = await api.postJson(
         '/api/settings/metatube/connect',
         data: {
           'url': (metatube['url'] ?? '').toString().trim(),
@@ -234,56 +374,28 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           'allow_lan': metatube['allow_lan'] == true,
         },
       );
-      if (!mounted) return;
+      if (!_ownsMetatube(revision, api)) return;
       if (resp['success'] == true) {
         final count = (resp['provider_count'] as num?)?.toInt() ?? 0;
+        final freshCfg = await api.getJson('/api/config')
+            .catchError((Object _) => <String, dynamic>{});
+        if (!_ownsMetatube(revision, api)) return;
         final wasEnabled = metatube['enabled'] == true;
         final currentSources = (_config['sources'] as List?)
                 ?.whereType<Map>()
                 .map((e) => Map<String, dynamic>.from(e))
                 .toList() ??
             const <Map<String, dynamic>>[];
-        final freshCfg = await ref
-            .read(apiClientProvider)
-            .getJson('/api/config')
-            .catchError((Object _) => <String, dynamic>{});
-        if (!mounted) return;
         final freshData = freshCfg['data'];
         setState(() {
+          _invalidateProbes();
           if (freshData is Map) {
             if (freshData['sources'] is List) {
               final freshList = (freshData['sources'] as List)
                   .whereType<Map>()
                   .map((e) => Map<String, dynamic>.from(jsonDecode(jsonEncode(e)) as Map))
                   .toList();
-              final freshById = <String, Map<String, dynamic>>{};
-              for (final item in freshList) {
-                final id = (item['id'] ?? '').toString().trim();
-                if (id.isNotEmpty) freshById[id] = item;
-              }
-              final mergedSources = <Map<String, dynamic>>[];
-              final seenIds = <String>{};
-              for (final existing in currentSources) {
-                final id = (existing['id'] ?? '').toString().trim();
-                if (id.isEmpty) continue;
-                final fresh = freshById[id];
-                if (fresh != null) {
-                  final combined = Map<String, dynamic>.from(fresh);
-                  combined['enabled'] = existing['enabled'] == true;
-                  mergedSources.add(combined);
-                  seenIds.add(id);
-                } else if (existing['type'] != 'metatube') {
-                  mergedSources.add(existing);
-                  seenIds.add(id);
-                }
-              }
-              for (final fresh in freshList) {
-                final id = (fresh['id'] ?? '').toString().trim();
-                if (id.isNotEmpty && seenIds.add(id)) {
-                  mergedSources.add(fresh);
-                }
-              }
-              _config['sources'] = mergedSources;
+              _config['sources'] = mergeConnectedSources(currentSources, freshList);
             }
             if (freshData['metatube'] is Map) {
               final mergedMt = Map<String, dynamic>.from(
@@ -299,68 +411,123 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           }
           _metatubeConnected = true;
           _metatubeProviderCount = count;
-          _metatubeStatusText = strings.metatubeConnectedCount(count);
+          _metatubeStatusFailed = false;
+          _metatubeProviders = const [];
+          _scheduleMetatubeRefresh(api);
         });
       } else {
         setState(() {
           _metatubeConnected = false;
+          _metatubeTesting = false;
           _metatubeStatusText = (resp['error'] ?? strings.connectFailed).toString();
         });
       }
     } catch (e) {
-      debugPrint('connectMetatube error: $e');
-      if (mounted) {
-        setState(() => _metatubeStatusText = strings.requestFailed('$e'));
-      }
+      if (!_ownsMetatube(revision, api)) return;
+      setState(() {
+        _metatubeConnected = false;
+        _metatubeTesting = false;
+        _metatubeStatusText = strings.connectFailed;
+      });
     } finally {
-      if (mounted) setState(() => _metatubeBusy = false);
+      if (_ownsMetatube(revision, api)) {
+        setState(() => _metatubeBusy = false);
+        if (_metatubeTesting) _scheduleMetatubeRefresh(api);
+      }
     }
   }
 
   Future<void> _disconnectMetatube() async {
     final strings = ref.read(stringsProvider);
-    setState(() => _metatubeBusy = true);
+    final api = ref.read(apiClientProvider);
+    final revision = _startMetatubeAction();
     try {
-      final api = ref.read(apiClientProvider);
       final resp = await api.postJson('/api/settings/metatube/disconnect');
-      if (!mounted || ref.read(apiClientProvider) != api) return;
+      if (!_ownsMetatube(revision, api)) return;
       if (resp['success'] != true) {
         _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
         return;
       }
       setState(() {
-        _metatubeConnected = false;
-        _metatubeProviderCount = 0;
+        _invalidateMetatube();
+        _invalidateProbes();
         _metatubeStatusText = strings.metatubeDisconnected;
       });
     } catch (e) {
-      debugPrint('disconnectMetatube error: $e');
-      _toast(strings.requestFailed('$e'));
+      if (_ownsMetatube(revision, api)) _toast(strings.requestFailed('$e'));
     } finally {
-      if (mounted) setState(() => _metatubeBusy = false);
+      if (_ownsMetatube(revision, api)) {
+        setState(() => _metatubeBusy = false);
+        if (_metatubeTesting) _scheduleMetatubeRefresh(api);
+      }
     }
   }
 
   Future<void> _retestMetatube() async {
     final strings = ref.read(stringsProvider);
-    setState(() => _metatubeBusy = true);
+    final api = ref.read(apiClientProvider);
+    final revision = _startMetatubeAction();
     try {
-      final api = ref.read(apiClientProvider);
       final resp = await api.postJson('/api/settings/metatube/test');
-      if (!mounted || ref.read(apiClientProvider) != api) return;
-      _toast(resp['success'] == true
-          ? (resp['message'] ?? strings.connectSuccess).toString()
-          : (resp['error'] ?? resp['detail'] ?? strings.connectFailed).toString());
+      if (!_ownsMetatube(revision, api)) return;
+      if (resp['success'] == true) {
+        setState(() {
+          _metatubeTesting = true;
+          _metatubeStatusFailed = false;
+          _metatubeProviders = const [];
+        });
+      } else {
+        _toast((resp['error'] ?? resp['detail'] ?? strings.connectFailed).toString());
+      }
     } catch (e) {
-      debugPrint('retestMetatube error: $e');
-      _toast(strings.requestFailed('$e'));
+      if (_ownsMetatube(revision, api)) _toast(strings.requestFailed('$e'));
     } finally {
-      if (mounted) setState(() => _metatubeBusy = false);
+      if (_ownsMetatube(revision, api)) {
+        setState(() => _metatubeBusy = false);
+        if (_metatubeTesting) _scheduleMetatubeRefresh(api);
+      }
     }
   }
 
+  Widget _providerStatus(Map provider, AppStrings strings, OpenAverPalette palette) {
+    final checked = localUnixTime(provider['checked_at']);
+    final available = provider['available'] == true;
+    final retryable = provider['retryable'] == true;
+    final label = switch ((retryable, checked != null, available)) {
+      (true, _, _) => strings.metatubeRetryable,
+      (_, true, true) => strings.metatubePassed,
+      (_, true, false) => strings.metatubeFailed,
+      (_, false, false) => strings.metatubeUnavailable,
+      _ => strings.sourceNotTested,
+    };
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        [provider['id'], label, ?checked].join(' · '),
+        style: TextStyle(color: !available || retryable ? palette.warning :
+            checked == null ? palette.textMuted : palette.success),
+      ),
+    );
+  }
+
+  void _invalidateProbes() {
+    _probeRevision++;
+    _probingSources = false;
+    _probeResults = const {};
+    _probeTime = null;
+    _probeFailed = false;
+  }
+
+  void _editSources(VoidCallback edit) {
+    _markDirty(() {
+      edit();
+      _invalidateProbes();
+    });
+  }
+
   Future<void> _probeSources() async {
-    final strings = ref.read(stringsProvider);
+    if (_probingSources) return;
+    final api = ref.read(apiClientProvider);
     final searchCfg = _section('search');
     final proxyUrl = (searchCfg['proxy_url'] ?? '').toString().trim();
     final proxyScope = searchCfg['proxy_scope'] == 'all' ? 'all' : 'dmm';
@@ -369,23 +536,20 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             .map((e) => Map<String, dynamic>.from(e))
             .toList() ??
         const <Map<String, dynamic>>[];
-    var sourceIds = rawSources
+    final sourceIds = rawSources
         .where((s) => s['enabled'] == true)
         .map((s) => (s['id'] ?? '').toString().trim())
         .where((id) => id.isNotEmpty)
         .toList();
-    if (sourceIds.isEmpty) {
-      sourceIds = rawSources
-          .map((s) => (s['id'] ?? '').toString().trim())
-          .where((id) => id.isNotEmpty)
-          .toList();
-    }
+    if (sourceIds.isEmpty) return;
     setState(() {
+      _invalidateProbes();
       _probingSources = true;
-      _probeResults = const {};
     });
+    final revision = _probeRevision;
+    bool current() => mounted && revision == _probeRevision && ref.read(apiClientProvider) == api;
     try {
-      final resp = await ref.read(apiClientProvider).postJson(
+      final resp = await api.postJson(
         '/api/sources/probe',
         data: {
           'proxy_url': proxyUrl,
@@ -393,49 +557,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           'source_ids': sourceIds,
         },
       );
-      if (!mounted) return;
-      final mapped = <String, String>{};
-      String formatRow(Map<dynamic, dynamic> item) {
-        final state = (item['state'] ?? '').toString();
-        final reason = (item['reason'] ?? '').toString();
-        final ok = item['ok'] == true || item['reachable'] == true || state == 'ok';
-        final latency = item['latency_ms'];
-        if (ok) {
-          return latency != null ? 'OK (${latency}ms)' : 'OK';
-        }
-        if (state == 'skipped') {
-          return reason.isNotEmpty ? 'SKIP ($reason)' : 'SKIP';
-        }
-        final label = state.isNotEmpty ? state.toUpperCase() : 'ERR';
-        return reason.isNotEmpty && reason != state ? '$label ($reason)' : label;
-      }
-
-      final rawResults = resp['results'] ?? resp['sources'];
-      if (rawResults is Map) {
-        rawResults.forEach((k, v) {
-          final id = k.toString();
-          if (id.isNotEmpty && v is Map) {
-            mapped[id] = formatRow(v);
-          }
-        });
-      } else if (rawResults is List) {
-        for (final item in rawResults.whereType<Map>()) {
-          final id = (item['id'] ?? item['source'] ?? '').toString();
-          if (id.isNotEmpty) {
-            mapped[id] = formatRow(item);
-          }
-        }
-      }
+      if (!current()) return;
+      final mapped = SourceFeedback.parse(resp['results'] ?? resp['sources'], sourceIds);
       setState(() {
         _probeResults = mapped;
+        _probeFailed = mapped.length != sourceIds.length;
+        _probeTime = DateTime.now();
         _probingSources = false;
       });
     } catch (e) {
-      debugPrint('Settings _probeSources error: $e');
-      if (mounted) {
-        setState(() => _probingSources = false);
-        _toast(strings.requestFailed('$e'));
-      }
+      if (!current()) return;
+      debugPrint('Settings _probeSources error: ${e.runtimeType}');
+      setState(() {
+        _probeTime = DateTime.now();
+        _probeFailed = true;
+        _probingSources = false;
+      });
     }
   }
 
@@ -995,7 +1132,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final activeTheme = ref.watch(themeModeProvider);
     final activeLocale = ref.watch(localeProvider);
     final boot = ref.watch(bootstrapProvider);
-    ref.listen(apiClientProvider, (_, _) => setState(_invalidateTranslateConnection));
+    ref.listen(apiClientProvider, (_, _) {
+      if (_loading) {
+        _loadAll();
+        return;
+      }
+      setState(() {
+        _invalidateTranslateConnection();
+        _invalidateProbes();
+        _invalidateMetatube();
+      });
+      _refreshStorage();
+    });
 
     if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -1024,6 +1172,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final normalizedDefaultPage = defaultPage == 'gallery' ? 'scanner' : defaultPage;
 
     final gallery = _section('gallery');
+    final storageGranted = !_permissionsPending && _storageGranted == true;
     final dirs = ((gallery['directories'] as List?) ?? const []).toList();
     final minSizeMb = (gallery['min_size_mb'] as num?)?.toInt() ?? 0;
     final outputDir = (gallery['output_dir'] ?? '').toString();
@@ -1192,16 +1341,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                         children: [
                           ListTile(
                             leading: Icon(
-                              _storageGranted ? Icons.verified_user_outlined : Icons.warning_amber_rounded,
-                              color: _storageGranted ? palette.success : palette.warning,
+                              storageGranted ? Icons.verified_user_outlined : Icons.warning_amber_rounded,
+                              color: storageGranted ? palette.success : palette.warning,
                             ),
                             title: Text(strings.storagePermissionTitle),
-                            subtitle: Text(_storageGranted ? strings.granted : strings.notGranted),
+                            subtitle: Text(_permissionsPending ? strings.checkingAccess : switch (_storageGranted) {
+                              true => strings.granted,
+                              false => strings.notGranted,
+                              null => strings.folderAccess(null),
+                            }),
                             trailing: TextButton(
                               onPressed: () async {
                                 await NativeBridge.instance.openStoragePermission();
-                                final granted = await NativeBridge.instance.hasStorageAccess();
-                                if (mounted) setState(() => _storageGranted = granted);
+                                await _refreshStorage();
                               },
                               child: Text(strings.tabSettings),
                             ),
@@ -1213,29 +1365,37 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             subtitle: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(_treeInfo.saved ? _treeInfo.description : strings.safNotConfigured),
-                                if (_treeInfo.saved && !_treeInfo.granted)
-                                  Text(strings.notGranted),
+                                if (_permissionsPending)
+                                  Text(strings.checkingAccess)
+                                else if (_treeInfo.error != null)
+                                  Text(strings.folderAccess(null))
+                                else if (_treeInfo.saved) ...[
+                                  Text(_treeInfo.description),
+                                  Text(_treeInfo.granted ? strings.granted : strings.notGranted),
+                                ] else
+                                  Text(strings.safNotConfigured),
                                 Wrap(
                                   spacing: 8,
                                   crossAxisAlignment: WrapCrossAlignment.center,
                                   children: [
                                     TextButton(
                                       onPressed: () async {
-                                        final updated = await NativeBridge.instance.openStorageTreePicker();
-                                        if (updated != null && mounted) {
-                                          setState(() => _treeInfo = updated);
-                                        }
+                                        await NativeBridge.instance.openStorageTreePicker();
+                                        await _refreshStorage();
                                       },
                                       child: Text(strings.authorize),
                                     ),
-                                    if (_treeInfo.saved)
+                                    IconButton(
+                                      tooltip: strings.refresh,
+                                      onPressed: _refreshStorage,
+                                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                                    ),
+                                    if (!_permissionsPending && _treeInfo.saved)
                                       IconButton(
                                         icon: const Icon(Icons.link_off_rounded, size: 18),
                                         onPressed: () async {
                                           await NativeBridge.instance.clearStorageTree();
-                                          final updated = await NativeBridge.instance.getStorageTreeInfo();
-                                          if (mounted) setState(() => _treeInfo = updated);
+                                          await _refreshStorage();
                                         },
                                       ),
                                   ],
@@ -1251,11 +1411,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 final map = raw is Map
                                     ? Map<String, dynamic>.from(raw)
                                     : <String, dynamic>{'path': raw.toString(), 'readonly': false};
-                                final path = (map['path'] ?? '').toString();
+                                final path = _galleryPath(raw);
+                                final access = _directoryAccess?[path];
                                 final ro = map['readonly'] == true;
                                 return ListTile(
                                   title: Text(path, style: const TextStyle(fontSize: 13)),
-                                  subtitle: Text(ro ? strings.readonlySource : strings.writableSource),
+                                  subtitle: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(ro ? strings.readonlySource : strings.writableSource),
+                                      Text(
+                                        _directoryAccess == null ? strings.checkingAccess : strings.folderAccess(access),
+                                        style: TextStyle(color: switch (access) {
+                                          'direct' || 'saf' => palette.success,
+                                          'unavailable' => palette.danger,
+                                          _ => _directoryAccess == null ? palette.textMuted : palette.warning,
+                                        }),
+                                      ),
+                                    ],
+                                  ),
                                   trailing: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
@@ -1269,10 +1443,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       ),
                                       IconButton(
                                         icon: const Icon(Icons.delete_outline_rounded),
-                                        onPressed: () => _markDirty(() {
-                                          dirs.removeAt(i);
-                                          gallery['directories'] = dirs;
-                                        }),
+                                        onPressed: () {
+                                          _markDirty(() {
+                                            dirs.removeAt(i);
+                                            gallery['directories'] = dirs;
+                                          });
+                                          _refreshStorage();
+                                        },
                                       ),
                                     ],
                                   ),
@@ -1502,7 +1679,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                           SwitchListTile(
                             title: Text(strings.uncensoredModeTitle),
                             value: uncensored,
-                            onChanged: (v) => _markDirty(() => searchCfg['uncensored_mode_enabled'] = v),
+                            onChanged: (v) => _editSources(() => searchCfg['uncensored_mode_enabled'] = v),
                           ),
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
@@ -1513,7 +1690,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 _SettingsTextField(
                                   label: strings.proxyUrlTitle,
                                   initialValue: proxyUrl,
-                                  onChanged: (v) => _markDirty(() => searchCfg['proxy_url'] = v.trim()),
+                                  onChanged: (v) => _editSources(() => searchCfg['proxy_url'] = v.trim()),
                                 ),
                                 _SettingsDropdown(
                                   label: strings.proxyScopeTitle,
@@ -1523,7 +1700,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                     DropdownMenuItem(value: 'all', child: Text('All')),
                                   ],
                                   onChanged: (v) {
-                                    if (v != null) _markDirty(() => searchCfg['proxy_scope'] = v);
+                                    if (v != null) _editSources(() => searchCfg['proxy_scope'] = v);
                                   },
                                 ),
                                 _SettingsTextField(
@@ -1564,12 +1741,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   ),
                                 ),
                                 TextButton.icon(
-                                  onPressed: _probingSources ? null : _probeSources,
+                                  onPressed: _probingSources || !sources.any((s) => s['enabled'] == true)
+                                      ? null : _probeSources,
                                   icon: _probingSources
                                       ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                                       : const Icon(Icons.network_check_rounded, size: 16),
-                                  label: Text(strings.testSources),
+                                  label: Text(_probeTime == null ? strings.testSources : strings.retestSources),
                                 ),
+                              ],
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(strings.probeHint, style: TextStyle(fontSize: 12, color: palette.textMuted)),
+                                if (_probeTime case final time?)
+                                  Text('${strings.lastSourceTest} · ${localTestTime(time)}'),
+                                if (_probeFailed) Text(strings.probeFailed, style: TextStyle(color: palette.danger)),
                               ],
                             ),
                           ),
@@ -1578,7 +1768,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             physics: const NeverScrollableScrollPhysics(),
                             itemCount: sources.length,
                             onReorderItem: (oldIndex, newIndex) {
-                              _markDirty(() {
+                              _editSources(() {
                                 final moved = sources.removeAt(oldIndex);
                                 sources.insert(newIndex, moved);
                                 for (var i = 0; i < sources.length; i++) {
@@ -1589,34 +1779,31 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             },
                             itemBuilder: (_, idx) {
                               final src = sources[idx];
-                              final id = (src['id'] ?? '').toString();
+                              final id = (src['id'] ?? '').toString().trim();
                               final enabled = src['enabled'] == true;
                               final manualOnly = src['manual_only'] == true;
                               final probeState = _probeResults[id];
                               return SwitchListTile(
                                 key: ValueKey('src_$id'),
                                 secondary: const Icon(Icons.drag_handle_rounded),
-                                title: Row(
+                                title: Text(id.toUpperCase()),
+                                subtitle: probeState == null ? null : Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Text(id.toUpperCase()),
-                                    if (probeState != null) ...[
-                                      const SizedBox(width: 8),
-                                      Flexible(
-                                        child: Text(
-                                          probeState,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: probeState.startsWith('OK')
-                                                ? palette.success
-                                                : probeState.startsWith('SKIP')
-                                                    ? palette.textMuted
-                                                    : palette.danger,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
+                                    Text(
+                                      probeState.summary(strings),
+                                      style: TextStyle(color: switch (probeState.state) {
+                                        'ok' => palette.success,
+                                        'reachable' => palette.accent,
+                                        'unverified' => palette.warning,
+                                        'skipped' => palette.textMuted,
+                                        _ => palette.danger,
+                                      }),
+                                    ),
+                                    if (probeState.lastDetail case final time?)
+                                      Text('${strings.lastDetailParsed} · $time'),
+                                    if (probeState.lastImage case final time?)
+                                      Text('${strings.lastImageSaved} · $time'),
                                   ],
                                 ),
                                 value: enabled,
@@ -1630,7 +1817,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       return;
                                     }
                                   }
-                                  _markDirty(() {
+                                  _editSources(() {
                                     sources[idx]['enabled'] = v;
                                     _config['sources'] = sources;
                                   });
@@ -1665,26 +1852,26 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   contentPadding: EdgeInsets.zero,
                                   title: Text(strings.metatubeSectionTitle),
                                   value: metatube['enabled'] == true,
-                                  onChanged: (v) => _markDirty(() => metatube['enabled'] = v),
+                                  onChanged: (v) => _editMetatube(() => metatube['enabled'] = v),
                                 ),
                                 if (metatube['enabled'] == true) ...[
                                   _SettingsTextField(
                                     label: strings.serviceUrlLabel,
                                     initialValue: (metatube['url'] ?? '').toString(),
-                                    onChanged: (v) => _markDirty(() => metatube['url'] = v.trim()),
+                                    onChanged: (v) => _editMetatube(() => metatube['url'] = v.trim()),
                                   ),
                                   const SizedBox(height: _settingsFieldSpacing),
                                   _SettingsTextField(
                                     label: strings.accessTokenLabel,
                                     initialValue: (metatube['token'] ?? '').toString(),
                                     obscureText: true,
-                                    onChanged: (v) => _markDirty(() => metatube['token'] = v.trim()),
+                                    onChanged: (v) => _editMetatube(() => metatube['token'] = v.trim()),
                                   ),
                                   SwitchListTile(
                                     contentPadding: EdgeInsets.zero,
                                     title: Text(strings.metatubeAllowLan),
                                     value: metatube['allow_lan'] == true,
-                                    onChanged: (v) => _markDirty(() => metatube['allow_lan'] = v),
+                                    onChanged: (v) => _editMetatube(() => metatube['allow_lan'] = v),
                                   ),
                                   Wrap(
                                     spacing: 8,
@@ -1699,9 +1886,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                       ),
                                       if (_metatubeConnected)
                                         OutlinedButton.icon(
-                                          onPressed: _metatubeBusy ? null : _retestMetatube,
+                                          onPressed: _metatubeBusy || _metatubeTesting ? null : _retestMetatube,
                                           icon: const Icon(Icons.network_check_rounded, size: 16),
                                           label: Text(strings.metatubeRetest),
+                                        ),
+                                      if (_metatubeConnected || _metatubeStatusFailed)
+                                        IconButton(
+                                          tooltip: strings.refresh,
+                                          onPressed: _metatubeBusy ? null : () => _readMetatubeStatus(ref.read(apiClientProvider), 60),
+                                          icon: const Icon(Icons.refresh_rounded),
                                         ),
                                       if (_metatubeConnected)
                                         TextButton(
@@ -1710,12 +1903,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                         ),
                                     ],
                                   ),
-                                  _AiStatusBanner(
-                                    message: _metatubeStatusText ??
-                                        (_metatubeConnected ? strings.metatubeConnectedCount(_metatubeProviderCount) : null),
-                                    ok: _metatubeConnected,
-                                    palette: palette,
-                                  ),
+                                  if (!_metatubeStatusFailed)
+                                    _AiStatusBanner(
+                                      message: _metatubeStatusText ??
+                                          (_metatubeConnected ? strings.metatubeConnectedCount(_metatubeProviderCount) : strings.metatubeReconnect),
+                                      ok: _metatubeConnected,
+                                      palette: palette,
+                                    ),
+                                  if (_metatubeTesting) Text(strings.metatubeTesting),
+                                  if (_metatubeStatusFailed)
+                                    Text(strings.probeFailed, style: TextStyle(color: palette.warning)),
+                                  if (_metatubeConnected)
+                                    for (final provider in _metatubeProviders)
+                                      _providerStatus(provider, strings, palette),
                                 ],
                               ],
                             ),

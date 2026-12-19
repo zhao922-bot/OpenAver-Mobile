@@ -18,6 +18,9 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
+import com.chaquo.python.PyObject;
+import com.chaquo.python.Python;
+
 import dev.openaver.mobile.ColdTaskNotification;
 import dev.openaver.mobile.R;
 import dev.openaver.mobile.VideoShareSmoke;
@@ -26,7 +29,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,7 +40,6 @@ import java.util.regex.Pattern;
 public final class EmulatorSmoke extends Instrumentation {
     private static final long UI_TIMEOUT_MS = 20_000;
     private static final String MOVIE = "TST-12400";
-    private static final String LIBRARY = "OpenAverSmoke";
     private static final Pattern PLAYER_TIME = Pattern.compile("(\\d{2}):(\\d{2}) / 02:00");
 
     private UiAutomation automation;
@@ -65,14 +66,15 @@ public final class EmulatorSmoke extends Instrumentation {
                 result.putString("stream", "\nCold notification opened Task Center\n");
             } else {
                 startHost();
+                verifyImageLibraries();
                 enableTaskNotifications();
-                installFixture();
-                configureLibrary();
+                File library = installFixture();
+                configureLibrary(library);
                 boolean hasExternalPlayer = VideoShareSmoke.verify(getTargetContext(),
-                        new File(fixtureDirectory(), MOVIE + "-CD1.mp4"));
+                        new File(library, MOVIE + "-CD1.mp4"));
                 stage("Android read the unindexed library video through the fallback content provider");
                 scanAndPlay(hasExternalPlayer);
-                cancelScan();
+                cancelScan(library);
                 verifyBackgroundNotification();
                 result.putString("stream", "\nOpenAver emulator smoke passed\n");
             }
@@ -107,6 +109,27 @@ public final class EmulatorSmoke extends Instrumentation {
         stage("Host and Flutter UI launched");
     }
 
+    private void verifyImageLibraries() {
+        Python python = Python.getInstance();
+        PyObject image = python.getModule("PIL.Image");
+        PyObject buffer = python.getModule("io").callAttr("BytesIO");
+        PyObject size = python.getModule("builtins").callAttr("tuple", new int[]{16, 16});
+        image.callAttr("new", "RGB", size, "red").callAttr("save", buffer, "JPEG");
+        buffer.callAttr("seek", 0);
+        PyObject origin = python.getModule("builtins").callAttr("tuple", new int[]{0, 0});
+        PyObject pixel = image.callAttr("open", buffer).callAttr("getpixel", origin);
+        if (pixel.asList().get(0).toInt() < 240 || pixel.asList().get(1).toInt() > 10) {
+            throw new AssertionError("JPEG round-trip changed the test color");
+        }
+        if (python.getModule("PIL.ImageFont")
+                .callAttr("truetype", "/system/fonts/Roboto-Regular.ttf", 24)
+                .callAttr("getmask", "OpenAver").callAttr("getbbox") == null) {
+            throw new AssertionError("Pillow returned empty glyphs");
+        }
+        stage("Pillow decoded JPEG and rendered TrueType glyphs, page size "
+                + android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE));
+    }
+
     private void enableTaskNotifications() {
         Context context = getTargetContext();
         android.app.NotificationManager notifications = context.getSystemService(android.app.NotificationManager.class);
@@ -124,24 +147,24 @@ public final class EmulatorSmoke extends Instrumentation {
         awaitNode("OpenAver after notification settings", node -> labelled(node, "Settings", "设置"), UI_TIMEOUT_MS);
     }
 
-    private File fixtureDirectory() {
-        return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                LIBRARY);
-    }
-
-    private void installFixture() throws IOException {
-        File folder = fixtureDirectory();
-        Files.createDirectories(folder.toPath());
+    private File installFixture() throws IOException {
+        // Public Movies survives uninstall. Never scan an earlier run's cancellation files.
+        File movies = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES);
+        Files.createDirectories(movies.toPath());
+        File folder = new File(movies, "OpenAverSmoke-" + System.currentTimeMillis());
+        Files.createDirectory(folder.toPath());
+        stage("Created isolated test library " + folder.getName());
         Files.write(folder.toPath().resolve(".nomedia"), new byte[0]);
         for (int part = 1; part <= 2; part++) {
             File target = new File(folder, MOVIE + "-CD" + part + ".mp4");
             try (InputStream clip = getContext().getAssets().open("smoke.mp4")) {
-                Files.copy(clip, target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                Files.copy(clip, target.toPath());
             }
         }
+        return folder;
     }
 
-    private void configureLibrary() {
+    private void configureLibrary(File folder) {
         click("Settings", "设置");
         if (find(node -> labelled(node, "Save Settings", "Appearance & General")) == null) {
             click("en");
@@ -150,7 +173,6 @@ public final class EmulatorSmoke extends Instrumentation {
                 && labelled(node, "Library & Display", "片库目录与展示"), UI_TIMEOUT_MS));
         scrollTo("Add Library Folder", "添加扫描目录");
         click("Add Library Folder", "添加扫描目录");
-        File folder = fixtureDirectory();
         openFolder(folder.getParentFile());
         openFolder(folder);
         click("Select Current Folder", "选择当前目录");
@@ -248,9 +270,9 @@ public final class EmulatorSmoke extends Instrumentation {
                 UI_TIMEOUT_MS);
     }
 
-    private void cancelScan() throws Exception {
+    private void cancelScan(File library) throws Exception {
         // Enough local entries to keep the real scanner busy while the test presses Stop.
-        File folder = new File(fixtureDirectory(), "cancel-fixtures");
+        File folder = new File(library, "cancel-fixtures");
         Files.createDirectories(folder.toPath());
         byte[] contents = {0};
         for (int i = 0; i < 4_096; i++) {

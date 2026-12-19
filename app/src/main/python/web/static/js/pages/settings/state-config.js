@@ -174,7 +174,8 @@ export function stateConfig() {
         probeProgress: 0,          // number of providers probed so far
         probeTotal: 30,            // total providers expected (updated from /status)
         probeDone: true,           // false while background probe is running
-        _probeInterval: null,      // interval handle for probe polling
+        _probeTimer: null,
+        _mtStatusGen: 0,
 
         // 無碼模式 transient off-hint（EC-2：off 不自動重開有碼，僅提示使用者手動重啟）
         showUncensoredOffHint: false,
@@ -368,7 +369,7 @@ export function stateConfig() {
 
         // metatube 已啟用但不可用 = 「斷線」（灰化 + 刪除線 + m 角標 + click toast；§2.4 / EC-9）。
         isDisconnectedMetatube(src) {
-            return src.type === 'metatube' && src.enabled && !src.available;
+            return src.type === 'metatube' && src.enabled && !src.available && !src.retryable;
         },
 
         // data-enabled="false"（刪除線/slash/dashed）視覺：manual_only → muted；斷線 → false。
@@ -649,6 +650,7 @@ export function stateConfig() {
         },
 
         async loadConfig() {
+            this.stopProbePolling();
             // 鎖定表單（載入期間不可操作）
             this._configLoading = true;
             this._configError = '';
@@ -1533,7 +1535,7 @@ export function stateConfig() {
                 return;
             }
             // probe-failed 灰（US9）：connected 但此源測不到 → 非阻塞警告 + 繼續 promote（不擋）
-            if (s.available === false) {
+            if (s.available === false && !s.retryable) {
                 this.showToast(window.t('settings.sources.mt_promote_unavailable_warning'), 'warning');
                 // 不 return — promote 繼續（可逆操作，符合 prd 非破壞性 toast 規則）
             }
@@ -1585,12 +1587,13 @@ export function stateConfig() {
                 const body = { url: this.metatubeServerUrl.trim(), token: this.metatubeToken.trim(), allow_lan: this.metatubeLanMode };
                 const resp = await fetch('/api/settings/metatube/connect', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
                 const result = await resp.json();
-                if (result.success) {
-                    this.sources.forEach(s => { if (s.type === 'metatube') s.available = true; });
+                if (resp.ok && result.success) {
                     await this.loadConfig();
-                    this.metatubeConnected = true;
+                    if (!this.metatubeConnected) {
+                        this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
+                        return;
+                    }
                     this.showToast(window.t('settings.sources.mt_connect_success_toast', { count: result.provider_count }), 'success');
-                    this.startProbePolling();
                 } else {
                     this.showToast(window.t('settings.sources.mt_connect_failed', { error: result.error }), 'error');
                 }
@@ -1602,73 +1605,81 @@ export function stateConfig() {
         },
 
         async metatubeDisconnect() {
-            try {
-                await fetch('/api/settings/metatube/disconnect', { method: 'POST' });
-            } catch (_e) { /* ignore network error; proceed to local reset */ }
-            this.metatubeConnected = false;
-            this.sources.forEach(s => { if (s.type === 'metatube') s.available = false; });
             this.stopProbePolling();
+            const gen = this._mtStatusGen;
+            try {
+                const r = await fetch('/api/settings/metatube/disconnect', { method: 'POST' });
+                if (!r.ok || !(await r.json()).success) throw new Error('disconnect failed');
+                if (gen === this._mtStatusGen) this.applyMetatubeStatus({ connected: false });
+            } catch (_e) {
+                if (gen !== this._mtStatusGen) return;
+                this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
+                await this.hydrateMetatubeStatus();
+            }
         },
 
         // 編輯：回 idle 連線表單（保留 url/token 供修改），不動 enabled。
         metatubeEdit() {
-            this.metatubeConnected = false;
+            this.stopProbePolling();
+            this.applyMetatubeStatus({ connected: false });
         },
 
         // ─── Probe polling helpers (CD-63b-3 / CD-63b-4) ───────────────
 
         // Re-trigger a full probe (retest button — CD-63b-4 B1).
         async metatubeRetest() {
+            if (!this.metatubeConnected || !this.probeDone) return;
+            this.stopProbePolling();
+            const gen = this._mtStatusGen;
+            this.probeDone = false;
             try {
-                await fetch('/api/settings/metatube/test', { method: 'POST' });
-                this.startProbePolling();
+                const r = await fetch('/api/settings/metatube/test', { method: 'POST' });
+                if (!r.ok || !(await r.json()).success) throw new Error('retest failed');
+                if (gen === this._mtStatusGen) await this.hydrateMetatubeStatus();
             } catch (_e) {
+                if (gen !== this._mtStatusGen) return;
+                this.probeDone = true;
                 this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
             }
         },
 
-        startProbePolling() {
-            this.probeDone = false; this.probeProgress = 0;
-            if (this._probeInterval) clearInterval(this._probeInterval);
-            this._probeInterval = setInterval(async () => {
-                try {
-                    const r = await fetch('/api/settings/metatube/status');
-                    const s = await r.json();
-                    this.probeProgress = s.probe_progress ?? 0;
-                    this.probeTotal = s.providers?.length ?? 30;
-                    this.probeDone = s.probe_done ?? false;
-                    if (s.providers) {
-                        s.providers.forEach(p => {
-                            const src = this.sources.find(x => x.id === p.id);
-                            if (src) src.available = p.available;
-                        });
-                    }
-                    if (this.probeDone) { clearInterval(this._probeInterval); this._probeInterval = null; }
-                } catch (_e) { clearInterval(this._probeInterval); this._probeInterval = null; this.probeDone = true; }
-            }, 500);
-        },
-
         stopProbePolling() {
-            if (this._probeInterval) { clearInterval(this._probeInterval); this._probeInterval = null; }
+            ++this._mtStatusGen;
+            clearTimeout(this._probeTimer);
+            this._probeTimer = null;
             this.probeDone = true;
         },
 
-        // ─── Hydrate metatube runtime state from /status ──────────────
+        applyMetatubeStatus(status) {
+            this.metatubeConnected = !!status.connected;
+            const providers = new Map((status.providers || []).map(p => [p.id, p]));
+            this.probeDone = status.probe_done ?? true;
+            this.probeProgress = status.probe_progress ?? 0;
+            this.probeTotal = providers.size;
+            for (const src of this.sources) {
+                if (src.type !== 'metatube') continue;
+                const p = this.metatubeConnected && providers.get(src.id);
+                src.available = !!p?.available;
+                src.retryable = !!p?.retryable;
+                src.checked_at = p?.checked_at ?? null;
+            }
+        },
+
+        // One request at a time. Discard responses after a disconnect or reload.
         async hydrateMetatubeStatus() {
+            clearTimeout(this._probeTimer);
+            const gen = ++this._mtStatusGen;
             try {
                 const r = await fetch('/api/settings/metatube/status');
-                const s = await r.json();
-                this.metatubeConnected = !!s.connected;
-                if (s.providers) {
-                    s.providers.forEach(p => {
-                        const src = this.sources.find(x => x.id === p.id);
-                        if (src) src.available = p.available;
-                    });
+                if (!r.ok) throw new Error('status failed');
+                const status = await r.json();
+                if (gen !== this._mtStatusGen) return;
+                this.applyMetatubeStatus(status);
+                if (this.metatubeConnected && !this.probeDone) {
+                    this._probeTimer = setTimeout(() => this.hydrateMetatubeStatus(), 500);
                 }
-                this.probeDone = s.probe_done ?? true;
-                this.probeProgress = s.probe_progress ?? 0;
             } catch (_e) {
-                this.metatubeConnected = false;
+                if (gen === this._mtStatusGen) this.applyMetatubeStatus({ connected: false });
             }
         },
 

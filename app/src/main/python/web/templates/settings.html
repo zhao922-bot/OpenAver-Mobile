@@ -191,6 +191,12 @@
                             </div>
                         </div>
                         <div class="settings-sources-batchbar-right">
+                            <button type="button" class="btn btn-sm btn-outline" id="metatubeRetestBtn"
+                                    x-cloak x-show="metatubeConnected" @click="metatubeRetest()"
+                                    :disabled="!probeDone || metatubeConnecting">
+                                MetaTube · <span x-show="probeDone">{{ t('settings.sources.mt_retest_btn') }}</span>
+                                <span x-show="!probeDone">{{ t('settings.status.testing') }}</span>
+                            </button>
                             <button type="button" class="btn btn-sm btn-outline" id="sourcesProbeBtn"
                                     @click="runSrcProbe()"
                                     :disabled="srcProbeStatus === 'running'">

@@ -8,23 +8,35 @@ import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
+import java.util.regex.Pattern;
+import java.util.function.BiPredicate;
 
 /**
  * Writes files below a user-granted Storage Access Framework tree.
@@ -214,10 +226,69 @@ public final class StorageBridge {
         synchronized (LOCK) {
             try {
                 return findDocument(path) != null;
-            } catch (Exception ignored) {
-                return false;
+            } catch (IOException error) {
+                throw new IllegalStateException("document_query_failed", error);
             }
         }
+    }
+
+    // The scanner needs filesystem reads even when a tree can supply writes.
+    // Probe outside LOCK so a large transfer does not stall the settings page.
+    static Map<String, String> directoryAccess(List<String> paths) {
+        Map<String, String> result = new HashMap<>();
+        if (paths == null || paths.isEmpty()) return result;
+        String treeId = null;
+        Documents documents = null;
+        try {
+            Uri tree = treeUri();
+            if (tree != null) {
+                treeId = DocumentsContract.getTreeDocumentId(tree);
+                if (hasPersistedWriteAccess(tree)) documents = new SafDocuments(tree);
+            }
+        } catch (RuntimeException ignored) {
+            // A stale grant cannot rule out direct filesystem access.
+        }
+        for (String path : paths) {
+            if (path == null) continue;
+            String access = "unavailable";
+            try {
+                File dir = new File(path);
+                if (dir.isAbsolute() && dir.isDirectory() && dir.canRead() && dir.canExecute()) {
+                    String state = Environment.getExternalStorageState(dir);
+                    // Opening and advancing the directory catches denied listings
+                    // even when the emulated filesystem reports readable mode bits.
+                    try (DirectoryStream<Path> entries = Files.newDirectoryStream(dir.toPath())) {
+                        entries.iterator().hasNext();
+                    }
+                    access = classifyAccess(state, dir.canWrite(), treeId, path, documents);
+                }
+            } catch (Exception ignored) {
+                // A missing mount or denied directory must not hide other results.
+            }
+            result.put(path, access);
+        }
+        return result;
+    }
+
+    static String classifyAccess(String state, boolean writable, String treeId, String path,
+                                 Documents documents) {
+        if (Environment.MEDIA_MOUNTED_READ_ONLY.equals(state)) return "readonly";
+        if (!Environment.MEDIA_MOUNTED.equals(state)) return "unavailable";
+        if (writable) return "direct";
+        String relative = relativePathForTreeId(treeId, path);
+        if (relative == null) return "outside";
+        if (documents != null) {
+            try {
+                Metadata dir = documents.lookup(relative, false);
+                if (dir != null && dir.directory && (relative.isEmpty() || Documents.leaf(relative).equals(dir.name))
+                        && (dir.flags & Document.FLAG_DIR_SUPPORTS_CREATE) != 0) {
+                    return "saf";
+                }
+            } catch (Exception ignored) {
+                // Direct reads succeeded but we could not establish SAF write access.
+            }
+        }
+        return "readonly";
     }
 
     public static Uri documentUriForPath(String path) {
@@ -249,62 +320,19 @@ public final class StorageBridge {
     }
 
     public static String delete(String path) {
-        synchronized (LOCK) {
-            try {
-                String relative = relativePath(path);
-                if (relative == null) {
-                    return "path_outside_tree";
-                }
-                if (relative.isEmpty()) {
-                    return "cannot_delete_tree_root";
-                }
-                Uri document = findDocument(path);
-                if (document == null) {
-                    return null;
-                }
-                if (isDirectory(document)) {
-                    Boolean empty = isDirectoryEmpty(treeUri(), document);
-                    if (empty == null) {
-                        return "directory_check_failed";
-                    }
-                    if (!empty) {
-                        return "directory_not_empty";
-                    }
-                }
-                return DocumentsContract.deleteDocument(resolver(), document)
-                        ? null : "delete_failed";
-            } catch (Exception error) {
-                return errorText(error);
-            }
-        }
+        return delete(path, false);
     }
 
     public static String deleteEmptyDirectory(String path) {
+        return delete(path, true);
+    }
+
+    private static String delete(String path, boolean directory) {
         synchronized (LOCK) {
             try {
                 String relative = relativePath(path);
-                if (relative == null) {
-                    return "path_outside_tree";
-                }
-                if (relative.isEmpty()) {
-                    return "cannot_delete_tree_root";
-                }
-                Uri document = findDocument(path);
-                if (document == null) {
-                    return null;
-                }
-                if (!isDirectory(document)) {
-                    return "not_a_directory";
-                }
-                Boolean empty = isDirectoryEmpty(treeUri(), document);
-                if (empty == null) {
-                    return "directory_check_failed";
-                }
-                if (!empty) {
-                    return "directory_not_empty";
-                }
-                return DocumentsContract.deleteDocument(resolver(), document)
-                        ? null : "delete_failed";
+                if (relative == null) return "path_outside_tree";
+                return new SafDocuments(treeUri()).delete(relative, directory);
             } catch (Exception error) {
                 return errorText(error);
             }
@@ -312,145 +340,21 @@ public final class StorageBridge {
     }
 
     public static String rename(String sourcePath, String targetPath) {
-        synchronized (LOCK) {
-            try {
-                String sourceRelative = relativePath(sourcePath);
-                String targetRelative = relativePath(targetPath);
-                if (sourceRelative == null || targetRelative == null) {
-                    return "path_outside_tree";
-                }
-                if (sourceRelative.isEmpty()) {
-                    return "cannot_move_tree_root";
-                }
-                File source = new File(sourcePath);
-                File target = new File(targetPath);
-                String sourceParent = source.getParentFile() == null
-                        ? null : source.getParentFile().getAbsolutePath();
-                String targetParent = target.getParentFile() == null
-                        ? null : target.getParentFile().getAbsolutePath();
-                if (sourceParent == null || !sourceParent.equals(targetParent)) {
-                    return "cross_directory_not_supported";
-                }
-                Uri sourceDoc = findDocument(sourcePath);
-                if (sourceDoc == null) {
-                    return "source_not_found";
-                }
-                String sourceName = expectedName(sourcePath);
-                String targetName = expectedName(targetPath);
-                if (sourceName.equals(targetName)) {
-                    return null;
-                }
-                if (sourceName.equalsIgnoreCase(targetName)) {
-                    return renameCaseOnly(sourceDoc, sourceName, targetName);
-                }
-                if (findDocument(targetPath) != null) {
-                    return "target_exists";
-                }
-                Uri renamed = DocumentsContract.renameDocument(
-                        resolver(), sourceDoc, targetName
-                );
-                if (renamed == null) {
-                    return "rename_failed";
-                }
-                // MediaProvider can keep stale child listings and display names
-                // briefly after a successful rename. A non-null URI is the
-                // DocumentsContract success contract; the caller rescans after
-                // the transaction instead of retrying an already-completed move.
-                return null;
-            } catch (Exception error) {
-                return errorText(error);
-            }
-        }
+        return transfer(sourcePath, targetPath, false);
     }
 
     public static String move(String sourcePath, String targetPath) {
+        return transfer(sourcePath, targetPath, true);
+    }
+
+    private static String transfer(String sourcePath, String targetPath, boolean allowMove) {
         synchronized (LOCK) {
             try {
-                String sourceRelative = relativePath(sourcePath);
-                String targetRelative = relativePath(targetPath);
-                if (sourceRelative == null || targetRelative == null) {
-                    return "path_outside_tree";
-                }
-                if (sourceRelative.isEmpty()) {
-                    return "cannot_move_tree_root";
-                }
-                Uri sourceDoc = findDocument(sourcePath);
-                if (sourceDoc == null) {
-                    return "source_not_found";
-                }
-                File source = new File(sourcePath);
-                File target = new File(targetPath);
-                File sourceParent = source.getParentFile();
-                File targetParent = target.getParentFile();
-                if (sourceParent == null || targetParent == null) {
-                    return "invalid_move_path";
-                }
-                Uri sourceParentDoc = resolveDirectory(
-                        sourceParent.getAbsolutePath(), false
-                );
-                Uri targetParentDoc = resolveDirectory(
-                        targetParent.getAbsolutePath(), true
-                );
-                if (sourceParentDoc == null) {
-                    return "source_parent_not_found";
-                }
-                if (targetParentDoc == null) {
-                    return "target_parent_not_found";
-                }
-                String targetName = expectedName(targetPath);
-                String sourceName = expectedName(sourcePath);
-                if (sourceParentDoc.equals(targetParentDoc)) {
-                    if (targetName.equals(sourceName)) {
-                        return null;
-                    }
-                    if (sourceName.equalsIgnoreCase(targetName)) {
-                        return renameCaseOnly(sourceDoc, sourceName, targetName);
-                    }
-                    if (findDocument(targetPath) != null) {
-                        return "target_exists";
-                    }
-                    Uri renamed = DocumentsContract.renameDocument(
-                            resolver(), sourceDoc, targetName
-                    );
-                    return renamed == null ? "move_failed" : null;
-                }
-                if (findDocument(targetPath) != null) {
-                    return "target_exists";
-                }
-                Uri moved = DocumentsContract.moveDocument(
-                        resolver(),
-                        sourceDoc,
-                        sourceParentDoc,
-                        targetParentDoc
-                );
-                if (moved == null) {
-                    return "move_failed";
-                }
-                if (!targetName.isEmpty()) {
-                    String actualName = displayName(moved);
-                    if ((actualName.isEmpty() && !targetName.equals(sourceName))
-                            || (!actualName.isEmpty() && !targetName.equals(actualName))) {
-                        Uri renamed = null;
-                        Exception renameError = null;
-                        try {
-                            renamed = DocumentsContract.renameDocument(resolver(), moved, targetName);
-                        } catch (Exception error) {
-                            renameError = error;
-                        }
-                        if (renamed == null) {
-                            try {
-                                DocumentsContract.moveDocument(
-                                        resolver(), moved, targetParentDoc, sourceParentDoc
-                                );
-                            } catch (Exception ignored) {
-                                // Best-effort rollback so the document is not stranded.
-                            }
-                            return renameError != null ? errorText(renameError) : "move_failed";
-                        }
-                        moved = renamed;
-                    }
-                }
-                return moved == null ? "move_failed" : null;
+                Uri tree = treeUri();
+                String source = relativePath(tree, sourcePath);
+                String target = relativePath(tree, targetPath);
+                if (source == null || target == null) return "path_outside_tree";
+                return new SafDocuments(tree).transfer(source, target, allowMove);
             } catch (Exception error) {
                 return errorText(error);
             }
@@ -467,44 +371,15 @@ public final class StorageBridge {
             boolean createParents
     ) {
         synchronized (LOCK) {
-            Uri existing = null;
-            boolean created = false;
             try {
-                if (sourcePath == null || sourcePath.isEmpty()) {
-                    return "source_not_found";
-                }
+                if (sourcePath == null) return "source_not_found";
                 File source = new File(sourcePath);
-                if (!source.isFile()) {
-                    return "source_not_found";
-                }
-                existing = findExistingDocument(destinationPath);
-                if (existing == null) {
-                    if (!createParents) {
-                        return "document_not_found";
-                    }
-                    existing = createDocument(destinationPath);
-                    created = true;
-                    if (existing == null) {
-                        return "document_create_failed";
-                    }
-                }
-                long expectedLength = source.length();
-                long totalWritten = streamFileToDocument(source, existing);
-                if (totalWritten != expectedLength) {
-                    if (created) {
-                        DocumentsContract.deleteDocument(resolver(), existing);
-                    }
-                    return "verify_failed";
-                }
+                if (!source.isFile()) return "source_not_found";
+                String relative = relativePath(destinationPath);
+                if (relative == null || relative.isEmpty()) return "invalid_destination";
+                new SafDocuments(treeUri()).copy(source, relative, createParents);
                 return null;
             } catch (Exception error) {
-                if (existing != null && created) {
-                    try {
-                        DocumentsContract.deleteDocument(resolver(), existing);
-                    } catch (Exception ignored) {
-                        // Preserve the primary write error.
-                    }
-                }
                 return errorText(error);
             }
         }
@@ -512,59 +387,13 @@ public final class StorageBridge {
 
     public static String writeBytes(String path, byte[] data, boolean createParents) {
         synchronized (LOCK) {
-            Uri existing = null;
-            byte[] previous = null;
-            boolean created = false;
             try {
-                existing = findExistingDocument(path);
-                if (existing != null) {
-                    // Some Android document providers append ".xml" when an
-                    // NFO is created as application/xml. Reuse and rename that
-                    // legacy document instead of creating a numbered duplicate.
-                    if (isNfoPath(path) && !expectedName(path).equals(displayName(existing))) {
-                        Uri renamed = DocumentsContract.renameDocument(
-                                resolver(), existing, expectedName(path)
-                        );
-                        if (renamed == null) {
-                            return "document_rename_failed";
-                        }
-                        existing = renamed;
-                    }
-                    previous = readAll(resolver().openInputStream(existing));
-                } else {
-                    if (!createParents) {
-                        return "document_not_found";
-                    }
-                    existing = createDocument(path);
-                    created = true;
-                    if (existing == null) {
-                        return "document_create_failed";
-                    }
-                }
-
-                writeAll(existing, data);
-                byte[] actual = readAll(resolver().openInputStream(existing));
-                if (!Arrays.equals(data, actual)) {
-                    if (created) {
-                        DocumentsContract.deleteDocument(resolver(), existing);
-                    } else if (previous != null) {
-                        writeAll(existing, previous);
-                    }
-                    return "verify_failed";
-                }
+                String relative = relativePath(path);
+                if (relative == null || relative.isEmpty()) return "invalid_destination";
+                if (data == null) return "missing_data";
+                new SafDocuments(treeUri()).writeBytes(relative, data, createParents);
                 return null;
             } catch (Exception error) {
-                if (existing != null) {
-                    try {
-                        if (created) {
-                            DocumentsContract.deleteDocument(resolver(), existing);
-                        } else if (previous != null) {
-                            writeAll(existing, previous);
-                        }
-                    } catch (Exception ignored) {
-                        // The original write error is the useful diagnostic.
-                    }
-                }
                 return errorText(error);
             }
         }
@@ -620,8 +449,7 @@ public final class StorageBridge {
             return null;
         }
         String treeId = DocumentsContract.getTreeDocumentId(tree);
-        String normalized = new File(absolutePath).getAbsolutePath().replace('\\', '/');
-        return relativePathForTreeId(treeId, normalized);
+        return relativePathForTreeId(treeId, absolutePath);
     }
 
     static String relativePathForTreeId(String treeId, String rawPath) {
@@ -776,253 +604,527 @@ public final class StorageBridge {
         return true;
     }
 
-    private static Uri findDocument(String path) {
+    private static Uri findDocument(String path) throws IOException {
         return findDocument(treeUri(), path);
     }
 
-    private static Uri findDocument(Uri tree, String path) {
+    private static Uri findDocument(Uri tree, String path) throws IOException {
         String relative = relativePath(tree, path);
-        if (relative == null) {
-            return null;
-        }
-        String treeId = DocumentsContract.getTreeDocumentId(tree);
-        String docId = relative.isEmpty() ? treeId : joinDocumentId(treeId, relative);
-        Uri candidate = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
-        return documentExists(candidate) ? candidate : null;
+        if (relative == null) return null;
+        SafDocuments documents = new SafDocuments(tree);
+        Metadata found = documents.lookup(relative, false);
+        return found == null ? null : documents.uri(found.id);
     }
 
-    private static Uri findExistingDocument(String path) {
-        Uri exact = findDocument(path);
-        if (exact != null || !isNfoPath(path)) {
-            return exact;
-        }
-
-        // Older builds passed application/xml to DocumentsContract, causing
-        // providers to save "movie.nfo.xml" (and later "movie.nfo (1).xml").
-        // Find the first legacy variant so the next write can rename it.
-        Uri legacy = findDocument(path + ".xml");
-        if (legacy != null) {
-            return legacy;
-        }
-        for (int i = 1; i <= 32; i++) {
-            legacy = findDocument(path + " (" + i + ").xml");
-            if (legacy != null) {
-                return legacy;
-            }
-        }
-        return null;
-    }
-
-    private static boolean isNfoPath(String path) {
-        return path != null && path.toLowerCase().endsWith(".nfo");
-    }
-
-    private static String expectedName(String path) {
-        File file = new File(path);
-        return file.getName();
+    private static Uri resolveDirectory(String path, boolean create) throws IOException {
+        String relative = relativePath(path);
+        if (relative == null) throw new IOException("path_outside_tree");
+        SafDocuments documents = new SafDocuments(treeUri());
+        String id = documents.directory(relative, create);
+        return id == null ? null : documents.uri(id);
     }
 
     static String safeDisplayName(String value) {
         return value == null ? "" : value;
     }
 
-    private static String displayName(Uri document) {
-        try (Cursor cursor = resolver().query(
-                document,
-                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME},
-                null, null, null
-        )) {
-            if (cursor != null && cursor.moveToFirst()) {
-                return safeDisplayName(cursor.getString(0));
+    static final class Metadata {
+        private static final Pattern MIME = Pattern.compile("[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+");
+        final String id;
+        final String name;
+        final boolean directory;
+        final int flags;
+
+        Metadata(String id, String name, String mime, int flags) throws IOException {
+            if (id == null || id.isEmpty() || name == null || name.isEmpty()
+                    || mime == null || !MIME.matcher(mime).matches()) {
+                throw new IOException("document_metadata_missing");
             }
-        } catch (Exception ignored) {
-            // Fall through to the path-derived name.
+            this.id = id;
+            this.name = name;
+            this.directory = Document.MIME_TYPE_DIR.equalsIgnoreCase(mime);
+            this.flags = flags;
         }
-        return "";
     }
 
-    private static String renameCaseOnly(Uri sourceDoc, String sourceName, String targetName) {
-        String tempName = ".openaver_tmp_"
-                + UUID.randomUUID().toString().replace("-", "").substring(0, 8)
-                + "_" + targetName;
-        Uri tempDoc;
-        try {
-            tempDoc = DocumentsContract.renameDocument(resolver(), sourceDoc, tempName);
-        } catch (Exception error) {
-            return errorText(error);
+    /** Operations on the path-based IDs used by ExternalStorageProvider. */
+    abstract static class Documents {
+        final String root;
+
+        Documents(String root) {
+            this.root = root;
         }
-        if (tempDoc == null) {
-            return "rename_failed";
+
+        abstract Metadata query(String id) throws IOException;
+        abstract boolean anyChild(String parent, BiPredicate<String, String> match) throws IOException;
+        abstract String create(String parent, String mime, String name) throws IOException;
+        abstract String rename(String id, String name) throws IOException;
+        abstract String move(String id, String from, String to) throws IOException;
+        abstract boolean remove(String id) throws IOException;
+        abstract byte[] read(String id) throws IOException;
+        abstract void write(String id, byte[] data) throws IOException;
+        abstract long stream(File source, String id) throws IOException;
+        abstract long size(String id) throws IOException;
+
+        private static String parent(String relative) {
+            int slash = relative.lastIndexOf('/');
+            return slash < 0 ? "" : relative.substring(0, slash);
         }
-        Uri renamed = null;
-        Exception secondError = null;
-        try {
-            renamed = DocumentsContract.renameDocument(resolver(), tempDoc, targetName);
-        } catch (Exception error) {
-            secondError = error;
+
+        private static String leaf(String relative) {
+            return relative.substring(relative.lastIndexOf('/') + 1);
         }
-        if (renamed == null) {
+
+        private Metadata checkedQuery(String id) throws IOException {
+            Metadata doc;
             try {
-                DocumentsContract.renameDocument(resolver(), tempDoc, sourceName);
-            } catch (Exception ignored) {
-                // Best-effort rollback back to the original case.
-            }
-            return secondError != null ? errorText(secondError) : "rename_failed";
-        }
-        return null;
-    }
-
-    private static boolean isDirectory(Uri document) {
-        try (Cursor cursor = resolver().query(
-                document,
-                new String[]{DocumentsContract.Document.COLUMN_MIME_TYPE},
-                null, null, null
-        )) {
-            if (cursor != null && cursor.moveToFirst()) {
-                return DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(0));
-            }
-        } catch (Exception ignored) {
-            // Treat unreadable mime type conservatively.
-        }
-        return false;
-    }
-
-    private static Boolean isDirectoryEmpty(Uri tree, Uri directory) {
-        if (tree == null || directory == null) {
-            return null;
-        }
-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
-                tree, documentId(directory)
-        );
-        try (Cursor cursor = resolver().query(
-                childrenUri,
-                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID},
-                null, null, null
-        )) {
-            if (cursor == null) {
+                doc = query(id);
+            } catch (FileNotFoundException missing) {
                 return null;
+            } catch (RuntimeException error) {
+                // DocumentsProvider may wrap FileNotFoundException for Binder.
+                if (!(error instanceof SecurityException) && error.getCause() instanceof FileNotFoundException) {
+                    return null;
+                }
+                // FileSystemProvider.isChildDocument embeds the IOException in
+                // the message without retaining a cause. Match only that format.
+                if (error instanceof IllegalArgumentException && error.getCause() == null) {
+                    String prefix = "Failed to determine if " + id + " is child of " + root
+                            + ": " + FileNotFoundException.class.getName();
+                    String message = error.getMessage();
+                    if (prefix.equals(message) || (message != null && message.startsWith(prefix + ":"))) {
+                        return null; // Still requires a complete parent listing before creation.
+                    }
+                }
+                throw new IOException("document_query_failed", error);
             }
-            return !cursor.moveToFirst();
-        } catch (Exception ignored) {
-            return null;
+            if (doc != null && !id.equals(doc.id)) throw new IOException("document_id_mismatch");
+            return doc;
         }
-    }
 
-    private static Uri resolveDirectory(String path, boolean create) throws IOException {
-        Uri tree = treeUri();
-        String relative = relativePath(path);
-        if (tree == null || relative == null) {
-            throw new IOException("path_outside_tree");
+        // A missing path can yield a null cursor or FileNotFoundException. Neither
+        // proves absence. Find a readable ancestor and confirm the missing child
+        // in its complete listing. An inaccessible tree root is always an error.
+        Metadata lookup(String relative, boolean includeAliases) throws IOException {
+            String id = joinDocumentId(root, relative);
+            Metadata doc = checkedQuery(id);
+            if (doc != null) return doc;
+            String missing = relative;
+            while (!missing.isEmpty()) {
+                String ancestor = parent(missing);
+                String parentId = joinDocumentId(root, ancestor);
+                Metadata dir = checkedQuery(parentId);
+                if (dir != null) {
+                    if (!dir.directory) throw new IOException("not_a_directory");
+                    return confirmMissing(parentId, leaf(missing), includeAliases && missing.equals(relative));
+                }
+                missing = ancestor;
+            }
+            throw new IOException("tree_query_failed");
         }
-        String treeId = DocumentsContract.getTreeDocumentId(tree);
-        Uri current = DocumentsContract.buildDocumentUriUsingTree(tree, treeId);
-        if (relative.isEmpty()) {
+
+        private Metadata confirmMissing(String parent, String name, boolean includeAliases) throws IOException {
+            String id = joinDocumentId(parent, name);
+            // Legacy application/xml writes produced .nfo.xml and numbered
+            // variants. Reuse this listing instead of 33 more failed queries.
+            boolean nfo = includeAliases && name.toLowerCase(Locale.ROOT).endsWith(".nfo");
+            Map<String, String> aliases = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            if (anyChild(parent, (listedId, listedName) -> {
+                if (nfo && listedName.regionMatches(true, 0, name, 0, name.length())) {
+                    aliases.put(listedName, listedName);
+                }
+                return id.equalsIgnoreCase(listedId) || name.equalsIgnoreCase(listedName);
+            })) {
+                throw new IOException("document_query_inconsistent");
+            }
+            if (aliases.isEmpty()) return null;
+            String alias = aliases.get(name + ".xml");
+            for (int i = 1; alias == null && i <= 32; i++) {
+                alias = aliases.get(name + " (" + i + ").xml");
+            }
+            return alias == null ? null : verify(joinDocumentId(parent, alias), parent, alias, false);
+        }
+
+        String delete(String relative, boolean directory) throws IOException {
+            if (relative.isEmpty()) return "cannot_delete_tree_root";
+            Metadata doc = lookup(relative, false);
+            if (doc == null) return null;
+            if (!leaf(relative).equals(doc.name)) return "document_name_mismatch";
+            if (doc.directory != directory) return directory ? "not_a_directory" : "not_a_file";
+            if (directory && anyChild(doc.id, (id, name) -> true)) return "directory_not_empty";
+            return remove(doc.id) ? null : "delete_failed";
+        }
+
+        private Metadata verify(String id, String parent, String name, boolean directory) throws IOException {
+            if (!joinDocumentId(parent, name).equals(id)) throw new IOException("document_id_mismatch");
+            Metadata doc = checkedQuery(id);
+            if (doc == null || !name.equals(doc.name)) throw new IOException("document_name_mismatch");
+            if (doc.directory != directory) throw new IOException("document_type_mismatch");
+            return doc;
+        }
+
+        // Only clean up the returned child, never a guess based on the requested
+        // path. A provider can have chosen a different name on collision.
+        private Metadata checkReturnedChild(String parent, String id, boolean directory) throws IOException {
+            Metadata doc = checkedQuery(id);
+            if (doc == null || doc.name.contains("/") || ".".equals(doc.name) || "..".equals(doc.name)
+                    || !joinDocumentId(parent, doc.name).equals(id) || doc.directory != directory) {
+                throw new IOException("unexpected_document");
+            }
+            return doc;
+        }
+
+        String transfer(String source, String target, boolean allowMove) throws IOException {
+            if (source.isEmpty()) return "cannot_move_tree_root";
+            if (target.isEmpty()) return "invalid_move_path";
+            String from = parent(source);
+            String to = parent(target);
+            boolean cross = !from.equals(to);
+            if (cross && !allowMove) return "cross_directory_not_supported";
+            Metadata doc = lookup(source, false);
+            if (doc == null) return "source_not_found";
+            if (!leaf(source).equals(doc.name)) return "document_name_mismatch";
+            if (source.equals(target)) return null;
+            if (doc.directory && (to + "/").regionMatches(true, 0, source + "/", 0, source.length() + 1)) {
+                return "invalid_move_path";
+            }
+            String origin = directory(from, false);
+            if (origin == null) return "source_parent_not_found";
+            String destination = cross ? directory(to, true) : origin;
+            String name = leaf(target);
+            boolean renaming = !doc.name.equals(name);
+            boolean caseOnly = renaming && doc.name.equalsIgnoreCase(name);
+            if (!cross && caseOnly) {
+                // A case-insensitive query may resolve to the source itself.
+                if (anyChild(origin, (id, child) -> !id.equals(doc.id)
+                        && (child.equalsIgnoreCase(name) || id.equalsIgnoreCase(doc.id)))) return "target_exists";
+            } else if (cross && renaming && lookup(target, false) != null) {
+                return "target_exists";
+            }
+
+            Transfer transfer = new Transfer(origin, doc);
+            try {
+                String current = doc.name;
+                // moveDocument retains the old basename. Stage under a unique name
+                // when that intermediate path is taken or differs only in case.
+                if (caseOnly || (cross && renaming && lookup(joinDocumentId(to, current), false) != null)) {
+                    current = ".openaver_tmp_" + UUID.randomUUID() + ".tmp";
+                    transfer.step(origin, current);
+                }
+                if (cross) transfer.step(destination, current);
+                if (!name.equals(current)) transfer.step(destination, name);
+                return null;
+            } catch (Exception failure) {
+                try {
+                    transfer.restore(origin, doc);
+                } catch (Exception restoreError) {
+                    failure.addSuppressed(restoreError);
+                    throw new IOException(errorText(failure) + ", restore_failed", failure);
+                }
+                throw failure;
+            }
+        }
+
+        // A provider may return a sibling URI on failure. Never use an existing
+        // sibling as a newly owned file for cleanup, writeback or rollback.
+        private TreeSet<String> beforeCreate(String parent, String name) throws IOException {
+            String expected = joinDocumentId(parent, name);
+            if (checkedQuery(expected) != null) throw new IOException("target_exists");
+            TreeSet<String> existing = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            if (anyChild(parent, (child, display) -> {
+                existing.add(child);
+                return expected.equalsIgnoreCase(child) || name.equalsIgnoreCase(display);
+            })) throw new IOException("target_exists");
+            return existing;
+        }
+
+        // Track the returned ID even on a provider-chosen collision suffix. A
+        // rollback must never operate on the requested path by assumption.
+        private final class Transfer {
+            String parent;
+            String id;
+            final boolean directory;
+
+            Transfer(String parent, Metadata source) {
+                this.parent = parent;
+                id = source.id;
+                directory = source.directory;
+            }
+
+            void step(String nextParent, String name) throws IOException {
+                TreeSet<String> existing = beforeCreate(nextParent, name);
+                boolean sameParent = parent.equals(nextParent);
+                String result = sameParent ? rename(id, name) : move(id, parent, nextParent);
+                if (result == null) throw new IOException(sameParent ? "rename_failed" : "move_failed");
+                if (existing.contains(result)) throw new IOException("unexpected_document");
+                parent = nextParent;
+                id = result;
+                verify(id, parent, name, directory);
+            }
+
+            void restore(String origin, Metadata source) throws IOException {
+                if (id.equals(source.id)) return;
+                Metadata actual = checkReturnedChild(parent, id, directory);
+                if (checkedQuery(source.id) != null) throw new IOException("source_replaced");
+                confirmMissing(origin, source.name, false);
+                String name = actual.name;
+                if (!parent.equals(origin)) {
+                    // The provider's unexpected basename can also be occupied
+                    // in the original directory. Never move onto that sibling.
+                    if (!name.equals(source.name) && (name.equalsIgnoreCase(source.name)
+                            || checkedQuery(joinDocumentId(origin, name)) != null)) {
+                        name = ".openaver_tmp_" + UUID.randomUUID() + ".tmp";
+                        step(parent, name);
+                    }
+                    step(origin, name);
+                }
+                if (!name.equals(source.name)) step(origin, source.name);
+            }
+        }
+
+        private IOException cleanup(String parent, String id, boolean directory, Exception failure) {
+            try {
+                checkReturnedChild(parent, id, directory);
+                if ((directory && anyChild(id, (child, name) -> true)) || !remove(id)) {
+                    throw new IOException("unsafe_or_failed_delete");
+                }
+            } catch (Exception cleanupError) {
+                failure.addSuppressed(cleanupError);
+                return new IOException(errorText(failure) + ", cleanup_failed", failure);
+            }
+            return new IOException(errorText(failure), failure);
+        }
+
+        private String createVerified(String parent, String name, boolean directory) throws IOException {
+            TreeSet<String> existing = beforeCreate(parent, name);
+            String id = create(parent, directory ? Document.MIME_TYPE_DIR : mimeType(name), name);
+            if (id == null) throw new IOException("document_create_failed");
+            if (existing.contains(id)) throw new IOException("unexpected_document");
+            try {
+                return verify(id, parent, name, directory).id;
+            } catch (Exception error) {
+                throw cleanup(parent, id, directory, error);
+            }
+        }
+
+        String directory(String relative, boolean create) throws IOException {
+            Metadata tree = lookup("", false);
+            if (!tree.directory) throw new IOException("not_a_directory");
+            String current = root;
+            for (String segment : relative.split("/")) {
+                if (segment.isEmpty()) continue;
+                String id = joinDocumentId(current, segment);
+                Metadata child = checkedQuery(id);
+                if (child != null) {
+                    if (!child.directory) throw new IOException("not_a_directory");
+                    if (!segment.equals(child.name)) throw new IOException("document_name_mismatch");
+                    current = id;
+                } else {
+                    if (!create) {
+                        confirmMissing(current, segment, false);
+                        return null;
+                    }
+                    current = createVerified(current, segment, true);
+                }
+            }
             return current;
         }
-        String[] segments = relative.split("/");
-        for (String segment : segments) {
-            if (segment.isEmpty()) {
-                continue;
+
+        void copy(File source, String relative, boolean createParents) throws IOException {
+            if (lookup(relative, true) != null) throw new IOException("target_exists");
+            String parent = directory(parent(relative), createParents);
+            if (parent == null) throw new IOException("directory_not_found");
+            String name = leaf(relative);
+            long expected = Files.size(source.toPath());
+            String owned = createVerified(parent, ".openaver_tmp_" + UUID.randomUUID() + ".tmp", false);
+            try {
+                if (stream(source, owned) != expected || size(owned) != expected
+                        || Files.size(source.toPath()) != expected) throw new IOException("verify_failed");
+                // SAF has no atomic no-replace flag. Recheck under LOCK and
+                // reject a provider's collision suffix after the rename as well.
+                if (lookup(relative, true) != null) throw new IOException("target_exists");
+                TreeSet<String> existing = beforeCreate(parent, name);
+                String published = rename(owned, name);
+                if (published == null) throw new IOException("document_rename_failed");
+                if (existing.contains(published)) throw new IOException("unexpected_document");
+                owned = published;
+                verify(owned, parent, name, false);
+                if (size(owned) != expected) throw new IOException("verify_failed");
+            } catch (Exception error) {
+                throw cleanup(parent, owned, false, error);
             }
-            String childId = joinDocumentId(documentId(current), segment);
-            Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, childId);
-            if (documentExists(child)) {
-                current = child;
-            } else if (create) {
-                current = DocumentsContract.createDocument(
-                        resolver(), current,
-                        DocumentsContract.Document.MIME_TYPE_DIR,
-                        segment
-                );
-                if (current == null) {
-                    throw new IOException("directory_create_failed: " + segment);
-                }
+        }
+
+        void writeBytes(String relative, byte[] data, boolean createParents) throws IOException {
+            String name = leaf(relative);
+            String parent = joinDocumentId(root, parent(relative));
+            Metadata doc = lookup(relative, true);
+            String id;
+            byte[] previous = null;
+            if (doc == null) {
+                if (!createParents) throw new IOException("document_not_found");
+                id = createVerified(directory(parent(relative), true), name, false);
             } else {
-                return null;
-            }
-        }
-        return current;
-    }
-
-    private static Uri createDocument(String path) throws IOException {
-        String relative = relativePath(path);
-        if (relative == null || relative.isEmpty()) {
-            return null;
-        }
-        int slash = relative.lastIndexOf('/');
-        String parentPath = slash < 0 ? "" : relative.substring(0, slash);
-        String name = slash < 0 ? relative : relative.substring(slash + 1);
-        Uri tree = treeUri();
-        String parentId = DocumentsContract.getTreeDocumentId(tree);
-        if (!parentPath.isEmpty()) {
-            parentId = joinDocumentId(parentId, parentPath);
-        }
-        Uri parent = resolveDirectoryById(tree, parentId, true);
-        return DocumentsContract.createDocument(
-                resolver(), parent, mimeType(name), name
-        );
-    }
-
-    private static Uri resolveDirectoryById(Uri tree, String documentId, boolean create)
-            throws IOException {
-        String rootId = DocumentsContract.getTreeDocumentId(tree);
-        Uri current = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
-        if (documentId.equals(rootId)) {
-            return current;
-        }
-        if (!documentId.startsWith(rootId)) {
-            throw new IOException("path_outside_tree");
-        }
-        String suffix = documentId.substring(rootId.length());
-        for (String segment : suffix.split("/")) {
-            if (segment.isEmpty()) {
-                continue;
-            }
-            String childId = joinDocumentId(DocumentsContract.getDocumentId(current), segment);
-            Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, childId);
-            if (documentExists(child)) {
-                current = child;
-            } else if (create) {
-                current = DocumentsContract.createDocument(
-                        resolver(), current,
-                        DocumentsContract.Document.MIME_TYPE_DIR,
-                        segment
-                );
-                if (current == null) {
-                    throw new IOException("directory_create_failed: " + segment);
+                if (doc.directory) throw new IOException("not_a_file");
+                id = doc.id;
+                boolean legacy = !id.equals(joinDocumentId(parent, name));
+                if (!legacy && !name.equals(doc.name)) throw new IOException("document_name_mismatch");
+                previous = read(id);
+                if (legacy) {
+                    TreeSet<String> existing = beforeCreate(parent, name);
+                    id = rename(id, name);
+                    if (id == null) throw new IOException("document_rename_failed");
+                    if (existing.contains(id)) throw new IOException("unexpected_document");
+                    try {
+                        verify(id, parent, name, false);
+                    } catch (Exception error) {
+                        restoreAlias(doc, parent, id, previous, error);
+                        throw error;
+                    }
                 }
-            } else {
-                throw new IOException("directory_not_found: " + segment);
+            }
+            try {
+                writeVerified(id, data);
+            } catch (Exception error) {
+                if (doc == null) throw cleanup(parent, id, false, error);
+                try {
+                    verify(id, parent, name, false);
+                    writeVerified(id, previous);
+                } catch (Exception restoreError) {
+                    error.addSuppressed(restoreError);
+                    throw new IOException(errorText(error) + ", restore_failed", error);
+                }
+                if (!doc.id.equals(id)) restoreAlias(doc, parent, id, previous, error);
+                throw error;
             }
         }
-        return current;
-    }
 
-    private static boolean documentExists(Uri document) {
-        try (Cursor cursor = resolver().query(
-                document,
-                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID},
-                null, null, null
-        )) {
-            return cursor != null && cursor.moveToFirst();
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static String documentId(Uri document) {
-        try (Cursor cursor = resolver().query(
-                document,
-                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID},
-                null, null, null
-        )) {
-            if (cursor != null && cursor.moveToFirst()) {
-                return cursor.getString(0);
+        private void restoreAlias(Metadata alias, String parent, String id, byte[] previous,
+                                  Exception failure) throws IOException {
+            try {
+                if (alias.id.equals(id)) return;
+                checkReturnedChild(parent, id, false);
+                if (!Arrays.equals(previous, read(id)) || checkedQuery(alias.id) != null) {
+                    throw new IOException("alias_changed");
+                }
+                confirmMissing(parent, alias.name, false);
+                verify(rename(id, alias.name), parent, alias.name, false);
+            } catch (Exception restoreError) {
+                failure.addSuppressed(restoreError);
+                throw new IOException(errorText(failure) + ", alias_restore_failed", failure);
             }
-        } catch (Exception ignored) {
-            // Fall through to DocumentsContract's URI identity.
         }
-        return DocumentsContract.getDocumentId(document);
+
+        private void writeVerified(String id, byte[] data) throws IOException {
+            write(id, data);
+            if (!Arrays.equals(data, read(id))) throw new IOException("verify_failed");
+        }
+    }
+
+    private static final class SafDocuments extends Documents {
+        private final Uri tree;
+
+        SafDocuments(Uri tree) {
+            super(DocumentsContract.getTreeDocumentId(tree));
+            this.tree = tree;
+        }
+
+        Uri uri(String id) {
+            return DocumentsContract.buildDocumentUriUsingTree(tree, id);
+        }
+
+        private String returnedId(Uri result) throws IOException {
+            if (result == null) return null;
+            String id = DocumentsContract.getDocumentId(result);
+            if (id == null || id.isEmpty() || !uri(id).equals(result)) {
+                throw new IOException("unexpected_document_uri");
+            }
+            return id;
+        }
+
+        private static int count(Cursor cursor) throws IOException {
+            if (cursor == null) throw new IOException("document_query_failed");
+            Bundle extras = cursor.getExtras();
+            if (extras != null && (extras.getBoolean(DocumentsContract.EXTRA_LOADING)
+                    || extras.containsKey(DocumentsContract.EXTRA_ERROR))) {
+                throw new IOException("document_query_incomplete");
+            }
+            int rows = cursor.getCount();
+            if (rows < 0) throw new IOException("document_query_failed");
+            return rows;
+        }
+
+        @Override Metadata query(String id) throws IOException {
+            try (Cursor cursor = resolver().query(uri(id), new String[]{Document.COLUMN_DOCUMENT_ID,
+                    Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_FLAGS},
+                    null, null, null)) {
+                if (cursor == null) return null;
+                int rows = count(cursor);
+                if (rows == 0) return null;
+                if (rows != 1 || !cursor.moveToFirst()) throw new IOException("document_query_failed");
+                return new Metadata(cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)),
+                        cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)),
+                        cursor.getString(cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)),
+                        cursor.getInt(cursor.getColumnIndexOrThrow(Document.COLUMN_FLAGS)));
+            }
+        }
+
+        @Override boolean anyChild(String parent, BiPredicate<String, String> match) throws IOException {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+            try (Cursor cursor = resolver().query(children, new String[]{Document.COLUMN_DOCUMENT_ID,
+                    Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+                int rows = count(cursor);
+                int idIndex = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID);
+                int nameIndex = cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME);
+                for (int i = 0; i < rows; i++) {
+                    if (!cursor.moveToNext()) throw new IOException("directory_check_failed");
+                    String id = cursor.getString(idIndex);
+                    String name = cursor.getString(nameIndex);
+                    if (id == null || id.isEmpty() || name == null || name.isEmpty()) {
+                        throw new IOException("directory_check_failed");
+                    }
+                    if (match.test(id, name)) return true;
+                }
+                return false;
+            }
+        }
+
+        @Override String create(String parent, String mime, String name) throws IOException {
+            return returnedId(DocumentsContract.createDocument(resolver(), uri(parent), mime, name));
+        }
+
+        @Override String rename(String id, String name) throws IOException {
+            return returnedId(DocumentsContract.renameDocument(resolver(), uri(id), name));
+        }
+
+        @Override String move(String id, String from, String to) throws IOException {
+            return returnedId(DocumentsContract.moveDocument(resolver(), uri(id), uri(from), uri(to)));
+        }
+
+        @Override boolean remove(String id) throws IOException {
+            return DocumentsContract.deleteDocument(resolver(), uri(id));
+        }
+
+        @Override byte[] read(String id) throws IOException {
+            return readAll(resolver().openInputStream(uri(id)));
+        }
+
+        @Override void write(String id, byte[] data) throws IOException {
+            writeAll(uri(id), data);
+        }
+
+        @Override long stream(File source, String id) throws IOException {
+            return streamFileToDocument(source, uri(id));
+        }
+
+        @Override long size(String id) throws IOException {
+            try (ParcelFileDescriptor fd = resolver().openFileDescriptor(uri(id), "r")) {
+                if (fd == null) throw new IOException("document_open_failed");
+                long length = fd.getStatSize();
+                if (length < 0) throw new IOException("document_size_unknown");
+                return length;
+            }
+        }
     }
 
     private static long streamFileToDocument(File source, Uri document) throws IOException {
@@ -1081,7 +1183,7 @@ public final class StorageBridge {
     }
 
     private static String mimeType(String name) {
-        String lower = name.toLowerCase();
+        String lower = name.toLowerCase(Locale.ROOT);
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
             return "image/jpeg";
         }
@@ -1115,6 +1217,9 @@ public final class StorageBridge {
 
     private static String errorText(Exception error) {
         String message = error.getMessage();
+        if (error.getClass() == IOException.class && message != null && !message.isEmpty()) {
+            return message;
+        }
         return error.getClass().getSimpleName()
                 + (message == null || message.isEmpty() ? "" : ": " + message);
     }

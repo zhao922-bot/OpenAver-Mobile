@@ -7,7 +7,9 @@ from tempfile import TemporaryDirectory
 from core import android_storage, enricher, thumbnail_cache
 from core.config import STEM_IMAGE_MODES
 from core.cover_layout import resolve_cover_target
-from core.element_backfill import _Movie, _PartialSamples, _FieldError, _card_value, _FIELD_VALUES, _WRITE_LOCK, logger
+from core.element_backfill import (
+    _Movie, _PartialSamples, _FieldError, _card_value, _existing_nfo, _FIELD_VALUES, _WRITE_LOCK, logger,
+)
 from core.media_io import delete_file, ensure_directory, write_bytes
 from core.nfo_locator import locate_nfo_for_video, managed_output_peers
 from core.nfo_read import nfo_merged_tags
@@ -26,10 +28,11 @@ def _publish(files, temp, cancel, commit):
     for target in files:
         if target.is_symlink() or (target.exists() and not target.is_file()):
             raise _FieldError('scanner.generate_failed')
-        if target.exists():
+        original = _existing_nfo(target) if target.suffix.lower() == '.nfo' else target
+        if original.exists():
             backup = temp / f'backup-{len(backups)}'
-            copy2(target, backup)
-            backups[target] = backup
+            copy2(original, backup)
+            backups[target] = (original, backup)
     try:
         for target, staged in files.items():
             enricher._raise_if_cancelled(cancel)
@@ -52,11 +55,20 @@ def _publish(files, temp, cancel, commit):
                 if target not in backups:
                     delete_file(target)
                 else:
-                    backup = backups[target]
-                    write_bytes(target, backup.read_bytes())
+                    original, backup = backups[target]
+                    if original != target:
+                        # Android SAF may have renamed the only legacy copy to
+                        # the canonical path. Restore it before removing anything.
+                        if not original.exists():
+                            write_bytes(original, backup.read_bytes())
+                        if original.read_bytes() != backup.read_bytes():
+                            raise OSError('Legacy sidecar changed during rollback')
+                        delete_file(target)
+                    else:
+                        write_bytes(target, backup.read_bytes())
                     stat = backup.stat()
                     try:
-                        os.utime(target, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                        os.utime(original, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                     except OSError as exc:
                         if not android_storage.is_access_error(exc):
                             raise
@@ -70,7 +82,7 @@ def _publish(files, temp, cancel, commit):
                     except OSError as exc:
                         if not android_storage.is_access_error(exc):
                             raise
-                        android_storage.delete(str(directory))
+                        android_storage.delete_empty_directory(str(directory))
             except OSError:
                 logger.warning('Could not remove empty rescrape directory %s', directory, exc_info=True)
         raise
@@ -134,13 +146,16 @@ class DetailMovie(_Movie):
 
 def _text(movie, row, element, value, nfo, temp):
     staged = temp / nfo.name
-    if nfo.exists():
-        copy2(nfo, staged)
+    existing = _existing_nfo(nfo)
+    if existing.exists():
+        copy2(existing, staged)
     else:
         movie.ensure_nfo(row, staged, asset_path=nfo)
     if element == 'plot':
         rewrite_nfo_plot(staged, new_plot=value, new_original=value, allow_empty_existing=True)
     else:
+        video = uri_to_local_fs_path(row.path, movie.mappings)
+        _, value = enricher._resolve_subtitle_and_tags(video, {'tags': value})
         if not replace_nfo_tags(str(staged), value):
             raise _FieldError('scanner.tag_source_nfo_failed')
         _, root = parse_nfo(str(staged))
@@ -183,17 +198,24 @@ def _samples(movie, value, card, nfo, temp, backfill):
     folder = nfo.parent / 'extrafanart'
     if folder.is_symlink():
         raise _FieldError('samples.error_sample_write_failed')
-    result = enricher._write_extrafanart(str(temp / 'video'), value, True, {},
-        preview_sample_images=card.get('preview_sample_images'), base_url=card.get('url', ''),
-        cancel_event=movie.cancel)
+    result = enricher._write_sample_pairs(str(temp / 'video'), value, {},
+        base_url=card.get('url', ''), cancel_event=movie.cancel)
     if not result.uris or (result.failed and not backfill):
         raise _FieldError('samples.error_sample_download_failed')
     images = [Path(uri_to_local_fs_path(uri, {})) for uri in result.uris]
     files = {folder / image.name: image for image in images}
-    uris = [movie._uri(path) for path in files]
     if folder.exists() and not backfill:
+        targets = {target.name.casefold(): target for target in files}
         for old in movie.scanner._iter_extrafanart_images(folder):
-            files.setdefault(old, None)
+            target = targets.get(old.name.casefold())
+            if target and target.exists() and target.samefile(old):
+                # Use the provider's spelling. Deleting this alias after the
+                # replacement would remove the freshly written file as well.
+                targets[old.name.casefold()] = old
+            else:
+                files[old] = None
+        files = {targets[path.name.casefold()] if staged else path: staged for path, staged in files.items()}
+    uris = [movie._uri(path) for path, staged in files.items() if staged]
     return files, uris, result.failed
 
 
@@ -206,13 +228,25 @@ def publish_field(movie, row, element, value, card, nfo, new_output, *, backfill
         elif element == 'cover':
             files, value = _cover(movie, row, value, card, nfo, temp, backfill)
         else:
-            files, value, failed = _samples(movie, value, card, nfo, temp, backfill)
+            pairs = value
+            files, value, failed = _samples(movie, pairs, card, nfo, temp, backfill)
+            if backfill:
+                value.extend(movie._local_samples(row, nfo.parent / 'extrafanart').values())
+
+        # A first managed write was allocated an unused folder. Do not replace
+        # user files that appeared while this field was being staged.
+        if new_output and (nfo.parent.exists() or nfo.parent.is_symlink()):
+            raise _FieldError('scanner.shared_detail_asset')
 
         def commit():
             mtime = nfo.stat().st_mtime if element in ('plot', 'tags') else None
             movie.repo.replace_detail_element(row.path, element, value, mtime, new_output)
 
         _publish(files, temp, movie.cancel, commit)
+    if element in ('cover', 'samples'):
+        movie.image_published(card)
+    if element == 'samples':
+        movie.save_sample_plan(nfo.parent / 'extrafanart', pairs)
     if element == 'plot':
         movie.source_plot = value
         movie.plot_targets[str(nfo)] = [row.path]

@@ -369,7 +369,20 @@ class NativeBridge {
 
   Future<TreeAccessInfo> getStorageTreeInfo() async {
     final raw = await _channel.invokeMapMethod<Object?, Object?>('getStorageTreeInfo');
-    return TreeAccessInfo.fromMap(raw ?? const {});
+    return raw == null
+        ? const TreeAccessInfo(granted: false, description: '', error: 'unavailable')
+        : TreeAccessInfo.fromMap(raw);
+  }
+
+  Future<Map<String, String>> directoryAccess(List<String> paths) async {
+    if (paths.isEmpty) return const {};
+    final raw = await _channel.invokeMapMethod<Object?, Object?>(
+      'directoryAccess', {'paths': paths},
+    );
+    return {
+      for (final path in paths)
+        if (raw?[path] case final String status) path: status,
+    };
   }
 
   Future<TreeAccessInfo?> openStorageTreePicker() async {

@@ -106,14 +106,16 @@ def probe_query(number: str) -> dict:
 
 
 def envelope_ok(pr) -> bool:
-    """測試連線的信封判斷：200 且是 JSON 物件且 success 為真（吃 core.source_probe.ProbeResponse）。"""
-    if pr.status != 200:
+    """Validate a complete search envelope, including the data object consumed by api_get."""
+    if pr.status != 200 or not pr.body_complete:
         return False
     try:
         envelope = json.loads(pr.head)
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
-    return isinstance(envelope, dict) and _success_truthy(envelope.get("success"))
+    if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
+        return False
+    return envelope.get('success') in (True, '1', 'true', 'True')
 
 
 def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = None) -> dict:

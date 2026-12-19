@@ -45,9 +45,10 @@ class MetatubeConnectionState:
         self.token: str | None = None
         self._availability: dict[str, bool] = {}   # key = 'metatube:{ProviderName}'
         self._failed_at: dict[str, float] = {}      # key = 'metatube:{ProviderName}'
+        self._checked_at: dict[str, float] = {}    # Unix time of last check with a result
         self._providers: list[str] = []            # raw ProviderName list
         # Probe progress tracking (CD-63b-2)
-        self._probe_done: bool = True
+        self._probe_phase = 'idle'  # idle, reserved during connect, or running
         self._probe_progress: int = 0
         # Generation counter — incremented on every connect/disconnect so that
         # in-flight probes from a prior session can be detected and ignored.
@@ -57,7 +58,8 @@ class MetatubeConnectionState:
     # Mutations
     # ------------------------------------------------------------------
 
-    def connect(self, base_url: str, token: str, provider_names: list[str]) -> int:
+    def connect(self, base_url: str, token: str, provider_names: list[str], *,
+                reserve_probe: bool = False) -> int:
         """Mark as connected and bulk-set all named providers to available.
 
         Repeated connect rebuilds availability from scratch: _availability is
@@ -71,6 +73,7 @@ class MetatubeConnectionState:
             token:    API token (empty string means no auth required).
             provider_names: Raw provider names WITHOUT 'metatube:' prefix
                             (e.g. ['FANZA', 'HEYZO']).
+            reserve_probe: Publish the initial probe as pending before saving config.
 
         Returns:
             The generation counter this connect set (captured under the lock).
@@ -82,6 +85,9 @@ class MetatubeConnectionState:
         with self._lock:
             self._availability = {}  # clear stale keys before rebuilding
             self._failed_at = {}
+            self._checked_at = {}
+            self._probe_phase = 'reserved' if reserve_probe and provider_names else 'idle'
+            self._probe_progress = 0
             self.connected = True
             self.base_url = base_url
             self.token = token
@@ -104,7 +110,7 @@ class MetatubeConnectionState:
 
         Also resets probe progress to a terminal state: bumping the generation
         means any in-flight probe's generation-guarded set_probe_done() is
-        skipped, so disconnect() must clear _probe_done itself — otherwise
+        skipped, so disconnect() must reset the phase itself — otherwise
         /status would report probe_done=false forever after a disconnect during
         an active probe (Codex P2).
         """
@@ -117,8 +123,9 @@ class MetatubeConnectionState:
                 self._availability[key] = False
             # Values set to False for UI; cooldown timestamps discarded on disconnect (disconnect is not jitter)
             self._failed_at = {}
+            self._checked_at = {}
             self._generation += 1
-            self._probe_done = True
+            self._probe_phase = 'idle'
             self._probe_progress = 0
         logger.debug('MetatubeConnectionState.disconnect')
 
@@ -126,13 +133,18 @@ class MetatubeConnectionState:
     # Probe progress setters (CD-63b-2) — all Lock-guarded
     # ------------------------------------------------------------------
 
-    def set_probe_started(self, generation: int | None = None) -> None:
-        """Mark probe as in-progress and reset progress counter."""
+    def set_probe_started(self, generation: int | None = None, *, initial: bool = False) -> bool:
+        """Atomically claim a reserved initial probe or an idle retest."""
         with self._lock:
             if generation is not None and generation != self._generation:
-                return
-            self._probe_done = False
+                return False
+            if not self.connected_base_url() or not self._providers:
+                return False
+            if self._probe_phase != ('reserved' if initial else 'idle'):
+                return False
+            self._probe_phase = 'running'
             self._probe_progress = 0
+            return True
 
     def set_probe_progress(self, done: int, total: int, generation: int | None = None) -> None:
         """Update probe progress counter."""
@@ -146,9 +158,9 @@ class MetatubeConnectionState:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return
-            self._probe_done = True
+            self._probe_phase = 'idle'
 
-    def mark_failed(self, source_id: str, generation: int | None = None) -> None:
+    def mark_failed(self, source_id: str, generation: int | None = None, *, checked: bool = True) -> None:
         """Set a single provider source to unavailable.
 
         Works on unknown source_ids (creates entry with False value).
@@ -161,8 +173,14 @@ class MetatubeConnectionState:
         with self._lock:
             if generation is not None and generation != self._generation:
                 return
+            # Skipping a provider on a later retest is not a new observation.
+            # Keep real search evidence and never restart an existing cooldown.
+            if not checked and (source_id in self._checked_at or source_id in self._failed_at):
+                return
             self._availability[source_id] = False
             self._failed_at[source_id] = _now()
+            if checked:
+                self._checked_at[source_id] = time.time()
 
     def mark_available(self, source_id: str, generation: int | None = None) -> None:
         """Set a single provider source to available.
@@ -179,6 +197,7 @@ class MetatubeConnectionState:
                 return
             self._availability[source_id] = True
             self._failed_at.pop(source_id, None)
+            self._checked_at[source_id] = time.time()
 
     # ------------------------------------------------------------------
     # Reads
@@ -192,7 +211,8 @@ class MetatubeConnectionState:
         concurrent probe operations.
         """
         with self._lock:
-            return dict(self._availability)
+            active = {f'metatube:{name}' for name in self._providers} if self.connected_base_url() else set()
+            return {key: available and key in active for key, available in self._availability.items()}
 
     def routing_availability_map(self) -> dict[str, bool]:
         """Return availability map for routing, optimistically treating expired failures as available.
@@ -201,15 +221,26 @@ class MetatubeConnectionState:
         Fail-closed: False without timestamp (e.g. from disconnect) stays False.
         """
         with self._lock:
-            snapshot = dict(self._availability)
-            now = _now()
-            for key, avail in list(snapshot.items()):
-                if avail:
-                    continue
-                failed_at = self._failed_at.get(key)
-                if failed_at is not None and now - failed_at >= _METATUBE_FAILURE_TTL:
-                    snapshot[key] = True
+            snapshot = self.availability_map()
+            if self.connected_base_url():
+                now = _now()
+                for name in self._providers:
+                    key = f'metatube:{name}'
+                    failed_at = self._failed_at.get(key)
+                    if failed_at is not None and now - failed_at >= _METATUBE_FAILURE_TTL:
+                        snapshot[key] = True
             return snapshot
+
+    def provider_statuses(self) -> list[dict]:
+        """Keep the routing decision and the last observed result in one generation."""
+        with self._lock:
+            routing = self.routing_availability_map()
+            return [
+                {'id': key, 'available': available,
+                 'retryable': not available and routing.get(key, False),
+                 'checked_at': self._checked_at.get(key)}
+                for key, available in self.availability_map().items()
+            ]
 
     def is_available(self, source_id: str) -> bool:
         """Return True iff the source is currently marked available.
@@ -223,14 +254,11 @@ class MetatubeConnectionState:
         """Atomically snapshot (names, generation, base_url, token) for firing a probe.
 
         Single _lock acquisition so /test cannot dance with a concurrent
-        connect/disconnect across separate reads (CD-66b-3). `names` is sourced
-        from `_availability` keys (stripped of the 'metatube:' prefix) — NOT
-        `_providers` — to preserve the existing behaviour that /test still lists
-        previously-known providers after a disconnect (which clears _providers but
-        keeps _availability keys set False).
+        connect/disconnect across separate reads (CD-66b-3). Disconnected
+        providers are kept for the UI only and cannot be dispatched.
         """
         with self._lock:
-            names = [k.split(":", 1)[1] for k in self._availability]
+            names = list(self._providers) if self.connected_base_url() else []
             gen = self._generation
             base_url = self.base_url or ""
             token = self.token or ""
@@ -280,7 +308,7 @@ class MetatubeConnectionState:
     def probe_done(self) -> bool:
         """True when no probe is currently running (initial state = True)."""
         with self._lock:
-            return self._probe_done
+            return self._probe_phase == 'idle'
 
     @property
     def probe_progress(self) -> int:
@@ -311,12 +339,9 @@ class MetatubeConnectionState:
         with self._lock:
             return {
                 "connected": self.connected,       # runtime, NOT config
-                "probe_done": self._probe_done,
+                "probe_done": self.probe_done,
                 "probe_progress": self._probe_progress,
-                "providers": [
-                    {"id": k, "available": v}
-                    for k, v in self._availability.items()
-                ],
+                "providers": self.provider_statuses(),
             }
 
 

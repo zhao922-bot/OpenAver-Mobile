@@ -162,7 +162,8 @@ def test_h7_organizer_uses_saf_helpers_for_cover_move_and_subtitles(tmp_path, mo
     )
     monkeypatch.setattr(organizer, "ensure_directory", lambda p: Path(p).mkdir(parents=True, exist_ok=True))
     monkeypatch.setattr(organizer.os, "open", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("saf")))
-    monkeypatch.setattr(organizer, "atomic_move", lambda s, d: move_calls.append((str(s), str(d))) or Path(d).write_bytes(Path(s).read_bytes()))
+    monkeypatch.setattr(organizer, "atomic_move", lambda *_: pytest.fail("direct move after denied reservation"))
+    monkeypatch.setattr(organizer.android_storage, "move_via_saf", lambda s, d: move_calls.append((str(s), str(d))) or Path(s).rename(d))
     monkeypatch.setattr(organizer, "generate_nfo", lambda **_kw: True)
 
     res = organizer.organize_file(

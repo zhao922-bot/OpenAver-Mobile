@@ -29,7 +29,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Literal
 
 from core.logger import get_logger
-from core.metatube.client import MetatubeHttpClient  # patch target: core.metatube.probe.MetatubeHttpClient
+from core.metatube.client import MetatubeHttpClient, valid_movie_info
 from core.metatube.errors import MetatubeError
 from core.metatube.validation import redact_metatube_url
 from core.metatube.state import MetatubeConnectionState
@@ -100,7 +100,7 @@ def probe_provider(client: MetatubeHttpClient, provider: str) -> bool:
         provider: Provider name (e.g. 'FANZA').
 
     Returns:
-        True  — get_info returned without raising (canary fetch succeeded).
+        True  — get_info returned a populated movie for the requested provider.
         False — no canary exists for this provider, or any MetatubeError raised.
 
     Note (MAJOR-3 / CD-63a-6):
@@ -116,7 +116,9 @@ def probe_provider(client: MetatubeHttpClient, provider: str) -> bool:
         return False
 
     try:
-        client.get_info(provider, canary)
+        info = client.get_info(provider, canary)
+        if not valid_movie_info(info, provider):
+            return False
         logger.debug('probe_provider: %r canary %r → OK (True)', provider, canary)
         return True
     except MetatubeError as exc:
@@ -201,7 +203,7 @@ def probe_all(
                 state.mark_available(source_id, generation=generation)
                 logger.debug('probe_all: %r → available', source_id)
             else:
-                state.mark_failed(source_id, generation=generation)
+                state.mark_failed(source_id, generation=generation, checked=classify_provider(name) == 'canary')
                 logger.debug('probe_all: %r → failed', source_id)
             done += 1
 

@@ -377,6 +377,15 @@ def test_batch_tag_source_update_ignores_old_backup_option(tmp_path, monkeypatch
     app = FastAPI()
     app.include_router(scanner_router.router)
     with TestClient(app) as client:
+        before = nfo.read_bytes()
+        for action in ('update', 'preview'):
+            for empty in ('', ' , , '):
+                response = client.get(f'/api/gallery/tag-source-{action}',
+                                      params={'source': 'javbus', 'numbers': empty})
+                assert response.status_code == 200
+                events = _sse_payloads(response.text.strip().split('\n\n'))
+                assert events[-1]['summary']['total'] == 0
+                assert nfo.read_bytes() == before
         response = client.get('/api/gallery/tag-source-update?source=javbus&backup=true')
     assert response.status_code == 200
     events = _sse_payloads(response.text.strip().split('\n\n'))

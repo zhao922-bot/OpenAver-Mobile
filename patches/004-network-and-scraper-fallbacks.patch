@@ -298,7 +298,29 @@
      def list_providers(self) -> dict:
          """
          GET /v1/providers
-@@ -264,11 +273,12 @@
+@@ -248,7 +257,15 @@
+ # Module-level pure function (placed outside class, column 0)
+ # ------------------------------------------------------------------
+ 
+-def pick_movie_result(results: list) -> dict | None:
++def valid_movie_info(info: dict | None, provider: str) -> bool:
++    """Accept movie evidence only from the provider requested by this client."""
++    if not isinstance(info, dict) or info.get('provider', provider) != provider:
++        return False
++    return any(isinstance(value, str) and value.strip()
++               for value in (info.get('id'), info.get('number'), info.get('title')))
++
++
++def pick_movie_result(results: list, *, provider: str | None = None) -> dict | None:
+     """
+     Disambiguate multiple search results for a movie number.
+ 
+@@ -260,15 +277,19 @@
+ 
+     Args:
+         results: List of movie search result dicts from search().
++        provider: Ignore results explicitly attributed to another provider.
+ 
      Returns:
          Best matching dict, or None for empty input.
      """
@@ -313,6 +335,8 @@
 +    first = None
 +    for result in results:
 +        if not isinstance(result, dict) or not result.get("id"):
++            continue
++        if provider is not None and result.get('provider', provider) != provider:
 +            continue
 +        if first is None:
 +            first = result
@@ -385,7 +409,7 @@
          preview_sample_images=preview_sample_images,
 --- a/core/metatube/probe.py
 +++ b/core/metatube/probe.py
-@@ -26,7 +26,7 @@
+@@ -26,10 +26,10 @@
  from __future__ import annotations
  
  from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -393,7 +417,11 @@
 +from typing import Callable, Literal
  
  from core.logger import get_logger
- from core.metatube.client import MetatubeHttpClient  # patch target: core.metatube.probe.MetatubeHttpClient
+-from core.metatube.client import MetatubeHttpClient  # patch target: core.metatube.probe.MetatubeHttpClient
++from core.metatube.client import MetatubeHttpClient, valid_movie_info
+ from core.metatube.errors import MetatubeError
+ from core.metatube.validation import redact_metatube_url
+ from core.metatube.state import MetatubeConnectionState
 @@ -72,9 +72,19 @@
      'PACOPACOMAMA': '082107_257',
      'FC2':          '2812904',
@@ -416,7 +444,27 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -135,6 +145,8 @@
+@@ -90,7 +100,7 @@
+         provider: Provider name (e.g. 'FANZA').
+ 
+     Returns:
+-        True  — get_info returned without raising (canary fetch succeeded).
++        True  — get_info returned a populated movie for the requested provider.
+         False — no canary exists for this provider, or any MetatubeError raised.
+ 
+     Note (MAJOR-3 / CD-63a-6):
+@@ -106,7 +116,9 @@
+         return False
+ 
+     try:
+-        client.get_info(provider, canary)
++        info = client.get_info(provider, canary)
++        if not valid_movie_info(info, provider):
++            return False
+         logger.debug('probe_provider: %r canary %r → OK (True)', provider, canary)
+         return True
+     except MetatubeError as exc:
+@@ -135,6 +147,8 @@
      Each worker creates its own MetatubeHttpClient (no shared Session).
      Results are collected in the main thread (via as_completed) to serialise
      state mutations and on_progress callbacks — avoids race conditions.
@@ -425,7 +473,7 @@
  
      Args:
          base_url:       Metatube server base URL (e.g. 'http://192.168.1.10:8900').
-@@ -162,10 +174,13 @@
+@@ -162,10 +176,13 @@
      logger.info('probe_all: probing %d providers via %s', total, redact_metatube_url(base_url))
  
      def _worker(name: str) -> tuple[str, bool]:
@@ -443,7 +491,7 @@
  
      with ThreadPoolExecutor(max_workers=10) as executor:
          future_to_name = {
-@@ -177,16 +192,18 @@
+@@ -177,16 +194,18 @@
          for future in as_completed(future_to_name):
              name, ok = future.result()
              results[name] = ok
@@ -458,12 +506,225 @@
                  state.mark_available(source_id, generation=generation)
                  logger.debug('probe_all: %r → available', source_id)
              else:
-                 state.mark_failed(source_id, generation=generation)
+-                state.mark_failed(source_id, generation=generation)
++                state.mark_failed(source_id, generation=generation, checked=classify_provider(name) == 'canary')
                  logger.debug('probe_all: %r → failed', source_id)
 +            done += 1
  
              # Notify progress in main thread (serialised, no race)
              if on_progress is not None:
+--- a/core/metatube/state.py
++++ b/core/metatube/state.py
+@@ -45,9 +45,10 @@
+         self.token: str | None = None
+         self._availability: dict[str, bool] = {}   # key = 'metatube:{ProviderName}'
+         self._failed_at: dict[str, float] = {}      # key = 'metatube:{ProviderName}'
++        self._checked_at: dict[str, float] = {}    # Unix time of last check with a result
+         self._providers: list[str] = []            # raw ProviderName list
+         # Probe progress tracking (CD-63b-2)
+-        self._probe_done: bool = True
++        self._probe_phase = 'idle'  # idle, reserved during connect, or running
+         self._probe_progress: int = 0
+         # Generation counter — incremented on every connect/disconnect so that
+         # in-flight probes from a prior session can be detected and ignored.
+@@ -57,7 +58,8 @@
+     # Mutations
+     # ------------------------------------------------------------------
+ 
+-    def connect(self, base_url: str, token: str, provider_names: list[str]) -> int:
++    def connect(self, base_url: str, token: str, provider_names: list[str], *,
++                reserve_probe: bool = False) -> int:
+         """Mark as connected and bulk-set all named providers to available.
+ 
+         Repeated connect rebuilds availability from scratch: _availability is
+@@ -71,6 +73,7 @@
+             token:    API token (empty string means no auth required).
+             provider_names: Raw provider names WITHOUT 'metatube:' prefix
+                             (e.g. ['FANZA', 'HEYZO']).
++            reserve_probe: Publish the initial probe as pending before saving config.
+ 
+         Returns:
+             The generation counter this connect set (captured under the lock).
+@@ -82,6 +85,9 @@
+         with self._lock:
+             self._availability = {}  # clear stale keys before rebuilding
+             self._failed_at = {}
++            self._checked_at = {}
++            self._probe_phase = 'reserved' if reserve_probe and provider_names else 'idle'
++            self._probe_progress = 0
+             self.connected = True
+             self.base_url = base_url
+             self.token = token
+@@ -104,7 +110,7 @@
+ 
+         Also resets probe progress to a terminal state: bumping the generation
+         means any in-flight probe's generation-guarded set_probe_done() is
+-        skipped, so disconnect() must clear _probe_done itself — otherwise
++        skipped, so disconnect() must reset the phase itself — otherwise
+         /status would report probe_done=false forever after a disconnect during
+         an active probe (Codex P2).
+         """
+@@ -117,8 +123,9 @@
+                 self._availability[key] = False
+             # Values set to False for UI; cooldown timestamps discarded on disconnect (disconnect is not jitter)
+             self._failed_at = {}
++            self._checked_at = {}
+             self._generation += 1
+-            self._probe_done = True
++            self._probe_phase = 'idle'
+             self._probe_progress = 0
+         logger.debug('MetatubeConnectionState.disconnect')
+ 
+@@ -126,13 +133,18 @@
+     # Probe progress setters (CD-63b-2) — all Lock-guarded
+     # ------------------------------------------------------------------
+ 
+-    def set_probe_started(self, generation: int | None = None) -> None:
+-        """Mark probe as in-progress and reset progress counter."""
+-        with self._lock:
+-            if generation is not None and generation != self._generation:
+-                return
+-            self._probe_done = False
++    def set_probe_started(self, generation: int | None = None, *, initial: bool = False) -> bool:
++        """Atomically claim a reserved initial probe or an idle retest."""
++        with self._lock:
++            if generation is not None and generation != self._generation:
++                return False
++            if not self.connected_base_url() or not self._providers:
++                return False
++            if self._probe_phase != ('reserved' if initial else 'idle'):
++                return False
++            self._probe_phase = 'running'
+             self._probe_progress = 0
++            return True
+ 
+     def set_probe_progress(self, done: int, total: int, generation: int | None = None) -> None:
+         """Update probe progress counter."""
+@@ -146,9 +158,9 @@
+         with self._lock:
+             if generation is not None and generation != self._generation:
+                 return
+-            self._probe_done = True
+-
+-    def mark_failed(self, source_id: str, generation: int | None = None) -> None:
++            self._probe_phase = 'idle'
++
++    def mark_failed(self, source_id: str, generation: int | None = None, *, checked: bool = True) -> None:
+         """Set a single provider source to unavailable.
+ 
+         Works on unknown source_ids (creates entry with False value).
+@@ -161,8 +173,14 @@
+         with self._lock:
+             if generation is not None and generation != self._generation:
+                 return
++            # Skipping a provider on a later retest is not a new observation.
++            # Keep real search evidence and never restart an existing cooldown.
++            if not checked and (source_id in self._checked_at or source_id in self._failed_at):
++                return
+             self._availability[source_id] = False
+             self._failed_at[source_id] = _now()
++            if checked:
++                self._checked_at[source_id] = time.time()
+ 
+     def mark_available(self, source_id: str, generation: int | None = None) -> None:
+         """Set a single provider source to available.
+@@ -179,6 +197,7 @@
+                 return
+             self._availability[source_id] = True
+             self._failed_at.pop(source_id, None)
++            self._checked_at[source_id] = time.time()
+ 
+     # ------------------------------------------------------------------
+     # Reads
+@@ -192,7 +211,8 @@
+         concurrent probe operations.
+         """
+         with self._lock:
+-            return dict(self._availability)
++            active = {f'metatube:{name}' for name in self._providers} if self.connected_base_url() else set()
++            return {key: available and key in active for key, available in self._availability.items()}
+ 
+     def routing_availability_map(self) -> dict[str, bool]:
+         """Return availability map for routing, optimistically treating expired failures as available.
+@@ -201,15 +221,26 @@
+         Fail-closed: False without timestamp (e.g. from disconnect) stays False.
+         """
+         with self._lock:
+-            snapshot = dict(self._availability)
+-            now = _now()
+-            for key, avail in list(snapshot.items()):
+-                if avail:
+-                    continue
+-                failed_at = self._failed_at.get(key)
+-                if failed_at is not None and now - failed_at >= _METATUBE_FAILURE_TTL:
+-                    snapshot[key] = True
++            snapshot = self.availability_map()
++            if self.connected_base_url():
++                now = _now()
++                for name in self._providers:
++                    key = f'metatube:{name}'
++                    failed_at = self._failed_at.get(key)
++                    if failed_at is not None and now - failed_at >= _METATUBE_FAILURE_TTL:
++                        snapshot[key] = True
+             return snapshot
++
++    def provider_statuses(self) -> list[dict]:
++        """Keep the routing decision and the last observed result in one generation."""
++        with self._lock:
++            routing = self.routing_availability_map()
++            return [
++                {'id': key, 'available': available,
++                 'retryable': not available and routing.get(key, False),
++                 'checked_at': self._checked_at.get(key)}
++                for key, available in self.availability_map().items()
++            ]
+ 
+     def is_available(self, source_id: str) -> bool:
+         """Return True iff the source is currently marked available.
+@@ -223,14 +254,11 @@
+         """Atomically snapshot (names, generation, base_url, token) for firing a probe.
+ 
+         Single _lock acquisition so /test cannot dance with a concurrent
+-        connect/disconnect across separate reads (CD-66b-3). `names` is sourced
+-        from `_availability` keys (stripped of the 'metatube:' prefix) — NOT
+-        `_providers` — to preserve the existing behaviour that /test still lists
+-        previously-known providers after a disconnect (which clears _providers but
+-        keeps _availability keys set False).
+-        """
+-        with self._lock:
+-            names = [k.split(":", 1)[1] for k in self._availability]
++        connect/disconnect across separate reads (CD-66b-3). Disconnected
++        providers are kept for the UI only and cannot be dispatched.
++        """
++        with self._lock:
++            names = list(self._providers) if self.connected_base_url() else []
+             gen = self._generation
+             base_url = self.base_url or ""
+             token = self.token or ""
+@@ -280,7 +308,7 @@
+     def probe_done(self) -> bool:
+         """True when no probe is currently running (initial state = True)."""
+         with self._lock:
+-            return self._probe_done
++            return self._probe_phase == 'idle'
+ 
+     @property
+     def probe_progress(self) -> int:
+@@ -311,12 +339,9 @@
+         with self._lock:
+             return {
+                 "connected": self.connected,       # runtime, NOT config
+-                "probe_done": self._probe_done,
++                "probe_done": self.probe_done,
+                 "probe_progress": self._probe_progress,
+-                "providers": [
+-                    {"id": k, "available": v}
+-                    for k, v in self._availability.items()
+-                ],
++                "providers": self.provider_statuses(),
+             }
+ 
+ 
 --- a/core/metatube/validation.py
 +++ b/core/metatube/validation.py
 @@ -29,6 +29,7 @@
@@ -1358,7 +1619,28 @@
          try:
 --- a/core/scrapers/javdb_api.py
 +++ b/core/scrapers/javdb_api.py
-@@ -331,7 +331,7 @@
+@@ -106,14 +106,16 @@
+ 
+ 
+ def envelope_ok(pr) -> bool:
+-    """測試連線的信封判斷：200 且是 JSON 物件且 success 為真（吃 core.source_probe.ProbeResponse）。"""
+-    if pr.status != 200:
++    """Validate a complete search envelope, including the data object consumed by api_get."""
++    if pr.status != 200 or not pr.body_complete:
+         return False
+     try:
+         envelope = json.loads(pr.head)
+-    except ValueError:
++    except (ValueError, RecursionError):
+         return False
+-    return isinstance(envelope, dict) and _success_truthy(envelope.get("success"))
++    if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
++        return False
++    return envelope.get('success') in (True, '1', 'true', 'True')
+ 
+ 
+ def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = None) -> dict:
+@@ -331,7 +333,7 @@
      return True
  
  
@@ -1367,7 +1649,7 @@
      """CD-132b-7：cover / sample 的網址必須是**圖片代理收得下**的形狀。
  
      問的不是「host 有沒有登記」而是 `proxy_verdict()`（review round-2 P2）。
-@@ -348,7 +348,7 @@
+@@ -348,7 +350,7 @@
      urls.extend(u for u in (video.sample_images or []) if u)
  
      for url in urls:
@@ -1376,7 +1658,7 @@
          if not verdict.allowed:
              raise ValueError(
                  f"javdb: 圖片網址不可代理（{verdict.reason}）: "
-@@ -373,6 +373,6 @@
+@@ -373,6 +375,6 @@
      detail = api_movie_detail(str(movie["id"]), **_pk)
      video = to_video(detail, number)
      if video.title or video.cover_url:
@@ -1523,10 +1805,66 @@
  
      def _detail_or_shallow(self, content_id: str, shallow: Video) -> Video:
          """詳情卡；失敗（例外或回 None）退 shallow（與今天相同）。"""
+--- /dev/null
++++ b/core/source_activity.py
+@@ -0,0 +1,34 @@
++"""Last successful online operations in this process. Never store titles or URLs."""
++from collections import OrderedDict
++from threading import Lock
++import re
++import time
++
++_lock = Lock()
++_recent: OrderedDict[str, dict[str, int]] = OrderedDict()
++
++
++def _record(source_id: str, field: str) -> None:
++    if not isinstance(source_id, str):
++        return
++    key = source_id.strip().lower()
++    if not re.fullmatch(r'(?:(?:metatube|custom):)?[a-z0-9_.-]{1,64}', key):
++        return
++    with _lock:
++        _recent.setdefault(key, {})[field] = int(time.time())
++        _recent.move_to_end(key)
++        if len(_recent) > 128:
++            _recent.popitem(last=False)
++
++
++def record_detail(source_id: str) -> None:
++    _record(source_id, 'last_detail_at')
++
++
++def record_image(source_id: str) -> None:
++    _record(source_id, 'last_image_at')
++
++
++def snapshot() -> dict[str, dict[str, int]]:
++    with _lock:
++        return {key: fields.copy() for key, fields in _recent.items()}
 --- a/core/source_probe.py
 +++ b/core/source_probe.py
-@@ -45,7 +45,7 @@
-     'custom_use_verify',
+@@ -13,11 +13,13 @@
+ 
+ JavLibrary／FC2-javten（需要驗證視窗的來源）不再一律 skipped：依桌面種類（`desktop_kind()`）、
+ 個別視窗可用性（`get_cf_available_sites()`）與請求體代理規格（`cf_window_proxy(snap)`）決定
+-實測或標未測；實測時拿到 Cloudflare 驗證頁算通（`ProbeTarget.cf_challenge_ok`）。
++實測或標未測。只有完整回應通過來源的內容檢查才算 ok。
+ """
+ from __future__ import annotations
+ 
+ import concurrent.futures
++import os
++import sys
+ from dataclasses import dataclass, field
+ from typing import Callable, Literal, Optional
+ 
+@@ -42,10 +44,10 @@
+     'proxy', 'timeout', 'tls', 'dns', 'network', 'error',
+     'windows_verifier', 'self_hosted', 'unknown', 'unprobeable',
+     'proxy_auth_unsupported', 'mac_system_proxy', 'verifier_not_started',
+-    'custom_use_verify',
++    'custom_use_verify', 'mobile_verifier', 'http_reachable', 'body_truncated',
  })
  
 -MANUAL_ONLY_IDS = frozenset({'javlibrary', 'fc-javten'})
@@ -1534,7 +1872,84 @@
  BUILTIN_IDS = ('dmm', 'javbus', 'jav321', 'javdb', 'd2pass', 'heyzo', 'fc2', 'avsox')
  
  _CF_BODY_MARKERS = (b'just a moment', b'cf-browser-verification', b'challenge-platform')
-@@ -224,6 +224,7 @@
+@@ -58,7 +60,7 @@
+     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+     'Accept-Language': 'ja-JP,ja;q=0.9,en;q=0.6',
+ }
+-_STATE_RANK = {'ok': 0, 'blocked': 1, 'unreachable': 2}
++_STATE_RANK = {'ok': 0, 'reachable': 1, 'unverified': 2, 'blocked': 3, 'unreachable': 4}
+ 
+ 
+ @dataclass(frozen=True)
+@@ -122,7 +124,7 @@
+     if status in (403, 503) and _has_cf_marker(headers, head):
+         return 'blocked', 'cf_challenge'
+     if status < 400 or (ok_404 and status in (404, 410)):
+-        return 'ok', 'ok'
++        return 'reachable', 'http_reachable'
+     return 'blocked', 'http_status'
+ 
+ 
+@@ -148,7 +150,7 @@
+ 
+ 
+ def merge_outcomes(mode: str, outcomes: list) -> ProbeOutcome:
+-    """any → 取最佳（ok > blocked > unreachable）；all → 取最差。同級取先出現者。"""
++    """any → 取最佳；all → 取最差。同級取先出現者。"""
+     if mode == 'all':
+         return max(outcomes, key=lambda o: _STATE_RANK[o.state])
+     return min(outcomes, key=lambda o: _STATE_RANK[o.state])
+@@ -163,12 +165,12 @@
+ 
+ def _read_body(resp: requests.Response, limit: int) -> tuple:
+     """讀到 >= limit 立即停（不多要一塊）；回 (bytes, complete)。"""
+-    buf = b''
++    buf = bytearray()
+     for chunk in resp.iter_content(chunk_size=8192):
+-        buf += chunk
+-        if len(buf) >= limit:
+-            return buf[:limit], False
+-    return buf, True
++        buf.extend(chunk[:limit - len(buf)])
++        if len(buf) == limit:
++            return bytes(buf), False
++    return bytes(buf), True
+ 
+ 
+ def read_response(resp: requests.Response, read: str, ok_404: bool = False) -> ProbeResponse:
+@@ -178,7 +180,7 @@
+     status = resp.status_code
+     buf, complete = b'', False
+     try:
+-        if read == 'full_capped' and classify_http(status, headers, b'', ok_404)[0] == 'ok':
++        if read == 'full_capped' and classify_http(status, headers, b'', ok_404)[0] == 'reachable':
+             buf, complete = _read_body(resp, FULL_LIMIT)  # 只有正常 2xx 才讀完整 body；失敗照實拋出
+         elif _needs_head(status, headers):
+             try:
+@@ -196,13 +198,15 @@
+         pr = read_response(target.send(), target.read, target.ok_404)
+         state, reason = classify_http(pr.status, pr.headers_subset, pr.head, target.ok_404)
+         if target.cf_challenge_ok and reason == 'cf_challenge' and _is_challenge_signal(pr.headers_subset, pr.head):
+-            state, reason = 'ok', 'ok'
+-        if (
+-            state == 'ok' and target.check is not None
+-            and target.read == 'full_capped' and pr.body_complete
+-            and not target.check(pr)
+-        ):
+-            state, reason = 'blocked', 'app_rejected'
++            state = 'reachable'  # Keep the challenge reason, never report a verified API.
++        if state == 'reachable' and target.read == 'full_capped':
++            if not pr.body_complete:
++                state, reason = 'unverified', 'body_truncated'
++            elif target.check is not None:
++                if target.check(pr):
++                    state, reason = 'ok', 'ok'
++                else:
++                    state, reason = 'blocked', 'app_rejected'
+         return ProbeOutcome(state, reason, host, pr.status)
+     except requests.exceptions.RequestException as exc:
+         return ProbeOutcome('unreachable', classify_exception(exc), host, None)
+@@ -224,6 +228,7 @@
      from core.scrapers.javbus import JavBusScraper
      from core.scrapers.javdb import JavDBScraper
      from core.scrapers.javlibrary import JavLibraryScraper
@@ -1542,7 +1957,7 @@
      from core.scrapers.fc2_javten import FC2JavtenScraper
  
      return {
-@@ -231,6 +232,7 @@
+@@ -231,6 +236,7 @@
          'javdb': JavDBScraper, 'd2pass': D2PassScraper, 'heyzo': HEYZOScraper,
          'fc2': FC2OfficialScraper, 'avsox': AVSOXScraper,
          'javlibrary': JavLibraryScraper, 'fc-javten': FC2JavtenScraper,
@@ -1550,3 +1965,32 @@
      }[source_id]
  
  
+@@ -240,6 +246,8 @@
+     兩個獨立問題不得互推：桌面種類只問 `desktop_kind()`，這一家視窗現在能不能用只問
+     `get_cf_available_sites()`（`None`＝判不出來，視為不可用）。`snap` 一律用請求體快照。
+     """
++    if sys.platform == 'android' or os.environ.get('OPENAVER_MOBILE') == '1':
++        return 'mobile_verifier'
+     kind = desktop_kind()
+     if kind is None:
+         return 'windows_verifier'
+--- a/web/routers/source_probe.py
++++ b/web/routers/source_probe.py
+@@ -14,6 +14,7 @@
+ 
+ from core.logger import get_logger
+ from core.proxy_policy import ProxySettings
++from core.source_activity import snapshot
+ from core.source_probe import run_probes
+ 
+ logger = get_logger('source_probe')
+@@ -29,4 +30,8 @@
+ @router.post("/sources/probe")
+ def probe_sources(body: SourceProbeRequest):
+     snap = ProxySettings(url=body.proxy_url, scope=body.proxy_scope)
+-    return {"results": run_probes(snap, body.source_ids)}
++    results = run_probes(snap, body.source_ids)
++    activity = snapshot()
++    for source_id, row in results.items():
++        row.update(activity.get(source_id.lower(), {}))
++    return {"results": results}

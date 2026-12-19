@@ -150,7 +150,6 @@ _rename_plan_cache_lock = threading.Lock()
 _rename_plan_cache: dict[str, tuple[float, dict]] = {}
 _RENAME_PLAN_TTL_SECONDS = 30 * 60
 _MAINTENANCE_MANUAL_SOURCES = frozenset({'javlibrary', 'fc-javten', 'jable'})
-_TAG_SOURCE_MANUAL_ALLOWLIST = _MAINTENANCE_MANUAL_SOURCES
 _TAG_SOURCE_CF_WAIT_SECONDS = 300.0
 _TAG_SOURCE_CF_POLL_SECONDS = 0.5
 
@@ -1818,6 +1817,9 @@ def _logical_nfo_summary(update_stats, groups) -> dict:
     }
 
 
+_TAG_RESULT_PRIORITY = {"skipped": 0, "unchanged": 1, "changed": 2, "failed": 3}
+
+
 def _normalize_tag_source_summary(summary: dict, groups: list) -> dict:
     """Collapse physical tag-source results into logical-video results."""
     path_to_group = {}
@@ -1844,7 +1846,6 @@ def _normalize_tag_source_summary(summary: dict, groups: list) -> dict:
     logical_items = []
     failed_items = []
     changed_numbers = []
-    success_count = 0
     changed_count = 0
     unchanged_count = 0
     skipped_count = 0
@@ -1863,28 +1864,24 @@ def _normalize_tag_source_summary(summary: dict, groups: list) -> dict:
         if not member_items:
             continue
 
-        representative = {
-            **member_items[0],
-            "member_paths": member_paths,
-        }
-        if any(item.get("status") == "changed" for item in member_items):
-            representative["status"] = "changed"
+        # Keep the diff and NFO path from the member that determined the result.
+        best = max(member_items, key=lambda item: _TAG_RESULT_PRIORITY.get(item.get("status"), 0))
+        representative = {**best, "member_paths": member_paths}
+        if best.get("status") == "changed":
             changed_count += 1
             if representative.get("number"):
                 changed_numbers.append(representative["number"])
-        elif any(item.get("status") == "unchanged" for item in member_items):
-            representative["status"] = "unchanged"
+        elif best.get("status") == "unchanged":
             unchanged_count += 1
         else:
             skipped_count += 1
-        success_count += 1
-        if any(not item.get("nfo_path") for item in member_items):
+        if any(item.get("status") in ("changed", "unchanged") and not item.get("nfo_path") for item in member_items):
             no_nfo_count += 1
         logical_items.append(representative)
 
     summary.update({
         "total": len(groups),
-        "success": success_count,
+        "success": changed_count + unchanged_count,
         "changed": changed_count,
         "unchanged": unchanged_count,
         "skipped": skipped_count,
@@ -1959,14 +1956,26 @@ def _validate_batch_tag_source(
     config: dict,
     *,
     locale: str | None = None,
+    shell: dict | None = None,
 ) -> Optional[str]:
-    return _validate_batch_source(
-        source,
-        config,
-        action_key="batch_action_tag",
-        locale=locale,
-        allow_manual_only=_TAG_SOURCE_MANUAL_ALLOWLIST,
-    )
+    from core.element_sources import element_sources
+
+    # HTTP callers supply the requesting shell's snapshot. Direct callers
+    # retain explicit manual selection and check the transport at lookup.
+    if shell is None:
+        shell = {"available": True, "sites": None}
+    if any(item["id"] == source for item in element_sources(config, shell)["tags"]):
+        return None
+    locale = _active_locale(config) if locale is None else locale
+    if source.startswith("custom:"):
+        return _runtime_text("scanner", "tag_custom_unavailable", locale)
+    if source in _MAINTENANCE_MANUAL_SOURCES:
+        return _runtime_text("scanner", "tag_source_cf_unavailable", locale, source=source_display_name(source))
+    if source.startswith("metatube:"):
+        return _runtime_text("scanner", "tag_metatube_unavailable", locale)
+    if source == "auto" or not validate_source_id(source):
+        return _runtime_text("scanner", "batch_unknown_source", locale)
+    return _runtime_text("scanner", "batch_source_disabled", locale)
 
 
 def _resolve_tag_update_nfo_path(
@@ -2020,6 +2029,7 @@ def generate_tag_source_update(
     *,
     dry_run: bool = False,
     numbers: Optional[set[str]] = None,
+    shell: dict | None = None,
 ) -> Generator[str, None, None]:
     """Preview or replace only ordinary NFO/DB tags from one selected source."""
     locale = _active_locale()
@@ -2040,7 +2050,7 @@ def generate_tag_source_update(
     try:
         config = load_config()
         locale = _active_locale(config)
-        source_error = _validate_batch_tag_source(source, config, locale=locale)
+        source_error = _validate_batch_tag_source(source, config, locale=locale, shell=shell)
         if source_error:
             yield _sse_event({"type": "error", "message": source_error})
             return
@@ -2059,7 +2069,7 @@ def generate_tag_source_update(
         all_videos = repo.get_all()
         videos = [
             video for video in all_videos
-            if video.number and (not numbers or video.number in numbers)
+            if video.number and (numbers is None or video.number in numbers)
         ]
         gallery_config = config.get("gallery", {})
         path_mappings = gallery_config.get("path_mappings", {})
@@ -2089,6 +2099,18 @@ def generate_tag_source_update(
         javbus_lang = get_javbus_lang()
         started_at = time.monotonic()
         seen_group_progress = set()
+        group_status = {}
+
+        def record_group(group_index, status):
+            # SSE progress has the same logical-video denominator as the final summary.
+            previous = group_status.get(group_index)
+            if previous is not None:
+                if _TAG_RESULT_PRIORITY[previous] >= _TAG_RESULT_PRIORITY[status]:
+                    return
+                summary[previous] -= 1
+            group_status[group_index] = status
+            summary[status] += 1
+            summary["success"] = summary["changed"] + summary["unchanged"]
 
         for index, video in enumerate(videos, start=1):
             if cancel_event is not None and cancel_event.is_set():
@@ -2262,7 +2284,7 @@ def generate_tag_source_update(
                     })
                     return
                 except Exception as exc:
-                    summary["failed"] += 1
+                    record_group(group_index, "failed")
                     summary["failed_items"].append({
                         "path": video.path,
                         "number": video.number,
@@ -2293,8 +2315,10 @@ def generate_tag_source_update(
             if fetch_failed:
                 continue
 
-            if not metadata:
-                summary["failed"] += 1
+            if not metadata or any(
+                metadata.get(key) and metadata[key] != source for key in ("source", "_source")
+            ):
+                record_group(group_index, "failed")
                 summary["failed_items"].append({
                     "path": video.path,
                     "number": video.number,
@@ -2326,7 +2350,7 @@ def generate_tag_source_update(
                 if tag is not None and str(tag).strip()
             ]
             if not source_tags:
-                summary["skipped"] += 1
+                record_group(group_index, "skipped")
                 summary["items"].append({
                     "path": video.path,
                     "number": video.number,
@@ -2381,8 +2405,7 @@ def generate_tag_source_update(
             }
 
             if dry_run:
-                summary["success"] += 1
-                summary["changed" if changed else "unchanged"] += 1
+                record_group(group_index, item["status"])
                 if changed:
                     summary["changed_numbers"].append(video.number)
                 if not nfo_path:
@@ -2403,7 +2426,7 @@ def generate_tag_source_update(
                 continue
 
             if nfo_path and not replace_nfo_tags(nfo_path, merged_tags):
-                summary["failed"] += 1
+                record_group(group_index, "failed")
                 summary["failed_items"].append({
                     "path": video.path,
                     "number": video.number,
@@ -2429,7 +2452,7 @@ def generate_tag_source_update(
             try:
                 db_changed = repo.update_tags_if_changed(video.path, merged_tags)
             except Exception as exc:
-                summary["failed"] += 1
+                record_group(group_index, "failed")
                 summary["failed_items"].append({
                     "path": video.path,
                     "number": video.number,
@@ -2474,8 +2497,7 @@ def generate_tag_source_update(
             else:
                 summary["no_nfo"] += 1
 
-            summary["success"] += 1
-            summary["changed" if changed else "unchanged"] += 1
+            record_group(group_index, item["status"])
             if changed:
                 summary["changed_numbers"].append(video.number)
             summary["items"].append(item)
@@ -5035,6 +5057,13 @@ async def run_update(
     )
 
 
+def _tag_number_filter(numbers: Optional[str]) -> Optional[set[str]]:
+    # Only omission requests the full library. An empty retry must do no work.
+    if numbers is None:
+        return None
+    return {value.strip() for value in numbers.split(",") if value.strip()}
+
+
 @router.get("/tag-source-update")
 async def run_tag_source_update(
     request: Request,
@@ -5042,14 +5071,16 @@ async def run_tag_source_update(
     numbers: Optional[str] = Query(default=None),
 ):
     """Batch replace ordinary tags using one explicitly selected source."""
-    selected_numbers = {
-        value.strip() for value in (numbers or "").split(",") if value.strip()
-    } or None
+    selected_numbers = _tag_number_filter(numbers)
+    from web.shell_identity import cf_availability_here
+
+    shell = cf_availability_here(request)
     return await _cancelable_sse_response(
         request,
         lambda cancel_event: generate_tag_source_update(
             source,
             cancel_event,
+            shell=shell,
             numbers=selected_numbers,
         ),
     )
@@ -5062,14 +5093,16 @@ async def preview_tag_source_update(
     numbers: Optional[str] = Query(default=None),
 ):
     """Preview tag changes without writing the database or NFO files."""
-    selected_numbers = {
-        value.strip() for value in (numbers or "").split(",") if value.strip()
-    } or None
+    selected_numbers = _tag_number_filter(numbers)
+    from web.shell_identity import cf_availability_here
+
+    shell = cf_availability_here(request)
     return await _cancelable_sse_response(
         request,
         lambda cancel_event: generate_tag_source_update(
             source,
             cancel_event,
+            shell=shell,
             dry_run=True,
             numbers=selected_numbers,
         ),

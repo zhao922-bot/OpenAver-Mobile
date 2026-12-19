@@ -47,7 +47,7 @@ from core.source_settings import get_all_source_ids_ordered, is_source_enabled  
 from core.source_settings import is_uncensored_mode_effective
 
 # 63c metatube routing imports（CD-63c-1 / CD-63c-2 / CD-63c-3）
-from core.metatube.client import MetatubeHttpClient, pick_movie_result
+from core.metatube.client import MetatubeHttpClient, pick_movie_result, valid_movie_info
 from core.metatube.mapper import map_movie_info
 from core.metatube.state import metatube_state
 from core.metatube.errors import MetatubeUnavailable, MetatubeNotFound, MetatubeAuthError
@@ -187,13 +187,14 @@ class _MetatubeShim:
         try:
             with MetatubeHttpClient(self._base_url, self._token) as client:
                 results = client.search(self._provider, number)
-                picked = pick_movie_result(results)
+                picked = pick_movie_result(results, provider=self._provider)
                 if not picked:
                     return None
                 info = client.get_info(self._provider, picked['id'])
-            if not info:
+            if not valid_movie_info(info, self._provider):
                 return None
-            video = map_movie_info(info, base_url=self._base_url)
+            # A provider-scoped response may omit the redundant provider name.
+            video = map_movie_info({**info, 'provider': self._provider}, base_url=self._base_url)
             # routing 期 success → mark available（lazy liveness）
             metatube_state.mark_available(self.source, generation=self._generation)
             return video
@@ -455,7 +456,13 @@ def search_jav(
         user_order = list(all_data.keys())  # already in get_enabled_source_ids() / drag order
         main_video = merge_results(all_data, user_order)
 
-    return build_card(main_video, number)
+    card = build_card(main_video, number)
+    if card:
+        from core.source_activity import record_detail
+        for sid in all_data:
+            if source == 'auto' or sid == source:
+                record_detail(sid)
+    return card
 
 
 def search_jav_single_source(

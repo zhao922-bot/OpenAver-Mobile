@@ -3,7 +3,7 @@ plugins {
     id "com.chaquo.python"
 }
 
-def openaverRelease = "v0.18.17-r102"
+def openaverRelease = "v0.18.17-r103"
 def openaverCommit = "af0d99741e63e71980773c9ade04c473407a60b7"
 def requestedAbis = (project.findProperty("abi") ?: "arm64-v8a")
         .split(",")
@@ -32,8 +32,8 @@ android {
         minSdk 29
         targetSdk 29
         testInstrumentationRunner "dev.openaver.mobile.smoke.EmulatorSmoke"
-        versionCode 18102
-        versionName "0.18.17-r102"
+        versionCode 18103
+        versionName "0.18.17-r103"
 
         buildConfigField "String", "OPENAVER_RELEASE", "\"${openaverRelease}\""
         buildConfigField "String", "OPENAVER_COMMIT", "\"${openaverCommit}\""
@@ -149,6 +149,11 @@ chaquopy {
             install("httpx==0.28.1")
             install("beautifulsoup4==4.14.3")
             install("pydantic==2.12.5")
+            install("chaquopy-freetype==2.14.1")
+            // The upstream x86_64 emulator JPEG library still uses 4 KB LOAD segments.
+            if (requestedAbis == ["x86_64"]) {
+                install("chaquopy-libjpeg==3.1.3")
+            }
             install("pillow==11.0.0")
             install("PyYAML==6.0.3")
         }

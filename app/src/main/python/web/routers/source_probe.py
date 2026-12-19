@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from core.logger import get_logger
 from core.proxy_policy import ProxySettings
+from core.source_activity import snapshot
 from core.source_probe import run_probes
 
 logger = get_logger('source_probe')
@@ -29,4 +30,8 @@ class SourceProbeRequest(BaseModel):
 @router.post("/sources/probe")
 def probe_sources(body: SourceProbeRequest):
     snap = ProxySettings(url=body.proxy_url, scope=body.proxy_scope)
-    return {"results": run_probes(snap, body.source_ids)}
+    results = run_probes(snap, body.source_ids)
+    activity = snapshot()
+    for source_id, row in results.items():
+        row.update(activity.get(source_id.lower(), {}))
+    return {"results": results}

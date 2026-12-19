@@ -179,10 +179,13 @@ def move(source: str, target: str) -> None:
 
     if not is_access_error(direct_error):
         raise direct_error
+    move_via_saf(source, target)
+
+
+def move_via_saf(source: str, target: str) -> None:
+    """Require a checked provider move when direct exclusive creation was denied."""
     if not (has_access(source) and has_access(target)):
-        raise AndroidStoragePermissionError(
-            "storage_tree_not_authorized"
-        ) from direct_error
+        raise AndroidStoragePermissionError("storage_tree_not_authorized")
     bridge = _bridge()
     try:
         error = bridge.move(str(source), str(target))

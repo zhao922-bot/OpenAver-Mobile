@@ -2122,14 +2122,18 @@
      Video
  )
  from core.scrapers.errors import SourceBlocked, SourceParseEmpty, SourceUnreachable
-@@ -43,6 +44,7 @@
+@@ -43,9 +44,10 @@
  from core.source_config import validate_source_id
  from core.source_settings import get_enabled_source_ids
  from core.source_settings import get_all_source_ids_ordered, is_source_enabled  # noqa: F401  # relay 與測試 patch 點（呼叫當下經 core.scraper 讀）
 +from core.source_settings import is_uncensored_mode_effective
  
  # 63c metatube routing imports（CD-63c-1 / CD-63c-2 / CD-63c-3）
- from core.metatube.client import MetatubeHttpClient, pick_movie_result
+-from core.metatube.client import MetatubeHttpClient, pick_movie_result
++from core.metatube.client import MetatubeHttpClient, pick_movie_result, valid_movie_info
+ from core.metatube.mapper import map_movie_info
+ from core.metatube.state import metatube_state
+ from core.metatube.errors import MetatubeUnavailable, MetatubeNotFound, MetatubeAuthError
 @@ -60,14 +62,20 @@
  _PREFIX_LADDER_KINDS = frozenset({Kind.CODE, Kind.KEYWORD, Kind.ACTOR, Kind.SERIES, Kind.DIRECTOR, Kind.LABEL})
  
@@ -2153,7 +2157,7 @@
          return _LOCALE_TO_JAVBUS.get(locale, "zh-tw")
      except Exception as e:
          logger.warning("[i18n] 讀取 locale config 失敗，使用預設語系: %s", e)
-@@ -173,15 +181,16 @@
+@@ -173,18 +181,20 @@
          # （不變式 I-2）。與 core/metatube/probe.py:185/188 同一個契約——那邊早就接上了，
          # 搜尋這條路徑是唯一漏掉的一處。None = 不設圍欄（既有 mark_* 語意，供直接建構的測試用）。
          self._generation = generation
@@ -2165,18 +2169,24 @@
 -            results = self._client.search(self._provider, number)
 -            picked = pick_movie_result(results)
 -            if not picked:
--                return None
--            info = self._client.get_info(self._provider, picked['id'])
 +            with MetatubeHttpClient(self._base_url, self._token) as client:
 +                results = client.search(self._provider, number)
-+                picked = pick_movie_result(results)
++                picked = pick_movie_result(results, provider=self._provider)
 +                if not picked:
 +                    return None
 +                info = client.get_info(self._provider, picked['id'])
-             if not info:
++            if not valid_movie_info(info, self._provider):
                  return None
-             video = map_movie_info(info, base_url=self._base_url)
-@@ -271,7 +280,8 @@
+-            info = self._client.get_info(self._provider, picked['id'])
+-            if not info:
+-                return None
+-            video = map_movie_info(info, base_url=self._base_url)
++            # A provider-scoped response may omit the redundant provider name.
++            video = map_movie_info({**info, 'provider': self._provider}, base_url=self._base_url)
+             # routing 期 success → mark available（lazy liveness）
+             metatube_state.mark_available(self.source, generation=self._generation)
+             return video
+@@ -271,7 +281,8 @@
  
  def search_jav(
      number: str, source: str = 'auto', javbus_lang: Optional[str] = None,
@@ -2186,7 +2196,7 @@
  ) -> Optional[Dict[str, Any]]:
      """
      搜尋 JAV 資訊（向後相容函數）
-@@ -290,12 +300,20 @@
+@@ -290,12 +301,20 @@
      if not validate_source_id(source):
          logger.warning(f"[Search] 未知來源: {source}")
          return None
@@ -2207,7 +2217,7 @@
  
      # 來源 id → scraper factory（無參數 callable，回 scraper instance list）。
      # DMM 與 JavBus 是攜帶 closure 參數的特例：
-@@ -306,12 +324,13 @@
+@@ -306,12 +325,13 @@
          'dmm': lambda: [DMMScraper()],
          'javbus': lambda: [JavBusScraper(lang=_javbus_lang)],
          'jav321': lambda: [JAV321Scraper()],
@@ -2222,7 +2232,19 @@
          'fc-javten': lambda: [FC2JavtenScraper()],
      }
  
-@@ -441,26 +460,44 @@
+@@ -436,31 +456,55 @@
+         user_order = list(all_data.keys())  # already in get_enabled_source_ids() / drag order
+         main_video = merge_results(all_data, user_order)
+ 
+-    return build_card(main_video, number)
++    card = build_card(main_video, number)
++    if card:
++        from core.source_activity import record_detail
++        for sid in all_data:
++            if source == 'auto' or sid == source:
++                record_detail(sid)
++    return card
+ 
  
  def search_jav_single_source(
      number: str, source: str, javbus_lang: Optional[str] = None,
@@ -2272,7 +2294,7 @@
      return {"access_error": "refused", "source": source, "message": message}
  
  
-@@ -638,6 +675,25 @@
+@@ -638,6 +682,25 @@
      if meta is not None:
          meta['has_more'] = result.has_more
      return result.results
@@ -3368,7 +3390,44 @@
      },
      "display": {
        "font_size_label": "Font Size",
-@@ -547,7 +648,7 @@
+@@ -403,6 +504,10 @@
+       "mt_connect_network_error": "Connection failed — check your network and try again",
+       "mt_connect_success_toast": "Connected — {count} providers loaded into the Provider List",
+       "mt_probe_testing": "Testing sources",
++      "mt_retry_label": "{name} (retry available, unverified)",
++      "mt_untested_label": "{name} (not tested)",
++      "mt_last_success": "Last check passed at {when}",
++      "mt_last_failure": "Last check failed at {when}",
+       "mt_retest_btn": "Retest",
+       "mt_probe_hint_title": "Why are some sources grayed out?",
+       "mt_probe_hint_reason1": "Your metatube server has no Japan proxy configured or it is not working (region-blocked sources such as FANZA / MGS).",
+@@ -414,15 +519,22 @@
+       "probe_btn": "Test Connections",
+       "probe_summary": "{ok}/{total} reachable",
+       "probe_failed": "Connection test failed. Please try again later",
+-      "probe_state_ok": "OK",
++      "probe_state_ok": "API verified",
++      "probe_state_reachable": "Site reachable",
++      "probe_state_unverified": "Unverified",
+       "probe_state_blocked": "Blocked",
+       "probe_state_unreachable": "Unreachable",
+       "probe_state_skipped": "Not tested",
+-      "probe_reason_ok": "Connection OK",
++      "probe_reason_ok": "The sample API response passed validation",
++      "probe_reason_http_reachable": "HTTP response received. Fields and images were not checked",
++      "probe_last_detail": "Last successful detail parse at {when}",
++      "probe_last_image": "Last successful image download at {when}",
++      "probe_reason_body_truncated": "The response reached the read limit before validation",
++      "probe_reason_mobile_verifier": "This source requires manual verification on mobile and is skipped by this test",
+       "probe_reason_cf_challenge": "The site is asking for human verification",
+       "probe_reason_http_status": "The site rejected the request",
+       "probe_reason_http_status_code": "The site rejected the request (HTTP {status})",
+-      "probe_reason_app_rejected": "The site rejected this lookup channel",
++      "probe_reason_app_rejected": "Invalid or unsuccessful API response",
+       "probe_reason_proxy": "The proxy did not respond or its address is wrong",
+       "probe_reason_timeout": "Connection timed out",
+       "probe_reason_tls": "Secure connection failed",
+@@ -547,7 +659,7 @@
        "cancel": "Cancel",
        "confirm": "Switch and remove",
        "failed": "Failed to switch mode. Please try again later.",
@@ -3377,7 +3436,7 @@
        "mode_off": "Default mode",
        "mode_media": "Emby / Jellyfin / Kodi mode"
      },
-@@ -557,18 +658,18 @@
+@@ -557,18 +669,18 @@
        "system": "System Settings"
      },
      "favorite_folder": {
@@ -3403,7 +3462,7 @@
        "proxy_placeholder": "Leave empty to connect directly or use the system proxy",
        "proxy_scope_label": "Proxy Scope",
        "proxy_scope_dmm": "DMM only",
-@@ -602,7 +703,9 @@
+@@ -602,7 +714,9 @@
        "openai_custom_model": "Custom...",
        "claude_cloud": "(Anthropic cloud)",
        "claude_api_key_hint": "Create an API Key in the Anthropic Console (starts with sk-ant-). A Claude subscription login cannot be used here.",
@@ -3414,7 +3473,7 @@
      },
      "scraper": {
        "suffix_keywords_label": "Version Tags",
-@@ -627,7 +730,7 @@
+@@ -627,7 +741,7 @@
        "path_length_help_line1": "Windows default path limit is 260 characters (Windows 10 1607+ / Windows 11).",
        "path_length_help_line2": "For longer filenames, open PowerShell <strong>as Administrator</strong> and run:",
        "path_length_help_line3": "Reboot required for changes to take effect.",
@@ -3423,7 +3482,7 @@
        "video_extensions_label": "Video Extensions",
        "video_extensions_hint": "Comma-separated",
        "focal_pill_label": "Auto Face Focus",
-@@ -658,7 +761,9 @@
+@@ -658,7 +772,9 @@
          "rewrite_done": "Rewrote {count} .strm file(s)",
          "rewrite_failed": "Failed to rewrite existing .strm files. The path rules were saved but existing files were not updated; save again later to retry.",
          "intro": "When Emby / Jellyfin / Kodi runs on another machine and sees source paths that differ from this machine's, use these rules to replace the \"local scan prefix\" with the \"player prefix\". With no rules, strm files contain local paths. The rules are global and apply to all .strm files (including Emby / Kodi ones). Since Jellyfin 10.11.7, .strm files may only point to URLs (http / https / rtsp / rtp); a .strm containing a disk path will not play, no matter which machine the disk is on. Emby and Kodi are not affected. If your cloud drive is already served over HTTP (e.g. via Alist / OpenList), set the player side of \"Playback-side path mapping\" to that URL prefix (e.g. /volume1/cloud → http://nas:5244/d/115)."
@@ -3434,7 +3493,7 @@
      },
      "gallery": {
        "output_dir_label": "Output Directory",
-@@ -687,6 +792,7 @@
+@@ -687,6 +803,7 @@
        "cover_badges_label": "Cover attribute badges",
        "cover_badges_note": "Show badges such as Subtitled / Uncensored / 4K in the top-left corner of covers (display only — your tags are not changed)",
        "cover_badges_legend": "* AI: AI-decensored, LEAK: leaked uncensored master",
@@ -3442,7 +3501,7 @@
        "cover_badges_help_aria": "About cover attribute badges",
        "show_table_list_label": "Table & list views",
        "show_table_list_note": "When enabled, the Showcase page's top-right corner gains table and list views in addition to the defaults (cover and poster only).",
-@@ -694,19 +800,33 @@
+@@ -694,19 +811,33 @@
        "cover_badge": {
          "subtitle": "Subtitled",
          "cracked": "AI-decensored",
@@ -3477,7 +3536,7 @@
        "reset_label": "Reset All Settings",
        "reset_hint": "Delete all custom settings and restore defaults",
        "close_action_label": "When closing the window",
-@@ -722,6 +842,13 @@
+@@ -722,6 +853,13 @@
        "variable": "Variable",
        "reset": "Reset to Default",
        "save": "Save Settings"
@@ -3491,7 +3550,7 @@
      },
      "var": {
        "num": "ID",
-@@ -740,7 +867,7 @@
+@@ -740,7 +878,7 @@
        "body": "You have unsaved changes. What would you like to do?",
        "discard": "Discard",
        "save": "Save Changes",
@@ -3500,7 +3559,7 @@
        "locale_switch_confirm": "You have unsaved changes that will be lost when switching language. Continue?"
      },
      "reset_modal": {
-@@ -797,15 +924,288 @@
+@@ -797,15 +935,288 @@
        "gemini_connection_timeout": "Connection timed out",
        "gemini_http_error": "HTTP request failed",
        "gemini_translate_failed": "Translation test failed",
@@ -3792,7 +3851,7 @@
        "nfo_update_error": "NFO update failed. Check the log for details.",
        "jellyfin_update_error": "Jellyfin image update failed. Check the log for details.",
        "config_saved": "Settings saved",
-@@ -823,12 +1223,15 @@
+@@ -823,12 +1234,15 @@
        "partial_count": "{count} sources partially failed",
        "no_output_count": "{count} without output folder set",
        "done_with_warnings": "Completed {count}, but {parts}; see log for details",
@@ -3810,7 +3869,7 @@
        "path_copied": "Copied: {path}",
        "browse_dir_fallback": "Your browser can’t read the path of dropped files, so the folder picker has been opened for you"
      },
-@@ -851,9 +1254,9 @@
+@@ -851,9 +1265,9 @@
        "readonly_label": "Read-only",
        "output_path_label": "Output to",
        "output_path_placeholder": "A writable output folder on this machine (for Emby / Jellyfin / Kodi to scan; can be on a NAS)...",
@@ -3822,7 +3881,7 @@
        "cross_machine_hint": "(Unrelated to the \"Output to\" folder above) The strm file contains the read-only source's video path as seen on this machine. If the Emby / Jellyfin / Kodi that plays it runs on another machine and sees a different path, set a path-mapping rule on the Settings page.",
        "cross_machine_settings_link": "Set path mapping"
      },
-@@ -868,20 +1271,85 @@
+@@ -868,20 +1282,85 @@
        "clear_display_title": "Clear display (restored on reload)",
        "clear_all_title": "Clear all (including history)"
      },
@@ -3910,7 +3969,7 @@
        "nfo_idle": "Fill Fields",
        "nfo_loading": "Filling...",
        "jellyfin_help_line1": "Jellyfin / Emby media servers require additional cover formats:",
-@@ -928,7 +1396,41 @@
+@@ -928,7 +1407,41 @@
        "missing_enrich_confirm_body_suffix": " minutes. Continue?",
        "missing_enrich_confirm_cancel": "Cancel",
        "missing_enrich_confirm_confirm": "Confirm",
@@ -3953,7 +4012,7 @@
        "status_preparing": "Preparing...",
        "status_done_count": "Done! {count} videos",
        "status_done": "Done",
-@@ -1019,7 +1521,7 @@
+@@ -1019,7 +1532,7 @@
      },
      "dirty_modal": {
        "title": "Unsaved Changes",
@@ -3962,7 +4021,7 @@
        "cancel": "Cancel",
        "discard": "Discard Changes",
        "save": "Save and Leave"
-@@ -1041,10 +1543,34 @@
+@@ -1041,10 +1554,34 @@
        "confirm": "Delete"
      },
      "leave_warning": {
@@ -3998,7 +4057,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1598,21 @@
+@@ -1072,16 +1609,21 @@
      "update_available": "A new version of OpenAver is available",
      "auto_organize_summary": "Scheduled Organize",
      "auto_organize_aborted": "Scheduled organize aborted",
@@ -4024,7 +4083,7 @@
    },
    "similar_mode": {
      "button_aria_label": "Explore similar videos",
-@@ -1092,14 +1623,22 @@
+@@ -1092,14 +1634,22 @@
      "page_title": "Browse",
      "state": {
        "loading": "Loading video list...",
@@ -4050,7 +4109,7 @@
      },
      "rescrape": {
        "modal_title": "Advanced Re-scrape",
-@@ -1197,6 +1736,7 @@
+@@ -1197,6 +1747,7 @@
        "mdate": "Modified",
        "random": "Random",
        "actress": {
@@ -4058,7 +4117,7 @@
          "video_count": "Film Count",
          "name": "Name",
          "added_at": "Date Added",
-@@ -1246,7 +1786,13 @@
+@@ -1246,7 +1797,13 @@
        "source_unreachable_list": "Unreachable: {list}",
        "source_unreachable_count": "{n} location(s) unreachable",
        "source_no_permission_list": "No permission to read: {list}",
@@ -4073,7 +4132,7 @@
      },
      "nav": {
        "prev_page": "Previous",
-@@ -1291,6 +1837,7 @@
+@@ -1291,6 +1848,7 @@
        "tag_nfo_write_blocked": "Tag saved, but there's no permission to write the NFO",
        "translate_tooltip": "Translate title",
        "translate_done": "Title translated",
@@ -4081,7 +4140,7 @@
        "translate_undo": "Undo",
        "translate_skipped": "Nothing in the title needs translating",
        "translate_undone": "Title restored",
-@@ -1298,7 +1845,7 @@
+@@ -1298,7 +1856,7 @@
        "translate_no_nfo": "This title has no NFO yet. Enrich it first, then translate the title",
        "user_tags_label": "Custom Tags",
        "alias_label": "Aliases",
@@ -4090,7 +4149,7 @@
        "mask_toggle": "Cover crop preview",
        "mask_detect_failed": "Focal detection failed. Please try again later.",
        "mask_focal_too_slow_auto_disabled": "Detecting the face on this cover took longer than 5 seconds, so we've turned off Auto Face Focus for you. Just drag to adjust the position directly — you can turn it back on anytime in Settings.",
-@@ -1307,9 +1854,58 @@
+@@ -1307,9 +1865,58 @@
        "mask_save_failed": "Failed to save crop settings. Please try again later.",
        "mask_cover_changed": "Cover has changed. Please reopen the crop tool and try again.",
        "cover_unavailable": "This cover can’t be loaded right now — the file location may be unreachable, or the cover file may be missing",
@@ -4151,7 +4210,7 @@
      },
      "pick": {
        "add_aria": "Add to picks",
-@@ -1410,10 +2006,107 @@
+@@ -1410,10 +2017,107 @@
        "fetching": "Fetching...",
        "success": "Stills fetched successfully",
        "fetch_failed": "Failed to fetch stills, please try again",
@@ -4259,7 +4318,7 @@
      "hero": {
        "copy_curl": "Copy Command",
        "page_title": "Help Guide",
-@@ -1434,7 +2127,8 @@
+@@ -1434,7 +2138,8 @@
        "this_computer_unavailable": "Cannot read this computer's update info right now. Please reopen the Help page and try again",
        "client_up_to_date": "OpenAver on this computer is up to date",
        "client_update_available_prefix": "This computer has a new version",
@@ -4269,7 +4328,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2141,7 @@
+@@ -1447,7 +2152,7 @@
        "title": "First time? Follow these 3 steps",
        "subtitle": "From adding your folder to filling metadata — three steps to get started",
        "step1_title": "Add Your Library Folder",
@@ -4278,7 +4337,7 @@
        "step2_title": "Generate Page",
        "step2_desc": "Scan and build a browsable collection page in one click",
        "step3_title": "NFO Fill",
-@@ -1464,7 +2158,7 @@
+@@ -1464,7 +2169,7 @@
      "tag_alias": {
        "title": "Tag Alias Management",
        "intro": "Manage Chinese/Japanese/English synonyms in one place so the search box, chip filters, and fuzzy exploration all speak the same language.",
@@ -4287,7 +4346,7 @@
        "scanner_chipwall": "The chip wall lists all tag alias groups. Click \"+\" to add an alias; the primary name is shown in pink, aliases in grey.",
        "scanner_ai_hint": "Click \"?\" to open the AI suggestion panel: describe your tag needs to the AI and it returns suggested alias groups for direct import.",
        "h6_showcase": "Auto-expand in Showcase",
-@@ -1501,16 +2195,16 @@
+@@ -1501,16 +2206,16 @@
      "batch": {
        "title": "Batch File Search",
        "h6_add": "Add Multiple Files",
@@ -4308,7 +4367,7 @@
        "fav_auto": "Automatically begins searching the first 20 files",
        "fav_nfo_skip": "If a same-name .nfo already exists, the file is treated as organized and the scraper is skipped",
        "pause_pause": "Click the 'Pause' button during batch search",
-@@ -1563,17 +2257,17 @@
+@@ -1563,17 +2268,17 @@
        "h6_manage": "Favorites Management",
        "manage_add": "Add favorites from Search or Showcase; profile photo is downloaded locally automatically",
        "manage_library": "The <strong>+</strong> next to the search bar opens an \"Add from library\" list: actresses already in your library sorted by title count, with aliases merged into a single person — tap the heart on any row to favorite her",
@@ -4330,7 +4389,7 @@
        "feat_nfo": "Automatically reads NFO files and displays metadata",
        "feat_nfo_fill": "Supports 'NFO Fill': automatically searches for missing NFO files",
        "feat_terminal": "Built-in Mini Terminal shows real-time processing progress",
-@@ -1587,7 +2281,7 @@
+@@ -1587,7 +2292,7 @@
        "jellyfin_canonical": "With a media-manager mode selected, OpenAver <strong>no longer writes a same-name cover file</strong> — Jellyfin / Emby prefer that file, which is what puts landscape images on the poster wall. Existing titles keep whatever cover location they already have (so manual focal crops are not wiped); to fix one, delete its same-name cover yourself and regenerate.",
        "jellyfin_showcase": "After scanning, browse results on the <code>/showcase</code> page",
        "h6_strm_deploy": "Read-only source + letting Emby / Jellyfin / Kodi find your titles (cross-machine setup)",
@@ -4339,7 +4398,7 @@
        "strm_deploy_step2": "Under \"Output to,\" specify a folder <strong>this machine can write to</strong> (which can be a writable NAS share mounted on this machine) — the generated <code>.strm</code> + NFO + covers go here, and you point Emby / Jellyfin / Kodi at it to build the library. This output folder is not the read-only source itself.",
        "strm_deploy_step4": "If you later change the mapping rules, the existing <code>.strm</code> files are rewritten automatically in one pass — no need to rebuild the whole library.",
        "h6_multiversion": "Multi-version manual merge (native Emby / Jellyfin feature)",
-@@ -1601,7 +2295,7 @@
+@@ -1601,7 +2306,7 @@
        "h6_modes": "Display Modes",
        "h6_sort": "Sort & Search",
        "h6_other": "Other Features",
@@ -4348,7 +4407,7 @@
        "mode_grid": "<strong>Full Cover</strong>: cover wall showing the whole cover image; click to open the Lightbox (default)",
        "mode_poster": "<strong>Poster</strong>: shows only the right half of the cover (the front), so cards are narrower and more fit per row; phones and narrow windows always use this layout",
        "mode_list": "<strong>List Mode</strong>: Compact list, ideal for quick browsing",
-@@ -1632,7 +2326,7 @@
+@@ -1632,7 +2337,7 @@
        "beta_compilation": "More complete tags (series / maker / cast) means better accuracy; videos with few tags should have their NFO filled in first",
        "h6_manage": "Tips",
        "manage_enable": "No configuration needed — works out of the box",
@@ -4357,7 +4416,24 @@
      },
      "shortcuts": {
        "title": "Keyboard Shortcuts",
-@@ -1809,6 +2503,66 @@
+@@ -1688,11 +2393,11 @@
+       "proxy_scope_excludes": "These never use the proxy: metatube (including images fetched through it), AI translation, and update checks",
+       "proxy_scope_verifier": "JavLibrary / FC2-javten rely on the verification window: on the Windows desktop version with \"All sources\" and an address set, the window also uses this proxy (restart OpenAver after changing the proxy; the Settings page will remind you; socks5 proxies with a username and password cannot be used by the window); the macOS desktop version follows the macOS system proxy; the NAS / Docker version has no verification window",
+       "probe_where": "Use \"Test Connections\" at the top right of the \"Scan Sources\" card on the Settings page. It tests all enabled sources at once using the proxy address and scope currently shown on screen; no need to save first. Disabled sources are not tested",
+-      "probe_states": "Each source capsule shows a status dot: <strong>OK</strong> (reachable, not blocked), <strong>Blocked</strong> (the site asks for verification or rejects the request), <strong>Unreachable</strong> (proxy not responding, timeout, or domain cannot be resolved), <strong>Not tested</strong>; the shapes differ as well as the colors. Click a dot to see the reason",
+-      "probe_not_data": "\"OK\" does not guarantee data can be fetched: site redesigns and fields that cannot be parsed are outside the scope of the test",
+-      "probe_no_images": "Only the data-lookup domains are tested, not the cover and preview image hosts. With \"All sources\", a source whose image host is blocked by the proxy may still show OK while covers fail to load",
+-      "probe_verifier": "The Windows desktop version actually tests JavLibrary and FC2-javten: reaching the Cloudflare verification page counts as \"OK\", which only means Cloudflare is reachable, not that the verification window will definitely pass. If the verification window did not start, or a socks5 proxy with a username and password is used, they are marked \"Not tested\" with the reason; an address that cannot be resolved is tested as usual and shown as unreachable",
+-      "probe_skipped": "Not tested: JavLibrary, FC2-javten (need the Windows verification window) and metatube (self-hosted, does not use this proxy); for JavDB only the App data channel is tested, not the web fallback",
++      "probe_states": "Select a status icon for details. API verified means a sample response passed validation. Site reachable means the site returned an accepted HTTP status. Unverified means the response reached the read limit. Other states indicate a block, a connection failure or a skipped test.",
++      "probe_not_data": "A successful probe cannot guarantee a particular title or field is available.",
++      "probe_no_images": "This test does not check cover or preview image downloads.",
++      "probe_verifier": "A verification page can only establish HTTP reachability. Manual verification remains separate.",
++      "probe_skipped": "On mobile the connection test skips JavLibrary, FC2-javten and Jable. MetaTube uses a separate test. JavDB checks only its API.",
+       "probe_skipped_mac": "Not tested: JavLibrary, FC2-javten (the macOS version follows the system proxy) and metatube (self-hosted, does not use this proxy); for JavDB only the App data channel is tested, not the web fallback",
+       "probe_skipped_windows": "Not tested: metatube (self-hosted, does not use this proxy); for JavDB only the App data channel is tested, not the web fallback",
+       "h6_custom": "Custom Sources (AI can add them for you)",
+@@ -1809,6 +2514,66 @@
        "client_title": "About to update OpenAver on this computer",
        "client_case_a_body": "This updates OpenAver on this computer, not the server. After you confirm, a terminal opens on this computer to run the installation. Please close OpenAver first, and reopen it yourself once the installation finishes.",
        "client_case_b_body": "OpenAver on this computer is not installed in the default location.\nThe installer will first install the new version to the default directory; you do not need to close the current OpenAver during installation.\n\nWhen the installation finishes, do the following in order:\n1. Close OpenAver\n2. Delete the python folder in the old installation directory\n3. Copy all files of the new version over your original installation location on this computer\n\nNo reinstall or reconfiguration is needed; just overwrite the files and use it."
@@ -4424,7 +4500,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2570,18 @@
+@@ -1816,20 +2581,18 @@
      "skip": "Skip",
      "next": "Next →",
      "done": "Done 🎉",
@@ -4457,7 +4533,7 @@
    },
    "updater": {
      "page_title": "Updater",
-@@ -1845,6 +2597,12 @@
+@@ -1845,6 +2608,12 @@
      "unit": "videos",
      "all_years": "All Years",
      "clear_year": "Clear Year",
@@ -4470,7 +4546,7 @@
      "row": {
        "years": "Year",
        "makers": "Makers",
-@@ -1860,16 +2618,24 @@
+@@ -1860,16 +2629,24 @@
        "actress_top_rest": "Ranks {from}–{to}"
      },
      "donut": {
@@ -4498,7 +4574,7 @@
      },
      "age": {
        "median": "Median {age}"
-@@ -1878,11 +2644,15 @@
+@@ -1878,11 +2655,15 @@
        "age_label": "{age}y",
        "tooltip_main": "{label} · {total} videos in your collection, {count} from {maker}",
        "tooltip_dot": "{label} · {total} videos in your collection",
@@ -4516,7 +4592,7 @@
      },
      "costar": {
        "count_label": "{n} videos"
-@@ -1892,7 +2662,17 @@
+@@ -1892,7 +2673,17 @@
      "all_maker": "All studios",
      "clear_actress": "Clear actress",
      "clear_maker": "Clear studio",
@@ -4535,7 +4611,7 @@
    },
    "connect": {
      "nobridge": "Please open this in the desktop version",
-@@ -1957,7 +2737,7 @@
+@@ -1957,7 +2748,7 @@
        "intro": "The left column is the folder on the server; in the right column enter the path as seen from this computer. You can leave it empty and fill it in later.",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -4544,7 +4620,7 @@
        "readonly": "Read-only",
        "test_btn": "Test",
        "found": "Found",
-@@ -1968,7 +2748,7 @@
+@@ -1968,7 +2759,7 @@
        "loading": "Loading the server's scan sources...",
        "load_failed": "Could not read the server's scan sources",
        "reload_btn": "Reload",
@@ -4553,7 +4629,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2756,452 @@
+@@ -1976,5 +2767,454 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -4648,6 +4724,8 @@
 +      "update_check_failed": "Failed to check for updates",
 +      "missing_check_failed": "Failed to check maintenance gaps",
 +      "batch_action_tag": "batch tag replacement",
++      "tag_custom_unavailable": "This custom source is unavailable or does not provide tags. Check its verification and settings.",
++      "tag_metatube_unavailable": "This MetaTube source is unavailable. Check the connection and refresh the source list.",
 +      "batch_action_rename": "rename by source",
 +      "batch_custom_unsupported": "Custom sources do not support {action}; use single-item rescrape instead",
 +      "batch_unknown_source": "Unknown source",
@@ -5266,7 +5344,44 @@
      },
      "display": {
        "font_size_label": "フォントサイズ",
-@@ -547,7 +648,7 @@
+@@ -403,6 +504,10 @@
+       "mt_connect_network_error": "接続に失敗しました。ネットワークを確認してもう一度お試しください",
+       "mt_connect_success_toast": "接続しました。{count} 個の provider が Provider リストに追加されました",
+       "mt_probe_testing": "ソースをテスト中",
++      "mt_retry_label": "{name}（再試行可・未検証）",
++      "mt_untested_label": "{name}（未テスト）",
++      "mt_last_success": "前回の確認成功 {when}",
++      "mt_last_failure": "前回の確認失敗 {when}",
+       "mt_retest_btn": "再テスト",
+       "mt_probe_hint_title": "一部のソースがグレーアウトしているのはなぜ？",
+       "mt_probe_hint_reason1": "metatube サーバーに日本の proxy が設定されていないか有効でない（地域ブロック対象のソース — FANZA / MGS 等）。",
+@@ -414,15 +519,22 @@
+       "probe_btn": "接続テスト",
+       "probe_summary": "{ok}／{total} 接続可",
+       "probe_failed": "接続テストに失敗しました。しばらくしてからもう一度お試しください",
+-      "probe_state_ok": "OK",
++      "probe_state_ok": "API 検証済み",
++      "probe_state_reachable": "サイトに接続可能",
++      "probe_state_unverified": "未検証",
+       "probe_state_blocked": "ブロック",
+       "probe_state_unreachable": "接続不可",
+       "probe_state_skipped": "未テスト",
+-      "probe_reason_ok": "接続は正常です",
++      "probe_reason_ok": "サンプルの API 応答を検証しました",
++      "probe_reason_http_reachable": "HTTP 応答を受信。項目と画像は未確認です",
++      "probe_last_detail": "前回の詳細解析成功日時 {when}",
++      "probe_last_image": "前回の画像ダウンロード成功日時 {when}",
++      "probe_reason_body_truncated": "読み取り上限に達したため応答を検証できませんでした",
++      "probe_reason_mobile_verifier": "モバイルで手動認証が必要なため、このテストでは対象外です",
+       "probe_reason_cf_challenge": "サイト側が人間認証を要求しています",
+       "probe_reason_http_status": "サイト側がリクエストを拒否しました",
+       "probe_reason_http_status_code": "サイト側がリクエストを拒否しました（HTTP {status}）",
+-      "probe_reason_app_rejected": "サイト側がこの検索チャネルを拒否しました",
++      "probe_reason_app_rejected": "API 応答が無効か、検索に失敗しました",
+       "probe_reason_proxy": "プロキシが応答しないか、アドレスが正しくありません",
+       "probe_reason_timeout": "接続がタイムアウトしました",
+       "probe_reason_tls": "暗号化接続に失敗しました",
+@@ -547,7 +659,7 @@
        "cancel": "キャンセル",
        "confirm": "切り替えて削除",
        "failed": "モードの切り替えに失敗しました。しばらくしてからもう一度お試しください。",
@@ -5275,7 +5390,7 @@
        "mode_off": "デフォルトモード",
        "mode_media": "Emby・Jellyfin・Kodi モード"
      },
-@@ -557,18 +658,18 @@
+@@ -557,18 +669,18 @@
        "system": "システム設定"
      },
      "favorite_folder": {
@@ -5301,7 +5416,7 @@
        "proxy_placeholder": "空欄の場合は直接接続またはシステムのプロキシを使用します",
        "proxy_scope_label": "プロキシの適用範囲",
        "proxy_scope_dmm": "DMM のみ",
-@@ -602,7 +703,9 @@
+@@ -602,7 +714,9 @@
        "openai_custom_model": "カスタム...",
        "claude_cloud": "（Anthropic クラウド）",
        "claude_api_key_hint": "Anthropic Console で API Key を作成してください（sk-ant- で始まります）。Claude のサブスクリプションのログインはここでは使えません。",
@@ -5312,7 +5427,7 @@
      },
      "scraper": {
        "suffix_keywords_label": "バージョンマーク",
-@@ -627,7 +730,7 @@
+@@ -627,7 +741,7 @@
        "path_length_help_line1": "Windows のデフォルトパス上限は 260 文字です（Windows 10 1607+ / Windows 11 対応）。",
        "path_length_help_line2": "長いファイル名が必要な場合は、<strong>管理者として</strong> PowerShell を開いて実行：",
        "path_length_help_line3": "再起動後に有効になります。",
@@ -5321,7 +5436,7 @@
        "video_extensions_label": "動画拡張子",
        "video_extensions_hint": "カンマ区切り",
        "focal_pill_label": "顔の自動フォーカス",
-@@ -658,7 +761,9 @@
+@@ -658,7 +772,9 @@
          "rewrite_done": ".strm ファイル {count} 件を書き換えました",
          "rewrite_failed": "既存の .strm の書き換えに失敗しました。パスルールは保存されましたが既存ファイルは未更新です。しばらくしてからもう一度保存して再試行してください。",
          "intro": "Emby／Jellyfin／Kodi が別のマシンにあり、見えるソースパスがこのPCと異なる場合、これらのルールで「ローカルのスキャン接頭辞」を「再生側の接頭辞」に置き換えます。ルールがない場合、strm にはローカルのパスがそのまま書き込まれます。ルールは全体で1つで、すべての .strm（Emby／Kodi 用を含む）に適用されます。Jellyfin 10.11.7 以降、.strm が指せるのは URL（http／https／rtsp／rtp）のみで、ディスクのパスを書いた .strm はディスクがどのマシンにあっても再生されません。Emby と Kodi は影響を受けません。クラウドドライブが Alist／OpenList などで HTTP 提供されている場合は、「再生側パスの置換」の再生側にその URL 接頭辞を入力してください（例：/volume1/cloud → http://nas:5244/d/115）。"
@@ -5332,7 +5447,7 @@
      },
      "gallery": {
        "output_dir_label": "出力ディレクトリ",
-@@ -687,6 +792,7 @@
+@@ -687,6 +803,7 @@
        "cover_badges_label": "カバーの属性バッジ",
        "cover_badges_note": "カバーの左上に「字幕」「無修正」「4K」などのバッジを表示します（表示のみ。タグ自体は変更しません）",
        "cover_badges_legend": "＊AI：AI による無修正化、LEAK：無修正マスターの流出",
@@ -5340,7 +5455,7 @@
        "cover_badges_help_aria": "カバー属性バッジの説明",
        "show_table_list_label": "表とリスト表示",
        "show_table_list_note": "オンにすると、ブラウズページ右上に表とリストの2つの表示形式が追加されます。デフォルトでは表紙とポスターのみです。",
-@@ -694,19 +800,33 @@
+@@ -694,19 +811,33 @@
        "cover_badge": {
          "subtitle": "中国語字幕",
          "cracked": "AI 無修正化",
@@ -5375,7 +5490,7 @@
        "reset_label": "すべての設定をリセット",
        "reset_hint": "すべてのカスタム設定を削除してデフォルトに戻す",
        "close_action_label": "ウィンドウを閉じるとき",
-@@ -722,6 +842,13 @@
+@@ -722,6 +853,13 @@
        "variable": "変数",
        "reset": "デフォルトにリセット",
        "save": "設定を保存"
@@ -5389,7 +5504,7 @@
      },
      "var": {
        "num": "番号",
-@@ -740,7 +867,7 @@
+@@ -740,7 +878,7 @@
        "body": "保存されていない変更があります。どうしますか？",
        "discard": "保存しない",
        "save": "変更を保存",
@@ -5398,7 +5513,7 @@
        "locale_switch_confirm": "保存していない変更があります。言語を切り替えると失われます。続行しますか？"
      },
      "reset_modal": {
-@@ -797,15 +924,288 @@
+@@ -797,15 +935,288 @@
        "gemini_connection_timeout": "接続がタイムアウトしました",
        "gemini_http_error": "HTTP リクエストに失敗しました",
        "gemini_translate_failed": "翻訳テストに失敗しました",
@@ -5690,7 +5805,7 @@
        "nfo_update_error": "NFO 補完に失敗しました。ログを確認してください",
        "jellyfin_update_error": "Jellyfin 画像補完に失敗しました。ログを確認してください",
        "config_saved": "設定を保存しました",
-@@ -823,12 +1223,15 @@
+@@ -823,12 +1234,15 @@
        "partial_count": "{count} 件のソースが部分的に読み取り失敗",
        "no_output_count": "{count} 件が出力フォルダ未設定",
        "done_with_warnings": "{count} 本完了、ただし {parts}。詳細はログを参照",
@@ -5708,7 +5823,7 @@
        "path_copied": "コピーしました: {path}",
        "browse_dir_fallback": "ブラウザではドロップしたファイルのパスを直接読み取れないため、フォルダ選択画面を開きました"
      },
-@@ -851,9 +1254,9 @@
+@@ -851,9 +1265,9 @@
        "readonly_label": "読み取り専用",
        "output_path_label": "出力先",
        "output_path_placeholder": "このマシンで書き込める出力フォルダー（Emby／Jellyfin／Kodi のスキャン用、NAS でも可）...",
@@ -5720,7 +5835,7 @@
        "cross_machine_hint": "（上の「出力先」フォルダーとは無関係）strm ファイルには、このマシンから見た読み取り専用ソースの動画パスが書き込まれます。再生する Emby／Jellyfin／Kodi が別のマシンにあり、見えるパスが異なる場合は、設定ページでパス置換ルールを設定してください。",
        "cross_machine_settings_link": "パス置換を設定"
      },
-@@ -868,20 +1271,85 @@
+@@ -868,20 +1282,85 @@
        "clear_display_title": "画面をクリア（リロード後に復元）",
        "clear_all_title": "すべてクリア（履歴含む）"
      },
@@ -5808,7 +5923,7 @@
        "nfo_idle": "項目補完",
        "nfo_loading": "補完中...",
        "jellyfin_help_line1": "Jellyfin / Emby などのメディアサーバーには追加のカバー形式が必要です：",
-@@ -928,7 +1396,41 @@
+@@ -928,7 +1407,41 @@
        "missing_enrich_confirm_body_suffix": " 分です。続行しますか？",
        "missing_enrich_confirm_cancel": "キャンセル",
        "missing_enrich_confirm_confirm": "補完を確認",
@@ -5851,7 +5966,7 @@
        "status_preparing": "準備中...",
        "status_done_count": "完了！{count} 本の動画",
        "status_done": "完了",
-@@ -1019,7 +1521,7 @@
+@@ -1019,7 +1532,7 @@
      },
      "dirty_modal": {
        "title": "未保存の変更",
@@ -5860,7 +5975,7 @@
        "cancel": "キャンセル",
        "discard": "変更を破棄",
        "save": "保存して終了"
-@@ -1041,10 +1543,34 @@
+@@ -1041,10 +1554,34 @@
        "confirm": "削除する"
      },
      "leave_warning": {
@@ -5896,7 +6011,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1598,21 @@
+@@ -1072,16 +1609,21 @@
      "update_available": "OpenAver の新しいバージョンがあります",
      "auto_organize_summary": "定期整理",
      "auto_organize_aborted": "定期整理を中止しました",
@@ -5922,7 +6037,7 @@
    },
    "similar_mode": {
      "button_aria_label": "類似動画を探索",
-@@ -1092,14 +1623,22 @@
+@@ -1092,14 +1634,22 @@
      "page_title": "動画ブラウズ",
      "state": {
        "loading": "動画リストを読み込み中...",
@@ -5948,7 +6063,7 @@
      },
      "rescrape": {
        "modal_title": "高度な再スクレイプ",
-@@ -1197,6 +1736,7 @@
+@@ -1197,6 +1747,7 @@
        "mdate": "更新日時",
        "random": "ランダム",
        "actress": {
@@ -5956,7 +6071,7 @@
          "video_count": "作品数",
          "name": "名前",
          "added_at": "追加日時",
-@@ -1246,7 +1786,13 @@
+@@ -1246,7 +1797,13 @@
        "source_unreachable_list": "アクセスできません：{list}",
        "source_unreachable_count": "{n} 件の場所にアクセスできません",
        "source_no_permission_list": "読み取り権限がありません：{list}",
@@ -5971,7 +6086,7 @@
      },
      "nav": {
        "prev_page": "前のページ",
-@@ -1291,6 +1837,7 @@
+@@ -1291,6 +1848,7 @@
        "tag_nfo_write_blocked": "タグは保存されましたが、NFO への書き込み権限がありません",
        "translate_tooltip": "タイトルを翻訳",
        "translate_done": "タイトルを翻訳しました",
@@ -5979,7 +6094,7 @@
        "translate_undo": "元に戻す",
        "translate_skipped": "翻訳が必要な内容はありません",
        "translate_undone": "タイトルを元に戻しました",
-@@ -1298,7 +1845,7 @@
+@@ -1298,7 +1856,7 @@
        "translate_no_nfo": "この作品にはまだ NFO がありません。先に補完してから翻訳してください",
        "user_tags_label": "カスタムタグ",
        "alias_label": "別名",
@@ -5988,7 +6103,7 @@
        "mask_toggle": "カバーの切り抜きプレビュー",
        "mask_detect_failed": "焦点の検出に失敗しました。しばらくしてからもう一度お試しください。",
        "mask_focal_too_slow_auto_disabled": "このカバーの顔検出に5秒以上かかったため、自動フォーカスを先にオフにしました。位置を調整したい場合は直接ドラッグしてください。いつでも設定から再度オンにできます。",
-@@ -1307,9 +1854,58 @@
+@@ -1307,9 +1865,58 @@
        "mask_save_failed": "切り抜き設定の保存に失敗しました。しばらくしてからもう一度お試しください。",
        "mask_cover_changed": "カバーが変更されました。切り抜きツールを開き直してもう一度お試しください。",
        "cover_unavailable": "このカバー画像を読み込めません。ファイルの場所にアクセスできないか、カバー画像自体が失われている可能性があります",
@@ -6049,7 +6164,7 @@
      },
      "pick": {
        "add_aria": "★を付ける",
-@@ -1410,10 +2006,107 @@
+@@ -1410,10 +2017,107 @@
        "fetching": "取得中...",
        "success": "サンプル画像を取得しました",
        "fetch_failed": "画像の取得に失敗しました。後でもう一度お試しください",
@@ -6157,7 +6272,7 @@
      "hero": {
        "copy_curl": "コマンドをコピー",
        "page_title": "使い方",
-@@ -1434,7 +2127,8 @@
+@@ -1434,7 +2138,8 @@
        "this_computer_unavailable": "このPCの更新情報を一時的に読み取れません。ヘルプページを開き直してもう一度お試しください",
        "client_up_to_date": "このPCの OpenAver は最新です",
        "client_update_available_prefix": "このPCに新バージョン",
@@ -6167,7 +6282,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2141,7 @@
+@@ -1447,7 +2152,7 @@
        "title": "初めてですか？3ステップで始めましょう",
        "subtitle": "フォルダ追加からメタデータ補完まで、3ステップで始める",
        "step1_title": "ライブラリフォルダを追加",
@@ -6176,7 +6291,7 @@
        "step2_title": "ページを生成",
        "step2_desc": "ワンクリックでスキャンして閲覧可能なコレクションページを作成",
        "step3_title": "NFO 補完",
-@@ -1464,7 +2158,7 @@
+@@ -1464,7 +2169,7 @@
      "tag_alias": {
        "title": "Tag エイリアス管理",
        "intro": "中日英の同義語を一元管理することで、検索ボックス・chip フィルター・あいまい探索がすべて同じ言語で動きます。",
@@ -6185,7 +6300,7 @@
        "scanner_chipwall": "chip ウォールにすべての Tag エイリアスグループが表示されます。「+」をクリックして alias を追加。プライマリ名はピンク、エイリアスはグレーで表示されます。",
        "scanner_ai_hint": "「?」をクリックすると AI 提案パネルが開きます。tag の要件を AI に説明すると、提案エイリアスグループをそのままインポートできます。",
        "h6_showcase": "Showcase で自動展開",
-@@ -1501,16 +2195,16 @@
+@@ -1501,16 +2206,16 @@
      "batch": {
        "title": "バッチファイル検索",
        "h6_add": "複数ファイルの追加",
@@ -6206,7 +6321,7 @@
        "fav_auto": "自動的に最初の 20 ファイルの検索を開始",
        "fav_nfo_skip": "同名の .nfo が存在する場合は整理済みとみなし、scraper を再実行しません",
        "pause_pause": "バッチ検索中に「一時停止」ボタンをクリック",
-@@ -1563,17 +2257,17 @@
+@@ -1563,17 +2268,17 @@
        "h6_manage": "お気に入り管理",
        "manage_add": "検索ページまたはショーケースページからお気に入りに追加。プロフィール写真は自動でローカルに保存",
        "manage_library": "検索バー横の <strong>+</strong> で「ライブラリから女優を追加」一覧を開けます。ライブラリ内の女優が作品数の多い順に並び、別名は同一人物としてまとめられます。行のハートをタップすればお気に入りに追加されます",
@@ -6228,7 +6343,7 @@
        "feat_nfo": "NFO ファイルを自動で読み込みメタデータを表示",
        "feat_nfo_fill": "「NFO 補完」に対応：欠損した NFO ファイルを自動検索",
        "feat_terminal": "内蔵 Mini Terminal でリアルタイム処理進捗を表示",
-@@ -1587,7 +2281,7 @@
+@@ -1587,7 +2292,7 @@
        "jellyfin_canonical": "メディアマネージャーモードを選ぶと<strong>同名のカバー画像は生成されなくなります</strong>——そのファイルは Jellyfin／Emby が優先的に読み込むため、ポスターウォールに横長画像が並ぶ原因になります。既存の作品はカバーの場所をそのまま維持します（手動で調整したフォーカス位置を消さないため）。修正したい場合は該当作品の同名カバーを削除してから再生成してください。",
        "jellyfin_showcase": "スキャン完了後、<code>/showcase</code> ページで生成結果を閲覧可能",
        "h6_strm_deploy": "読み取り専用ソース + Emby／Jellyfin／Kodi に作品をスキャンさせる（マシンをまたぐ配置）",
@@ -6237,7 +6352,7 @@
        "strm_deploy_step2": "「出力先」に<strong>このマシンで書き込める</strong>フォルダー（このマシンにマウントした NAS の書き込み可能な共有でも可）を指定します——生成される <code>.strm</code>＋NFO＋表紙がここに置かれ、それを Emby／Jellyfin／Kodi に指定してライブラリを作らせます。この出力フォルダーは読み取り専用ソースそのものではありません。",
        "strm_deploy_step4": "その後マッピングルールを変更すると、既存の <code>.strm</code> が一括で自動的に書き換えられ、ライブラリ全体を作り直す必要はありません。",
        "h6_multiversion": "同一作品の複数版（流出 / 4K / 字幕）を Emby/Jellyfin で結合するには？",
-@@ -1601,7 +2295,7 @@
+@@ -1601,7 +2306,7 @@
        "h6_modes": "表示モード",
        "h6_sort": "ソートと検索",
        "h6_other": "その他の機能",
@@ -6246,7 +6361,7 @@
        "mode_grid": "<strong>カバー全体</strong>：ジャケット全体を並べるカバーウォール。クリックで Lightbox を開きます（既定）",
        "mode_poster": "<strong>縦型ポスター</strong>：ジャケットの右半分（表面）だけを表示。カードが細くなり 1 行に多く並びます。スマホ／狭いウィンドウでは常にこのレイアウトです",
        "mode_list": "<strong>リストモード</strong>：コンパクトなリスト、素早い閲覧に最適",
-@@ -1632,7 +2326,7 @@
+@@ -1632,7 +2337,7 @@
        "beta_compilation": "tag が多いほど（シリーズ / メーカー / cast）精度が上がる；tag が少ない動画は先に NFO を補完することを推奨",
        "h6_manage": "使用ヒント",
        "manage_enable": "設定不要、すぐ使える",
@@ -6255,7 +6370,24 @@
      },
      "shortcuts": {
        "title": "キーボードショートカット",
-@@ -1809,6 +2503,66 @@
+@@ -1688,11 +2393,11 @@
+       "proxy_scope_excludes": "プロキシを経由しないのは、metatube（経由して取得する画像を含む）、AI翻訳、アップデート確認です",
+       "proxy_scope_verifier": "JavLibrary／FC2-javten は認証ウィンドウが必要です。Windows デスクトップ版で「すべてのソース」を選び、欄にアドレスがある場合、ウィンドウもこのプロキシを経由します（プロキシを変更した場合は OpenAver の再起動が必要で、設定ページに案内が表示されます。ID・パスワード付きの socks5 プロキシは認証ウィンドウでは使えません）。macOS デスクトップ版は macOS のシステムプロキシに従います。NAS／Docker 版には認証ウィンドウがありません",
+       "probe_where": "設定ページの「スキャンソース」カード右上の「接続テスト」は、画面上の現在のプロキシアドレスと適用範囲を使って、オンになっているソースをまとめてテストします。先に保存する必要はなく、オフのソースはテストされません",
+-      "probe_states": "各ソースのカプセルに状態ドットが表示されます：<strong>OK</strong>（接続でき、ブロックされていない）、<strong>ブロック</strong>（サイト側が認証を要求または拒否）、<strong>接続不可</strong>（プロキシが応答しない、タイムアウト、ドメイン解決失敗）、<strong>未テスト</strong>。色だけでなく形も異なります。状態ドットをクリックすると原因が表示されます",
+-      "probe_not_data": "「OK」はデータを取得できることを保証しません。サイトのリニューアルや項目の取得失敗はテストの対象外です",
+-      "probe_no_images": "テストするのはデータ取得用のドメインのみで、カバーやサンプル画像の画像サーバーはテストしません。「すべてのソース」を選んだ場合、画像サーバーがプロキシにブロックされているソースでも OK と表示されることがあり、その場合カバーは読み込まれません",
+-      "probe_verifier": "Windows デスクトップ版では JavLibrary、FC2-javten を実際にテストします。Cloudflare の認証ページに到達できれば「OK」となりますが、これは Cloudflare に到達できたことだけを示し、認証ウィンドウが必ず通過できることを意味しません。認証ウィンドウが起動していない場合や ID・パスワード付きの socks5 を使っている場合は「未テスト」と表示され、理由が説明されます。アドレスを解決できない場合は通常どおりテストされ、接続不可と表示されます",
+-      "probe_skipped": "未テストになるのは、JavLibrary、FC2-javten（Windows の認証ウィンドウが必要）と metatube（自前のため、このプロキシを経由しない）です。JavDB は App のデータチャネルのみテストし、Web のフォールバックはテストしません",
++      "probe_states": "アイコンを選ぶと詳細を確認できます。API 検証済みはサンプル応答の検証成功、サイトに接続可能は許容される HTTP 応答の受信、未検証は読み取り上限への到達を示します。ほかにブロック、接続失敗、未テストがあります。",
++      "probe_not_data": "テストに成功しても特定の作品や項目が取得できる保証はありません。",
++      "probe_no_images": "カバーやサンプル画像のダウンロードは確認しません。",
++      "probe_verifier": "認証ページで確認できるのは HTTP 接続のみです。手動認証は別途必要です。",
++      "probe_skipped": "モバイルでは JavLibrary、FC2-javten、Jable はテスト対象外です。MetaTube は別途テストし、JavDB は API のみ確認します。",
+       "probe_skipped_mac": "未テストになるのは、JavLibrary、FC2-javten（macOS 版はシステムプロキシに従う）と metatube（自前のため、このプロキシを経由しない）です。JavDB は App のデータチャネルのみテストし、Web のフォールバックはテストしません",
+       "probe_skipped_windows": "未テストになるのは、metatube（自前のため、このプロキシを経由しない）です。JavDB は App のデータチャネルのみテストし、Web のフォールバックはテストしません",
+       "h6_custom": "カスタムソース（AI が自分で追加できます）",
+@@ -1809,6 +2514,66 @@
        "client_title": "このPCの OpenAver を更新します",
        "client_case_a_body": "更新するのはこのPCの OpenAver で、サーバーではありません。確認を押すとこのPCでターミナルが開いてインストールが実行されます。先に OpenAver を閉じ、インストール完了後に手動で開き直してください。",
        "client_case_b_body": "このPCの OpenAver は既定の場所にインストールされていません。\nインストーラーはまず新バージョンを既定のディレクトリにインストールします。インストール中に現在の OpenAver を閉じる必要はありません。\n\nインストール完了後、次の順に操作してください：\n1. OpenAver を閉じる\n2. 旧インストールディレクトリの python フォルダを削除する\n3. 新バージョンのすべてのファイルを、このPCの元のインストール場所にコピーして上書きする\n\n再インストールや再設定は不要で、ファイルを上書きするだけで使えます。"
@@ -6322,7 +6454,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2570,18 @@
+@@ -1816,20 +2581,18 @@
      "skip": "スキップ",
      "next": "次へ →",
      "done": "完了 🎉",
@@ -6355,7 +6487,7 @@
    },
    "updater": {
      "page_title": "アップデーター",
-@@ -1845,6 +2597,12 @@
+@@ -1845,6 +2608,12 @@
      "unit": "本",
      "all_years": "すべての年",
      "clear_year": "年をクリア",
@@ -6368,7 +6500,7 @@
      "row": {
        "years": "年別",
        "makers": "メーカー",
-@@ -1860,16 +2618,24 @@
+@@ -1860,16 +2629,24 @@
        "actress_top_rest": "{from}–{to} 位"
      },
      "donut": {
@@ -6396,7 +6528,7 @@
      },
      "age": {
        "median": "中央値 {age}"
-@@ -1878,11 +2644,15 @@
+@@ -1878,11 +2655,15 @@
        "age_label": "{age}歳",
        "tooltip_main": "{label} ・ コレクション {total} 本、うち {maker} {count} 本",
        "tooltip_dot": "{label} ・ コレクション {total} 本",
@@ -6414,7 +6546,7 @@
      },
      "costar": {
        "count_label": "{n} 本"
-@@ -1892,7 +2662,17 @@
+@@ -1892,7 +2673,17 @@
      "all_maker": "すべてのメーカー",
      "clear_actress": "女優をクリア",
      "clear_maker": "メーカーをクリア",
@@ -6433,7 +6565,7 @@
    },
    "connect": {
      "nobridge": "デスクトップ版で開いてください",
-@@ -1957,7 +2737,7 @@
+@@ -1957,7 +2748,7 @@
        "intro": "左の欄はサーバー上のフォルダ、右の欄はこのPCから見えるパスです。後で入力することもできるので、空欄のままでも構いません。",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -6442,7 +6574,7 @@
        "readonly": "読み取り専用",
        "test_btn": "テスト",
        "found": "見つかりました",
-@@ -1968,7 +2748,7 @@
+@@ -1968,7 +2759,7 @@
        "loading": "サーバーのスキャンソースを読み込み中…",
        "load_failed": "サーバーのスキャンソースを読み込めません",
        "reload_btn": "再読み込み",
@@ -6451,7 +6583,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2756,452 @@
+@@ -1976,5 +2767,454 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -6546,6 +6678,8 @@
 +      "update_check_failed": "更新数を確認できませんでした",
 +      "missing_check_failed": "メンテナンスの不足を確認できませんでした",
 +      "batch_action_tag": "タグの一括変更",
++      "tag_custom_unavailable": "このカスタムソースは利用できないかタグに対応していません。設定と検証状況を確認してください。",
++      "tag_metatube_unavailable": "この MetaTube ソースは利用できません。接続を確認し一覧を更新してください。",
 +      "batch_action_rename": "ソース名で統一",
 +      "batch_custom_unsupported": "カスタムソースは{action}に対応していません。単体の再スクレイプを使用してください",
 +      "batch_unknown_source": "不明なソースです",
@@ -6906,7 +7040,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3207 @@
+@@ -0,0 +1,3220 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -7413,6 +7547,10 @@
 +      "mt_connect_network_error": "연결 실패. 네트워크를 확인하고 다시 시도해 주세요.",
 +      "mt_connect_success_toast": "연결되었습니다. {count}개의 제공업체(provider)가 로드되었습니다. 제공업체 목록",
 +      "mt_probe_testing": "소스 테스트 중",
++      "mt_retry_label": "{name} (재시도 가능, 미검증)",
++      "mt_untested_label": "{name} (테스트 안 함)",
++      "mt_last_success": "최근 확인 성공 {when}",
++      "mt_last_failure": "최근 확인 실패 {when}",
 +      "mt_retest_btn": "다시 테스트",
 +      "mt_probe_hint_title": "왜 일부 소스는 회색인가요?",
 +      "mt_probe_hint_reason1": "귀하의 metatube 서버에 일본 프록시가 설정되지 않았거나 적용되지 않았습니다 (지역 차단, 예: FANZA / MGS 유형).",
@@ -7424,15 +7562,22 @@
 +      "probe_btn": "연결 테스트",
 +      "probe_summary": "{ok}/{total} 연결 가능",
 +      "probe_failed": "연결 테스트 실패, 잠시 후 다시 시도해 주세요",
-+      "probe_state_ok": "연결됨",
++      "probe_state_ok": "API 검증됨",
++      "probe_state_reachable": "사이트 연결 가능",
++      "probe_state_unverified": "미검증",
 +      "probe_state_blocked": "차단됨",
 +      "probe_state_unreachable": "연결 불가",
 +      "probe_state_skipped": "미측정",
-+      "probe_reason_ok": "연결 정상",
++      "probe_reason_ok": "샘플 API 응답 검증을 통과했습니다",
++      "probe_reason_http_reachable": "HTTP 응답을 받았습니다. 필드와 이미지는 확인하지 않았습니다",
++      "probe_last_detail": "마지막 상세 정보 분석 성공 시각 {when}",
++      "probe_last_image": "마지막 이미지 다운로드 성공 시각 {when}",
++      "probe_reason_body_truncated": "응답이 읽기 한도에 도달해 검증할 수 없습니다",
++      "probe_reason_mobile_verifier": "모바일에서 수동 인증이 필요해 이번 테스트에서 제외했습니다",
 +      "probe_reason_cf_challenge": "서버에서 사용자 인증 요구",
 +      "probe_reason_http_status": "서버가 요청을 거부했습니다",
 +      "probe_reason_http_status_code": "서버가 요청을 거부했습니다 (HTTP {status})",
-+      "probe_reason_app_rejected": "서버가 이 쿼리 채널을 거부했습니다",
++      "probe_reason_app_rejected": "API 응답이 잘못되었거나 조회에 실패했습니다",
 +      "probe_reason_proxy": "프록시 응답 없음 또는 주소 오류",
 +      "probe_reason_timeout": "연결 시간 초과",
 +      "probe_reason_tls": "암호화 연결 실패",
@@ -9291,11 +9436,11 @@
 +      "proxy_scope_excludes": "프록시를 거치지 않는 항목은 다음과 같습니다: metatube (이를 통해 가져온 이미지 포함), AI 번역, 업데이트 확인.",
 +      "proxy_scope_verifier": "JavLibrary/FC2-javten은 인증 창에 의존합니다: Windows 데스크톱 버전에서 '모든 소스'를 선택하고 필드에 주소가 있는 경우, 창도 이 프록시를 사용합니다 (프록시를 변경하면 OpenAver를 다시 시작해야 적용되며, 설정 페이지에 알림이 표시됩니다. 계정/비밀번호가 있는 socks5 프록시는 인증 창에 사용할 수 없습니다); macOS 데스크톱 버전은 macOS 시스템 프록시를 따릅니다; NAS/Docker 버전은 인증 창이 없습니다.",
 +      "probe_where": "설정 페이지의 '스크래핑 소스' 카드 오른쪽 상단의 '연결 테스트'를 누르면 현재 화면의 프록시 주소와 범위를 사용하여 활성화된 소스만 한 번에 테스트합니다. 저장하기 전에 누르지 않아도 비활성화된 소스는 테스트되지 않습니다.",
-+      "probe_states": "각 소스 알약에는 상태 표시점이 나타납니다: <strong> 통</strong> (연결됨, 차단되지 않음), <strong> 차단</strong> (사이트에서 인증 요구 또는 요청 거부), <strong> 연결 불가</strong> (프록시 응답 없음, 시간 초과 또는 도메인 해석 실패), <strong> 미테스트</strong>; 색상 외에 모양도 다릅니다. 상태 표시점을 클릭하면 이유가 표시됩니다.",
-+      "probe_not_data": "'통'이라고 표시되어도 데이터를 가져올 수 있다는 보장은 없습니다: 사이트 개편, 필드 캡처 실패 등은 테스트 범위에 포함되지 않습니다.",
-+      "probe_no_images": "데이터베이스만 확인하며, 커버 이미지나 스틸컷 호스팅 사이트는 확인하지 않습니다. '모든 소스'를 선택해도 프록시로 차단된 호스팅 사이트는 표시될 수 있지만, 커버 이미지는 로드되지 않을 수 있습니다.",
-+      "probe_verifier": "Windows 데스크톱 버전은 JavLibrary, FC2-javten을 실제로 테스트합니다. Cloudflare 인증 페이지에 연결되는 것은 '연결됨'으로 표시되지만, 인증 창이 반드시 통과했다는 의미는 아닙니다. 인증 창이 뜨지 않거나 인증 정보가 포함된 socks5를 사용하는 경우 '테스트 안 됨'으로 표시되고 이유가 설명됩니다. 주소 해석이 불가능한 경우 평소처럼 테스트하여 연결할 수 없음을 표시합니다.",
-+      "probe_skipped": "테스트되지 않은 항목: JavLibrary, FC2-javten (Windows 인증 창 필요) 및 metatube (자체 호스팅, 이 프록시를 통하지 않음). JavDB는 앱 데이터 채널만 테스트하며, 웹 백업은 테스트하지 않습니다.",
++      "probe_states": "상태 아이콘을 선택하면 세부 정보가 표시됩니다. API 검증됨은 샘플 응답이 검증되었음을, 사이트 연결 가능은 허용된 HTTP 응답을 받았음을, 미검증은 읽기 한도에 도달했음을 뜻합니다. 차단, 연결 실패, 테스트 제외 상태도 있습니다.",
++      "probe_not_data": "테스트에 성공해도 특정 작품이나 필드의 데이터를 보장하지 않습니다.",
++      "probe_no_images": "표지 및 샘플 이미지 다운로드는 확인하지 않습니다.",
++      "probe_verifier": "인증 페이지로는 HTTP 연결만 확인할 수 있습니다. 수동 인증은 별도로 필요합니다.",
++      "probe_skipped": "모바일에서는 JavLibrary, FC2-javten, Jable을 테스트에서 제외합니다. MetaTube는 별도로 테스트하며 JavDB는 API만 확인합니다.",
 +      "probe_skipped_mac": "테스트되지 않은 항목: JavLibrary, FC2-javten (macOS 버전은 시스템 프록시 사용) 및 metatube (자체 호스팅, 이 프록시를 통하지 않음). JavDB는 앱 데이터 채널만 테스트하며, 웹 백업은 테스트하지 않습니다.",
 +      "probe_skipped_windows": "테스트되지 않은 항목: metatube (자체 호스팅, 이 프록시를 통하지 않음). JavDB는 앱 데이터 채널만 테스트하며, 웹 백업은 테스트하지 않습니다.",
 +      "h6_custom": "사용자 지정 소스 (AI가 직접 추가 가능)",
@@ -9756,6 +9901,8 @@
 +      "update_check_failed": "업데이트를 확인하지 못했습니다.",
 +      "missing_check_failed": "유지보수 공백을 확인하지 못했습니다.",
 +      "batch_action_tag": "일괄 태그 교체",
++      "tag_custom_unavailable": "이 사용자 지정 소스는 사용할 수 없거나 태그를 제공하지 않습니다. 설정 및 검증 상태를 확인하세요.",
++      "tag_metatube_unavailable": "이 MetaTube 소스는 사용할 수 없습니다. 연결을 확인한 후 목록을 새로 고치세요.",
 +      "batch_action_rename": "소스별로 이름 바꾸기",
 +      "batch_custom_unsupported": "사용자 정의 소스는 {action}를 지원하지 않습니다. 대신 단일 항목 재스크랩을 사용하세요.",
 +      "batch_unknown_source": "알 수 없는 출처",
@@ -10374,7 +10521,44 @@
      },
      "display": {
        "font_size_label": "界面字号",
-@@ -547,7 +648,7 @@
+@@ -403,6 +504,10 @@
+       "mt_connect_network_error": "连接失败，请确认网络并重试",
+       "mt_connect_success_toast": "已连接，{count} 个 provider 已载入 Provider 列表",
+       "mt_probe_testing": "测试来源中",
++      "mt_retry_label": "{name}（可重试，未验证）",
++      "mt_untested_label": "{name}（未测试）",
++      "mt_last_success": "上次检查通过于 {when}",
++      "mt_last_failure": "上次检查失败于 {when}",
+       "mt_retest_btn": "重新测试",
+       "mt_probe_hint_title": "为什么有些来源是灰色的？",
+       "mt_probe_hint_reason1": "你的 metatube server 未配置或未生效日本 proxy（地区封锁，如 FANZA / MGS 类）。",
+@@ -414,15 +519,22 @@
+       "probe_btn": "测试连接",
+       "probe_summary": "{ok}／{total} 可连接",
+       "probe_failed": "测试连接失败，请稍后再试",
+-      "probe_state_ok": "通",
++      "probe_state_ok": "API 已验证",
++      "probe_state_reachable": "站点可达",
++      "probe_state_unverified": "未验证",
+       "probe_state_blocked": "被拦",
+       "probe_state_unreachable": "连不上",
+       "probe_state_skipped": "未测",
+-      "probe_reason_ok": "连接正常",
++      "probe_reason_ok": "样本 API 响应通过校验",
++      "probe_reason_http_reachable": "已收到 HTTP 响应，未检查字段或图片",
++      "probe_last_detail": "上次成功解析详情于 {when}",
++      "probe_last_image": "上次成功下载图片于 {when}",
++      "probe_reason_body_truncated": "响应达到读取上限，无法完成校验",
++      "probe_reason_mobile_verifier": "此来源需要在移动端手动验证，本次未测试",
+       "probe_reason_cf_challenge": "站方要求人机验证",
+       "probe_reason_http_status": "站方拒绝了请求",
+       "probe_reason_http_status_code": "站方拒绝了请求（HTTP {status}）",
+-      "probe_reason_app_rejected": "站方拒绝了这个查询通道",
++      "probe_reason_app_rejected": "API 响应无效或查询失败",
+       "probe_reason_proxy": "代理无响应或地址有误",
+       "probe_reason_timeout": "连接超时",
+       "probe_reason_tls": "加密连接失败",
+@@ -547,7 +659,7 @@
        "cancel": "取消",
        "confirm": "确认切换并移除",
        "failed": "切换模式失败，请稍后再试。",
@@ -10383,7 +10567,7 @@
        "mode_off": "默认模式",
        "mode_media": "Emby·Jellyfin·Kodi 模式"
      },
-@@ -557,18 +658,18 @@
+@@ -557,18 +669,18 @@
        "system": "系统设置"
      },
      "favorite_folder": {
@@ -10409,7 +10593,7 @@
        "proxy_placeholder": "留空就直接连接或走系统代理",
        "proxy_scope_label": "代理范围",
        "proxy_scope_dmm": "仅 DMM",
-@@ -602,7 +703,9 @@
+@@ -602,7 +714,9 @@
        "openai_custom_model": "自定义...",
        "claude_cloud": "（Anthropic 云端）",
        "claude_api_key_hint": "到 Anthropic Console 创建 API Key（sk-ant- 开头）。Claude 订阅套餐的登录不能直接用在这里。",
@@ -10420,7 +10604,7 @@
      },
      "scraper": {
        "suffix_keywords_label": "版本标记",
-@@ -627,7 +730,7 @@
+@@ -627,7 +741,7 @@
        "path_length_help_line1": "Windows 默认路径上限为 260 字符（适用 Windows 10 1607+ / Windows 11）。",
        "path_length_help_line2": "若需更长文件名，以<strong>管理员身份</strong>打开 PowerShell 执行：",
        "path_length_help_line3": "重启后生效。",
@@ -10429,7 +10613,7 @@
        "video_extensions_label": "视频扩展名",
        "video_extensions_hint": "以逗号分隔",
        "focal_pill_label": "人脸自动对焦",
-@@ -658,7 +761,9 @@
+@@ -658,7 +772,9 @@
          "rewrite_done": "已改写 {count} 个 .strm 文件",
          "rewrite_failed": "改写既有 .strm 失败，路径规则已保存但既有文件尚未更新；请稍后再保存一次重试。",
          "intro": "当 Emby／Jellyfin／Kodi 在另一台机器、看到的来源路径与本机不同时，用这些规则把「本机扫描前缀」替换成「播放端前缀」。没有规则时 strm 直接写本机路径。规则是全局一份，应用到所有 .strm（含 Emby／Kodi 的）。Jellyfin 10.11.7 起 .strm 只能指向网址（http／https／rtsp／rtp），写硬盘路径的 .strm 一律不播——不管硬盘在哪台机器；Emby、Kodi 不受影响。若你的云盘本来就通过 Alist／OpenList 等以 HTTP 提供，把「播放端路径替换」的播放端填成那个网址前缀即可（例：/volume1/cloud → http://nas:5244/d/115）。"
@@ -10440,7 +10624,7 @@
      },
      "gallery": {
        "output_dir_label": "输出目录",
-@@ -687,6 +792,7 @@
+@@ -687,6 +803,7 @@
        "cover_badges_label": "封面属性标签",
        "cover_badges_note": "在封面左上角显示中文字幕／无码／4K 等标签（只影响显示，不改标签本身）",
        "cover_badges_legend": "＊AI：无码破解（AI 算法去码），LEAK：无码流出（母带外流）",
@@ -10448,7 +10632,7 @@
        "cover_badges_help_aria": "封面属性标签说明",
        "show_table_list_label": "显示表格与清单",
        "show_table_list_note": "开启后，浏览页右上角会多出表格与清单两种呈现。默认只有封面与海报。",
-@@ -694,19 +800,33 @@
+@@ -694,19 +811,33 @@
        "cover_badge": {
          "subtitle": "中文字幕",
          "cracked": "无码破解（AI 算法去码）",
@@ -10483,7 +10667,7 @@
        "reset_label": "重置所有设置",
        "reset_hint": "删除所有自定义设置，恢复默认值",
        "close_action_label": "关闭窗口时",
-@@ -722,6 +842,13 @@
+@@ -722,6 +853,13 @@
        "variable": "变量",
        "reset": "重置为默认值",
        "save": "保存设置"
@@ -10497,7 +10681,7 @@
      },
      "var": {
        "num": "番号",
-@@ -740,7 +867,7 @@
+@@ -740,7 +878,7 @@
        "body": "您有修改尚未保存，要如何处理？",
        "discard": "不保存",
        "save": "保存更改",
@@ -10506,7 +10690,7 @@
        "locale_switch_confirm": "您有未保存的更改，切换语言后将丢失。确定继续？"
      },
      "reset_modal": {
-@@ -797,15 +924,288 @@
+@@ -797,15 +935,288 @@
        "gemini_connection_timeout": "连接超时",
        "gemini_http_error": "HTTP 请求失败",
        "gemini_translate_failed": "翻译测试失败",
@@ -10798,7 +10982,7 @@
        "nfo_update_error": "NFO 补齐失败，请查看日志",
        "jellyfin_update_error": "Jellyfin 图片补齐失败，请查看日志",
        "config_saved": "设置已保存",
-@@ -823,12 +1223,15 @@
+@@ -823,12 +1234,15 @@
        "partial_count": "{count} 个来源部分读取失败",
        "no_output_count": "{count} 个未设输出文件夹",
        "done_with_warnings": "完成 {count} 部，但 {parts}，详细见日志",
@@ -10816,7 +11000,7 @@
        "path_copied": "已复制: {path}",
        "browse_dir_fallback": "浏览器无法直接读取拖放文件的路径，已为您打开文件夹选择器"
      },
-@@ -851,9 +1254,9 @@
+@@ -851,9 +1265,9 @@
        "readonly_label": "只读",
        "output_path_label": "输出到",
        "output_path_placeholder": "这台能写入的输出夹（给 Emby／Jellyfin／Kodi 扫描，可放 NAS）...",
@@ -10828,7 +11012,7 @@
        "cross_machine_hint": "（与上面「输出到」文件夹无关）strm 文件里写的是这台看到的只读来源视频路径。若播放的 Emby／Jellyfin／Kodi 在别台机器、看到的路径不同，请到设置页设路径替换规则。",
        "cross_machine_settings_link": "设置路径替换"
      },
-@@ -868,20 +1271,85 @@
+@@ -868,20 +1282,85 @@
        "clear_display_title": "清除画面（刷新后恢复）",
        "clear_all_title": "清除全部（包含历史）"
      },
@@ -10916,7 +11100,7 @@
        "nfo_idle": "补齐字段",
        "nfo_loading": "补齐中...",
        "jellyfin_help_line1": "Jellyfin / Emby 等媒体服务器需要额外封面格式：",
-@@ -928,7 +1396,41 @@
+@@ -928,7 +1407,41 @@
        "missing_enrich_confirm_body_suffix": " 分钟，是否继续？",
        "missing_enrich_confirm_cancel": "取消",
        "missing_enrich_confirm_confirm": "确认补全",
@@ -10959,7 +11143,7 @@
        "status_preparing": "准备中...",
        "status_done_count": "完成！{count} 部视频",
        "status_done": "完成",
-@@ -1019,7 +1521,7 @@
+@@ -1019,7 +1532,7 @@
      },
      "dirty_modal": {
        "title": "尚未保存的更改",
@@ -10968,7 +11152,7 @@
        "cancel": "取消",
        "discard": "放弃更改",
        "save": "保存并离开"
-@@ -1041,10 +1543,34 @@
+@@ -1041,10 +1554,34 @@
        "confirm": "确认删除"
      },
      "leave_warning": {
@@ -11004,7 +11188,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1598,21 @@
+@@ -1072,16 +1609,21 @@
      "update_available": "OpenAver 有新版本",
      "auto_organize_summary": "定时整理",
      "auto_organize_aborted": "定时整理已中止",
@@ -11030,7 +11214,7 @@
    },
    "similar_mode": {
      "button_aria_label": "探索相似视频",
-@@ -1092,14 +1623,22 @@
+@@ -1092,14 +1634,22 @@
      "page_title": "视频浏览",
      "state": {
        "loading": "加载视频列表中...",
@@ -11056,7 +11240,7 @@
      },
      "rescrape": {
        "modal_title": "高级重新刮削",
-@@ -1197,6 +1736,7 @@
+@@ -1197,6 +1747,7 @@
        "mdate": "修改时间",
        "random": "随机",
        "actress": {
@@ -11064,7 +11248,7 @@
          "video_count": "作品数",
          "name": "姓名",
          "added_at": "收藏时间",
-@@ -1246,7 +1786,13 @@
+@@ -1246,7 +1797,13 @@
        "source_unreachable_list": "无法访问：{list}",
        "source_unreachable_count": "{n} 个位置无法访问",
        "source_no_permission_list": "没有权限读取：{list}",
@@ -11079,7 +11263,7 @@
      },
      "nav": {
        "prev_page": "上一页",
-@@ -1291,6 +1837,7 @@
+@@ -1291,6 +1848,7 @@
        "tag_nfo_write_blocked": "标签已保存，但没有权限写入 NFO",
        "translate_tooltip": "翻译标题",
        "translate_done": "已翻译标题",
@@ -11087,7 +11271,7 @@
        "translate_undo": "复原",
        "translate_skipped": "标题没有需要翻译的内容",
        "translate_undone": "已复原标题",
-@@ -1298,7 +1845,7 @@
+@@ -1298,7 +1856,7 @@
        "translate_no_nfo": "这部影片还没有 NFO，请先补全再翻译标题",
        "user_tags_label": "自定义标签",
        "alias_label": "别名",
@@ -11096,7 +11280,7 @@
        "mask_toggle": "封面裁切预览",
        "mask_detect_failed": "焦点检测失败，请稍后再试",
        "mask_focal_too_slow_auto_disabled": "这张封面找脸花了超过 5 秒，已经先帮你关掉自动对焦。想调整位置直接拖就可以，随时能到设置开回来。",
-@@ -1307,9 +1854,58 @@
+@@ -1307,9 +1865,58 @@
        "mask_save_failed": "裁切设置保存失败，请稍后再试",
        "mask_cover_changed": "封面已变更，请重新打开裁切工具再试一次",
        "cover_unavailable": "这部视频的封面现在读不到——可能是文件位置目前无法访问，或者封面文件本身不见了",
@@ -11157,7 +11341,7 @@
      },
      "pick": {
        "add_aria": "加入精选",
-@@ -1410,10 +2006,107 @@
+@@ -1410,10 +2017,107 @@
        "fetching": "抓取中...",
        "success": "剧照补抓完成",
        "fetch_failed": "补抓剧照失败，请稍后再试",
@@ -11265,7 +11449,7 @@
      "hero": {
        "copy_curl": "复制命令",
        "page_title": "使用说明",
-@@ -1434,7 +2127,8 @@
+@@ -1434,7 +2138,8 @@
        "this_computer_unavailable": "暂时读不到这台电脑的更新信息，请重新打开帮助页再试",
        "client_up_to_date": "这台电脑的 OpenAver 已是最新",
        "client_update_available_prefix": "这台电脑有新版",
@@ -11275,7 +11459,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2141,7 @@
+@@ -1447,7 +2152,7 @@
        "title": "第一次使用？先看这 3 步",
        "subtitle": "从加入文件夹到补全资料，三步上手",
        "step1_title": "加入片库文件夹",
@@ -11284,7 +11468,7 @@
        "step2_title": "生成网页",
        "step2_desc": "一键扫描并建立可浏览的收藏页",
        "step3_title": "NFO 补全",
-@@ -1464,7 +2158,7 @@
+@@ -1464,7 +2169,7 @@
      "tag_alias": {
        "title": "Tag 别名管理",
        "intro": "中日英同义词集中管理，让搜索框、chip 筛选、模糊探索全部说同一种语言。",
@@ -11293,7 +11477,7 @@
        "scanner_chipwall": "chip 墙列出所有 Tag 别名组。点「+」新增 alias，主名（primary）以粉红色显示，别名以灰色显示。",
        "scanner_ai_hint": "点「?」开启 AI 建议框：把你的 tag 需求描述给 AI，它会回传建议的别名组供你直接汇入。",
        "h6_showcase": "Showcase 自动展开",
-@@ -1501,16 +2195,16 @@
+@@ -1501,16 +2206,16 @@
      "batch": {
        "title": "批次文件搜索",
        "h6_add": "加入多个文件",
@@ -11314,7 +11498,7 @@
        "fav_auto": "自动开始搜索前 20 个文件",
        "fav_nfo_skip": "同名 .nfo 存在则视为已整理，不重打 scraper",
        "pause_pause": "批次搜索时可点击「暂停」按钮",
-@@ -1563,17 +2257,17 @@
+@@ -1563,17 +2268,17 @@
        "h6_manage": "收藏管理",
        "manage_add": "从搜索页或浏览页加入收藏，照片自动下载至本地",
        "manage_library": "搜索栏旁的 <strong>+</strong> 可打开「从片库加入女优」列表：库内女优按片数由多到少排序，别名自动合并成同一人，逐行点爱心即可加入收藏",
@@ -11336,7 +11520,7 @@
        "feat_nfo": "自动读取 NFO 文件并显示元数据",
        "feat_nfo_fill": "支持「NFO 补全」：自动搜索缺失的 NFO 文件",
        "feat_terminal": "内建 Mini Terminal 显示即时处理进度",
-@@ -1587,7 +2281,7 @@
+@@ -1587,7 +2292,7 @@
        "jellyfin_canonical": "选了媒体管理器模式后<strong>不再另外生成同名封面</strong>——那张图会被 Jellyfin／Emby 优先读取，导致封面墙出现横版图。既有的片维持原本的封面位置（以免清掉你已调整过的对焦），要修正请自行删掉该片的同名封面后重新生成。",
        "jellyfin_showcase": "扫描完成后可至 <code>/showcase</code> 页面浏览生成结果",
        "h6_strm_deploy": "只读来源 + 让 Emby／Jellyfin／Kodi 扫到片（跨机器部署）",
@@ -11345,7 +11529,7 @@
        "strm_deploy_step2": "在「输出到」指定一个<strong>这台能写入</strong>的文件夹（可以是挂载到这台的 NAS 可写共享）——生成的 <code>.strm</code>＋NFO＋封面会放这里，再让 Emby／Jellyfin／Kodi 指向它建媒体库。这个输出夹不是只读来源本身。",
        "strm_deploy_step4": "之后改了映射规则，既有的 <code>.strm</code> 会自动一次改写，不用重建整个媒体库。",
        "h6_multiversion": "同片多版本（流出 / 4K / 中文字幕）怎么在 Emby/Jellyfin 合并？",
-@@ -1601,7 +2295,7 @@
+@@ -1601,7 +2306,7 @@
        "h6_modes": "显示模式",
        "h6_sort": "排序与搜索",
        "h6_other": "其他功能",
@@ -11354,7 +11538,7 @@
        "mode_grid": "<strong>完整封面</strong>：整张封面的封面墙，点击开启 Lightbox（默认）",
        "mode_poster": "<strong>竖版海报</strong>：只显示封面右半（正面），卡片变窄、一行放得更多；手机／窄窗口一律使用此排版",
        "mode_list": "<strong>文字模式（List）</strong>：精简列表，适合快速浏览",
-@@ -1632,7 +2326,7 @@
+@@ -1632,7 +2337,7 @@
        "beta_compilation": "tag 越完整（系列 / 片商 / cast）相似度越准；tag 很少的视频建议先补完 NFO",
        "h6_manage": "使用提示",
        "manage_enable": "无需设置，开箱即用",
@@ -11363,7 +11547,24 @@
      },
      "shortcuts": {
        "title": "快捷键",
-@@ -1809,6 +2503,66 @@
+@@ -1688,11 +2393,11 @@
+       "proxy_scope_excludes": "不走代理的有：metatube（含经它代取的图片）、AI 翻译、检查更新",
+       "proxy_scope_verifier": "JavLibrary／FC2-javten 要靠验证窗口：Windows 桌面版选「所有来源」且栏里有地址时，窗口也走这个代理（改了代理要重新打开 OpenAver 才会生效，设置页会提示；带账号密码的 socks5 代理不能给验证窗口用）；macOS 桌面版按 macOS 系统代理；NAS／Docker 版没有验证窗口",
+       "probe_where": "设置页「扫描来源」卡右上的「测试连接」，会用界面上当前的代理地址与范围，一次测完亮着的来源；不用先点保存，关掉的来源不测",
+-      "probe_states": "每个来源胶囊上会出现状态点：<strong>通</strong>（连得上、没被拦）、<strong>被拦</strong>（站方要求验证或拒绝请求）、<strong>连不上</strong>（代理无响应、超时或域名解析失败）、<strong>未测</strong>；除了颜色，形状也不同。点状态点会显示原因",
+-      "probe_not_data": "「通」不保证抓得到数据：站方改版、字段抓不到，都不在测试范围",
+-      "probe_no_images": "只测查数据的域名，不测封面与剧照图床；选「所有来源」时，图床被代理拦住的来源仍可能显示通，但封面加载不出来",
+-      "probe_verifier": "Windows 桌面版会实测 JavLibrary、FC2-javten：连到 Cloudflare 验证页就算「通」，只代表到得了 Cloudflare，不代表验证窗口一定过得了；验证窗口没起来或用了带账密的 socks5 时会标「未测」并说明原因；地址无法解析则照常实测，显示连不上",
+-      "probe_skipped": "未测的有：JavLibrary、FC2-javten（需要 Windows 验证窗口）与 metatube（自建，不经这个代理）；JavDB 只测 App 数据通道，网页备用不测",
++      "probe_states": "点状态图标查看详情。API 已验证表示样本响应通过校验，站点可达表示收到可接受的 HTTP 状态，未验证表示响应达到读取上限。其他状态包括被拦、连不上和未测。",
++      "probe_not_data": "探测通过也无法保证指定影片或字段有数据。",
++      "probe_no_images": "此测试不检查封面或剧照下载。",
++      "probe_verifier": "收到验证页面最多只能说明 HTTP 可达，仍需单独手动验证。",
++      "probe_skipped": "移动端连接测试跳过 JavLibrary、FC2-javten 和 Jable。MetaTube 单独测试。JavDB 只检查 API。",
+       "probe_skipped_mac": "未测的有：JavLibrary、FC2-javten（macOS 版按系统代理）与 metatube（自建，不经这个代理）；JavDB 只测 App 数据通道，网页备用不测",
+       "probe_skipped_windows": "未测的有：metatube（自建，不经这个代理）；JavDB 只测 App 数据通道，网页备用不测",
+       "h6_custom": "自定义来源（AI 可自行新增）",
+@@ -1809,6 +2514,66 @@
        "client_title": "即将更新这台电脑的 OpenAver",
        "client_case_a_body": "更新的是这台电脑上的 OpenAver，不是服务器。点击确认后会在这台电脑打开终端运行安装，请先关闭 OpenAver，安装完成后再自行重新打开。",
        "client_case_b_body": "这台电脑的 OpenAver 不是安装在默认位置。\n安装程序会先把新版本安装到默认目录，安装期间不需要先关闭当前的 OpenAver。\n\n安装完成后，请依次操作：\n1. 关闭 OpenAver\n2. 删除旧安装目录中的 python 文件夹\n3. 将新版本的所有文件复制覆盖回这台电脑原本的安装位置\n\n不需要重新安装或重新设置，直接覆盖文件即可使用。"
@@ -11430,7 +11631,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2570,18 @@
+@@ -1816,20 +2581,18 @@
      "skip": "跳过",
      "next": "下一步 →",
      "done": "完成 🎉",
@@ -11463,7 +11664,7 @@
    },
    "updater": {
      "page_title": "更新器",
-@@ -1845,6 +2597,12 @@
+@@ -1845,6 +2608,12 @@
      "unit": "部",
      "all_years": "全部年份",
      "clear_year": "清除年份",
@@ -11476,7 +11677,7 @@
      "row": {
        "years": "年份",
        "makers": "片商",
-@@ -1860,16 +2618,24 @@
+@@ -1860,16 +2629,24 @@
        "actress_top_rest": "第 {from}–{to} 名"
      },
      "donut": {
@@ -11504,7 +11705,7 @@
      },
      "age": {
        "median": "中位数 {age}"
-@@ -1878,11 +2644,15 @@
+@@ -1878,11 +2655,15 @@
        "age_label": "{age}岁",
        "tooltip_main": "{label} · 收藏 {total} 部，其中 {maker} {count} 部",
        "tooltip_dot": "{label} · 收藏 {total} 部",
@@ -11522,7 +11723,7 @@
      },
      "costar": {
        "count_label": "{n} 部"
-@@ -1892,7 +2662,17 @@
+@@ -1892,7 +2673,17 @@
      "all_maker": "全部片商",
      "clear_actress": "清除女优",
      "clear_maker": "清除片商",
@@ -11541,7 +11742,7 @@
    },
    "connect": {
      "nobridge": "请在桌面版打开",
-@@ -1957,7 +2737,7 @@
+@@ -1957,7 +2748,7 @@
        "intro": "左栏是服务器上的文件夹，右栏填这台电脑看到的路径，可以先留空、之后再填。",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -11550,7 +11751,7 @@
        "readonly": "只读",
        "test_btn": "测试",
        "found": "找得到",
-@@ -1968,7 +2748,7 @@
+@@ -1968,7 +2759,7 @@
        "loading": "正在读取服务器的扫描来源…",
        "load_failed": "读不到服务器的扫描来源",
        "reload_btn": "重新读取",
@@ -11559,7 +11760,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2756,452 @@
+@@ -1976,5 +2767,454 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -11654,6 +11855,8 @@
 +      "update_check_failed": "检查更新数量失败",
 +      "missing_check_failed": "检查维护缺口失败",
 +      "batch_action_tag": "批量更换标签",
++      "tag_custom_unavailable": "此自定义来源当前不可用或不提供标签，请检查启用和验证状态。",
++      "tag_metatube_unavailable": "此 MetaTube 来源当前不可用，请检查连接并刷新来源列表。",
 +      "batch_action_rename": "按来源统一命名",
 +      "batch_custom_unsupported": "自定义来源不支持{action}，请改用单片重刮",
 +      "batch_unknown_source": "未知来源",
@@ -12319,7 +12522,44 @@
      },
      "display": {
        "font_size_label": "介面字級",
-@@ -486,10 +587,10 @@
+@@ -383,15 +484,22 @@
+       "probe_btn": "測試連線",
+       "probe_summary": "{ok}／{total} 可連線",
+       "probe_failed": "測試連線失敗，請稍後再試",
+-      "probe_state_ok": "通",
++      "probe_state_ok": "API 已驗證",
++      "probe_state_reachable": "網站可連線",
++      "probe_state_unverified": "未驗證",
+       "probe_state_blocked": "被擋",
+       "probe_state_unreachable": "連不到",
+       "probe_state_skipped": "未測",
+-      "probe_reason_ok": "連線正常",
++      "probe_reason_ok": "範例 API 回應通過檢查",
++      "probe_reason_http_reachable": "已收到 HTTP 回應，未檢查欄位或圖片",
++      "probe_last_detail": "上次成功解析詳情於 {when}",
++      "probe_last_image": "上次成功下載圖片於 {when}",
++      "probe_reason_body_truncated": "回應達到讀取上限，無法完成檢查",
++      "probe_reason_mobile_verifier": "此來源需要在行動裝置上手動驗證，本次未測試",
+       "probe_reason_cf_challenge": "站方要求人機驗證",
+       "probe_reason_http_status": "站方拒絕了請求",
+       "probe_reason_http_status_code": "站方拒絕了請求（HTTP {status}）",
+-      "probe_reason_app_rejected": "站方拒絕了這個查詢通道",
++      "probe_reason_app_rejected": "API 回應無效或查詢失敗",
+       "probe_reason_proxy": "代理無回應或位址有誤",
+       "probe_reason_timeout": "連線逾時",
+       "probe_reason_tls": "加密連線失敗",
+@@ -460,6 +568,10 @@
+       "mt_connect_network_error": "連線失敗，請確認網路並重試",
+       "mt_connect_success_toast": "已連線，{count} 個 provider 已載入 Provider 清單",
+       "mt_probe_testing": "測試來源中",
++      "mt_retry_label": "{name}（可重試，未驗證）",
++      "mt_untested_label": "{name}（未測試）",
++      "mt_last_success": "上次檢查通過於 {when}",
++      "mt_last_failure": "上次檢查失敗於 {when}",
+       "mt_retest_btn": "重新測試",
+       "mt_probe_hint_title": "為什麼有些來源是灰色的？",
+       "mt_probe_hint_reason1": "你的 metatube server 未設定或未生效日本 proxy（地區封鎖，如 FANZA / MGS 類）。",
+@@ -486,10 +598,10 @@
      "toast": {
        "load_current_failed": "載入現有設定失敗",
        "config_saved": "設定已儲存",
@@ -12334,7 +12574,7 @@
        "save_failed": "儲存失敗: {error}",
        "reset_done": "已恢復預設設定",
        "reset_failed": "重置失敗: {error}"
-@@ -523,11 +624,11 @@
+@@ -523,11 +635,11 @@
      "server_mode_confirm": {
        "title": "切換伺服器模式",
        "title_on": "開啟伺服器模式？",
@@ -12348,7 +12588,7 @@
      },
      "access_auth": {
        "label": "需要密碼才能連線",
-@@ -547,7 +648,7 @@
+@@ -547,7 +659,7 @@
        "cancel": "取消",
        "confirm": "確認切換並移除",
        "failed": "切換模式失敗，請稍後再試。",
@@ -12357,7 +12597,7 @@
        "mode_off": "預設模式",
        "mode_media": "Emby·Jellyfin·Kodi 模式"
      },
-@@ -557,10 +658,10 @@
+@@ -557,10 +669,10 @@
        "system": "系統設定"
      },
      "favorite_folder": {
@@ -12372,7 +12612,7 @@
      },
      "search": {
        "uncensored_mode": "無碼模式",
-@@ -572,11 +673,11 @@
+@@ -572,11 +684,11 @@
        "proxy_scope_all_hint": "所有來源都走這個代理",
        "proxy_scope_all_hint_mac": "所有來源都走這個代理（JavLibrary／FC2-javten 除外）",
        "proxy_restart_hint": "JavLibrary／FC2-javten 重開 OpenAver 後才會改走新設定",
@@ -12387,7 +12627,7 @@
        "favorite_folder_example_prefix_synology": "範例：/volume1/&lt;共用資料夾&gt;/下載"
      },
      "translate": {
-@@ -602,7 +703,9 @@
+@@ -602,7 +714,9 @@
        "openai_api_key_placeholder": "留空 = 不送 Authorization header",
        "openai_api_key_hint": "本地 LLM 可留空，雲端服務需填入 API Key",
        "openai_model_placeholder": "e.g. gpt-4o-mini",
@@ -12398,7 +12638,7 @@
      },
      "scraper": {
        "suffix_keywords_label": "版本標記",
-@@ -643,7 +746,7 @@
+@@ -643,7 +757,7 @@
        "download_sample_images_hint": "整理時自動下載劇照至 extrafanart/ 子目錄（需啟用「建立資料夾」）",
        "strm_mapping": {
          "title": "播放端路徑替換",
@@ -12407,7 +12647,7 @@
          "local_placeholder": "本機前綴（例：Z:\\115）",
          "remote_placeholder": "播放端前綴（例：/volume1/movie）",
          "add_rule": "新增規則",
-@@ -658,7 +761,9 @@
+@@ -658,7 +772,9 @@
          },
          "rewrite_done": "已改寫 {count} 個 .strm 檔",
          "rewrite_failed": "改寫既有 .strm 失敗，路徑規則已儲存但既有檔尚未更新；請稍後再儲存一次重試。"
@@ -12418,7 +12658,7 @@
      },
      "gallery": {
        "output_dir_label": "輸出目錄",
-@@ -687,6 +792,7 @@
+@@ -687,6 +803,7 @@
        "cover_badges_label": "封面屬性標籤",
        "cover_badges_note": "在封面左上角顯示中文字幕／無碼／4K 等標籤（只影響顯示，不改標籤本身）",
        "cover_badges_legend": "＊AI：無碼破解（AI 演算法去碼），LEAK：無碼流出（母帶外流）",
@@ -12426,7 +12666,7 @@
        "cover_badges_help_aria": "封面屬性標籤說明",
        "show_table_list_label": "顯示表格與清單",
        "show_table_list_note": "開啟後，瀏覽頁右上角會多出表格與清單兩種呈現。預設只有封面與海報。",
-@@ -694,22 +800,36 @@
+@@ -694,22 +811,36 @@
        "cover_badge": {
          "subtitle": "中文字幕",
          "cracked": "無碼破解（AI 演算法去馬）",
@@ -12467,7 +12707,7 @@
        "reset_label": "重置所有設定",
        "reset_hint": "刪除所有自訂設定，恢復預設值",
        "close_action_label": "關閉視窗時",
-@@ -722,6 +842,13 @@
+@@ -722,6 +853,13 @@
        "variable": "變數",
        "reset": "重置為預設值",
        "save": "儲存設定"
@@ -12481,7 +12721,7 @@
      },
      "var": {
        "num": "番號",
-@@ -740,7 +867,7 @@
+@@ -740,7 +878,7 @@
        "body": "您有修改尚未儲存，要如何處理？",
        "discard": "不儲存",
        "save": "儲存更改",
@@ -12490,7 +12730,7 @@
        "locale_switch_confirm": "您有未儲存的變更，切換語系後將遺失。確定繼續？"
      },
      "reset_modal": {
-@@ -797,15 +924,288 @@
+@@ -797,15 +935,288 @@
        "gemini_http_error": "HTTP 請求失敗",
        "gemini_translate_failed": "翻譯測試失敗",
        "gemini_blocked": "這個測試片名被服務商的內容審查擋下了；換模型通常沒用，可改用其他翻譯服務",
@@ -12782,7 +13022,7 @@
        "nfo_update_error": "NFO 補齊失敗，請查看日誌",
        "jellyfin_update_error": "圖片補齊失敗，請查看日誌",
        "config_saved": "設定已儲存",
-@@ -823,12 +1223,15 @@
+@@ -823,12 +1234,15 @@
        "partial_count": "{count} 個來源部分讀取失敗",
        "no_output_count": "{count} 個未設輸出夾",
        "done_with_warnings": "完成 {count} 部，但 {parts}，詳細見日誌",
@@ -12800,7 +13040,7 @@
        "path_copied": "已複製: {path}",
        "browse_dir_fallback": "瀏覽器無法直接讀取拖放檔案的路徑，已為您開啟資料夾選擇器"
      },
-@@ -850,11 +1253,11 @@
+@@ -850,11 +1264,11 @@
        "remove_title": "移除",
        "readonly_label": "唯讀",
        "output_path_label": "輸出到",
@@ -12816,7 +13056,7 @@
        "cross_machine_settings_link": "設定路徑替換"
      },
      "terminal": {
-@@ -868,20 +1271,85 @@
+@@ -868,20 +1282,85 @@
        "clear_display_title": "清除畫面（重整後恢復）",
        "clear_all_title": "清除全部（包含歷史）"
      },
@@ -12904,7 +13144,7 @@
        "nfo_idle": "補齊欄位",
        "nfo_loading": "補齊中...",
        "jellyfin_help_line1": "Jellyfin / Emby / Kodi 等媒體伺服器需要額外封面格式：",
-@@ -928,7 +1396,41 @@
+@@ -928,7 +1407,41 @@
        "missing_enrich_confirm_body_suffix": " 分鐘，是否繼續？",
        "missing_enrich_confirm_cancel": "取消",
        "missing_enrich_confirm_confirm": "確認補完",
@@ -12947,7 +13187,7 @@
        "status_preparing": "準備中...",
        "status_done_count": "完成！{count} 部影片",
        "status_done": "完成",
-@@ -1019,7 +1521,7 @@
+@@ -1019,7 +1532,7 @@
      },
      "dirty_modal": {
        "title": "尚未儲存的變更",
@@ -12956,7 +13196,7 @@
        "cancel": "取消",
        "discard": "放棄變更",
        "save": "儲存並離開"
-@@ -1030,7 +1532,7 @@
+@@ -1030,7 +1543,7 @@
        "confirm": "確認設為唯讀",
        "intro": "唯讀來源代表 OpenAver 不會改動這個資料夾裡的任何檔案（不搬移、不改名、不寫入 NFO 或封面），改為在輸出夾另外生成一份本地媒體庫（每片一資料夾：NFO＋封面）供 OpenAver 自己瀏覽與播放。適合塞滿影片的唯讀網盤、NAS 分享、SMB 掛載等不可寫入的位置。若你只是本機一般收藏、資料夾可正常寫入，就不需要勾這個。",
        "output_hint_offline": "目前為預設模式，產物會自動落在 App 內建的固定本地夾，不需要另外指定輸出夾。",
@@ -12965,7 +13205,7 @@
        "nas_hint": "想餵給 NAS 上的 Emby／Jellyfin／Kodi？預設模式只生成 OpenAver 自己瀏覽用的本地庫、不會產生 .strm 捷徑檔。若你要讓媒體伺服器掃這批片，請先到「設定」把模式切到 Emby·Jellyfin·Kodi 模式。"
      },
      "clear_cache_modal": {
-@@ -1041,10 +1543,34 @@
+@@ -1041,10 +1554,34 @@
        "confirm": "確認刪除"
      },
      "leave_warning": {
@@ -13001,7 +13241,7 @@
      }
    },
    "scraper": {
-@@ -1073,15 +1599,20 @@
+@@ -1073,15 +1610,20 @@
      "update_available": "OpenAver 有新版本",
      "auto_organize_summary": "定時整理",
      "auto_organize_aborted": "定時整理已中止",
@@ -13026,7 +13266,7 @@
    },
    "similar_mode": {
      "button_aria_label": "探索相似影片",
-@@ -1093,13 +1624,21 @@
+@@ -1093,13 +1635,21 @@
      "state": {
        "loading": "載入影片列表中...",
        "empty": "尚未產生影片列表",
@@ -13050,7 +13290,7 @@
      },
      "rescrape": {
        "modal_title": "進階重新刮削",
-@@ -1123,7 +1662,7 @@
+@@ -1123,7 +1673,7 @@
        "fail": "重新刮削失敗，請稍後再試。",
        "jl_desktop_only": "僅限桌面應用程式（standalone）可用",
        "cf_window_restart": "這個來源的驗證視窗沒有啟動成功，請重新啟動 OpenAver 再試。若重啟仍不行，到「連線」頁看原因",
@@ -13059,7 +13299,7 @@
        "cf_window_preparing": "驗證視窗正在準備，請幾秒後再試",
        "jl_cf_solving": "Cloudflare 驗證中……通過後將自動繼續",
        "versions_found": "找到 {count} 部同番號作品",
-@@ -1197,6 +1736,7 @@
+@@ -1197,6 +1747,7 @@
        "mdate": "修改時間",
        "random": "隨機",
        "actress": {
@@ -13067,7 +13307,7 @@
          "video_count": "作品數",
          "name": "姓名",
          "added_at": "收藏時間",
-@@ -1246,7 +1786,13 @@
+@@ -1246,7 +1797,13 @@
        "source_unreachable_list": "無法存取：{list}",
        "source_unreachable_count": "{n} 個位置無法存取",
        "source_no_permission_list": "沒有權限讀取：{list}",
@@ -13082,7 +13322,7 @@
      },
      "nav": {
        "prev_page": "上一頁",
-@@ -1291,6 +1837,7 @@
+@@ -1291,6 +1848,7 @@
        "tag_nfo_write_blocked": "標籤已存，但沒有權限寫入 NFO",
        "translate_tooltip": "翻譯標題",
        "translate_done": "已翻譯標題",
@@ -13090,7 +13330,7 @@
        "translate_undo": "復原",
        "translate_skipped": "標題沒有需要翻譯的內容",
        "translate_undone": "已復原標題",
-@@ -1298,18 +1845,67 @@
+@@ -1298,18 +1856,67 @@
        "translate_no_nfo": "這部片還沒有 NFO，請先補完再翻譯標題",
        "user_tags_label": "自訂標籤",
        "alias_label": "別名",
@@ -13161,7 +13401,7 @@
      },
      "pick": {
        "add_aria": "加入精選",
-@@ -1410,12 +2006,109 @@
+@@ -1410,12 +2017,109 @@
        "fetching": "抓取中...",
        "success": "劇照補抓完成",
        "fetch_failed": "補抓劇照失敗，請稍後再試",
@@ -13272,7 +13512,7 @@
        "copy_curl": "複製指令",
        "page_title": "使用說明",
        "subtitle": "JAV 影片元數據管理工具",
-@@ -1426,15 +2119,16 @@
+@@ -1426,15 +2130,16 @@
        "update_available_prefix": "新版本",
        "update_available_suffix": "可用",
        "up_to_date": "已是最新版本",
@@ -13292,7 +13532,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2141,7 @@
+@@ -1447,7 +2152,7 @@
        "title": "第一次使用？先看這 3 步",
        "subtitle": "從加入資料夾到補全資料，三步上手",
        "step1_title": "加入片庫資料夾",
@@ -13301,7 +13541,7 @@
        "step2_title": "產生網頁",
        "step2_desc": "一鍵掃描並建立可瀏覽的收藏頁",
        "step3_title": "NFO 補全",
-@@ -1464,7 +2158,7 @@
+@@ -1464,7 +2169,7 @@
      "tag_alias": {
        "title": "Tag 別名管理",
        "intro": "中日英同義詞集中管理，讓搜尋框、chip 篩選、模糊探索全部說同一種語言。",
@@ -13310,7 +13550,7 @@
        "scanner_chipwall": "chip 牆列出所有 Tag 別名組。點「+」新增 alias，主名（primary）以粉紅色顯示，別名以灰色顯示。",
        "scanner_ai_hint": "點「?」開啟 AI 建議框：把你的 tag 需求描述給 AI，它會回傳建議的別名組供你直接匯入。",
        "h6_showcase": "Showcase 自動展開",
-@@ -1501,16 +2195,16 @@
+@@ -1501,16 +2206,16 @@
      "batch": {
        "title": "批次檔案搜尋",
        "h6_add": "加入多個檔案",
@@ -13331,7 +13571,7 @@
        "fav_auto": "自動開始搜尋前 20 個檔案",
        "fav_nfo_skip": "同名 .nfo 存在則視為已整理，不重打 scraper",
        "pause_pause": "批次搜尋時可點擊「暫停」按鈕",
-@@ -1563,17 +2257,17 @@
+@@ -1563,17 +2268,17 @@
        "h6_manage": "收藏管理",
        "manage_add": "從搜尋頁或瀏覽頁加入收藏，照片自動下載至本地",
        "manage_library": "搜尋列旁的 <strong>+</strong> 可開啟「從片庫加入女優」清單：庫內女優依片數由多到少排序，別名自動合併成同一人，逐列點愛心即可加入收藏",
@@ -13353,7 +13593,7 @@
        "feat_nfo": "自動讀取 NFO 檔案並顯示元數據",
        "feat_nfo_fill": "「就地補資料」：原地補缺失的 NFO + 封面，不改名、不搬位 — 適合唯讀網盤、已有自己的資料夾結構，或只想瀏覽不被改檔案",
        "feat_terminal": "內建 Mini Terminal 顯示即時處理進度",
-@@ -1587,9 +2281,9 @@
+@@ -1587,9 +2292,9 @@
        "jellyfin_canonical": "選了媒體管理器模式後<strong>不再另外產生同名封面</strong>——那張圖會被 Jellyfin／Emby 優先讀取，造成封面牆出現橫式圖。既有的片維持原本的封面位置（以免清掉你已調整過的對焦），要修正請自行刪掉該片的同名封面後重新產生。",
        "jellyfin_showcase": "掃描完成後可至 <code>/showcase</code> 頁面瀏覽生成結果",
        "h6_strm_deploy": "唯讀來源 + 讓 Emby／Jellyfin／Kodi 掃到片（跨機器部署）",
@@ -13365,7 +13605,7 @@
        "strm_deploy_step4": "之後改了映射規則，既有的 <code>.strm</code> 會自動一次改寫，不用重建整個媒體庫。",
        "h6_multiversion": "同片多版本（流出 / 4K / 中文字幕）怎麼在 Emby/Jellyfin 合併？",
        "multiversion_intro": "多版本合併是 Emby 與 Jellyfin 共同支援的原生功能（同一套「資料夾名 - 標籤」規則），不是哪一家獨有。把同一片各版本放進以番號命名的資料夾，檔名都以資料夾名開頭加「 - 標籤」：",
-@@ -1601,7 +2295,7 @@
+@@ -1601,7 +2306,7 @@
        "h6_modes": "顯示模式",
        "h6_sort": "排序與搜尋",
        "h6_other": "其他功能",
@@ -13374,7 +13614,7 @@
        "mode_grid": "<strong>完整封面</strong>：整張封面的封面牆，點擊開啟 Lightbox（預設）",
        "mode_poster": "<strong>直式海報</strong>：只顯示封面右半（正面），卡片變窄、一列放得更多；手機／窄視窗一律使用此排版",
        "mode_list": "<strong>文字模式（List）</strong>：精簡列表，適合快速瀏覽（預設不顯示；可至「設定」→「列表顯示預設」開啟「顯示表格與清單」）",
-@@ -1632,7 +2326,7 @@
+@@ -1632,7 +2337,7 @@
        "beta_compilation": "tag 越完整（系列 / 片商 / cast）相似度越準；tag 很少的影片建議先補完 NFO",
        "h6_manage": "使用提示",
        "manage_enable": "無需設定，開箱即用",
@@ -13383,7 +13623,24 @@
      },
      "shortcuts": {
        "title": "快捷鍵",
-@@ -1736,26 +2430,26 @@
+@@ -1684,11 +2389,11 @@
+       "proxy_scope_excludes": "不走代理的有：metatube（含經它代取的圖片）、AI 翻譯、檢查更新",
+       "proxy_scope_verifier": "JavLibrary／FC2-javten 要靠驗證視窗：Windows 桌面版選「所有來源」且欄位有位址時，視窗也走這個代理（改了代理要重開 OpenAver 才會換，設定頁會提示；帶帳號密碼的 socks5 代理不能給驗證視窗用）；macOS 桌面版照 macOS 系統代理；NAS／Docker 版沒有驗證視窗",
+       "probe_where": "設定頁「掃描來源」卡右上的「測試連線」，會用畫面上目前的代理位址與範圍，一次測完亮著的來源；不用先按儲存，關掉的來源不測",
+-      "probe_states": "每個來源膠囊上會出現狀態點：<strong>通</strong>（連得到、沒被擋）、<strong>被擋</strong>（站方要求驗證或拒絕請求）、<strong>連不到</strong>（代理無回應、逾時或網域解析失敗）、<strong>未測</strong>；顏色之外形狀也不同。點狀態點會顯示原因",
+-      "probe_not_data": "「通」不保證抓得到資料：站方改版、欄位抓不到，都不在測試範圍",
+-      "probe_no_images": "只測查資料的網域，不測封面與劇照圖床；選「所有來源」時，圖床被代理擋住的來源仍可能顯示通，但封面載不到",
+-      "probe_verifier": "Windows 桌面版會實測 JavLibrary、FC2-javten：連到 Cloudflare 驗證頁就算「通」，只代表到得了 Cloudflare，不代表驗證視窗一定過得了；驗證視窗沒起來或用了帶帳密的 socks5 時會標「未測」並說明原因；位址無法解析則照常實測，顯示連不到",
+-      "probe_skipped": "未測的有：JavLibrary、FC2-javten（需要 Windows 驗證視窗）與 metatube（自架，不經這個代理）；JavDB 只測 App 資料通道，網頁備援不測",
++      "probe_states": "點選狀態圖示查看詳細資料。API 已驗證代表範例回應通過檢查，網站可連線代表收到可接受的 HTTP 狀態，未驗證代表回應達到讀取上限。其他狀態包括被攔、無法連線和未測試。",
++      "probe_not_data": "探測通過也無法保證指定影片或欄位有資料。",
++      "probe_no_images": "此測試不檢查封面或劇照下載。",
++      "probe_verifier": "收到驗證頁面最多只能說明 HTTP 可連線，仍需另外手動驗證。",
++      "probe_skipped": "行動版連線測試略過 JavLibrary、FC2-javten 和 Jable。MetaTube 另行測試。JavDB 只檢查 API。",
+       "probe_skipped_mac": "未測的有：JavLibrary、FC2-javten（macOS 版照系統代理）與 metatube（自架，不經這個代理）；JavDB 只測 App 資料通道，網頁備援不測",
+       "probe_skipped_windows": "未測的有：metatube（自架，不經這個代理）；JavDB 只測 App 資料通道，網頁備援不測",
+       "toggle_uncensored": "在<strong>設定頁</strong>開啟「無碼模式」toggle，搜尋時將優先使用無碼來源",
+@@ -1736,26 +2441,26 @@
      "server_mode": {
        "title": "伺服器模式 — 讓手機/平板連進來",
        "h6_what": "這是什麼",
@@ -13417,7 +13674,7 @@
        "h6_recover": "不小心按了「取消 / 拒絕」怎麼救回",
        "recover_win_intro": "Windows 救回步驟：",
        "recover_win_1": "按 <code>Win + R</code>，輸入 <code>wf.msc</code> 後 Enter，開啟「Windows Defender 防火牆 進階安全性」。",
-@@ -1800,15 +2494,75 @@
+@@ -1800,15 +2505,75 @@
      "update_modal": {
        "trigger_btn": "更新",
        "title": "即將開啟安裝視窗",
@@ -13496,7 +13753,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2570,18 @@
+@@ -1816,20 +2581,18 @@
      "skip": "跳過",
      "next": "下一步 →",
      "done": "完成 🎉",
@@ -13529,7 +13786,7 @@
    },
    "updater": {
      "page_title": "更新器",
-@@ -1850,6 +2602,12 @@
+@@ -1850,6 +2613,12 @@
      "clear_actress": "清除女優",
      "clear_maker": "清除片商",
      "count_open_browse": "在瀏覽頁查看",
@@ -13542,7 +13799,7 @@
      "row": {
        "years": "年份",
        "makers": "片商",
-@@ -1861,20 +2619,28 @@
+@@ -1861,20 +2630,28 @@
        "series": "系列",
        "deep_dive": "深入：女優與片商",
        "gantt": "主要片商年表",
@@ -13575,7 +13832,7 @@
      },
      "age": {
        "median": "中位數 {age}"
-@@ -1883,20 +2649,34 @@
+@@ -1883,20 +2660,34 @@
        "age_label": "{age} 歲",
        "tooltip_main": "{label} · 收藏 {total} 部，其中 {maker} {count} 部",
        "tooltip_dot": "{label} · 收藏 {total} 部",
@@ -13614,7 +13871,7 @@
      "status_connected": "已連線 {host}",
      "status_down": "連不到 {host}",
      "version_line": "版本 {version}（{kind}）",
-@@ -1906,69 +2686,69 @@
+@@ -1906,69 +2697,69 @@
      "kind_windows": "Windows 桌面版",
      "kind_mac": "Mac 桌面版",
      "last_ok": "上次成功連線：{time}",
@@ -13705,7 +13962,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2756,452 @@
+@@ -1976,5 +2767,454 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -13800,6 +14057,8 @@
 +      "update_check_failed": "檢查更新數量失敗",
 +      "missing_check_failed": "檢查維護缺口失敗",
 +      "batch_action_tag": "批次更換標籤",
++      "tag_custom_unavailable": "此自訂來源目前無法使用或不提供標籤，請檢查啟用和驗證狀態。",
++      "tag_metatube_unavailable": "此 MetaTube 來源目前無法使用，請檢查連線並重新整理來源清單。",
 +      "batch_action_rename": "依來源統一命名",
 +      "batch_custom_unsupported": "自訂來源不支援{action}，請改用單片重刮",
 +      "batch_unknown_source": "未知來源",
@@ -34388,6 +34647,151 @@ HcmV?d00001
          const json = await resp.json();
  
          if (json.success && json.data && json.data.length > 0) {
+--- a/web/static/js/pages/settings/source-probe-logic.js
++++ b/web/static/js/pages/settings/source-probe-logic.js
+@@ -8,6 +8,9 @@
+ 
+ export const REASON_KEY_MAP = {
+     ok: 'settings.sources.probe_reason_ok',
++    http_reachable: 'settings.sources.probe_reason_http_reachable',
++    body_truncated: 'settings.sources.probe_reason_body_truncated',
++    mobile_verifier: 'settings.sources.probe_reason_mobile_verifier',
+     cf_challenge: 'settings.sources.probe_reason_cf_challenge',
+     http_status: 'settings.sources.probe_reason_http_status',
+     app_rejected: 'settings.sources.probe_reason_app_rejected',
+@@ -31,6 +34,8 @@
+ 
+ export const STATE_KEY_MAP = {
+     ok: 'settings.sources.probe_state_ok',
++    reachable: 'settings.sources.probe_state_reachable',
++    unverified: 'settings.sources.probe_state_unverified',
+     blocked: 'settings.sources.probe_state_blocked',
+     unreachable: 'settings.sources.probe_state_unreachable',
+     skipped: 'settings.sources.probe_state_skipped',
+@@ -43,7 +48,7 @@
+ 
+ /** 設定快照鍵（字串，供 $watch 按值比較）：Proxy 欄(trim)、範圍、啟用 id 集合(排序，與膠囊順序無關)。 */
+ export function buildProbeKey(proxyUrl, proxyScope, sources) {
+-    const ids = sources.filter((s) => s.enabled).map((s) => s.id).sort();
++    const ids = pickProbeIds(sources).sort();
+     return JSON.stringify([String(proxyUrl ?? '').trim(), proxyScope, ids]);
+ }
+ 
+@@ -60,7 +65,8 @@
+     for (const r of Object.values(results || {})) {
+         if (r.state === 'skipped') continue;
+         total += 1;
+-        if (r.state === 'ok') ok += 1;
++        // The existing summary shows how many endpoints were reachable.
++        if (r.state === 'ok' || r.state === 'reachable') ok += 1;
+     }
+     return { ok, total };
+ }
+@@ -69,6 +75,8 @@
+ 
+ export const PROBE_ICON_MAP = {
+     ok: 'bi-check-circle-fill',
++    reachable: 'bi-globe',
++    unverified: 'bi-question-circle',
+     blocked: 'bi-exclamation-triangle-fill',
+     unreachable: 'bi-x-octagon-fill',
+     skipped: 'bi-dash-circle',
+@@ -81,7 +89,7 @@
+     jp_ip: 'settings.sources.probe_advice_jp_ip',
+ };
+ 
+-/** 結果 → 檢視資料；非四態回 null（不折成任何一態，BE-DATA-11）。 */
++/** 結果 → 檢視資料；未知狀態回 null（不折成任何一態，BE-DATA-11）。 */
+ export function describeProbe(result) {
+     const r = result || {};
+     if (!Object.hasOwn(PROBE_ICON_MAP, r.state)) return null;
+@@ -92,6 +100,6 @@
+         reasonKey: REASON_KEY_MAP[r.reason] ?? REASON_KEY_GENERIC,
+         status: Number.isInteger(r.status) ? r.status : null,
+         adviceKey: ADVICE_KEY_MAP[r.advice] ?? null,
+-        host: (r.state === 'blocked' || r.state === 'unreachable') && r.host ? String(r.host) : null,
++        host: r.host ? String(r.host) : null,
+     };
+ }
+--- a/web/static/js/pages/settings/state-source-probe.js
++++ b/web/static/js/pages/settings/state-source-probe.js
+@@ -7,6 +7,12 @@
+     pickProbeIds,
+     summarizeProbe,
+ } from '@/settings/source-probe-logic.js';
++
++function formatCheckTime(seconds) {
++    if (!Number.isFinite(seconds) || seconds <= 0) return '';
++    const date = new Date(seconds * 1000);
++    return Number.isFinite(date.getTime()) ? date.toLocaleString() : '';
++}
+ 
+ /**
+  * 測試連線分片（163b-T4a，CD-8）。
+@@ -38,9 +44,25 @@
+             const d = describeProbe(this.srcProbeResults[id]);
+             if (!d) return '';
+             const state = window.t(d.stateKey);
+-            const reason = (d.reasonKey === REASON_KEY_MAP.http_status && d.status !== null)
+-                ? window.t(REASON_KEY_HTTP_STATUS_CODE, { status: d.status })
+-                : window.t(d.reasonKey);
++            let reason = window.t(d.reasonKey);
++            if (d.status !== null) {
++                reason = d.reasonKey === REASON_KEY_MAP.http_status
++                    ? window.t(REASON_KEY_HTTP_STATUS_CODE, { status: d.status })
++                    : `${reason} (HTTP ${d.status})`;
++            }
++            if (d.reasonKey === REASON_KEY_MAP.self_hosted && this.metatubeConnected) {
++                const src = this.sources.find(s => s.id === id);
++                if (src?.retryable) reason += ' · ' + window.t('settings.sources.mt_retry_label', { name: 'MetaTube' });
++                const when = formatCheckTime(src?.checked_at);
++                if (when) {
++                    const key = src.available ? 'settings.sources.mt_last_success' : 'settings.sources.mt_last_failure';
++                    reason += ' · ' + window.t(key, { when });
++                }
++            }
++            const detail = formatCheckTime(this.srcProbeResults[id].last_detail_at);
++            const image = formatCheckTime(this.srcProbeResults[id].last_image_at);
++            if (detail) reason += ' · ' + window.t('settings.sources.probe_last_detail', { when: detail });
++            if (image) reason += ' · ' + window.t('settings.sources.probe_last_image', { when: image });
+             const advice = d.adviceKey ? window.t(d.adviceKey) : '';
+             if (d.host && d.adviceKey) {
+                 return window.t('settings.sources.probe_line_host_advice', { state, host: d.host, reason, advice });
+@@ -78,6 +100,13 @@
+         async runSrcProbe() {
+             this.clearSrcProbe();
+             const gen = this.srcProbeGen;
++            const key = this.srcProbeKey;
++            const stale = () => {
++                if (!acceptProbeResponse(gen, this.srcProbeGen)) return true;
++                if (key === this.srcProbeKey) return false;
++                this.clearSrcProbe();
++                return true;
++            };
+             this.srcProbeStatus = 'running';
+             const ids = pickProbeIds(this.sources);
+             try {
+@@ -92,15 +121,15 @@
+                 });
+                 if (!res.ok) throw new Error('probe http ' + res.status);
+                 const data = await res.json();
+-                if (!acceptProbeResponse(gen, this.srcProbeGen)) return;
+-                if (!data || typeof data.results !== 'object' || data.results === null) {
++                if (stale()) return;
++                if (!data?.results || typeof data.results !== 'object' || Array.isArray(data.results) ||
++                    ids.some(id => !describeProbe(data.results[id]))) {
+                     throw new Error('probe response missing results');
+                 }
+-                this.srcProbeResults = data.results;
++                this.srcProbeResults = Object.fromEntries(ids.map(id => [id, data.results[id]]));
+                 this.srcProbeStatus = 'idle';
+             } catch (e) {
+-                const stale = !acceptProbeResponse(gen, this.srcProbeGen);
+-                if (stale) return;
++                if (stale()) return;
+                 this.srcProbeResults = {};
+                 this.srcProbeStatus = 'idle';
+                 this.showToast(window.t('settings.sources.probe_failed'), 'error');
 --- a/web/static/js/pages/settings/state-config.js
 +++ b/web/static/js/pages/settings/state-config.js
 @@ -1,15 +1,22 @@
@@ -34549,7 +34953,17 @@ HcmV?d00001
          // 95a-T8: filename 膠囊編輯器收斂式 hydrate 就緒旗標（響應式鏡像，供 x-effect 追蹤；
          // naming.ready 是 closure 布林、非響應式，x-effect 追不到）。loadConfig 開頭重設 false、
          // form 設妥後翻 true；由 hydrateFilenameEditor() 讀取觸發 reactive 補載。
-@@ -204,11 +207,45 @@
+@@ -171,7 +174,8 @@
+         probeProgress: 0,          // number of providers probed so far
+         probeTotal: 30,            // total providers expected (updated from /status)
+         probeDone: true,           // false while background probe is running
+-        _probeInterval: null,      // interval handle for probe polling
++        _probeTimer: null,
++        _mtStatusGen: 0,
+ 
+         // 無碼模式 transient off-hint（EC-2：off 不自動重開有碼，僅提示使用者手動重啟）
+         showUncensoredOffHint: false,
+@@ -204,11 +208,45 @@
          },
  
          // ===== Computed Properties =====
@@ -34596,7 +35010,7 @@ HcmV?d00001
          },
  
          // 命名預覽（依 data 套範例值）。誠實反映後端空值行為（U-A2）：空變數 → 空字串，
-@@ -299,7 +336,7 @@
+@@ -299,7 +337,7 @@
              const censored = this.sources.filter(s => this.CENSORED_SOURCES.includes(s.id));
              return censored.length > 0 && censored.every(s => !s.enabled);
          },
@@ -34605,7 +35019,7 @@ HcmV?d00001
          // setter(false) = NO-OP + transient hint（EC-2：off 不自動重開有碼，由使用者手動重啟任一有碼 pill）。
          set uncensoredMode(v) {
              if (v === true) {
-@@ -308,7 +345,6 @@
+@@ -308,7 +346,6 @@
                          s.enabled = false;
                      }
                  });
@@ -34613,7 +35027,16 @@ HcmV?d00001
              } else {
                  this._flashUncensoredOffHint();
              }
-@@ -344,15 +380,15 @@
+@@ -332,7 +369,7 @@
+ 
+         // metatube 已啟用但不可用 = 「斷線」（灰化 + 刪除線 + m 角標 + click toast；§2.4 / EC-9）。
+         isDisconnectedMetatube(src) {
+-            return src.type === 'metatube' && src.enabled && !src.available;
++            return src.type === 'metatube' && src.enabled && !src.available && !src.retryable;
+         },
+ 
+         // data-enabled="false"（刪除線/slash/dashed）視覺：manual_only → muted；斷線 → false。
+@@ -344,15 +381,15 @@
  
          // ===== Lifecycle =====
          init() {
@@ -34632,7 +35055,7 @@ HcmV?d00001
  
              this.loadConfig().then(() => {
                  // B1: init scanner link state after config loaded
-@@ -389,108 +425,110 @@
+@@ -389,108 +426,110 @@
          },
  
          // ===== Methods =====
@@ -34844,7 +35267,7 @@ HcmV?d00001
              try {
                  const resp = await fetch('/api/config/focal-device/disabled', {
                      method: 'PUT',
-@@ -498,51 +536,14 @@
+@@ -498,51 +537,14 @@
                      body: JSON.stringify({ value: disabled })
                  });
                  const result = await resp.json();
@@ -34903,7 +35326,7 @@ HcmV?d00001
          // 90c-T5: 全域模式切換破壞性 confirm ─────────────────────────────────────
          // 攔截 external_manager segmented button：即時 fetch 判離線來源 → 有則跳破壞性
          // confirm（消費 T4 POST /api/config/switch-external-manager）→ 成功後同步三處。
-@@ -647,26 +648,13 @@
+@@ -647,26 +649,14 @@
              this.pendingRewriteCount = 0;
          },
  
@@ -34923,6 +35346,7 @@ HcmV?d00001
 -        },
 -
          async loadConfig() {
++            this.stopProbePolling();
              // 鎖定表單（載入期間不可操作）
              this._configLoading = true;
 +            this._configError = '';
@@ -34932,7 +35356,7 @@ HcmV?d00001
              // 95a-T8: 對稱重設 hydrate 旗標（reset 設定 / 重跑 loadConfig 時需重新 hydrate，
              // 否則 one-shot 會擋住 filename editor 的重新載入）。
              this.namingConfigReady = false;
-@@ -683,7 +671,6 @@
+@@ -683,7 +673,6 @@
                  const resp = await fetch('/api/config');
                  const result = await resp.json();
                  if (result.success) {
@@ -34940,7 +35364,7 @@ HcmV?d00001
                      const config = result.data;
  
                      // Search
-@@ -714,10 +701,38 @@
+@@ -714,10 +703,38 @@
                      this.form.openaiModel = config.translate.openai?.model || 'gpt-4o-mini';
                      this.openaiUseCustomModel = config.translate.openai?.use_custom_model || false;
  
@@ -34979,7 +35403,7 @@ HcmV?d00001
  
                      // 自動測試 Gemini（如果有 API Key 且是 gemini provider）
                      if (config.translate.gemini?.api_key && config.translate.provider === 'gemini') {
-@@ -768,66 +783,36 @@
+@@ -768,66 +785,36 @@
                      this.form.strmRules = Object.entries(config.scraper?.strm_path_mappings || {})
                          .map(([local, remote]) => ({ local, remote }));
  
@@ -35060,7 +35484,7 @@ HcmV?d00001
  
                      // Sources（61c-2）：讀 config.sources 段填入 unified scope。
                      // FIELD-NAME TRAP：後端用 display_name_key / display_name_raw；
-@@ -850,12 +835,11 @@
+@@ -850,12 +837,11 @@
                              available: s.available ?? (s.type !== 'metatube'),  // builtins default available; metatube waits for /status
                          }))
                          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -35075,7 +35499,7 @@ HcmV?d00001
                      // 解鎖表單（config hydrate 完成）
                      this._configLoading = false;
  
-@@ -875,6 +859,7 @@
+@@ -875,6 +861,7 @@
  
                      // Hydrate metatube fields from config + /status (CD-63b-3)
                      this.metatubeEnabled = config.metatube?.enabled || false;
@@ -35083,7 +35507,7 @@ HcmV?d00001
                      this.metatubeServerUrl = config.metatube?.url || '';
                      this.metatubeToken = config.metatube?.token || '';
                      this.metatubeLanMode = !!config.metatube?.allow_lan;   // hydrate LAN opt-in so re-connect doesn't fail SSRF (Codex P2)
-@@ -886,9 +871,18 @@
+@@ -886,9 +873,18 @@
                      if (ollamaUrl && config.translate.provider === 'ollama') {
                          this.loadOllamaModels(ollamaUrl, ollamaModel);  // 不 await
                      }
@@ -35102,7 +35526,7 @@ HcmV?d00001
              } finally {
                  this._configLoading = false;
              }
-@@ -921,60 +915,47 @@
+@@ -921,60 +917,47 @@
              }
          },
  
@@ -35203,7 +35627,7 @@ HcmV?d00001
              try {
                  // 先載入現有設定
                  const currentResp = await fetch('/api/config');
-@@ -983,10 +964,11 @@
+@@ -983,10 +966,11 @@
                      this.showToast(window.t('settings.toast.load_current_failed'), 'error');
                      return false;
                  }
@@ -35216,7 +35640,7 @@ HcmV?d00001
                  // 90c-T6: 存前「已持久化」的 strm 映射（authoritative：剛 GET 的 config.json）。
                  // PUT 成功後與新映射比對，判定「這次儲存是否改動了路徑規則」→ 才提示改寫既有 strm。
                  const prevStrmMappings = JSON.stringify(config.scraper?.strm_path_mappings || {});
-@@ -999,62 +981,30 @@
+@@ -999,62 +983,30 @@
                  // 格式化呼叫）仍會消費它，繞過 folder_ok=false 契約建出 suffix-specific 資料夾。
                  // load 端（:628-630）已用 normalizeFolderLayers 剝除，此處對齊同一 helper +
                  // 同一 folderExcluded 推導（SSOT this.formatVariables），避免兩條剝除邏輯漂移。
@@ -35293,7 +35717,7 @@ HcmV?d00001
                              .filter(r => r.local.trim() && (r.remote || '').trim())
                              .map(r => [r.local.trim(), r.remote.trim()])
                      ),
-@@ -1063,84 +1013,93 @@
+@@ -1063,84 +1015,93 @@
                  // 更新 search
                  config.search = {
                      ...config.search,
@@ -35443,7 +35867,7 @@ HcmV?d00001
  
                  const resp = await fetch('/api/config', {
                      method: 'PUT',
-@@ -1148,17 +1107,54 @@
+@@ -1148,17 +1109,54 @@
                      body: JSON.stringify(config)
                  });
                  const result = await resp.json();
@@ -35506,7 +35930,7 @@ HcmV?d00001
                          this._triggerThumbClear();
                      }
                      // 90c-T6: strm 路徑規則「實際變更」且為 media-server 模式 → dry-run 計數；
-@@ -1166,7 +1162,7 @@
+@@ -1166,7 +1164,7 @@
                      //（count==0）→ 不提示（規則已存，僅未改寫既有 strm）。
                      const strmChanged =
                          prevStrmMappings !== JSON.stringify(config.scraper?.strm_path_mappings || {});
@@ -35515,7 +35939,7 @@ HcmV?d00001
                          try {
                              const dryResp = await fetch('/api/config/rewrite-strm?dry_run=true', { method: 'POST' });
                              const dryResult = await dryResp.json();
-@@ -1185,18 +1181,20 @@
+@@ -1185,18 +1183,20 @@
                              this.showToast(window.t('settings.scraper.strm_mapping.rewrite_failed'), 'error');
                          }
                      }
@@ -35547,7 +35971,7 @@ HcmV?d00001
                  }
                  return saved;
              } catch (e) {
-@@ -1249,9 +1247,9 @@
+@@ -1249,9 +1249,9 @@
          },
  
          // ===== Thumbnail Cache Toggle Handler + Disable Modal (71b-T2) =====
@@ -35559,7 +35983,7 @@ HcmV?d00001
          async onThumbCacheToggleChange() {
              // x-model 已先翻值 → 進來時 form.thumbnailCacheEnabled 已是使用者撥到的新值。
              if (this.form.thumbnailCacheEnabled !== true) {
-@@ -1267,10 +1265,8 @@
+@@ -1267,10 +1267,8 @@
              }
              // persisted 已 true（未存的 OFF 後撥回 ON）：不開 modal，讓 toggle 照常變 true。
              if (this.savedState?.thumbnailCacheEnabled === true) return;
@@ -35571,7 +35995,7 @@ HcmV?d00001
          },
  
          // 71b-T2: 關閉確認取消 → 關 modal、toggle 維持 true（保持啟用）；不存檔、不清快取。
-@@ -1278,13 +1274,10 @@
+@@ -1278,13 +1276,10 @@
              this.thumbCacheDisableConfirmOpen = false;
          },
  
@@ -35586,7 +36010,7 @@ HcmV?d00001
          },
  
          // ===== 命名區膠囊編輯器（feature/95 Part A）=====
-@@ -1518,7 +1511,7 @@
+@@ -1518,7 +1513,7 @@
          },
  
          // Builtin：原地翻轉 enabled（膠囊留 Active Row、停用 = inline 刪除線）。
@@ -35595,7 +36019,7 @@ HcmV?d00001
          toggleBuiltin(id) {
              const s = this.sources.find(x => x.id === id);
              if (!s || s.type !== 'builtin') return;
-@@ -1527,7 +1520,6 @@
+@@ -1527,7 +1522,6 @@
                  return;
              }
              s.enabled = !s.enabled;
@@ -35603,7 +36027,16 @@ HcmV?d00001
          },
  
          // Promote：Parts Bin → Active Row（enabled=true）。cap 檢查。splice 移到陣列末尾
-@@ -1555,7 +1547,6 @@
+@@ -1541,7 +1535,7 @@
+                 return;
+             }
+             // probe-failed 灰（US9）：connected 但此源測不到 → 非阻塞警告 + 繼續 promote（不擋）
+-            if (s.available === false) {
++            if (s.available === false && !s.retryable) {
+                 this.showToast(window.t('settings.sources.mt_promote_unavailable_warning'), 'warning');
+                 // 不 return — promote 繼續（可逆操作，符合 prd 非破壞性 toast 規則）
+             }
+@@ -1555,7 +1549,6 @@
                  const [moved] = this.sources.splice(idx, 1);
                  this.sources.push(moved);
              }
@@ -35611,7 +36044,7 @@ HcmV?d00001
          },
  
          // Demote：Active Row → Parts Bin（enabled=false）。
-@@ -1563,7 +1554,6 @@
+@@ -1563,7 +1556,6 @@
              const s = this.sources.find(x => x.id === id);
              if (!s || s.type !== 'metatube') return;
              s.enabled = false;
@@ -35619,10 +36052,146 @@ HcmV?d00001
          },
  
          // 斷線 metatube 點擊：toast 提示重連，無 state mutation（EC-9）。
-@@ -1682,41 +1672,6 @@
+@@ -1595,12 +1587,13 @@
+                 const body = { url: this.metatubeServerUrl.trim(), token: this.metatubeToken.trim(), allow_lan: this.metatubeLanMode };
+                 const resp = await fetch('/api/settings/metatube/connect', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+                 const result = await resp.json();
+-                if (result.success) {
+-                    this.sources.forEach(s => { if (s.type === 'metatube') s.available = true; });
++                if (resp.ok && result.success) {
+                     await this.loadConfig();
+-                    this.metatubeConnected = true;
++                    if (!this.metatubeConnected) {
++                        this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
++                        return;
++                    }
+                     this.showToast(window.t('settings.sources.mt_connect_success_toast', { count: result.provider_count }), 'success');
+-                    this.startProbePolling();
+                 } else {
+                     this.showToast(window.t('settings.sources.mt_connect_failed', { error: result.error }), 'error');
+                 }
+@@ -1612,109 +1605,82 @@
+         },
+ 
+         async metatubeDisconnect() {
++            this.stopProbePolling();
++            const gen = this._mtStatusGen;
+             try {
+-                await fetch('/api/settings/metatube/disconnect', { method: 'POST' });
+-            } catch (_e) { /* ignore network error; proceed to local reset */ }
+-            this.metatubeConnected = false;
+-            this.sources.forEach(s => { if (s.type === 'metatube') s.available = false; });
+-            this.stopProbePolling();
++                const r = await fetch('/api/settings/metatube/disconnect', { method: 'POST' });
++                if (!r.ok || !(await r.json()).success) throw new Error('disconnect failed');
++                if (gen === this._mtStatusGen) this.applyMetatubeStatus({ connected: false });
++            } catch (_e) {
++                if (gen !== this._mtStatusGen) return;
++                this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
++                await this.hydrateMetatubeStatus();
++            }
+         },
+ 
+         // 編輯：回 idle 連線表單（保留 url/token 供修改），不動 enabled。
+         metatubeEdit() {
+-            this.metatubeConnected = false;
++            this.stopProbePolling();
++            this.applyMetatubeStatus({ connected: false });
+         },
+ 
+         // ─── Probe polling helpers (CD-63b-3 / CD-63b-4) ───────────────
+ 
+         // Re-trigger a full probe (retest button — CD-63b-4 B1).
+         async metatubeRetest() {
++            if (!this.metatubeConnected || !this.probeDone) return;
++            this.stopProbePolling();
++            const gen = this._mtStatusGen;
++            this.probeDone = false;
+             try {
+-                await fetch('/api/settings/metatube/test', { method: 'POST' });
+-                this.startProbePolling();
++                const r = await fetch('/api/settings/metatube/test', { method: 'POST' });
++                if (!r.ok || !(await r.json()).success) throw new Error('retest failed');
++                if (gen === this._mtStatusGen) await this.hydrateMetatubeStatus();
+             } catch (_e) {
++                if (gen !== this._mtStatusGen) return;
++                this.probeDone = true;
+                 this.showToast(window.t('settings.sources.mt_connect_network_error'), 'error');
              }
          },
  
+-        startProbePolling() {
+-            this.probeDone = false; this.probeProgress = 0;
+-            if (this._probeInterval) clearInterval(this._probeInterval);
+-            this._probeInterval = setInterval(async () => {
+-                try {
+-                    const r = await fetch('/api/settings/metatube/status');
+-                    const s = await r.json();
+-                    this.probeProgress = s.probe_progress ?? 0;
+-                    this.probeTotal = s.providers?.length ?? 30;
+-                    this.probeDone = s.probe_done ?? false;
+-                    if (s.providers) {
+-                        s.providers.forEach(p => {
+-                            const src = this.sources.find(x => x.id === p.id);
+-                            if (src) src.available = p.available;
+-                        });
+-                    }
+-                    if (this.probeDone) { clearInterval(this._probeInterval); this._probeInterval = null; }
+-                } catch (_e) { clearInterval(this._probeInterval); this._probeInterval = null; this.probeDone = true; }
+-            }, 500);
+-        },
+-
+         stopProbePolling() {
+-            if (this._probeInterval) { clearInterval(this._probeInterval); this._probeInterval = null; }
++            ++this._mtStatusGen;
++            clearTimeout(this._probeTimer);
++            this._probeTimer = null;
+             this.probeDone = true;
+         },
+ 
+-        // ─── Hydrate metatube runtime state from /status ──────────────
++        applyMetatubeStatus(status) {
++            this.metatubeConnected = !!status.connected;
++            const providers = new Map((status.providers || []).map(p => [p.id, p]));
++            this.probeDone = status.probe_done ?? true;
++            this.probeProgress = status.probe_progress ?? 0;
++            this.probeTotal = providers.size;
++            for (const src of this.sources) {
++                if (src.type !== 'metatube') continue;
++                const p = this.metatubeConnected && providers.get(src.id);
++                src.available = !!p?.available;
++                src.retryable = !!p?.retryable;
++                src.checked_at = p?.checked_at ?? null;
++            }
++        },
++
++        // One request at a time. Discard responses after a disconnect or reload.
+         async hydrateMetatubeStatus() {
++            clearTimeout(this._probeTimer);
++            const gen = ++this._mtStatusGen;
+             try {
+                 const r = await fetch('/api/settings/metatube/status');
+-                const s = await r.json();
+-                this.metatubeConnected = !!s.connected;
+-                if (s.providers) {
+-                    s.providers.forEach(p => {
+-                        const src = this.sources.find(x => x.id === p.id);
+-                        if (src) src.available = p.available;
+-                    });
++                if (!r.ok) throw new Error('status failed');
++                const status = await r.json();
++                if (gen !== this._mtStatusGen) return;
++                this.applyMetatubeStatus(status);
++                if (this.metatubeConnected && !this.probeDone) {
++                    this._probeTimer = setTimeout(() => this.hydrateMetatubeStatus(), 500);
+                 }
+-                this.probeDone = s.probe_done ?? true;
+-                this.probeProgress = s.probe_progress ?? 0;
+             } catch (_e) {
+-                this.metatubeConnected = false;
+-            }
+-        },
+-
 -        // ─── Toggle callback (CD-63b-3) ───────────────────────────────
 -        async onMetatubeEnabledChange() {
 -            if (!this.metatubeEnabled && this.metatubeConnected) {
@@ -35656,12 +36225,12 @@ HcmV?d00001
 -            });
 -            this.sources = [...this.sources, ...mock];
 -            this.metatubeEnabled = true;
--        },
--
++                if (gen === this._mtStatusGen) this.applyMetatubeStatus({ connected: false });
++            }
+         },
+ 
          // 全開：builtin 先（依序），到 cap 即 break；不碰 metatube / manual_only。
-         enableAllToCap() {
-             for (const s of this.sources) {
-@@ -1725,7 +1680,6 @@
+@@ -1725,7 +1691,6 @@
                  if (this.enabledCount >= MAX_ENABLED_SOURCES) break;
                  s.enabled = true;
              }
@@ -35669,7 +36238,7 @@ HcmV?d00001
          },
  
          _flashCapAlert() {
-@@ -1749,8 +1703,8 @@
+@@ -1749,8 +1714,8 @@
          },
          onDragEnd() { this.draggingId = null; this.dropTargetId = null; },
          onDragOver(e, id) {
@@ -35680,7 +36249,7 @@ HcmV?d00001
              if (!this.draggingId || this.draggingId === id) return;
              const target = this.sources.find(x => x.id === id);
              if (!target || !this.isDraggable(target)) return;
-@@ -1771,7 +1725,6 @@
+@@ -1771,7 +1736,6 @@
              const insertAt = srcIdx < tgtIdx ? tgtIdx - 1 : tgtIdx;
              this.sources.splice(insertAt, 0, moved);
              this.onDragEnd();
@@ -35688,7 +36257,7 @@ HcmV?d00001
          },
  
          // ═══════════════════════════════════════════════════════════════
-@@ -1785,9 +1738,8 @@
+@@ -1785,9 +1749,8 @@
              if (!src) return;
              if (!this.isDraggable(src)) { this.clickActiveRowPill(src); return; }
              if (this._grabbedId === src.id) {
@@ -35699,7 +36268,7 @@ HcmV?d00001
              } else {
                  this._grabbedId = src.id;
              }
-@@ -1807,11 +1759,10 @@
+@@ -1807,11 +1770,10 @@
              this.sources.splice(targetIdx, 0, moved);
          },
  
@@ -42681,7 +43250,20 @@ HcmV?d00001
              <div class="settings-card-header"><i class="bi bi-collection"></i> {{ t('settings.tabs.sources') }}</div>
              <div class="card-body">
  
-@@ -282,6 +198,8 @@
+@@ -275,6 +191,12 @@
+                             </div>
+                         </div>
+                         <div class="settings-sources-batchbar-right">
++                            <button type="button" class="btn btn-sm btn-outline" id="metatubeRetestBtn"
++                                    x-cloak x-show="metatubeConnected" @click="metatubeRetest()"
++                                    :disabled="!probeDone || metatubeConnecting">
++                                MetaTube · <span x-show="probeDone">{{ t('settings.sources.mt_retest_btn') }}</span>
++                                <span x-show="!probeDone">{{ t('settings.status.testing') }}</span>
++                            </button>
+                             <button type="button" class="btn btn-sm btn-outline" id="sourcesProbeBtn"
+                                     @click="runSrcProbe()"
+                                     :disabled="srcProbeStatus === 'running'">
+@@ -282,6 +204,8 @@
                                  <span x-show="srcProbeStatus !== 'running'">{{ t('settings.sources.probe_btn') }}</span>
                                  <span x-show="srcProbeStatus === 'running'">{{ t('settings.status.testing') }}</span>
                              </button>
@@ -42690,7 +43272,7 @@ HcmV?d00001
                              <small class="settings-sources-probe-summary" aria-live="polite"
                                     x-show="srcProbeSummary.total > 0" x-cloak
                                     x-text="window.t('settings.sources.probe_summary', { ok: srcProbeSummary.ok, total: srcProbeSummary.total })"></small>
-@@ -469,177 +387,73 @@
+@@ -469,177 +393,73 @@
                          <span>{{ t('settings.sources.warn_all_disabled') }}</span>
                      </div>
  
@@ -42928,7 +43510,7 @@ HcmV?d00001
                          <label class="row-label">
                              {{ t('settings.search.favorite_folder_label') }}
                              <small class="settings-hint">{{ t('settings.search.favorite_folder_hint') }}</small>
-@@ -649,7 +463,7 @@
+@@ -649,7 +469,7 @@
                              <div class="variable-input-group" style="position:relative;">
                                  <input type="text" class="input input-bordered input-sm flex-1" id="searchFavoriteFolder"
                                      x-model="form.searchFavoriteFolder"
@@ -42937,7 +43519,7 @@ HcmV?d00001
                                  <button type="button"
                                      class="btn btn-sm btn-outline"
                                      :title="t('settings.favorite_folder.pick_from_scanner')"
-@@ -691,6 +505,359 @@
+@@ -691,6 +511,359 @@
                          </div>
                      </div>
  
@@ -43297,7 +43879,7 @@ HcmV?d00001
                      <!-- 翻譯三引擎（Ollama/Gemini/OpenAI-compat 完整欄位） -->
                      <div class="settings-form-group">
                          <label class="settings-label">
-@@ -702,8 +869,7 @@
+@@ -702,8 +875,7 @@
                      </div>
  
                      <!-- 翻譯選項 (動態顯示) -->
@@ -43307,7 +43889,7 @@ HcmV?d00001
                          <div class="settings-form-row">
                              <label class="row-label">{{ t('settings.translate.provider_label') }}</label>
                              <select class="select select-bordered select-sm" id="translateProvider"
-@@ -712,6 +878,7 @@
+@@ -712,6 +884,7 @@
                                  <option value="ollama">Ollama{{ t('settings.translate.ollama_local') }}</option>
                                  <option value="gemini">Gemini{{ t('settings.translate.gemini_cloud') }}</option>
                                  <option value="claude">Claude{{ t('settings.translate.claude_cloud') }}</option>
@@ -43315,7 +43897,7 @@ HcmV?d00001
                                  <option value="openai" x-text="t('settings.translate.openai_compatible')">OpenAI Compatible</option>
                              </select>
                          </div>
-@@ -719,7 +886,7 @@
+@@ -719,7 +892,7 @@
                          <!-- Ollama 設定 -->
                          <div id="ollamaFields" x-show="form.translateProvider === 'ollama'">
                              <div class="settings-form-row">
@@ -43324,7 +43906,7 @@ HcmV?d00001
                                  <div class="flex-1 flex flex-col gap-1">
                                      <div class="variable-input-group">
                                          <input type="text" class="input input-bordered input-sm flex-1" id="ollamaUrl"
-@@ -740,16 +907,18 @@
+@@ -740,16 +913,18 @@
                              </div>
  
                              <div class="settings-form-row">
@@ -43350,7 +43932,7 @@ HcmV?d00001
                                          <button class="btn btn-sm btn-outline" type="button" id="testModelBtn"
                                              @click="testModel()" title="{{ t('settings.translate.test_model_title') }}"
                                              :disabled="!form.translateEnabled || testModelLoading">
-@@ -767,6 +936,13 @@
+@@ -767,6 +942,13 @@
  
                          <!-- Gemini 設定 (初始隱藏) -->
                          <div id="geminiFields" x-show="form.translateProvider === 'gemini'">
@@ -43364,7 +43946,7 @@ HcmV?d00001
                              <div class="settings-form-row">
                                  <label class="row-label">API Key</label>
                                  <div class="flex-1 flex flex-col gap-1">
-@@ -810,16 +986,11 @@
+@@ -810,16 +992,11 @@
                                  <label class="row-label">{{ t('settings.translate.model_label') }}</label>
                                  <div class="flex-1 flex flex-col gap-1">
                                      <div class="variable-input-group">
@@ -43384,7 +43966,7 @@ HcmV?d00001
                                              <span x-show="testGeminiTranslateLoading" class="loading loading-spinner loading-sm"></span>
                                              <template x-if="!testGeminiTranslateLoading">
                                                  <i class="bi bi-chat-dots"></i>
-@@ -834,6 +1005,13 @@
+@@ -834,6 +1011,13 @@
  
                          <!-- Claude 設定 -->
                          <div id="claudeFields" x-show="form.translateProvider === 'claude'" x-cloak>
@@ -43398,7 +43980,7 @@ HcmV?d00001
                              <div class="settings-form-row">
                                  <label class="row-label">API Key</label>
                                  <div class="flex-1 flex flex-col gap-1">
-@@ -873,16 +1051,11 @@
+@@ -873,16 +1057,11 @@
                                  <label class="row-label">{{ t('settings.translate.model_label') }}</label>
                                  <div class="flex-1 flex flex-col gap-1">
                                      <div class="variable-input-group">
@@ -43418,7 +44000,7 @@ HcmV?d00001
                                              <span x-show="testingClaudeTranslate" class="loading loading-spinner loading-sm"></span>
                                              <template x-if="!testingClaudeTranslate">
                                                  <i class="bi bi-chat-dots"></i>
-@@ -895,11 +1068,63 @@
+@@ -895,11 +1074,63 @@
                              </div>
                          </div>
  
@@ -43483,7 +44065,7 @@ HcmV?d00001
                                  <div class="flex-1 flex flex-col gap-1">
                                      <div class="variable-input-group">
                                          <input type="text" class="input input-bordered input-sm flex-1"
-@@ -979,344 +1204,331 @@
+@@ -979,344 +1210,331 @@
                              </div>
                          </div>
                      </div>
@@ -44137,7 +44719,7 @@ HcmV?d00001
  
                      <!-- 顯示表格與清單（TASK-133b-T1） -->
                      <div class="settings-form-row">
-@@ -1381,7 +1593,7 @@
+@@ -1381,7 +1599,7 @@
                                  <option value="120">120</option>
                                  <option value="0">{{ t('settings.gallery.all') }}</option>
                              </select>
@@ -44146,7 +44728,7 @@ HcmV?d00001
                          </div>
                      </div>
  
-@@ -1433,67 +1645,19 @@
+@@ -1433,67 +1651,19 @@
                                          </button>
                                      </template>
                                  </div>
@@ -44221,7 +44803,7 @@ HcmV?d00001
            <div class="card mb-4">
              <div class="settings-card-header"><i class="bi bi-sliders"></i> {{ t('settings.section.system') }}</div>
              <div class="card-body">
-@@ -1506,26 +1670,37 @@
+@@ -1506,26 +1676,37 @@
                              <option value="showcase">{{ t('nav.showcase') }}</option>
                          </select>
                      </div>
@@ -44277,7 +44859,7 @@ HcmV?d00001
                      </div>
                      <hr class="my-3">
  
-@@ -1543,14 +1718,30 @@
+@@ -1543,14 +1724,30 @@
              </div>
            </div>
          </section><!-- /sec-system -->
@@ -44315,7 +44897,7 @@ HcmV?d00001
  
      <!-- Dirty Check Modal -->
      <dialog class="modal fluent-modal"
-@@ -1629,38 +1820,6 @@
+@@ -1629,38 +1826,6 @@
          </div>
      </dialog>
  
@@ -44354,7 +44936,7 @@ HcmV?d00001
      <!-- 90c-T5: 全域模式切換（破壞性重設）Confirm Modal -->
      <dialog class="modal fluent-modal"
              :class="{ 'modal-open': switchModeConfirmOpen }"
-@@ -1709,20 +1868,13 @@
+@@ -1709,20 +1874,13 @@
      </dialog>
  
  <!-- Toast 容器（Alpine controlled）-->

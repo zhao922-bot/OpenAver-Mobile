@@ -21,6 +21,35 @@ enum MetadataField {
 
 typedef SourceSelection = Map<MetadataField, ({String id, String label})>;
 
+Future<Map<MetadataField, Map<String, String>>> loadMetadataSources(
+  ApiClient api,
+  AppStrings strings, {
+  List<MetadataField> fields = MetadataField.values,
+}) async {
+  final response = await api.getJson('$metadataBackfillPath/sources');
+  final sources = response['sources'];
+  if (response['success'] != true || sources is! Map) {
+    throw FormatException(
+      response['error']?.toString() ?? strings.invalidSourceList,
+    );
+  }
+  final options = <MetadataField, Map<String, String>>{};
+  for (final field in fields) {
+    final rows = sources[field.name];
+    if (rows is! List) throw FormatException(strings.invalidSourceList);
+    options[field] = {
+      for (final row in rows)
+        if (row case {'id': final String id, 'label': final String label}
+            when id.trim().isNotEmpty &&
+                id == id.trim() &&
+                id.toLowerCase() != 'auto' &&
+                label.trim().isNotEmpty)
+          id: label,
+    };
+  }
+  return options;
+}
+
 class MetadataSourceSheet extends StatefulWidget {
   const MetadataSourceSheet({
     super.key,
@@ -52,31 +81,7 @@ class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
   Future<void> _load() async {
     setState(() => _error = null);
     try {
-      final response = await widget.api.getJson(
-        '$metadataBackfillPath/sources',
-      );
-      final sources = response['sources'];
-      if (response['success'] != true || sources is! Map) {
-        throw FormatException(
-          response['error']?.toString() ?? widget.strings.invalidSourceList,
-        );
-      }
-      final options = <MetadataField, Map<String, String>>{};
-      for (final field in MetadataField.values) {
-        final rows = sources[field.name];
-        if (rows is! List) {
-          throw FormatException(widget.strings.invalidSourceList);
-        }
-        options[field] = {
-          for (final row in rows)
-            if (row case {'id': final String id, 'label': final String label}
-                when id.trim().isNotEmpty &&
-                    id == id.trim() &&
-                    id.toLowerCase() != 'auto' &&
-                    label.trim().isNotEmpty)
-              id: label,
-        };
-      }
+      final options = await loadMetadataSources(widget.api, widget.strings);
       if (mounted) setState(() => _options = options);
     } catch (e) {
       if (mounted) setState(() => _error = widget.strings.requestFailed('$e'));

@@ -435,7 +435,15 @@ void main() {
   testWidgets(
     'batch tags preserve partial failures and retry only failed numbers',
     (tester) async {
-      final api = _FakeApi();
+      final api = _FakeApi()
+        ..sourceCatalog = {
+          'success': true,
+          'sources': {
+            'tags': [
+              {'id': 'javbus', 'label': 'JavBus'},
+            ],
+          },
+        };
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(800, 900);
       addTearDown(tester.view.resetDevicePixelRatio);

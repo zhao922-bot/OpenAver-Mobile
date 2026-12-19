@@ -257,7 +257,15 @@ class MetatubeHttpClient:
 # Module-level pure function (placed outside class, column 0)
 # ------------------------------------------------------------------
 
-def pick_movie_result(results: list) -> dict | None:
+def valid_movie_info(info: dict | None, provider: str) -> bool:
+    """Accept movie evidence only from the provider requested by this client."""
+    if not isinstance(info, dict) or info.get('provider', provider) != provider:
+        return False
+    return any(isinstance(value, str) and value.strip()
+               for value in (info.get('id'), info.get('number'), info.get('title')))
+
+
+def pick_movie_result(results: list, *, provider: str | None = None) -> dict | None:
     """
     Disambiguate multiple search results for a movie number.
 
@@ -269,6 +277,7 @@ def pick_movie_result(results: list) -> dict | None:
 
     Args:
         results: List of movie search result dicts from search().
+        provider: Ignore results explicitly attributed to another provider.
 
     Returns:
         Best matching dict, or None for empty input.
@@ -276,6 +285,8 @@ def pick_movie_result(results: list) -> dict | None:
     first = None
     for result in results:
         if not isinstance(result, dict) or not result.get("id"):
+            continue
+        if provider is not None and result.get('provider', provider) != provider:
             continue
         if first is None:
             first = result

@@ -83,8 +83,10 @@ jobs:
       - name: Run smoke tests
         run: python -m pytest tests/ -q
 
-      - name: Check JavaScript syntax
-        run: find app/src/main/python/web/static/js -name '*.js' -exec node --check {} \;
+      - name: Check JavaScript syntax and classic UI tests
+        run: |
+          find app/src/main/python/web/static/js -name '*.js' -print0 | xargs -0 -n 1 node --check
+          node --test tests/js/*.test.mjs
 
       - name: Install build JavaScript dependencies
         run: npm ci --prefix tools/echarts-build
@@ -111,6 +113,11 @@ jobs:
         run: |
           chmod +x ./gradlew
           ./gradlew --no-daemon :app:assembleRelease -Pabi=arm64-v8a -Ptarget-platform=android-arm64
+
+      - name: Verify 16 KB native library alignment
+        run: |
+          python tools/verify_apk_alignment.py app/build/outputs/apk/release/*.apk
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/*.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v7

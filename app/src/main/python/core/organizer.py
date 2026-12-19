@@ -1326,6 +1326,83 @@ def _acquire_cover(
     return cover_path if cover_ok else None
 
 
+def _remove_reservation(path: str, reserved: os.stat_result) -> bool:
+    """Release only our own unchanged empty file, never another writer's output."""
+    try:
+        current = os.lstat(path)
+        if (not reserved.st_ino or not os.path.samestat(current, reserved)
+                or current.st_size or current.st_mtime_ns != reserved.st_mtime_ns
+                or current.st_ctime_ns != reserved.st_ctime_ns):
+            return False
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+
+
+def _move_new_file(source: str, target: str) -> None:
+    import errno
+
+    def provider_move():
+        try:
+            android_storage.move_via_saf(source, target)
+        except AndroidStorageWriteError as exc:
+            if str(exc) == 'target_exists':
+                raise FileExistsError(errno.EEXIST, 'target_exists', target) from exc
+            raise
+
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except OSError as exc:
+        if not android_storage.is_access_error(exc):
+            raise
+        # A failed exclusive create gives no ownership. A direct rename here
+        # could replace an invisible file even if exists() returned false.
+        return provider_move()
+    try:
+        reserved = os.fstat(fd)
+    finally:
+        os.close(fd)
+    try:
+        atomic_move(source, target)
+    except Exception as exc:
+        removed = _remove_reservation(target, reserved)
+        if removed and isinstance(exc, AndroidStorageWriteError) and str(exc) == 'target_exists':
+            return provider_move()
+        raise
+
+
+def _move_video_group(source: str, target: str, subtitles: List[str]) -> None:
+    import errno
+
+    stem = Path(source).stem
+    base = os.path.splitext(target)[0]
+    moves = [(sub, base + os.path.basename(sub)[len(stem):]) for sub in subtitles]
+    moves.append((source, target))
+    # Preflight visible conflicts, then reserve each name again at move time.
+    # Move the video last, so a failed subtitle never leaves the DB path stale.
+    planned = []
+    for src, dst in moves:
+        if os.path.lexists(dst):
+            if (os.path.abspath(src).casefold() == os.path.abspath(dst).casefold()
+                    and os.path.samefile(src, dst)):
+                continue
+            raise FileExistsError(errno.EEXIST, 'target_exists', dst)
+        planned.append((src, dst))
+    moved = []
+    try:
+        for src, dst in planned:
+            _move_new_file(src, dst)
+            moved.append((src, dst))
+    except Exception:
+        for src, dst in reversed(moved):
+            try:
+                _move_new_file(dst, src)
+            except Exception:
+                logger.exception('Could not restore subtitle from %s to %s', dst, src)
+        raise
+
+
 def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在其中加 containment 防線，加的是「呼叫一個新的小函式」，不得讓本函式本身更複雜（見 plan-110b）
     file_path: str,
     metadata: Dict[str, Any],
@@ -1463,67 +1540,15 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
             if containment_error:
                 result['error'] = containment_error
                 return result
-            placeholder_created = False
             try:
-                fd = os.open(target_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                result['success'] = False
+                _move_video_group(file_path, target_path, subtitle_files)
+            except FileExistsError as exc:
                 result['duplicate'] = True
-                result['duplicate_target'] = os.path.basename(target_path)
+                result['duplicate_target'] = os.path.basename(exc.filename or target_path)
                 return result
-            except OSError as e:
-                if not android_storage.is_access_error(e):
-                    raise
-                if os.path.exists(target_path):
-                    result['success'] = False
-                    result['duplicate'] = True
-                    result['duplicate_target'] = os.path.basename(target_path)
-                    return result
-            else:
-                placeholder_created = True
-                os.close(fd)
-
-            try:
-                atomic_move(file_path, target_path)
-            except AndroidStorageWriteError as exc:
-                if placeholder_created and "target_exists" in str(exc):
-                    try:
-                        if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
-                            os.unlink(target_path)
-                        atomic_move(file_path, target_path)
-                    except (PermissionError, AndroidStorageError):
-                        result['error'] = _permission_error_message()
-                        return result
-                else:
-                    if placeholder_created:
-                        try:
-                            if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
-                                os.unlink(target_path)
-                        except OSError:
-                            pass
-                    result['error'] = _permission_error_message()
-                    return result
-            except (PermissionError, AndroidStoragePermissionError):
-                if placeholder_created:
-                    try:
-                        if os.path.exists(target_path) and os.path.getsize(target_path) == 0:
-                            os.unlink(target_path)
-                    except OSError:
-                        pass
+            except (PermissionError, AndroidStorageError):
                 result['error'] = _permission_error_message()
                 return result
-
-            # 搬移字幕檔（影片有搬移時才執行）
-            subs_to_move = subtitle_files
-            video_stem = Path(file_path).stem
-            for sub_path in subs_to_move:
-                try:
-                    sub_name = os.path.basename(sub_path)
-                    sub_suffix = sub_name[len(video_stem):]  # e.g. ".cht.srt" or ".srt"
-                    sub_target = os.path.join(target_dir, filename_base + sub_suffix)
-                    atomic_move(sub_path, sub_target)
-                except Exception as e:
-                    logger.warning(f"字幕搬移失敗 {sub_path}: {e}")
 
         result['new_filename'] = target_path
 

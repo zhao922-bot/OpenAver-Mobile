@@ -460,14 +460,23 @@ class AppStrings {
   String get defaultPageTitle => tr(zhCn: '默认启动页', zhTw: '預設啟動頁', ja: '起動ページ', en: 'Default Startup Page', ko: '기본 시작 페이지');
   String get autoCheckUpdateTitle => tr(zhCn: '启动时检查更新', zhTw: '啟動時檢查更新', ja: '起動時に更新を確認', en: 'Check Updates on Startup', ko: '시작 시 업데이트 확인');
 
-  String get storagePermissionTitle => tr(zhCn: '所有文件访问权限', zhTw: '所有檔案存取權限', ja: 'すべてのファイルへのアクセス', en: 'All Files Permission', ko: '모든 파일 접근 권한');
+  String get storagePermissionTitle => tr(zhCn: '系统存储权限', zhTw: '系統儲存權限', ja: 'ストレージ権限', en: 'System storage permission', ko: '시스템 저장소 권한');
   String get granted => tr(zhCn: '已授权', zhTw: '已授權', ja: '許可済み', en: 'Granted', ko: '허용됨');
   String get notGranted => tr(zhCn: '未授权', zhTw: '未授權', ja: '未許可', en: 'Not granted', ko: '허용되지 않음');
-  String get safTreeTitle => tr(zhCn: 'SAF 可写目录授权 (SD 卡)', zhTw: 'SAF 可寫目錄授權 (SD 卡)', ja: 'SAF 書き込み許可 (SD カード)', en: 'SAF Writable Folder (SD Card)', ko: 'SAF 쓰기 폴더 권한 (SD 카드)');
+  String get safTreeTitle => tr(zhCn: 'SAF 目录授权 (SD 卡)', zhTw: 'SAF 目錄授權 (SD 卡)', ja: 'SAF フォルダー権限 (SD カード)', en: 'SAF folder permission (SD card)', ko: 'SAF 폴더 권한 (SD 카드)');
   String get safNotConfigured => tr(zhCn: '未配置（仅 SD 卡写回时需要）', zhTw: '未設定（僅 SD 卡寫回時需要）', ja: '未設定（SDカード書き込み時のみ必要）', en: 'Not configured (only needed for SD card writes)', ko: '미설정 (SD 카드 쓰기 시에만 필요)');
   String get authorize => tr(zhCn: '授权', zhTw: '授權', ja: '許可', en: 'Authorize', ko: '권한 부여');
   String get readonlySource => tr(zhCn: '只读来源 (Media Server 模式)', zhTw: '唯讀來源 (Media Server 模式)', ja: '読み取り専用 (Media Server)', en: 'Read-only source', ko: '읽기 전용 소스');
-  String get writableSource => tr(zhCn: '本地可写来源', zhTw: '本機可寫來源', ja: 'ローカル書き込み可', en: 'Writable local source', ko: '로컬 쓰기 가능 소스');
+  String get writableSource => tr(zhCn: '只读模式已关闭', zhTw: '唯讀模式已關閉', ja: '読み取り専用モードはオフ', en: 'Read-only mode off', ko: '읽기 전용 모드 꺼짐');
+  String get checkingAccess => tr(zhCn: '正在检查访问权限…', zhTw: '正在檢查存取權限…', ja: 'アクセス権を確認中…', en: 'Checking access…', ko: '접근 권한 확인 중…');
+  String folderAccess(String? access) => switch (access) {
+    'direct' => tr(zhCn: '可直接读写', zhTw: '可直接讀寫', ja: '直接読み書き可能', en: 'Direct read and write access', ko: '직접 읽기 및 쓰기 가능'),
+    'saf' => tr(zhCn: '可直接读取，SAF 授权覆盖写入', zhTw: '可直接讀取，SAF 授權涵蓋寫入', ja: '直接読み取り、SAF 経由で書き込み可能', en: 'Direct read access, writes via SAF', ko: '직접 읽기 및 SAF로 쓰기 가능'),
+    'readonly' => tr(zhCn: '仅可读取，无法写入', zhTw: '僅可讀取，無法寫入', ja: '読み取りのみ可能', en: 'Read access only', ko: '읽기만 가능'),
+    'outside' => tr(zhCn: '仅可读取，目录不在 SAF 授权范围内', zhTw: '僅可讀取，目錄不在 SAF 授權範圍內', ja: '読み取り専用。SAF 許可範囲外です', en: 'Read-only, outside the authorized SAF folder', ko: '읽기 전용, SAF 허용 폴더 외부'),
+    'unavailable' => tr(zhCn: '无法扫描，请检查存储挂载和读取权限', zhTw: '無法掃描，請檢查儲存裝置掛載和讀取權限', ja: 'スキャン不可。マウントと読み取り権限を確認してください', en: 'Cannot scan. Check the volume and read permission.', ko: '스캔 불가. 저장 장치와 읽기 권한을 확인하세요.'),
+    _ => tr(zhCn: '无法确认访问权限', zhTw: '無法確認存取權限', ja: 'アクセス権を確認できません', en: 'Could not verify access', ko: '접근 권한 확인 실패'),
+  };
   String get addScanDir => tr(zhCn: '添加扫描目录', zhTw: '新增掃描目錄', ja: 'スキャンフォルダを追加', en: 'Add Library Folder', ko: '스캔 폴더 추가');
   String get outputDirTitle => tr(zhCn: '整理输出目录', zhTw: '整理輸出目錄', ja: '整理先フォルダ', en: 'Output Directory', ko: '정리 출력 폴더');
   String get outputDirHelp => tr(
@@ -506,6 +515,30 @@ class AppStrings {
   String get proxyScopeTitle => tr(zhCn: '代理作用域', zhTw: '代理作用域', ja: 'プロキシ適用範囲', en: 'Proxy Scope', ko: '프록시 범위');
   String get favoriteFolderTitle => tr(zhCn: '待整理收藏文件夹', zhTw: '待整理收藏資料夾', ja: '整理待ちフォルダ', en: 'Pending Scrape Folder', ko: '정리 대기 폴더');
   String get testSources => tr(zhCn: '测试连通性', zhTw: '測試連線', ja: '接続テスト', en: 'Test Sources', ko: '소스 연결 테스트');
+  String get retestSources => tr(zhCn: '重新测试来源', zhTw: '重新測試來源', ja: 'ソースを再テスト', en: 'Retest sources', ko: '소스 다시 테스트');
+  String get probeHint => tr(zhCn: '仅测试已启用的来源。站点可达不代表能获取指定影片的字段或图片。', zhTw: '僅測試已啟用的來源。網站可連線不代表能取得指定影片的欄位或圖片。', ja: '有効なソースのみテストします。接続できても作品の情報や画像を取得できない場合があります。', en: 'Tests enabled sources only. A reachable site may lack details or images for a particular video.', ko: '활성 소스만 테스트합니다. 사이트에 연결되어도 특정 영상의 정보나 이미지를 가져오지 못할 수 있습니다.');
+  String get apiVerified => tr(zhCn: 'API 响应已验证', zhTw: 'API 回應已驗證', ja: 'API 応答を確認済み', en: 'API response verified', ko: 'API 응답 확인됨');
+  String get siteReachable => tr(zhCn: '站点可达', zhTw: '網站可連線', ja: 'サイトに接続可能', en: 'Site reachable', ko: '사이트 연결 가능');
+  String get responseUnverified => tr(zhCn: '未验证（响应被截断）', zhTw: '未驗證（回應被截斷）', ja: '未検証（応答が途中で切れました）', en: 'Unverified (truncated response)', ko: '미확인 (응답 잘림)');
+  String get manualNotTested => tr(zhCn: '未测试（移动端需手动验证）', zhTw: '未測試（行動裝置需手動驗證）', ja: '未テスト（モバイルでは手動確認が必要）', en: 'Not tested (manual verification on mobile)', ko: '미테스트 (모바일에서 수동 확인 필요)');
+  String get sourceNotTested => tr(zhCn: '未测试', zhTw: '未測試', ja: '未テスト', en: 'Not tested', ko: '테스트하지 않음');
+  String get metatubeSeparateTest => tr(zhCn: '未测试，请在 MetaTube 下重新探测', zhTw: '未測試，請在 MetaTube 下重新探測', ja: '未テスト。MetaTube で再テストしてください', en: 'Not tested here. Use Retest under MetaTube.', ko: '미테스트. MetaTube에서 다시 테스트하세요.');
+  String get customSeparateTest => tr(zhCn: '未测试（自定义来源需单独验证）', zhTw: '未測試（自訂來源需個別驗證）', ja: '未テスト（カスタムソースは個別に確認）', en: 'Not tested (verify custom sources separately)', ko: '미테스트 (사용자 지정 소스는 별도 확인 필요)');
+  String get sourceBlocked => tr(zhCn: '请求被拒绝', zhTw: '請求遭拒', ja: 'リクエスト拒否', en: 'Request rejected', ko: '요청 거부됨');
+  String? sourceErrorReason(String reason) => switch (reason) {
+    'cf_challenge' => tr(zhCn: '需要站点验证', zhTw: '需要網站驗證', ja: 'サイトの認証が必要', en: 'Site verification required', ko: '사이트 인증 필요'),
+    'app_rejected' => tr(zhCn: 'API 响应无效', zhTw: 'API 回應無效', ja: '無効な API 応答', en: 'Invalid API response', ko: '잘못된 API 응답'),
+    'timeout' => tr(zhCn: '连接超时', zhTw: '連線逾時', ja: 'タイムアウト', en: 'Timeout', ko: '시간 초과'),
+    'proxy' => tr(zhCn: '代理错误', zhTw: '代理錯誤', ja: 'プロキシエラー', en: 'Proxy error', ko: '프록시 오류'),
+    'network' => tr(zhCn: '网络错误', zhTw: '網路錯誤', ja: 'ネットワークエラー', en: 'Network error', ko: '네트워크 오류'),
+    'dns' || 'tls' => reason.toUpperCase(),
+    _ => null,
+  };
+  String get sourceUnreachable => tr(zhCn: '无法连接', zhTw: '無法連線', ja: '接続できません', en: 'Unreachable', ko: '연결할 수 없음');
+  String get probeFailed => tr(zhCn: '未获得测试结果，请重试', zhTw: '未取得測試結果，請重試', ja: 'テスト結果を取得できません。再試行してください', en: 'No test result. Try again.', ko: '테스트 결과가 없습니다. 다시 시도하세요.');
+  String get lastSourceTest => tr(zhCn: '最近测试', zhTw: '最近測試', ja: '前回のテスト', en: 'Last test', ko: '최근 테스트');
+  String get lastDetailParsed => tr(zhCn: '最近成功解析在线字段', zhTw: '最近成功解析線上欄位', ja: 'オンライン情報の最終解析成功', en: 'Last online details parsed', ko: '마지막 온라인 정보 분석 성공');
+  String get lastImageSaved => tr(zhCn: '最近成功保存图片', zhTw: '最近成功儲存圖片', ja: '画像の最終保存成功', en: 'Last image saved', ko: '마지막 이미지 저장 성공');
   String get sourceCapHint => tr(zhCn: '长按拖动排序，常规启用来源上限 10 个', zhTw: '長按拖動排序，常規啟用來源上限 10 個', ja: '長押しで並替、通常有効ソース上限 10 件', en: 'Drag to reorder (max 10 non-manual sources)', ko: '길게 눌러 정렬 (최대 10개)');
   String get metatubeSectionTitle => tr(zhCn: 'Metatube 远端服务', zhTw: 'Metatube 遠端服務', ja: 'Metatube サーバー', en: 'Metatube Server', ko: 'Metatube 서버');
   String get sourceLinksTitle => tr(zhCn: '外链来源显示开关', zhTw: '外鏈來源顯示開關', ja: '外部リンク表示', en: 'Source External Links', ko: '외부 링크 표시');
@@ -590,6 +623,12 @@ class AppStrings {
       );
 
   // Metatube & AI Backfill controls
+  String get metatubeTesting => tr(zhCn: '正在后台测试来源…', zhTw: '正在背景測試來源…', ja: 'バックグラウンドでテスト中…', en: 'Testing providers in the background…', ko: '백그라운드에서 제공자 테스트 중…');
+  String get metatubeRetryable => tr(zhCn: '可重试，尚未验证成功', zhTw: '可重試，尚未驗證成功', ja: '再試行可能。成功は未確認', en: 'Retry allowed, success unconfirmed', ko: '다시 시도 가능, 성공 미확인');
+  String get metatubePassed => tr(zhCn: '上次检测成功', zhTw: '上次檢測成功', ja: '前回の確認に成功', en: 'Last check passed', ko: '최근 확인 성공');
+  String get metatubeFailed => tr(zhCn: '上次检测失败', zhTw: '上次檢測失敗', ja: '前回の確認に失敗', en: 'Last check failed', ko: '최근 확인 실패');
+  String get metatubeUnavailable => tr(zhCn: '当前不可用', zhTw: '目前無法使用', ja: '現在利用できません', en: 'Currently unavailable', ko: '현재 사용 불가');
+  String get metatubeReconnect => tr(zhCn: '请连接以测试当前配置', zhTw: '請連線以測試目前設定', ja: '現在の設定で接続してテストしてください', en: 'Connect to test the current settings.', ko: '현재 설정을 테스트하려면 연결하세요.');
   String get metatubeAllowLan => tr(zhCn: '允许局域网地址 (LAN)', zhTw: '允許區域網路位址 (LAN)', ja: 'LAN アドレスを許可', en: 'Allow LAN addresses', ko: 'LAN 주소 허용');
   String get metatubeConnect => tr(zhCn: '连接', zhTw: '連線', ja: '接続', en: 'Connect', ko: '연결');
   String get metatubeDisconnect => tr(zhCn: '断开', zhTw: '斷線', ja: '切断', en: 'Disconnect', ko: '연결 해제');
