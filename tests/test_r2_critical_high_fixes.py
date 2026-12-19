@@ -290,6 +290,7 @@ def test_r2_c4_gallery_html_xss_hardening(tmp_path):
     assert 'utags:"User tag"' in html
 
 
+@pytest.mark.usefixtures("boot_environment")
 def test_r2_h7_boot_records_error_and_avoids_duplicate_health(monkeypatch, tmp_path):
     app = FastAPI()
 

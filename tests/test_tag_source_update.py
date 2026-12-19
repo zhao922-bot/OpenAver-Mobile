@@ -149,6 +149,27 @@ def test_batch_tag_source_rejects_disabled_source():
     assert "未启用" in error
 
 
+def test_tag_sources_use_request_snapshot_without_loading_disk_config(monkeypatch):
+    from types import SimpleNamespace
+    from core.custom_source import registry, state
+
+    def unexpected_read():
+        raise AssertionError("source validation should not load a second config")
+
+    spec = SimpleNamespace(name="Demo", fetch="http", fields=[SimpleNamespace(name="tags")])
+    loaded = registry.LoadedSource("demo", spec, None, "current")
+    monkeypatch.setattr(registry, "load_all", lambda: [loaded])
+    monkeypatch.setattr(state, "load_config", unexpected_read)
+    validate = scanner_router._validate_batch_tag_source
+    assert validate("jable", {}) is None
+    assert validate("custom:demo", {}) is not None
+    entry = {"status": "passed", "enabled": True, "sha256": "current"}
+    config = {"custom_sources": {"demo": entry}}
+    assert validate("custom:demo", config) is None
+    entry["enabled"] = False
+    assert validate("custom:demo", config) is not None
+
+
 def test_batch_tag_source_rejects_custom_source():
     error = scanner_router._validate_batch_tag_source(  # noqa: SLF001
         "custom:demo",

@@ -56,7 +56,8 @@ def element_sources(config, shell):
         for source in manual:
             if sites is None or source.id in sites:
                 add(source.id, source.display_name_key, _BUILTIN[source.id])
-    for view in custom_source_views():
+    # Use the same snapshot for built-in and custom sources, even before first-run setup.
+    for view in custom_source_views(config):
         if view.routable:
             spec = view.loaded.spec
             if spec.fetch == 'cf' and not shell.get('available'):

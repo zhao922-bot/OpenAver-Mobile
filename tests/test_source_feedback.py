@@ -21,7 +21,7 @@ def offline(monkeypatch):
         pytest.fail('unexpected HTTP request')
 
     monkeypatch.setattr(requests.Session, 'request', no_request)
-    monkeypatch.setattr(catalog, 'custom_source_views', lambda: [])
+    monkeypatch.setattr(catalog, 'custom_source_views', lambda config: [])
 
 
 VALID = b'{"success":true,"data":{"movies":[]}}'
@@ -179,7 +179,7 @@ def test_tag_picker_and_validator_share_one_catalog(monkeypatch):
     shell = {'available': True, 'sites': ['jable', 'fc-javten']}
     monkeypatch.setattr(shell_identity, 'cf_availability_here', lambda _: shell)
     monkeypatch.setattr(scanner, 'load_config', lambda: config)
-    monkeypatch.setattr(catalog, 'custom_source_views', lambda: [custom('demo'), custom('cover', 'cover'),
+    monkeypatch.setattr(catalog, 'custom_source_views', lambda config: [custom('demo'), custom('cover', 'cover'),
                                                                custom('off', routable=False), custom('other', fetch='cf')])
     options = scanner.get_element_backfill_sources(None)['sources']
     tags = {row['id'] for row in options['tags']}

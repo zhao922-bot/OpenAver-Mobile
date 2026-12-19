@@ -16,8 +16,8 @@ class CustomSourceView:
     loaded: LoadedSource
 
 
-def custom_source_views():
-    entries = state.read_all()
+def custom_source_views(config_snapshot=None):
+    entries = state.read_all(config_snapshot)
     running_id = state.get_running_id()
     views = []
     for idx, loaded in enumerate(registry.load_all()):

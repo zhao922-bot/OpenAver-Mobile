@@ -13,6 +13,8 @@ import pytest
 
 import openaver_boot
 
+pytestmark = pytest.mark.usefixtures("boot_environment")
+
 
 def _free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:

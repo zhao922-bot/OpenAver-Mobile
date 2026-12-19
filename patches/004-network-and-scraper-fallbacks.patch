@@ -136,6 +136,33 @@
      return value
  
  
+--- a/core/custom_source/state.py
++++ b/core/custom_source/state.py
+@@ -24,9 +24,9 @@
+     return value if isinstance(value, dict) else {}
+ 
+ 
+-def read_all():
++def read_all(config=None):
+     """回傳 {id: entry} 的淺拷貝；key 缺席或型別不對回 {}。不寫檔。"""
+-    return dict(_entries(load_config()))
++    return dict(_entries(load_config() if config is None else config))
+ 
+ 
+ def read_entry(source_id):
+--- a/core/custom_source/views.py
++++ b/core/custom_source/views.py
+@@ -16,8 +16,8 @@
+     loaded: LoadedSource
+ 
+ 
+-def custom_source_views():
+-    entries = state.read_all()
++def custom_source_views(config_snapshot=None):
++    entries = state.read_all(config_snapshot)
+     running_id = state.get_running_id()
+     views = []
+     for idx, loaded in enumerate(registry.load_all()):
 --- a/core/image_host_policy.py
 +++ b/core/image_host_policy.py
 @@ -18,7 +18,7 @@

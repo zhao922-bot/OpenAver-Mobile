@@ -24,9 +24,9 @@ def _entries(cfg):
     return value if isinstance(value, dict) else {}
 
 
-def read_all():
+def read_all(config=None):
     """回傳 {id: entry} 的淺拷貝；key 缺席或型別不對回 {}。不寫檔。"""
-    return dict(_entries(load_config()))
+    return dict(_entries(load_config() if config is None else config))
 
 
 def read_entry(source_id):

@@ -94,6 +94,8 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/custom_source/fetch.py",
             "core/custom_source/interpret.py",
             "core/custom_source/schema.py",
+            "core/custom_source/state.py",
+            "core/custom_source/views.py",
             "core/image_host_policy.py",
             "core/metatube/client.py",
             "core/metatube/mapper.py",

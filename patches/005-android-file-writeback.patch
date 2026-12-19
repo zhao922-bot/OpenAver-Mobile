@@ -4555,7 +4555,7 @@
 +    return True
 --- /dev/null
 +++ b/core/element_sources.py
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,66 @@
 +"""Field capabilities exposed by the explicit maintenance source picker."""
 +from core.custom_source.views import custom_source_views
 +from core.i18n import get_config_locale, t
@@ -4614,7 +4614,8 @@
 +        for source in manual:
 +            if sites is None or source.id in sites:
 +                add(source.id, source.display_name_key, _BUILTIN[source.id])
-+    for view in custom_source_views():
++    # Use the same snapshot for built-in and custom sources, even before first-run setup.
++    for view in custom_source_views(config):
 +        if view.routable:
 +            spec = view.loaded.spec
 +            if spec.fetch == 'cf' and not shell.get('available'):

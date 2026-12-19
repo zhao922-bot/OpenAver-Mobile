@@ -57,7 +57,7 @@ def library(tmp_path, monkeypatch):
     def run(sources, cancel=None):
         return list(fill.backfill_events(db, config, sources, cancel or threading.Event()))
 
-    monkeypatch.setattr(catalog, 'custom_source_views', lambda: [])
+    monkeypatch.setattr(catalog, 'custom_source_views', lambda config: [])
     monkeypatch.setattr(fill, 'search_jav_single_source', search)
     monkeypatch.setattr(fill.enricher, 'download_image', download)
     return SimpleNamespace(media=media, db=db, repo=repo, config=config, calls=calls,
@@ -232,7 +232,7 @@ def test_catalog_filters_capabilities_disabled_and_unavailable_sources(library, 
     monkeypatch.setattr(catalog.metatube_state, 'availability_map', lambda: {'metatube:local': True})
     spec = SimpleNamespace(name='Tags only', fetch='http', fields=[SimpleNamespace(name='tags')])
     view = SimpleNamespace(routable=True, loaded=SimpleNamespace(spec=spec), config=SimpleNamespace(id='custom:test'))
-    monkeypatch.setattr(catalog, 'custom_source_views', lambda: [view])
+    monkeypatch.setattr(catalog, 'custom_source_views', lambda config: [view])
     options = catalog.element_sources(library.config, {'available': True, 'sites': ['javlibrary']})
     ids = {e: [option['id'] for option in choices] for e, choices in options.items()}
     assert {'dmm', 'jav321', 'metatube:local'} == set(ids['plot'])
