@@ -166,11 +166,15 @@ public final class EmulatorSmoke extends Instrumentation {
 
     private void configureLibrary(File folder) {
         click("Settings", "设置");
-        if (find(node -> labelled(node, "Save Settings", "Appearance & General")) == null) {
-            click("en");
+        // Wait for the settings sections before reading the active language.
+        AccessibilityNodeInfo section = awaitNode("settings sections", node -> node.isClickable()
+                && labelled(node, "Library & Display", "片库目录与展示"), UI_TIMEOUT_MS);
+        if (labelled(section, "片库目录与展示")) {
+            // Match the displayed language name on the segmented control.
+            click("EN", "English");
         }
-        tap(awaitNode("Library & Display section", node -> node.isClickable()
-                && labelled(node, "Library & Display", "片库目录与展示"), UI_TIMEOUT_MS));
+        tap(awaitNode("English library section", node -> node.isClickable()
+                && labelled(node, "Library & Display"), UI_TIMEOUT_MS));
         scrollTo("Add Library Folder", "添加扫描目录");
         click("Add Library Folder", "添加扫描目录");
         openFolder(folder.getParentFile());
