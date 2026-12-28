@@ -7,9 +7,11 @@ import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/models/search_models.dart';
 import '../../core/native_bridge.dart';
+import '../downloads/downloads.dart';
 import '../player/builtin_player_page.dart';
 import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
+import 'search_cover.dart';
 import 'search_result_detail_page.dart';
 
 class SearchPage extends ConsumerStatefulWidget {
@@ -222,6 +224,15 @@ class SearchPageState extends ConsumerState<SearchPage> {
 
   Future<void> _startSearch({String? overrideQuery, String? makerKey, String? makerName}) async {
     final q = (overrideQuery ?? _queryCtrl.text).trim();
+    if (makerKey == null && isDirectLink(q)) {
+      _queryCtrl.clear();
+      await openDownload(context, url: q);
+      return;
+    }
+    if (makerKey == null && containsDirectLink(q)) {
+      _toast(ref.read(stringsProvider).dl('singleLink'));
+      return;
+    }
     if (makerKey == null && q.length < 2) return;
     if (overrideQuery != null) {
       _queryCtrl.text = overrideQuery;
@@ -359,6 +370,10 @@ class SearchPageState extends ConsumerState<SearchPage> {
     );
     if (!mounted || ref.read(apiClientProvider) != api || submitted == null || submitted.trim().isEmpty) return;
 
+    if (containsDirectLink(submitted)) {
+      _toast(strings.dl('singleLink'));
+      return;
+    }
     final numbers = submitted
         .split(RegExp(r'[\s,;\n\r]+'))
         .map((e) => e.trim())
@@ -780,75 +795,114 @@ class SearchPageState extends ConsumerState<SearchPage> {
     });
     final strings = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
+    ref.listen(downloadsProvider.select((items) =>
+        items.where((e) => e.state == 'done').length), (before, after) {
+      if (after > (before ?? 0) && _inResultsMode && _results.isNotEmpty) {
+        unawaited(_checkLocalStatus(_results.map((r) => r.number), null, api));
+      }
+    });
+    final toolbarStyle = searchToolbarStyle(context);
+    final compact = MediaQuery.viewInsetsOf(context).bottom > 0;
+    Widget tool(String label, IconData icon, VoidCallback action, {String? tooltip, int count = 0}) {
+      return Expanded(
+        child: Tooltip(
+          message: tooltip ?? label,
+          child: TextButton(
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 2),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+            ),
+            onPressed: action,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Badge(isLabelVisible: count > 0, label: Text('$count'),
+                child: Icon(icon, color: palette.accent, size: 22)),
+              if (!compact) ...[
+                const SizedBox(height: 4),
+                Text(label, textAlign: TextAlign.center, maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: palette.textPrimary, fontSize: 12, height: 1.35)),
+              ],
+            ]),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       body: SafeArea(
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
               child: Row(
                 children: [
-                  if (_inResultsMode) ...[
-                    IconButton.filledTonal(
-                      tooltip: strings.backToSearchHome,
-                      onPressed: _returnToHome,
-                      icon: const Icon(Icons.arrow_back_rounded),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
                   Expanded(
-                    child: TextField(
-                      controller: _queryCtrl,
-                      textInputAction: TextInputAction.search,
-                      decoration: InputDecoration(
-                        hintText: strings.searchQueryHint,
-                        prefixIcon: const Icon(Icons.search_rounded),
-                        suffixIcon: _searching
-                            ? IconButton(
-                                icon: const Icon(Icons.stop_circle_outlined),
-                                onPressed: () {
-                                  _cancelSearch();
-                                  setState(() => _searching = false);
-                                },
-                              )
-                            : ((_queryCtrl.text.isEmpty && !_inResultsMode)
-                                ? null
-                                : IconButton(
-                                    icon: const Icon(Icons.clear_rounded, size: 18),
-                                    onPressed: _returnToHome,
-                                  )),
-                      ),
-                      onChanged: (_) => setState(() {}),
-                      onSubmitted: (_) => _startSearch(),
+                    // Only the field changes while typing. Cached results, badges
+                    // and images do not rebuild on every cursor movement.
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _queryCtrl,
+                      builder: (context, value, _) {
+                        final direct = isDirectLink(value.text);
+                        return TextField(
+                          controller: _queryCtrl,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          textInputAction: direct ? TextInputAction.go : TextInputAction.search,
+                          decoration: InputDecoration(
+                            hintText: strings.dl('search'),
+                            prefixIcon: Icon(direct ? Icons.link_rounded : Icons.search_rounded, size: 20),
+                            suffixIcon: _searching
+                                ? IconButton(
+                                    icon: const Icon(Icons.stop_circle_outlined),
+                                    onPressed: () {
+                                      _cancelSearch();
+                                      setState(() => _searching = false);
+                                    },
+                                  )
+                                : (value.text.isEmpty && !_inResultsMode)
+                                    ? null
+                                    : IconButton(
+                                        icon: const Icon(Icons.clear_rounded, size: 18),
+                                        onPressed: _returnToHome,
+                                      ),
+                          ),
+                          onSubmitted: (_) => _startSearch(),
+                        );
+                      },
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  const SizedBox(width: 8),
                   IconButton.filledTonal(
-                    tooltip: strings.batchSearch,
-                    onPressed: _openBatchSearchDialog,
-                    icon: const Icon(Icons.playlist_play_rounded),
-                  ),
-                  const SizedBox(width: 4),
-                  IconButton.filledTonal(
-                    tooltip: strings.imageSearch,
-                    onPressed: _pickAndImageSearch,
-                    icon: const Icon(Icons.image_search_rounded),
-                  ),
-                  const SizedBox(width: 4),
-                  IconButton.filledTonal(
-                    tooltip: strings.wishlistCount(_wishlisted.length),
-                    onPressed: _openWishlistSheet,
-                    icon: Badge(
-                      isLabelVisible: _wishlisted.isNotEmpty,
-                      label: Text('${_wishlisted.length}'),
-                      child: const Icon(Icons.bookmark_border_rounded),
-                    ),
+                    style: toolbarStyle,
+                    tooltip: strings.dl('title'),
+                    onPressed: () => showDownloads(context),
+                    icon: const _QueueIcon(),
                   ),
                 ],
               ),
             ),
-
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  tool(strings.dl('direct'), Icons.download_rounded, () {
+                    final text = _queryCtrl.text.trim();
+                    if (isDirectLink(text)) {
+                      _queryCtrl.clear();
+                      openDownload(context, url: text);
+                    } else {
+                      openDownload(context);
+                    }
+                  }),
+                  tool(strings.batchSearch, Icons.playlist_play_rounded, _openBatchSearchDialog),
+                  tool(strings.imageSearch, Icons.image_search_rounded, _pickAndImageSearch),
+                  tool(strings.dl('wishlist'),
+                      Icons.bookmark_border_rounded, _openWishlistSheet,
+                      tooltip: strings.wishlistCount(_wishlisted.length), count: _wishlisted.length),
+                ],
+              ),
+            ),
             if (_inResultsMode)
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
@@ -945,11 +999,6 @@ class SearchPageState extends ConsumerState<SearchPage> {
                             final r = _results[index];
                             final local = _localStatus.value[r.number.trim().toUpperCase()];
                             final saved = _wishlisted.contains(r.number.toUpperCase());
-                            final coverProxy = r.cover.isNotEmpty
-                                ? (r.cover.startsWith('/api/')
-                                    ? r.cover
-                                    : '/api/proxy-image?url=${Uri.encodeQueryComponent(r.cover)}')
-                                : '';
 
                             return InkWell(
                               borderRadius: BorderRadius.circular(12),
@@ -969,11 +1018,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                                       child: SizedBox(
                                         width: 108,
                                         height: 76,
-                                        child: OpenAverNetworkImage(
-                                          api: api,
-                                          url: coverProxy,
-                                          targetDecodeWidth: 280,
-                                        ),
+                                        child: SearchCover(api: api, item: r),
                                       ),
                                     ),
                                     const SizedBox(width: 10),
@@ -1001,14 +1046,14 @@ class SearchPageState extends ConsumerState<SearchPage> {
                                                 Container(
                                                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                                   decoration: BoxDecoration(
-                                                    color: palette.success.withValues(alpha: 0.16),
+                                                    color: Theme.of(context).colorScheme.primaryContainer,
                                                     borderRadius: BorderRadius.circular(6),
                                                   ),
                                                   child: Text(
                                                     strings.inLibraryBadge,
                                                     style: TextStyle(
                                                       fontSize: 10,
-                                                      color: palette.success,
+                                                      color: Theme.of(context).colorScheme.onPrimaryContainer,
                                                       fontWeight: FontWeight.w600,
                                                     ),
                                                   ),
@@ -1031,8 +1076,15 @@ class SearchPageState extends ConsumerState<SearchPage> {
                                               style: TextStyle(fontSize: 11.5, color: palette.textMuted),
                                             ),
                                           const SizedBox(height: 6),
-                                          Row(
+                                          Wrap(
+                                            crossAxisAlignment: WrapCrossAlignment.center,
                                             children: [
+                                              if (local?.exists != true)
+                                                IconButton(
+                                                  tooltip: strings.dl('direct'),
+                                                  onPressed: () => openDownload(context, item: r),
+                                                  icon: Icon(Icons.download_rounded, color: palette.accent, size: 20),
+                                                ),
                                               if (local?.exists == true)
                                                 TextButton.icon(
                                                   onPressed: () {
@@ -1073,6 +1125,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                   : ListView(
                       padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
                       children: [
+                        const DownloadShortcut(showEmpty: false),
                         if (_recentActressesAvailable || _makerCapsules.isNotEmpty) ...[
                           Text(strings.makerCapsulesTitle, style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary)),
                           const SizedBox(height: 8),
@@ -1082,7 +1135,7 @@ class SearchPageState extends ConsumerState<SearchPage> {
                             children: [
                               if (_recentActressesAvailable && _recentActressesKey.isNotEmpty)
                                 ActionChip(
-                                  avatar: Icon(Icons.favorite_rounded, size: 15, color: palette.favoritePink),
+                                  avatar: Icon(Icons.favorite_rounded, size: 15, color: palette.accent),
                                   label: Text(strings.recentActressesLabel),
                                   onPressed: () => _startSearch(
                                     makerKey: _recentActressesKey,
@@ -1147,5 +1200,16 @@ class SearchPageState extends ConsumerState<SearchPage> {
         ),
       ),
     );
+  }
+}
+
+class _QueueIcon extends ConsumerWidget {
+  const _QueueIcon();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final count = ref.watch(downloadsProvider.select((items) => items.where((item) => item.active).length));
+    return Badge(isLabelVisible: count > 0, label: Text('$count'),
+      child: const Icon(Icons.downloading_rounded));
   }
 }

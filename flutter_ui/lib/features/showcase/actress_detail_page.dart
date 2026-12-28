@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
+import '../../core/actor_source_strings.dart';
 import '../../core/l10n.dart';
 import '../../core/models/actress_models.dart';
 import '../../core/native_bridge.dart';
@@ -189,7 +190,9 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
         _toast(strings.actressAdded);
         return true;
       }
-      _toast((body['message'] ?? body['error'] ?? strings.saveFailed).toString());
+      final issues = strings.actorSourceIssues(body['source_issues']);
+      _toast(issues.isNotEmpty ? issues.join('  ') :
+          (body['message'] ?? body['error'] ?? strings.saveFailed).toString());
       return false;
     } catch (e) {
       debugPrint('favorite actress error: $e');
@@ -324,14 +327,14 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
               top: 10,
               child: IconButton.filled(
                 style: IconButton.styleFrom(
-                  backgroundColor: Colors.black54,
-                  foregroundColor: _profile.isFavorite ? palette.favoritePink : Colors.white,
+                  backgroundColor: Colors.black87,
+                  foregroundColor: palette.overVideo,
                 ),
                 icon: _togglingFavorite
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 18,
                         height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                        child: CircularProgressIndicator(strokeWidth: 2, color: palette.overVideo),
                       )
                     : Icon(_profile.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded),
                 onPressed: _togglingFavorite ? null : _toggleFavorite,
@@ -414,7 +417,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
                 icon: Icon(
                   _profile.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                   size: 18,
-                  color: _profile.isFavorite ? palette.favoritePink : null,
+                  color: palette.accent,
                 ),
                 label: Text(_profile.isFavorite ? strings.unfavoriteActress : strings.favoriteActress),
               ),
@@ -556,6 +559,7 @@ class _ActressPhotoPickerSheet extends StatefulWidget {
 
 class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
   final List<PhotoCandidate> _candidates = [];
+  List<String> _issues = const [];
   final Set<String> _seenIds = {};
   CancelToken? _cancel;
   int _attempt = 0;
@@ -585,6 +589,7 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
     setState(() {
       _loading = true;
       _error = null;
+      _issues = const [];
       _candidates.clear();
     });
 
@@ -604,6 +609,9 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
             _error = (event.data['message'] ?? event.data['error'] ?? widget.strings.taskFailed).toString();
           });
           break;
+        }
+        if (event.data['source_issues'] is Map) {
+          setState(() => _issues = widget.strings.actorSourceIssues(event.data['source_issues']));
         }
         if (event.data.containsKey('full_url')) {
           final cand = PhotoCandidate.fromJson(event.data);
@@ -749,6 +757,21 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
             ),
           ),
           if (_loading || _applying) const LinearProgressIndicator(minHeight: 2),
+          if (_issues.isNotEmpty)
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .16),
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                child: Wrap(
+                  spacing: 14,
+                  runSpacing: 4,
+                  children: [
+                    for (final issue in _issues)
+                      Text(issue, style: TextStyle(fontSize: 12, color: palette.textMuted)),
+                  ],
+                ),
+              ),
+            ),
           if (_error != null)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),

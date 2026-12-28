@@ -53,6 +53,7 @@ from core.path_utils import to_file_uri as to_file_uri, uri_to_fs_path, uri_to_l
 from core.config import load_config
 from core.multipart_group import resolve_logical_video_groups
 from core.i18n import get_config_locale, t as i18n_t
+from core.scrapers.actress import diagnostics
 from core.scrapers.actress.orchestrator import (
     get_cached_profile,
     get_actress_profile,
@@ -350,18 +351,21 @@ def add_favorite(req: FavoriteRequest):
 
     # 3. cache hit — 不打網路
     profile = get_cached_profile(name)
+    source_issues = (profile or {}).get('source_issues', {})
 
     # 4. cache miss → 重新抓取
     local_crop_ok = False
     crop_attempted = False
     if profile is None:
         result = get_actress_profile(name, makers=resolved_makers)
+        source_issues = getattr(result, 'source_issues', None) or {}
         if result.data is None:
             if result.timed_out:
                 return JSONResponse(
                     status_code=504,
                     content={
                         "error": "timeout",
+                        "source_issues": source_issues,
                         "message": _actress_text("timeout", locale),
                     }
                 )
@@ -376,6 +380,7 @@ def add_favorite(req: FavoriteRequest):
                     status_code=404,
                     content={
                         "error": "not_found",
+                        "source_issues": source_issues,
                         "message": _actress_text("not_found", locale),
                     }
                 )
@@ -473,6 +478,7 @@ def add_favorite(req: FavoriteRequest):
                 recent_score=recent_score,
             ),
             "photo_downloaded": photo_downloaded,
+            "source_issues": source_issues,
             "skipped_aliases": skipped_aliases,
             "covered_names": sorted(covered_names),
         }
@@ -507,6 +513,7 @@ def preview_actress(req: PreviewActressRequest):
             result = {
                 "name": name,
                 "sources": preview["sources"],
+                "source_issues": preview.get("source_issues", {}),
                 "current": _actress_to_response(primary_actress) if primary_actress else None,
                 "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
                 "alias_of": primary_name,
@@ -516,6 +523,7 @@ def preview_actress(req: PreviewActressRequest):
             result = {
                 "name": name,
                 "sources": preview["sources"],
+                "source_issues": preview.get("source_issues", {}),
                 "current": _actress_to_response(actress) if actress else None,
                 "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
             }
@@ -785,15 +793,20 @@ def _fetch_single_source(name: str, source: str) -> Optional[str]:
         elif source == "wiki":
             from core.scrapers.actress.wiki_ja import scrape_wiki_ja
             r = scrape_wiki_ja(name)
+            if r and not r.get('photo_url'):
+                diagnostics.note('no_photo')
             return r.get("photo_url") if r else None
         elif source == "xcity":
             from core.scrapers.actress.xcity import scrape_xcity
             r = scrape_xcity(name)
+            if r and not r.get('photo_url'):
+                diagnostics.note('no_photo')
             return r.get("photo_url") if r else None
         else:
             return None
     except Exception as e:
-        logger.warning("[actress] _fetch_single_source 失敗 source=%s: %s", source, e)
+        diagnostics.network(e)
+        logger.warning("[actress] _fetch_single_source failed source=%s: %s", source, type(e).__name__)
         return None
 
 
@@ -935,18 +948,33 @@ async def list_photo_candidates(
         total = 0
         max_cloud = 3
         cloud_count = 0
+        issues = {}
 
         async def fetch_source(src: str):
             try:
-                url = await asyncio.wait_for(
-                    asyncio.to_thread(_fetch_single_source, query_name, src),
-                    timeout=5.0,
-                )
+                with diagnostics.capture() as notes:
+                    url = await asyncio.wait_for(
+                        asyncio.to_thread(_fetch_single_source, query_name, src),
+                        timeout=5.0,
+                    )
+                if not url:
+                    issues[src] = diagnostics.reason(notes)
                 return (src, url)
+            except asyncio.TimeoutError:
+                issues[src] = 'timeout'
+                return (src, None)
             except Exception:
+                issues[src] = 'unreachable'
                 return (src, None)
 
         async def fetch_graphis():
+            with diagnostics.capture() as notes:
+                urls = await fetch_graphis_urls()
+            if not urls:
+                issues['graphis'] = diagnostics.reason(notes, 'no_photo')
+            return urls
+
+        async def fetch_graphis_urls():
             try:
                 urls = await asyncio.wait_for(
                     asyncio.to_thread(
@@ -964,7 +992,8 @@ async def list_photo_candidates(
                     if isinstance(url, str) and url
                 ]
             except Exception as exc:
-                logger.warning("[actress] graphis_candidates failed: %s", exc)
+                diagnostics.network(exc)
+                logger.warning("[actress] graphis_candidates failed: %s", type(exc).__name__)
                 return []
 
         def take_graphis(urls):
@@ -1070,7 +1099,7 @@ async def list_photo_candidates(
                 if total >= 6:
                     break
 
-        done_data = json.dumps({"total": total})
+        done_data = json.dumps({"total": total, "source_issues": issues})
         yield f"event: done\ndata: {done_data}\n\n"
 
     return _CandidateStream(generate(), media_type="text/event-stream")

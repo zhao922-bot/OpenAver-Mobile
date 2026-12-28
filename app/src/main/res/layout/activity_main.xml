@@ -34,6 +34,7 @@
                 android:orientation="horizontal">
 
                 <ImageView
+                    android:id="@+id/setupMark"
                     android:layout_width="46dp"
                     android:layout_height="46dp"
                     android:contentDescription="@string/app_name"
@@ -60,6 +61,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="1dp"
                         android:fontFamily="sans-serif-medium"
+                        android:id="@+id/instanceBadge"
                         android:letterSpacing="0.18"
                         android:text="@string/local_badge"
                         android:textColor="@color/accent"
@@ -196,6 +198,7 @@
                         android:background="@drawable/bg_step_number"
                         android:fontFamily="sans-serif-medium"
                         android:gravity="center"
+                        android:id="@+id/setupStep1"
                         android:text="1"
                         android:textColor="@color/accent"
                         android:textSize="13sp" />
@@ -241,6 +244,7 @@
                         android:background="@drawable/bg_step_number"
                         android:fontFamily="sans-serif-medium"
                         android:gravity="center"
+                        android:id="@+id/setupStep2"
                         android:text="2"
                         android:textColor="@color/accent"
                         android:textSize="13sp" />
@@ -284,6 +288,7 @@
                         android:background="@drawable/bg_step_number"
                         android:fontFamily="sans-serif-medium"
                         android:gravity="center"
+                        android:id="@+id/setupStep3"
                         android:text="3"
                         android:textColor="@color/accent"
                         android:textSize="13sp" />
@@ -344,12 +349,6 @@
         android:background="@color/bg"
         android:visibility="gone">
 
-        <WebView
-            android:id="@+id/webView"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@color/bg" />
-
         <ProgressBar
             android:id="@+id/pageProgress"
             style="?android:attr/progressBarStyleHorizontal"
@@ -377,6 +376,7 @@
                 android:layout_width="64dp"
                 android:layout_height="64dp"
                 android:contentDescription="@string/app_name"
+                android:id="@+id/errorMark"
                 android:src="@drawable/ic_splash" />
 
             <TextView
@@ -435,14 +435,39 @@
             android:gravity="center"
             android:orientation="vertical">
 
+            <ImageView
+                android:id="@+id/startupMark"
+                android:layout_width="96dp"
+                android:layout_height="96dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_splash" />
+
+            <TextView
+                android:id="@+id/startupTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:fontFamily="sans-serif"
+                android:letterSpacing="-0.025"
+                android:text="OpenAver"
+                android:textStyle="bold"
+                android:textSize="27sp"
+                android:textColor="@color/text_primary" />
+
             <ProgressBar
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:id="@+id/startupSpinner"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_marginTop="27dp"
+                android:layout_width="116dp"
+                android:layout_height="4dp"
+                android:indeterminate="true"
                 android:indeterminateTint="@color/accent" />
 
             <TextView
                 android:id="@+id/loadingText"
                 android:layout_width="wrap_content"
+                android:paddingHorizontal="18dp"
+                android:gravity="center"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
                 android:fontFamily="sans-serif-medium"

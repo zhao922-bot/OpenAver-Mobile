@@ -125,6 +125,30 @@
     <link href="/static/css/theme.css" rel="stylesheet">
     <!-- Tailwind + DaisyUI only; input.css intentionally does not embed theme.css. -->
     <link href="/static/css/tailwind.css?v=17048-1" rel="stylesheet">
+    {% if web_accent %}
+    <style>
+        /* Both selectors are live so Alpine can change modes without a reload. */
+        html:root[data-theme] {
+            --color-primary: {{ web_accent.light[0] }};
+            --color-primary-content: {{ web_accent.light[1] }};
+            --color-secondary: var(--color-primary);
+            --color-secondary-content: var(--color-primary-content);
+            --color-accent: var(--color-primary);
+            --color-accent-content: var(--color-primary-content);
+            --accent: var(--color-primary);
+            --accent-secondary: var(--color-primary);
+            --color-favorite: var(--color-primary);
+            --accent-pink: var(--color-primary);
+            --color-translate: var(--color-primary);
+            --color-success: var(--color-primary);
+            --color-success-content: var(--color-primary-content);
+        }
+        html:root[data-theme="dim"], html:root[data-theme="dark"] {
+            --color-primary: {{ web_accent.dim[0] }};
+            --color-primary-content: {{ web_accent.dim[1] }};
+        }
+    </style>
+    {% endif %}
     <!-- Bootstrap Icons -->
     <link href="/static/vendor/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
     <!-- Tutorial CSS -->

@@ -203,19 +203,20 @@
              return await client.get(url, headers=headers, params=params)
 --- a/core/config.py
 +++ b/core/config.py
-@@ -8,9 +8,11 @@
+@@ -8,9 +8,12 @@
  - save_config()                    — 儲存設定至 config.json
  """
  
 +import copy
  import json
++import re
  import shutil
  import threading
 +from pathlib import Path
  from typing import Callable, Dict, Literal, Optional, List
  
  from pydantic import BaseModel, Field, field_validator
-@@ -36,6 +38,14 @@
+@@ -36,6 +39,14 @@
  # asyncio.Lock 保護不到；且 plain Lock（非 RLock）—— public locked / private
  # unlocked 嚴格分層，鎖內絕不二次 acquire（mutator 契約禁呼 public API）。
  _config_write_lock = threading.Lock()
@@ -230,7 +231,7 @@
  
  
  class ConfigRootNotFinalizedError(Exception):
-@@ -116,12 +126,14 @@
+@@ -116,12 +127,14 @@
  class OllamaConfig(BaseModel):
      """串接結構：Ollama 配置"""
      url: str = "http://localhost:11434"
@@ -245,7 +246,7 @@
      model: str = "gemini-flash-lite-latest"  # 預設使用 latest 別名（自動路由可用版本）
  
  
-@@ -136,7 +148,15 @@
+@@ -136,7 +149,15 @@
  class ClaudeConfig(BaseModel):
      """串接結構：Claude 配置"""
      api_key: str = ""
@@ -261,7 +262,7 @@
  
  
  class MetatubeConfig(BaseModel):
-@@ -149,13 +169,14 @@
+@@ -149,13 +170,14 @@
  
  class TranslateConfig(BaseModel):
      enabled: bool = False
@@ -277,7 +278,7 @@
      claude: ClaudeConfig = ClaudeConfig()
  
      # 舊字段（保留向後兼容）
-@@ -178,6 +199,21 @@
+@@ -178,6 +200,21 @@
  class CoverBadgesConfig(BaseModel):
      enabled: bool = False
      items: dict[str, bool] = {}      # 稀疏覆寫；缺 id 視為 True
@@ -299,7 +300,7 @@
  
  
  class GalleryConfig(BaseModel):
-@@ -194,6 +230,11 @@
+@@ -194,6 +231,11 @@
  
      output_dir: str = ""
      output_filename: str = "gallery_output.html"
@@ -311,7 +312,7 @@
      path_mappings: dict = {}
      min_size_mb: int = 0
      default_mode: str = "image"
-@@ -204,8 +245,24 @@
+@@ -204,8 +246,24 @@
      cover_badges: CoverBadgesConfig = CoverBadgesConfig()
  
  
@@ -336,7 +337,11 @@
  
  
  # Valid values for the window close-action preference（feature/82, single source of truth）.
-@@ -220,7 +277,7 @@
+@@ -217,14 +275,22 @@
+ class GeneralConfig(BaseModel):
+     default_page: str = "search"  # 預設開啟頁面: search, gallery, showcase
+     theme: str = "light"  # 主題模式: light, dark
++    accent_color: str = ""  # Empty preserves the mode-specific default.
      sidebar_collapsed: bool = False  # 側邊欄預設收合 (僅影響 Desktop)
      tutorial_completed: bool = False  # 新手引導是否已完成
      font_size: str = "md"  # 全站字體大小: xs, sm, md, lg, xl
@@ -345,7 +350,18 @@
      server_mode: bool = False  # LAN 伺服器模式開關（feature/80）
      close_action: Literal["ask", "tray", "exit"] = "ask"  # 視窗關閉行為（feature/82）
      auto_check_update: bool = True  # 啟動時檢查更新（feature/107）
-@@ -237,6 +294,40 @@
+     last_notified_update_version: str = ""
++
++    @field_validator("accent_color", mode="before")
++    @classmethod
++    def _normalize_accent(cls, value):
++        if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value):
++            return value.upper()
++        return ""
+ 
+     @field_validator("close_action", mode="before")
+     @classmethod
+@@ -237,6 +303,40 @@
      consecutive_timeout_count: int = 0
      judged_at_version: str = ""   # 累積目前這個 streak／disabled 狀態時的 App 版本號
      set_by_user: bool = False  # True = 使用者決定；自動關閉／版本 reset 不得覆寫
@@ -386,7 +402,7 @@
  
  
  class AppConfig(BaseModel):
-@@ -251,6 +342,44 @@
+@@ -251,6 +351,44 @@
      thumbnail_cache_enabled: bool = False  # 縮圖快取開關（feature/71 T2）；預設關閉；top-level additive migration 補缺漏
      metatube: MetatubeConfig = MetatubeConfig()  # CD-63b-3；Pydantic default 自動補缺漏（no migration needed）
      focal_device: FocalDeviceState = FocalDeviceState()
@@ -431,7 +447,7 @@
  
  
  # ============ 載入 / 儲存 ============
-@@ -302,345 +431,430 @@
+@@ -302,345 +440,430 @@
          return False
  
  
@@ -1178,7 +1194,7 @@
              _save_config_unlocked(raw_config)
  
          return raw_config
-@@ -648,10 +862,47 @@
+@@ -648,10 +871,47 @@
      return AppConfig().model_dump()
  
  
@@ -1229,7 +1245,7 @@
  
  
  def _save_config_unlocked(config: dict) -> None:
-@@ -672,6 +923,7 @@
+@@ -672,6 +932,7 @@
  
      with atomic_write(CONFIG_PATH, mode='w', encoding='utf-8') as f:
          json.dump(config, f, indent=2, ensure_ascii=False)
@@ -1237,7 +1253,7 @@
  
  
  def save_config(config: dict) -> None:
-@@ -691,16 +943,19 @@
+@@ -691,16 +952,19 @@
      mutate_config / reset_config_file）—— 會在已持鎖時二次 acquire → 自我死鎖。
      """
      with _config_write_lock:
@@ -2114,6 +2130,15 @@
              # thumbnail cache parity with the non-readonly branch (scanner.py
 --- a/core/scraper.py
 +++ b/core/scraper.py
+@@ -12,7 +12,7 @@
+ 
+ logger = get_logger(__name__)
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import Optional, List, Dict, Any, Callable
++from typing import Optional, List, Dict, Any, Callable, Iterable, NamedTuple
+ 
+ # 引入新版爬蟲模組
+ from core.scrapers import (
 @@ -20,6 +20,7 @@
      FC2OfficialScraper, FC2JavtenScraper, AVSOXScraper,
      D2PassScraper, HEYZOScraper, DMMScraper,
@@ -2186,17 +2211,43 @@
              # routing 期 success → mark available（lazy liveness）
              metatube_state.mark_available(self.source, generation=self._generation)
              return video
-@@ -271,7 +281,8 @@
+@@ -251,6 +261,16 @@
+ VALID_JAVBUS_LANGS = {'zh-tw', 'ja', 'en'}
+ 
+ 
++def _nfo_original(video: Video, number: str) -> str:
++    """Only transfer an explicit original from the same unmerged catalogue hit."""
++    if not (getattr(video, 'title_is_original', False) or video.source == 'dmm'):
++        return ''
++    from core.mobile_name_check import remote_title
++    return remote_title({
++        'number': getattr(video, 'number', ''), 'original_title': getattr(video, 'title', ''),
++    }, number)
++
++
+ def build_card(video: Video, number: str) -> Dict[str, Any]:
+     """單一來源的 Video → 結果卡 dict（legacy 形狀）。search_jav 尾段原樣抽出，JavBus 實體清單的 enrich 共用。
+ 
+@@ -263,6 +283,8 @@
+             video = video.model_copy(update={'maker': maker})
+ 
+     result = video.to_legacy_dict()
++    if original := _nfo_original(video, number):
++        result['original_title'] = original
+     result['_source'] = video.source  # 保留內部欄位
+     result.update(internal_nfo_carriers(video))  # _summary / _rating（NFO 用，to_legacy_dict 省略）
+     logger.info(f"[Search] {number} 完成，來源: {video.source}")
+@@ -271,7 +293,8 @@
  
  def search_jav(
      number: str, source: str = 'auto', javbus_lang: Optional[str] = None,
 -    surface_access_errors: bool = False,
 +    surface_access_errors: bool = False, *, skip_format_check: bool = False,
-+    first_hit: bool = False,
++    first_hit: bool = False, title_only: bool = False,
  ) -> Optional[Dict[str, Any]]:
      """
      搜尋 JAV 資訊（向後相容函數）
-@@ -290,12 +301,20 @@
+@@ -290,12 +313,20 @@
      if not validate_source_id(source):
          logger.warning(f"[Search] 未知來源: {source}")
          return None
@@ -2217,7 +2268,7 @@
  
      # 來源 id → scraper factory（無參數 callable，回 scraper instance list）。
      # DMM 與 JavBus 是攜帶 closure 參數的特例：
-@@ -306,12 +325,13 @@
+@@ -306,12 +337,13 @@
          'dmm': lambda: [DMMScraper()],
          'javbus': lambda: [JavBusScraper(lang=_javbus_lang)],
          'jav321': lambda: [JAV321Scraper()],
@@ -2232,13 +2283,79 @@
          'fc-javten': lambda: [FC2JavtenScraper()],
      }
  
-@@ -436,31 +456,55 @@
+@@ -345,7 +377,8 @@
+             return None
+ 
+     # 決定要跑哪些爬蟲（auto vs. explicit）
+-    logger.info(f"[Search] {number} 使用來源: {source}")
++    if not title_only:
++        logger.info(f"[Search] {number} 使用來源: {source}")
+     if source == 'auto':
+         # auto fan-out（CD-63c-4）：
+         # - builtin：循序執行（維持既有行為）
+@@ -402,10 +435,25 @@
+ 
+         for scraper in scrapers:
+             try:
++                from core.scrapers import source_health
++                source_health.require(source)
+                 scraper_name = scraper.__class__.__name__
+                 logger.debug(f"[Search] 嘗試 {scraper_name}...")
+-                video = scraper.search(number)
++                if title_only and source in ('javbus', 'javdb'):
++                    video = scraper.search(number, title_only=True)
++                else:
++                    video = scraper.search(number)
++                if not video:
++                    # A legacy parser may turn a transport exception into None.
++                    source_health.require(source)
+                 if video:
++                    if title_only:
++                        # This path needs no card, artwork or metadata enrichment.
++                        original = video.title_is_original or source == 'dmm'
++                        return {
++                            'number': video.number, 'source': video.source,
++                            'original_title' if original else 'title': video.title,
++                        }
+                     all_data[video.source] = video
+                     logger.debug(f"[Search] {scraper_name} 找到結果")
+             except Exception as e:
+@@ -414,6 +462,10 @@
+                     raise          # bubble 給 router，不 continue
+                 if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable)):
+                     raise
++                if title_only:
++                    if isinstance(e, ValueError):
++                        continue  # Unsupported catalogue format for this source.
++                    raise
+                 # [CF-DIAG] DEBUG→INFO + 例外型別：explicit 分支是 JL 的唯一路徑
+                 # （manual_only）。型別讓 40 分鐘重現能分辨 WebViewException（死窗）
+                 # vs TimeoutError（靜默死亡）vs 其他——之前藏在 DEBUG 看不到。
+@@ -421,7 +473,8 @@
+                 continue
+ 
+     if not all_data:
+-        logger.info(f"[Search] {number} 無結果")
++        if not title_only:
++            logger.info(f"[Search] {number} 無結果")
+         return None
+ 
+     # 合併邏輯（TASK-61a-6 / CD-61-9）：
+@@ -436,31 +489,63 @@
          user_order = list(all_data.keys())  # already in get_enabled_source_ids() / drag order
          main_video = merge_results(all_data, user_order)
  
 -    return build_card(main_video, number)
 +    card = build_card(main_video, number)
 +    if card:
++        if len(all_data) > 1:
++            # The merged title may be a translation or a fallback from a
++            # different provider. Evaluate the original on its own source.
++            card.pop('original_title', None)
++            for candidate in all_data.values():
++                if original := _nfo_original(candidate, number):
++                    card['original_title'] = original
++                    break
 +        from core.source_activity import record_detail
 +        for sid in all_data:
 +            if source == 'auto' or sid == source:
@@ -2294,13 +2411,47 @@
      return {"access_error": "refused", "source": source, "message": message}
  
  
-@@ -638,6 +682,25 @@
+@@ -638,6 +723,71 @@
      if meta is not None:
          meta['has_more'] = result.has_more
      return result.results
 +
 +
 +_FH_SKIP = object()
++
++
++class DmmPrefetch(NamedTuple):
++    keys: Dict[str, str]
++    outcomes: Dict[str, object]
++
++
++def dmm_prefetch_key(number: str) -> str:
++    return normalize_number(resolve_route_target(number.strip()))
++
++
++def prefetch_dmm(numbers: Iterable[str], *, cancel_event=None) -> DmmPrefetch:
++    """Batch only exact queries for which smart_search would start with DMM."""
++    from core.scrapers import source_health
++
++    empty = DmmPrefetch({}, {})
++    try:
++        if source_health.paused('dmm') or is_uncensored_mode_effective(load_config()):
++            return empty
++        sources = get_enabled_source_ids(availability_map=metatube_state.routing_availability_map())
++        if not sources or sources[0] != 'dmm':
++            return empty
++        keys = {}
++        for raw in numbers:
++            target = resolve_route_target(raw.strip())
++            if is_number_format(target) and not is_uncensored_route(target):
++                keys[raw] = normalize_number(target)
++        if not keys:
++            return empty
++        results = DMMScraper().search_many(keys.values(), cancel_event=cancel_event)
++        return DmmPrefetch({raw: key for raw, key in keys.items() if key in results}, results)
++    except Exception as exc:
++        logger.warning('[DMM] Prefetch unavailable (%s)', type(exc).__name__)
++        return empty
 +
 +
 +def _try_first_hit(number: str):
@@ -2315,7 +2466,19 @@
 +    mode = card.pop("_mode", None)
 +    if mode not in ("exact", "uncensored"):
 +        return _FH_SKIP
-+    card.setdefault("original_title", card.get("title", ""))
++    # A display title alone (including a translation with an actor suffix)
++    # is not evidence of the original. DMM supplies its Japanese product name.
++    from core.mobile_name_check import remote_title
++    original = remote_title({
++        'number': card.get('number'),
++        'original_title': card.get('original_title') or (
++            card.get('title') if card.get('source') == 'dmm' else ''
++        ),
++    }, number)
++    if original:
++        card['original_title'] = original
++    else:
++        card.pop('original_title', None)
 +    return card
  
  
@@ -14849,16 +15012,17 @@
  )
  from core.actress_photo import (
      download_actress_photo, get_local_photo_path, delete_local_photo,
-@@ -43,6 +51,8 @@
+@@ -43,6 +51,9 @@
  from core.organizer import sanitize_filename
  from core.path_utils import to_file_uri as to_file_uri, uri_to_fs_path, uri_to_local_fs_path, coerce_to_file_uri
  from core.config import load_config
 +from core.multipart_group import resolve_logical_video_groups
 +from core.i18n import get_config_locale, t as i18n_t
++from core.scrapers.actress import diagnostics
  from core.scrapers.actress.orchestrator import (
      get_cached_profile,
      get_actress_profile,
-@@ -55,6 +65,15 @@
+@@ -55,6 +66,15 @@
  logger = get_logger(__name__)
  
  router = APIRouter(prefix="/api/actresses", tags=["actresses"])
@@ -14874,7 +15038,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -132,24 +151,25 @@
+@@ -132,24 +152,25 @@
  })
  
  
@@ -14906,7 +15070,7 @@
          elif k == "height":
              if v != "":
                  # TASK-157-F4：\d+ 不限位數，4301+ 位數字字串會讓下面 int() 撞上
-@@ -161,32 +181,32 @@
+@@ -161,32 +182,32 @@
                      (isinstance(v, int) and -999 <= v <= 999) or
                      (isinstance(v, str) and re.fullmatch(r"\d{1,3}(?:cm)?", v))
                  ):
@@ -14948,7 +15112,7 @@
  
  
  def _flatten_aliases(raw) -> list:
-@@ -208,7 +228,29 @@
+@@ -208,7 +229,29 @@
      return [a.get("ja", "") if isinstance(a, dict) else str(a) for a in raw]
  
  
@@ -14979,7 +15143,7 @@
      """將 Actress dataclass 轉為 API response dict"""
      local_path = get_local_photo_path(actress.name)
      if local_path is not None:
-@@ -242,6 +284,7 @@
+@@ -242,6 +285,7 @@
          "crop_mode": actress.crop_mode,
          "created_at": actress.created_at.isoformat() if actress.created_at else None,
          "video_count": video_count,
@@ -14987,7 +15151,7 @@
          "is_favorite": True,
      }
  
-@@ -262,11 +305,15 @@
+@@ -262,11 +306,15 @@
      4. 組裝 Actress → DB save → 下載照片
      5. 回傳 200 with actress data
      """
@@ -15004,31 +15168,45 @@
          )
  
      init_db()
-@@ -313,7 +360,10 @@
+@@ -303,17 +351,23 @@
+ 
+     # 3. cache hit — 不打網路
+     profile = get_cached_profile(name)
++    source_issues = (profile or {}).get('source_issues', {})
+ 
+     # 4. cache miss → 重新抓取
+     local_crop_ok = False
+     crop_attempted = False
+     if profile is None:
+         result = get_actress_profile(name, makers=resolved_makers)
++        source_issues = getattr(result, 'source_issues', None) or {}
+         if result.data is None:
              if result.timed_out:
                  return JSONResponse(
                      status_code=504,
 -                    content={"error": "timeout", "message": "Scraper 超時"}
 +                    content={
 +                        "error": "timeout",
++                        "source_issues": source_issues,
 +                        "message": _actress_text("timeout", locale),
 +                    }
                  )
              # TASK-122-T10：五來源全 miss、非超時 —— 片庫裡若有這位女優的片
              # （NFO 已掃描寫進 videos.actresses），改建一張只有名字的本地卡，
-@@ -324,7 +374,10 @@
+@@ -324,7 +378,11 @@
              if not videos:
                  return JSONResponse(
                      status_code=404,
 -                    content={"error": "not_found", "message": "查無此女優"}
 +                    content={
 +                        "error": "not_found",
++                        "source_issues": source_issues,
 +                        "message": _actress_text("not_found", locale),
 +                    }
                  )
              local_crop_ok = _try_local_crop_photo(name, videos)
              profile = {
-@@ -402,16 +455,23 @@
+@@ -402,17 +460,25 @@
      )
  
      alias_repo = AliasRepository()
@@ -15052,9 +15230,11 @@
 +                recent_score=recent_score,
 +            ),
              "photo_downloaded": photo_downloaded,
++            "source_issues": source_issues,
              "skipped_aliases": skipped_aliases,
              "covered_names": sorted(covered_names),
-@@ -425,10 +485,14 @@
+         }
+@@ -425,10 +491,14 @@
  
  @router.post("/preview")
  def preview_actress(req: PreviewActressRequest):
@@ -15070,7 +15250,23 @@
  
          preview = get_actress_profile_preview(name)
          repo = ActressRepository()
-@@ -460,7 +524,10 @@
+@@ -443,6 +513,7 @@
+             result = {
+                 "name": name,
+                 "sources": preview["sources"],
++                "source_issues": preview.get("source_issues", {}),
+                 "current": _actress_to_response(primary_actress) if primary_actress else None,
+                 "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
+                 "alias_of": primary_name,
+@@ -452,6 +523,7 @@
+             result = {
+                 "name": name,
+                 "sources": preview["sources"],
++                "source_issues": preview.get("source_issues", {}),
+                 "current": _actress_to_response(actress) if actress else None,
+                 "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
+             }
+@@ -460,7 +532,10 @@
          raise
      except Exception:
          logger.exception("[actress] preview_actress 失敗 name=%s", req.name)
@@ -15082,7 +15278,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -493,20 +560,28 @@
+@@ -493,20 +568,28 @@
      return None
  
  
@@ -15114,7 +15310,7 @@
      else:
          repo.save(Actress(name=name, **fields))
  
-@@ -540,18 +615,19 @@
+@@ -540,18 +623,19 @@
      # 別名擋下／500 update_fields 回 False 都是本函式既有的正常控制流）；其餘
      # 例外一律 log 後回固定中文 JSON 500，body 形狀沿用 `{"detail": ...}`
      # （不是照片家族用的 `{"error": ...}`）。
@@ -15138,7 +15334,7 @@
          fields = {k: v for k, v in payload.items() if k != "photo"}
          if "height" in fields and fields["height"] != "":
              fields["height"] = f"{int(str(fields['height']).removesuffix('cm'))}cm"
-@@ -561,7 +637,9 @@
+@@ -561,7 +645,9 @@
          fields["primary_text_source"] = "ai"
  
          try:
@@ -15149,7 +15345,7 @@
          except HTTPException:
              raise
          except Exception:
-@@ -570,7 +648,10 @@
+@@ -570,7 +656,10 @@
              # 會原樣逸出到這個 async route。同一種 body 形狀 `{"detail": ...}`，沿用
              # 同一函式內既有的 `raise HTTPException(500, detail="操作失敗")`（:477）。
              logger.exception("[actress] AI 提交寫入失敗 name=%s", name)
@@ -15161,7 +15357,7 @@
  
          # 🔴 PR #211 第三輪 v3（owner 拍板保守補償）：`rollback_safe` 只在
          # `_apply_photo_change` 五個「確定尚未觸碰任何照片檔」的 return 點為
-@@ -578,18 +659,23 @@
+@@ -578,18 +667,23 @@
          # `_actress_to_response` 也在同一段外層防護內——此時文字已寫入成功，
          # 例外時只回固定中文 500，不做補償。
          if photo_req is not None:
@@ -15188,7 +15384,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -631,12 +717,21 @@
+@@ -631,12 +725,21 @@
      """
      init_db()
      repo = ActressRepository()
@@ -15213,7 +15409,25 @@
      return JSONResponse(
          status_code=200,
          content={
-@@ -702,7 +797,29 @@
+@@ -690,19 +793,46 @@
+         elif source == "wiki":
+             from core.scrapers.actress.wiki_ja import scrape_wiki_ja
+             r = scrape_wiki_ja(name)
++            if r and not r.get('photo_url'):
++                diagnostics.note('no_photo')
+             return r.get("photo_url") if r else None
+         elif source == "xcity":
+             from core.scrapers.actress.xcity import scrape_xcity
+             r = scrape_xcity(name)
++            if r and not r.get('photo_url'):
++                diagnostics.note('no_photo')
+             return r.get("photo_url") if r else None
+         else:
+             return None
+     except Exception as e:
+-        logger.warning("[actress] _fetch_single_source 失敗 source=%s: %s", source, e)
++        diagnostics.network(e)
++        logger.warning("[actress] _fetch_single_source failed source=%s: %s", source, type(e).__name__)
          return None
  
  
@@ -15244,7 +15458,7 @@
      """
      取得女優隨機影片（有封面的）。
  
-@@ -721,7 +838,18 @@
+@@ -721,7 +851,18 @@
          videos = repo.get_videos_by_actress_names(names)
          with_covers = [v for v in videos if v.cover_path]
          random.shuffle(with_covers)
@@ -15264,7 +15478,7 @@
      except Exception as e:
          logger.warning("[actress] _get_random_videos_with_covers 失敗: %s", e)
          return []
-@@ -732,16 +860,33 @@
+@@ -732,16 +873,33 @@
  # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
@@ -15300,7 +15514,7 @@
      """
      _, actress = await asyncio.to_thread(_load_actress, name)
      if actress is None:
-@@ -751,7 +896,12 @@
+@@ -751,7 +909,12 @@
          )
  
      current_source = actress.photo_source
@@ -15314,7 +15528,7 @@
  
      def _resolve_query_names(n: str) -> list:
          # CD-2：序位 0 = 請求的 name（URL path param），不是 record.primary_name。
-@@ -774,11 +924,18 @@
+@@ -774,69 +937,172 @@
          "[actress] photo-candidates attempt=%d query_name=%s", attempt, query_name
      )  # CD-10(b)：不對此行寫斷言
  
@@ -15331,14 +15545,51 @@
 -
 -        # 雲端並行抓取
 +        cloud_count = 0
++        issues = {}
 +
          async def fetch_source(src: str):
              try:
-                 url = await asyncio.wait_for(
-@@ -789,54 +946,134 @@
-             except Exception:
-                 return (src, None)
- 
+-                url = await asyncio.wait_for(
+-                    asyncio.to_thread(_fetch_single_source, query_name, src),
+-                    timeout=5.0,
++                with diagnostics.capture() as notes:
++                    url = await asyncio.wait_for(
++                        asyncio.to_thread(_fetch_single_source, query_name, src),
++                        timeout=5.0,
++                    )
++                if not url:
++                    issues[src] = diagnostics.reason(notes)
++                return (src, url)
++            except asyncio.TimeoutError:
++                issues[src] = 'timeout'
++                return (src, None)
++            except Exception:
++                issues[src] = 'unreachable'
++                return (src, None)
++
++        async def fetch_graphis():
++            with diagnostics.capture() as notes:
++                urls = await fetch_graphis_urls()
++            if not urls:
++                issues['graphis'] = diagnostics.reason(notes, 'no_photo')
++            return urls
++
++        async def fetch_graphis_urls():
++            try:
++                urls = await asyncio.wait_for(
++                    asyncio.to_thread(
++                        graphis_candidates,
++                        actress.name,
++                        query_name,
++                        actress.photo_source,
++                        exclude_ids,
++                    ),
++                    timeout=_GRAPHIS_TIMEOUT_S,
+                 )
+-                return (src, url)
+-            except Exception:
+-                return (src, None)
+-
 -        if cloud_sources:
 -            tasks = [asyncio.ensure_future(fetch_source(src)) for src in cloud_sources]
 -            for coro in asyncio.as_completed(tasks):
@@ -15350,25 +15601,14 @@
 -                        "full_url": url,
 -                    })
 -                    yield f"event: candidate\ndata: {event_data}\n\n"
-+        async def fetch_graphis():
-+            try:
-+                urls = await asyncio.wait_for(
-+                    asyncio.to_thread(
-+                        graphis_candidates,
-+                        actress.name,
-+                        query_name,
-+                        actress.photo_source,
-+                        exclude_ids,
-+                    ),
-+                    timeout=_GRAPHIS_TIMEOUT_S,
-+                )
 +                return [
 +                    url
 +                    for url in (urls or [])
 +                    if isinstance(url, str) and url
 +                ]
 +            except Exception as exc:
-+                logger.warning("[actress] graphis_candidates failed: %s", exc)
++                diagnostics.network(exc)
++                logger.warning("[actress] graphis_candidates failed: %s", type(exc).__name__)
 +                return []
 +
 +        def take_graphis(urls):
@@ -15486,6 +15726,7 @@
                  total += 1
  
 -        # done event
+-        done_data = json.dumps({"total": total})
 +        if graphis_picks and total < 6:
 +            for event in take_graphis(graphis_picks[2:]):
 +                yield event
@@ -15493,7 +15734,7 @@
 +                if total >= 6:
 +                    break
 +
-         done_data = json.dumps({"total": total})
++        done_data = json.dumps({"total": total, "source_issues": issues})
          yield f"event: done\ndata: {done_data}\n\n"
  
 -    return StreamingResponse(generate(), media_type="text/event-stream")
@@ -15501,7 +15742,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -875,6 +1112,26 @@
+@@ -875,6 +1141,26 @@
      """
      names = list(AliasRepository().resolve(name))
      return VideoRepository().get_videos_by_actress_names(names)
@@ -15528,7 +15769,7 @@
  
  
  def _try_local_crop_photo(name: str, videos: list) -> bool:
-@@ -951,8 +1208,8 @@
+@@ -951,8 +1237,8 @@
      # warn-and-continue 缺的雙胞胎（該處已修，本函式當時漏補）。log 後繼續下一個
      # sibling 檔，不中斷、不上拋。missing_ok=True 保留在 try 內：良性 TOCTOU（併發
      # 寫者搶先刪掉同一殘檔）靜默通過、不留 warning log；try 只負責真異常（PermissionError）。
@@ -15539,7 +15780,7 @@
              try:
                  old.unlink(missing_ok=True)
              except Exception as e:
-@@ -1104,8 +1361,8 @@
+@@ -1104,8 +1390,8 @@
  # snake_case 錯誤字面（not_found/unknown_source/... ）是舊碼遺留，範圍外不動
  # （TASK-100a-T3 決策點：新增 code 就得守新規則，不因「既有端點還沒遷移」而
  # 再新增一條 snake_case 違規）。
@@ -15550,7 +15791,7 @@
  
  # P3-1（PR #211 review）：_apply_photo_change 是 set_actress_photo（UI 端點）與
  # submit_actress（AI-facing API 端點）共用的函式。set_actress_photo 沿用下列
-@@ -1115,32 +1372,33 @@
+@@ -1115,32 +1401,33 @@
  # 是 AI 呼叫的 API contract，AGENTS.md:81 要求新增／AI 呼叫路徑一律回固定中文，
  # 不可把內部 code 原樣透給呼叫端——故只在 submit_actress 收到 err 之後做轉譯，
  # 不動 _apply_photo_change 本體（set_actress_photo 既有測試仍斷言舊 code）。
@@ -15596,7 +15837,7 @@
      """Return (URL, error, rollback_safe).
  
      v3（owner 拍板，PR #211 第三輪 followup2）：不追蹤「照片是否已安裝」，改追蹤
-@@ -1155,6 +1413,9 @@
+@@ -1155,6 +1442,9 @@
      其他非預期例外 log 後轉既有固定中文 JSON 500，rollback_safe=False（狀態不
      明，不補償）。
      """
@@ -15606,7 +15847,7 @@
      try:
          if req.source not in CLOUD_SOURCES and req.source != "local_crop":
              return None, JSONResponse(status_code=400, content={"error": "unknown_source"}), True
-@@ -1176,9 +1437,9 @@
+@@ -1176,9 +1466,9 @@
              # 是舊碼 snake_case 就跟著新增一條違規——TASK-100a-T3 已裁決過同一件事）。
              if not validate_photo_url(req.url, req.source):
                  logger.warning("[actress] set_photo URL 不在白名單 source=%s", req.source)
@@ -15618,7 +15859,7 @@
              if err:
                  return None, err, False
              ok = await asyncio.to_thread(download_actress_photo, name, req.url, req.source)
-@@ -1214,7 +1475,7 @@
+@@ -1214,7 +1504,7 @@
                  # （final3.txt：符合 owner 選擇的保守語義，不因它「其實也在寫入前」而放行）。
                  return None, JSONResponse(status_code=500, content={"error": "crop_failed"}), False
              # 🔴 CD-4 pre-invalidate：local_crop 分支插入點——crop 成功之後、寫入之前。
@@ -15627,7 +15868,7 @@
              if err:
                  return None, err, False
              # glob 刪舊副檔名 + 寫入
-@@ -1227,11 +1488,11 @@
+@@ -1227,11 +1517,11 @@
                  await asyncio.to_thread(_write_actress_photo, name, crop_bytes)
              except Exception:
                  logger.exception("[actress] set_photo local_crop 寫檔失敗 name=%s", name)
@@ -15641,7 +15882,7 @@
          if err:
              return None, err, False
  
-@@ -1240,7 +1501,7 @@
+@@ -1240,7 +1530,7 @@
          # 可能回 None（GFRIENDS_DIR 綁定不一致／外部同時刪除）——不 guard 會 None.stat()
          # 拋 AttributeError（mirror T2 review finding）。
          photo_url, err = await _photo_url_with_fp_cache_bust(
@@ -15650,7 +15891,7 @@
          if err:
              return None, err, False
          return photo_url, None, False
-@@ -1248,7 +1509,7 @@
+@@ -1248,7 +1538,7 @@
          raise
      except Exception:
          logger.exception("[actress] set_photo 未預期例外 name=%s", name)
@@ -15659,7 +15900,7 @@
  
  
  @router.post("/{name}/photo")
-@@ -1273,6 +1534,7 @@
+@@ -1273,6 +1563,7 @@
      photo_url；`auto_focal`/`crop_mode` 直接寫死（clear_focal 語意已知，不多一次
      DB round-trip），與 T2 上傳端點回應對稱（plan-100b CD-10 需要）。
      """
@@ -15667,7 +15908,7 @@
      repo, actress = await asyncio.to_thread(_load_actress, name)
      # 🔴 PR #211 第三輪 v3：身分守衛擴及本端點（原本只有 submit_actress／
      # upload_actress_photo 擋，set_actress_photo 完全沒查）——在判斷「女優是否
-@@ -1284,11 +1546,20 @@
+@@ -1284,11 +1575,20 @@
      primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
      if primary_name:
          return JSONResponse(status_code=400, content={
@@ -15692,7 +15933,7 @@
      if err:
          return err
      return JSONResponse(status_code=200, content={
-@@ -1309,10 +1580,10 @@
+@@ -1309,10 +1609,10 @@
  _UPLOAD_FORMAT_TO_EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
  
  # CD-8：錯誤訊息一律固定中文，機械分流走 HTTP status（不用 snake_case error code）。
@@ -15707,7 +15948,7 @@
  
  # ruff B008：fastapi.File 不在 ruff 預設 immutable-calls 允許清單內（Query/Depends/Body/
  # Form 都在，File 不在）。用模組層級單例取代 inline File(...) 呼叫，避免逐一 noqa 或改動
-@@ -1381,25 +1652,33 @@
+@@ -1381,25 +1681,33 @@
      HTTPException（別名擋下的 400）原樣放行；其他例外一律 log 後回既有固定
      中文 `_UPLOAD_ERR_FAILED`，不洩漏例外內容。
      """
@@ -15746,7 +15987,7 @@
  
          # 4. 女優存在 + 別名擋下（CD-157 身分守衛，同 submit_actress 的判準，
          # PR #211 Codex P2-2）——必須在任何寫入之前執行，且不論 name 自己有沒有
-@@ -1408,16 +1687,23 @@
+@@ -1408,16 +1716,23 @@
          primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
          if primary_name:
              raise HTTPException(
@@ -15773,7 +16014,7 @@
          if err:
              return err
  
-@@ -1425,17 +1711,17 @@
+@@ -1425,17 +1740,17 @@
              await asyncio.to_thread(_write_actress_photo, name, data, ext)
          except Exception:
              logger.exception("[actress] upload 寫檔失敗 name=%s", name)
@@ -15794,7 +16035,7 @@
          if err:
              return err
          return JSONResponse(status_code=200, content={
-@@ -1448,7 +1734,7 @@
+@@ -1448,7 +1763,7 @@
          raise
      except Exception:
          logger.exception("[actress] upload_actress_photo 未預期例外 name=%s", name)
@@ -15803,7 +16044,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1471,11 +1757,11 @@
+@@ -1471,11 +1786,11 @@
  _FOCAL_DETECT_RATIO = 0.75
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  
@@ -15820,7 +16061,7 @@
  
  
  @router.post("/{name}/detect-focal")
-@@ -1513,14 +1799,21 @@
+@@ -1513,14 +1828,21 @@
      CD-13：不進 `web/routers/capabilities.py`（比照 showcase 的兩支 focal
      端點皆未揭露——同家族純預覽/寫入端點對 AI agent 用起來無明顯優勢）。
      """
@@ -15844,7 +16085,7 @@
  
          # 152d-T-D8：同 showcase，停用時不要進 run_detection 的全域鎖排隊。
          # 這支沒有預先載入的 config，而 is_disabled() 內部會讀檔 + 取鎖 ⇒ 必須 to_thread。
-@@ -1559,7 +1852,10 @@
+@@ -1559,7 +1881,10 @@
          )
      except Exception:
          logger.exception("[actress] 偵測焦點失敗 name=%s", name)
@@ -15856,7 +16097,7 @@
  
  
  @router.post("/{name}/focal")
-@@ -1589,14 +1885,21 @@
+@@ -1589,14 +1914,21 @@
      `async def` + `asyncio.to_thread`（同 detect-focal，理由見該端點 docstring）。
      CD-13：不進 capabilities（同 detect-focal）。
      """
@@ -15880,7 +16121,7 @@
  
          normalized = format_focal(parsed)
          written = await asyncio.to_thread(repo.update_manual_focal, name, normalized)
-@@ -1604,11 +1907,17 @@
+@@ -1604,11 +1936,17 @@
              # 理論不該發生（女優已確認存在）——唯一情境是驗證與寫入之間的 race，
              # spec §1.4 明示接受。無 compare token 可用，故視為一般失敗，非 409。
              logger.warning("[actress] update_manual_focal 回 False（race）name=%s", name)
@@ -15900,7 +16141,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1629,10 +1938,19 @@
+@@ -1629,10 +1967,19 @@
              content={"error": "not_found"}
          )
  
@@ -39961,7 +40202,7 @@ HcmV?d00001
            clearTimeout(tid);
            if (ctrl) ctrl.abort();
            tid = setTimeout(function() {
-@@ -111,16 +119,15 @@
+@@ -111,16 +119,39 @@
  
      <!-- iOS add-to-home-screen icon + 動態狀態列色（隨 theme dim/light 切換，見 x-init $watch） -->
      <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
@@ -39976,6 +40217,30 @@ HcmV?d00001
 -    <link href="/static/css/tailwind.css" rel="stylesheet">
 +    <!-- Tailwind + DaisyUI only; input.css intentionally does not embed theme.css. -->
 +    <link href="/static/css/tailwind.css?v=17048-1" rel="stylesheet">
++    {% if web_accent %}
++    <style>
++        /* Both selectors are live so Alpine can change modes without a reload. */
++        html:root[data-theme] {
++            --color-primary: {{ web_accent.light[0] }};
++            --color-primary-content: {{ web_accent.light[1] }};
++            --color-secondary: var(--color-primary);
++            --color-secondary-content: var(--color-primary-content);
++            --color-accent: var(--color-primary);
++            --color-accent-content: var(--color-primary-content);
++            --accent: var(--color-primary);
++            --accent-secondary: var(--color-primary);
++            --color-favorite: var(--color-primary);
++            --accent-pink: var(--color-primary);
++            --color-translate: var(--color-primary);
++            --color-success: var(--color-primary);
++            --color-success-content: var(--color-primary-content);
++        }
++        html:root[data-theme="dim"], html:root[data-theme="dark"] {
++            --color-primary: {{ web_accent.dim[0] }};
++            --color-primary-content: {{ web_accent.dim[1] }};
++        }
++    </style>
++    {% endif %}
      <!-- Bootstrap Icons -->
      <link href="/static/vendor/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
      <!-- Tutorial CSS -->
@@ -39983,7 +40248,7 @@ HcmV?d00001
      <!-- Rotating Border Effect -->
      <link href="/static/css/components/rotating-border.css" rel="stylesheet">
      <!-- Help Popover -->
-@@ -136,11 +143,11 @@
+@@ -136,11 +167,11 @@
      <link href="/static/css/components/browse-dir-modal.css" rel="stylesheet">
      <!-- 從片庫加入女優面板（117-T3；同為 modal 元件，緊接 rescrape-modal） -->
      <link href="/static/css/components/actress-add-panel.css" rel="stylesheet">
@@ -39997,7 +40262,7 @@ HcmV?d00001
          * {
              user-select: text !important;
              -webkit-user-select: text !important;
-@@ -332,6 +339,38 @@
+@@ -332,6 +363,38 @@
              height: var(--mobile-topbar-height);
          }
  
@@ -40036,7 +40301,7 @@ HcmV?d00001
          /* Offcanvas 選單連結 */
          .offcanvas {
              background-color: var(--surface-1) !important;
-@@ -349,6 +388,8 @@
+@@ -349,6 +412,8 @@
              margin: 0.25rem 0.5rem;
              display: flex;
              align-items: center;
@@ -40045,7 +40310,7 @@ HcmV?d00001
              transition: color var(--fluent-duration-normal) var(--fluent-ease-standard), background-color var(--fluent-duration-normal) var(--fluent-ease-standard);
          }
  
-@@ -360,6 +401,19 @@
+@@ -360,6 +425,19 @@
          .offcanvas-nav .nav-link.active {
              color: var(--color-primary-content);
              background-color: var(--accent);
@@ -40065,7 +40330,7 @@ HcmV?d00001
          }
  
          .offcanvas-nav .nav-link i,
-@@ -400,59 +454,6 @@
+@@ -400,59 +478,6 @@
          .sidebar .nav-link__unread-dot.is-warn    { background: var(--color-warning); }
          .sidebar .nav-link__unread-dot.is-error   { background: var(--color-error); }
  
@@ -40125,7 +40390,7 @@ HcmV?d00001
      </style>
  
      {% block extra_css %}{% endblock %}
-@@ -460,10 +461,13 @@
+@@ -460,10 +485,13 @@
           Placed after extra_css expansion so source-order beats page-specific CSS (CD-A2).
           Do NOT move into the component link block above — it would be overridden. -->
      <link href="/static/css/components/fluent-materials.css" rel="stylesheet">
@@ -40140,7 +40405,7 @@ HcmV?d00001
        window.__i18n = {{ merged_translations|default({})|tojson }};
        window.t = function(key, params) {
            params = params || {};
-@@ -484,24 +488,12 @@
+@@ -484,24 +512,12 @@
  <body x-data="{
      sidebarCollapsed: {{ sidebar_collapsed|default(false)|tojson }},
      mobileMenuOpen: false,
@@ -40165,7 +40430,7 @@ HcmV?d00001
          }
      },
      sampleGalleryOpen: false, sampleGalleryImages: [], sampleGalleryIndex: 0,
-@@ -571,28 +563,66 @@
+@@ -571,28 +587,66 @@
          await this._pollNotifications();
      },
      formatTimestamp(ts) {
@@ -40237,7 +40502,7 @@ HcmV?d00001
              </span>
          </div>
          <div class="navbar-end">
-@@ -610,7 +640,7 @@
+@@ -610,7 +664,7 @@
                      @click.stop="toggleDrawer($refs.mobileBellBtn)"
                      type="button"
                      class="btn btn-ghost btn-sm relative"
@@ -40246,7 +40511,7 @@ HcmV?d00001
                      aria-haspopup="true"
                      :aria-expanded="notifBell.drawerOpen.toString()">
                  <i :class="notifBell.unreadCount > 0 ? 'bi bi-bell-fill' : 'bi bi-bell'" class="text-xl"></i>
-@@ -649,16 +679,16 @@
+@@ -649,16 +703,16 @@
           x-transition:leave="transition ease-in duration-200"
           x-transition:leave-start="opacity-100 translate-x-0"
           x-transition:leave-end="opacity-0 -translate-x-full"
@@ -40267,7 +40532,7 @@ HcmV?d00001
                  <i class="bi bi-x text-xl"></i>
              </button>
          </div>
-@@ -695,24 +725,21 @@
+@@ -695,24 +749,21 @@
                      <a class="nav-link nav-link--help {% if page == 'help' %}active{% endif %}" href="/help"
                         @click="handleNavClick($event, $el.href)">
                          <i class="bi bi-question-circle"></i> {{ t('nav.help') }}
@@ -40299,7 +40564,7 @@ HcmV?d00001
              </ul>
          </div>
      </div>
-@@ -772,19 +799,19 @@
+@@ -772,19 +823,19 @@
                      <span class="nav-text">{{ t('nav.insights') }}</span>
                  </a>
              </li>
@@ -40325,7 +40590,7 @@ HcmV?d00001
                      <template x-if="notifBell.highestLevel">
                          <span class="nav-link__unread-dot"
                                :class="{
-@@ -801,20 +828,9 @@
+@@ -801,20 +852,9 @@
                  <a class="nav-link nav-link--help {% if page == 'help' %}active{% endif %}" href="/help" title="{{ t('nav.help_title') }}"
                     @click="handleNavClick($event, $el.href)">
                      <i class="bi bi-question-circle"></i>
@@ -40346,7 +40611,7 @@ HcmV?d00001
              <li class="nav-item">
                  <a class="nav-link {% if page == 'settings' %}active{% endif %}" href="/settings" title="{{ t('nav.settings') }}"
                     @click="handleNavClick($event, $el.href)">
-@@ -822,6 +838,14 @@
+@@ -822,6 +862,14 @@
                      <span class="nav-text">{{ t('nav.settings') }}</span>
                  </a>
              </li>
@@ -40361,7 +40626,7 @@ HcmV?d00001
          </ul>
      </nav>
  
-@@ -829,6 +853,16 @@
+@@ -829,6 +877,16 @@
      <main id="main-content" class="main-content">
          {% block content %}{% endblock %}
      </main>
@@ -40378,7 +40643,7 @@ HcmV?d00001
  
      <!-- ESM Import Maps (54a) — must appear before all type="module" scripts -->
      <script type="importmap">
-@@ -840,48 +874,67 @@
+@@ -840,48 +898,67 @@
          "@/scanner/":    "/static/js/pages/scanner/",
          "@/settings/":   "/static/js/pages/settings/",
          "@/search/":     "/static/js/pages/search/",
@@ -40459,7 +40724,7 @@ HcmV?d00001
  
      {% block pre_alpine_module %}{% endblock %}
  
-@@ -915,9 +968,8 @@
+@@ -915,9 +992,8 @@
      <script defer src="/static/vendor/alpine/anchor.min.js"></script>
      <!-- Alpine Core -->
      <script defer src="/static/vendor/alpine/alpine.min.js"></script>
@@ -40471,7 +40736,7 @@ HcmV?d00001
      {% block extra_js %}{% endblock %}
  
      <!-- 53b-T4: 通知抽屜（單例，fixed 浮動，anchor 由 toggleDrawer 決定） -->
-@@ -936,17 +988,17 @@
+@@ -936,17 +1012,17 @@
           class="w-80 bg-base-100 border border-base-300 rounded-xl shadow-lg notification-drawer"
           style="z-index: 1010; position: fixed;"
           role="dialog"

@@ -37,6 +37,32 @@
  }
  
  # (claim 逾時, exec 逾時) 秒
+--- /dev/null
++++ b/core/dmm_prefetched.py
+@@ -0,0 +1,23 @@
++"""Request-local DMM outcomes. A missing key permits a regular lookup."""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++
++
++_current = ContextVar('dmm_prefetched', default=None)
++
++
++@contextmanager
++def bound(outcomes):
++    token = _current.set(outcomes)
++    try:
++        yield
++    finally:
++        _current.reset(token)
++
++
++def lookup(key):
++    outcomes = _current.get()
++    if not outcomes or key not in outcomes:
++        return False, None
++    return True, outcomes[key]
 --- a/core/custom_source/fetch.py
 +++ b/core/custom_source/fetch.py
 @@ -20,6 +20,16 @@
@@ -805,10 +831,43 @@
  
  
  class ProxySettings(BaseModel):
-@@ -119,13 +121,36 @@
+@@ -106,17 +108,57 @@
+     return {'proxies': {'http': addr, 'https': addr}}
+ 
+ 
+-class _ProxiedSession(requests.Session):
++class _SourceSession(requests.Session):
++    """Apply the same source health policy with and without a proxy."""
++
++    def __init__(self, source_id=None):
++        super().__init__()
++        self._source_id = source_id
++
++    def request(self, method, url, **kwargs):
++        if not self._source_id:
++            return super().request(method, url, **kwargs)
++        from .scrapers import source_health
++
++        source_health.require(self._source_id)
++        response = super().request(method, url, **kwargs)
++        return source_health.observe_response(self._source_id, response, stream=kwargs.get('stream', False))
++
++
++class _ProxiedSession(_SourceSession):
+     """每個 request 預設帶 `proxies=`；呼叫端自帶則尊重。"""
+ 
+-    def __init__(self, proxies: dict):
+-        super().__init__()
++    def __init__(self, proxies: dict, source_id=None):
++        super().__init__(source_id)
+         self._policy_proxies = proxies
+ 
+     def request(self, method, url, **kwargs):
+         if kwargs.get('proxies') is None:
+             kwargs['proxies'] = self._policy_proxies
          return super().request(method, url, **kwargs)
- 
- 
++
++
 +_RETRY_AFTER_MAX = 15
 +
 +_RETRY = Retry(
@@ -830,17 +889,17 @@
 +    session.mount("http://", adapter)
 +    session.mount("https://", adapter)
 +    return session
-+
-+
+ 
+ 
  def new_session(
-     source_id: Optional[str], *, settings: Optional[ProxySettings] = None
+@@ -124,8 +166,8 @@
  ) -> requests.Session:
      kwargs = proxy_kwargs('source_query', source_id=source_id, settings=settings)
      if not kwargs:
 -        return requests.Session()
 -    return _ProxiedSession(kwargs['proxies'])
-+        return _mount_retry(requests.Session())
-+    return _mount_retry(_ProxiedSession(kwargs['proxies']))
++        return _mount_retry(_SourceSession(source_id))
++    return _mount_retry(_ProxiedSession(kwargs['proxies'], source_id))
  
  
  # ---------------------------------------------------------------------------
@@ -887,7 +946,7 @@
  ]
 --- a/core/scrapers/actress/avbase.py
 +++ b/core/scrapers/actress/avbase.py
-@@ -15,6 +15,7 @@
+@@ -15,11 +15,14 @@
  from typing import Dict, List, Optional
  from urllib.parse import quote
  
@@ -895,7 +954,27 @@
  from bs4 import BeautifulSoup
  
  from core.logger import get_logger
-@@ -181,8 +182,10 @@
+ from core.proxy_policy import proxy_kwargs
+ 
++
++from core.scrapers.actress import diagnostics
+ 
+ logger = get_logger(__name__)
+ 
+@@ -145,9 +148,12 @@
+         logger.debug("[avbase] %s: 404 (not found)", name)
+         return None
+     if resp.status_code != 200:
++        diagnostics.http(resp.status_code)
+         logger.warning("[avbase] %s: HTTP %s", name, resp.status_code)
+         return None
+     talent = _extract_talent(resp.text)
++    if talent is None:
++        diagnostics.page(resp.text)
+     return _build_result(talent, name) if talent is not None else None
+ 
+ 
+@@ -181,8 +187,10 @@
      try:
          from curl_cffi import requests as cffi_requests
      except (ImportError, importlib.metadata.PackageNotFoundError) as exc:
@@ -908,7 +987,7 @@
  
      url = _BASE_URL + quote(name, safe="")
      try:
-@@ -193,3 +196,47 @@
+@@ -193,3 +201,48 @@
      except Exception as exc:
          logger.warning("[avbase] request failed for %s: %s", name, type(exc).__name__)
          return None
@@ -948,6 +1027,7 @@
 +        )
 +        return _handle_response(resp, name)
 +    except Exception as exc:
++        diagnostics.network(exc)
 +        logger.warning(
 +            "[avbase] requests fallback failed for %s: %s",
 +            name,
@@ -956,39 +1036,189 @@
 +        return None
 +    finally:
 +        session.close()
+--- /dev/null
++++ b/core/scrapers/actress/diagnostics.py
+@@ -0,0 +1,65 @@
++"""Small, request-scoped reason codes without names, URLs or exception text."""
++from contextlib import contextmanager
++from contextvars import ContextVar
++
++import requests
++
++_current = ContextVar('actor_diagnostic', default=None)
++
++
++def note(reason):
++    notes = _current.get()
++    if notes is not None:
++        notes.append(reason)
++
++
++def http(code):
++    if code in (401, 403, 429, 451):
++        note('restricted')
++    elif code in (404, 410):
++        note('not_found')
++    else:
++        note('unreachable')
++
++
++def network(exc):
++    if isinstance(exc, (requests.Timeout, TimeoutError)):
++        note('timeout')
++    elif getattr(exc, 'response', None) is not None:
++        http(exc.response.status_code)
++    else:
++        note('unreachable')
++
++
++def page(text, default='layout'):
++    sample = (text or '')[:10000].lower()
++    restricted = any(key in sample for key in ('just a moment...', 'cf-chl-', 'access denied', 'captcha-delivery'))
++    note('restricted' if restricted else default)
++
++
++@contextmanager
++def capture():
++    notes = []
++    token = _current.set(notes)
++    try:
++        yield notes
++    finally:
++        _current.reset(token)
++
++
++def reason(notes, default='not_found'):
++    return next((r for r in ('restricted', 'timeout', 'unreachable', 'layout', 'no_photo', 'not_found')
++                 if r in notes), default)
++
++
++def observe(fn, *args):
++    with capture() as notes:
++        try:
++            value = fn(*args)
++        except (requests.RequestException, TimeoutError) as exc:
++            network(exc)
++            value = None
++        except Exception:
++            note('layout')
++            value = None
++        return (value, None) if value else (None, reason(notes))
 --- a/core/scrapers/actress/gfriends.py
 +++ b/core/scrapers/actress/gfriends.py
-@@ -5,6 +5,7 @@
+@@ -1,14 +1,17 @@
+ """
+ gfriends CDN 查表模組
+-透過片商映射 + jsDelivr CDN HEAD request 定位女優圖片
++透過片商映射 + GitHub 原圖或備援 CDN 定位女優圖片
+ 不下載 Filetree.json，不 clone repo，零額外儲存
  """
  
  from typing import Optional
 +from urllib.parse import quote
  import requests
  from core.proxy_policy import proxy_kwargs
++from core.scrapers.actress import diagnostics
  
-@@ -85,7 +86,9 @@
+-CDN_BASE = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content"
++CDN_BASE = "https://raw.githubusercontent.com/gfriends/gfriends/master/Content"
++BACKUP_BASE = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content"
+ FALLBACK_FOLDER = "9-AVDBS"
+ 
+ # maker_mapping.json 的 maker name → gfriends Content/ 資料夾
+@@ -85,24 +88,25 @@
      都 fallback 原版，避免 flaky timeout 讓整個 lookup abort。
      """
      # AI-Fix 優先（人工增強版）
 -    ai_fix_url = f"{CDN_BASE}/{folder}/AI-Fix-{name}.jpg"
-+    directory = f"{CDN_BASE}/{quote(folder, safe='')}"
-+    filename = quote(name, safe='') + ".jpg"
-+    ai_fix_url = f"{directory}/AI-Fix-{filename}"
-     try:
-         resp = requests.head(ai_fix_url, timeout=3, **proxy_kwargs('actress'))
-         if resp.status_code == 200:
-@@ -95,7 +98,7 @@
-         pass
- 
-     # Fallback 原版
+-    try:
+-        resp = requests.head(ai_fix_url, timeout=3, **proxy_kwargs('actress'))
+-        if resp.status_code == 200:
+-            return ai_fix_url
+-    except Exception:  # noqa: S110 — network probe; pass is intentional, fall through to original
+-        # AI-Fix probe failed — fall through to original
+-        pass
+-
+-    # Fallback 原版
 -    url = f"{CDN_BASE}/{folder}/{name}.jpg"
-+    url = f"{directory}/{filename}"
-     try:
-         resp2 = requests.head(url, timeout=3, **proxy_kwargs('actress'))
-         if resp2.status_code == 200:
+-    try:
+-        resp2 = requests.head(url, timeout=3, **proxy_kwargs('actress'))
+-        if resp2.status_code == 200:
+-            return url
+-    except Exception:  # noqa: S110 — network probe; pass is intentional, return None below
+-        pass
+-
++    folder = quote(folder, safe='')
++    filename = quote(name, safe='') + ".jpg"
++    for base in (CDN_BASE, BACKUP_BASE):
++        unavailable = False
++        for prefix in ('AI-Fix-', ''):
++            url = f"{base}/{folder}/{prefix}{filename}"
++            try:
++                resp = requests.head(url, timeout=2, **proxy_kwargs('actress'))
++            except requests.RequestException as exc:
++                diagnostics.network(exc)
++                unavailable = True
++                break
++            if resp.status_code == 200:
++                return url
++            if resp.status_code != 404:
++                diagnostics.http(resp.status_code)
++                unavailable = True
++        if not unavailable:  # Two authoritative misses, no duplicate lookups.
++            break
+     return None
+ 
+ 
+--- a/core/scrapers/actress/graphis.py
++++ b/core/scrapers/actress/graphis.py
+@@ -12,6 +12,8 @@
+ 
+ from core.logger import get_logger
+ from core.proxy_policy import proxy_kwargs
++from core.scrapers.actress import diagnostics
++
+ logger = get_logger(__name__)
+ 
+ 
+@@ -136,15 +138,18 @@
+ 
+         # Check if actress name is in results
+         if name not in jp_names:
++            diagnostics.page(response.text, 'not_found' if jp_names else 'layout')
+             return None
+ 
+         # Get the index and corresponding image
+         idx = jp_names.index(name)
+         if idx >= len(model_boxes):
++            diagnostics.note('layout')
+             return None
+ 
+         img_src = model_boxes[idx].get('src', '')
+         if not img_src:
++            diagnostics.note('no_photo')
+             return None
+ 
+         # prof.jpg is the profile photo, model.jpg is the backdrop
+@@ -180,11 +185,12 @@
+         }
+ 
+     except requests.exceptions.Timeout:
+-        logger.warning(f"[graphis] Timeout for {name}")
++        diagnostics.note('timeout')
+         return None
+     except requests.exceptions.RequestException as e:
+-        logger.warning(f"[graphis] Request error for {name}: {e}")
++        diagnostics.network(e)
+         return None
+     except Exception as e:
+-        logger.error(f"[graphis] Unexpected error for {name}: {e}")
++        diagnostics.note('layout')
++        logger.warning("[graphis] Unexpected error (%s)", type(e).__name__)
+         return None
 --- a/core/scrapers/actress/orchestrator.py
 +++ b/core/scrapers/actress/orchestrator.py
-@@ -9,9 +9,11 @@
+@@ -9,14 +9,16 @@
      TD-1     : current_age computed from text.birth, never read from source
  """
  
@@ -1000,7 +1230,21 @@
  from typing import Optional, Dict
  
  from core.logger import get_logger
-@@ -103,6 +105,7 @@
+ 
+-ProfileResult = namedtuple("ProfileResult", ["data", "timed_out"])
++ProfileResult = namedtuple("ProfileResult", ["data", "timed_out", "source_issues"], defaults=[None])
+ 
+ logger = get_logger(__name__)
+ 
+@@ -90,6 +92,7 @@
+     def __init__(self, *args, timed_out=False, **kwargs):
+         super().__init__(*args, **kwargs)
+         self.timed_out = timed_out
++        self.issues = {}
+ 
+ 
+ def _has_meaningful_text(result: Optional[Dict]) -> bool:
+@@ -103,6 +106,7 @@
  
  # Cache 結構（模組層級變數）
  _cache = {}          # key: str (正規化女優名), value: dict (profile + timestamp)
@@ -1008,7 +1252,7 @@
  _CACHE_TTL = 3600    # 1 小時
  _FETCH_BUDGET_S = 5  # 五路並行抓取的共享預算（秒）；於 _fetch_all_sources 函式體內讀取
  
-@@ -135,17 +138,18 @@
+@@ -135,18 +139,19 @@
  
  def get_cached_profile(name: str) -> Optional[dict]:
      """公開 cache 讀取 — 回傳 cached profile dict 或 None（不觸發 scrape）"""
@@ -1029,10 +1273,110 @@
  def _fetch_all_sources(name: str, makers: list = None) -> dict:
      """Fetch five raw sources in parallel within a shared five-second budget."""
 -    import time
-     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
++    from concurrent.futures import ThreadPoolExecutor
      from core.scrapers.actress.xcity import scrape_xcity
      from core.scrapers.actress.wiki_ja import scrape_wiki_ja
-@@ -241,16 +245,9 @@
+     from core.scrapers.actress.graphis import scrape_graphis_photo
+@@ -154,75 +159,33 @@
+     from core.scrapers.actress.avbase import scrape_avbase
+ 
+     # 並行抓取（5 routes，嚴格 5s 上限，shutdown 不等待背景執行緒）
+-    executor = ThreadPoolExecutor(max_workers=5)
+-    xcity_future    = executor.submit(scrape_xcity, name)
+-    wiki_future     = executor.submit(scrape_wiki_ja, name)
+-    graphis_future  = executor.submit(scrape_graphis_photo, name)
+-    gfriends_future = executor.submit(lookup_gfriends, name, makers)
+-    avbase_future   = executor.submit(scrape_avbase, name)
+-
+-    start = time.time()
+-    any_timed_out = False
+-
++    from concurrent.futures import wait
++    from core.scrapers.actress.diagnostics import observe
++
++    jobs = {
++        "xcity": (scrape_xcity, name), "wiki": (scrape_wiki_ja, name),
++        "graphis": (scrape_graphis_photo, name), "gfriends": (lookup_gfriends, name, makers),
++        "avbase": (scrape_avbase, name),
++    }
++    executor = ThreadPoolExecutor(max_workers=len(jobs))
+     try:
+-        xcity_result = xcity_future.result(timeout=_FETCH_BUDGET_S)
+-    except FuturesTimeoutError:
+-        xcity_result = None
+-        any_timed_out = True
+-    except Exception:
+-        xcity_result = None
+-
+-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
+-    try:
+-        wiki_result = wiki_future.result(timeout=remaining)
+-    except FuturesTimeoutError:
+-        wiki_result = None
+-        any_timed_out = True
+-    except Exception:
+-        wiki_result = None
+-
+-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
+-    try:
+-        graphis_result = graphis_future.result(timeout=remaining)
+-    except FuturesTimeoutError:
+-        graphis_result = None
+-        any_timed_out = True
+-    except Exception:
+-        graphis_result = None
+-
+-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
+-    try:
+-        gfriends_url = gfriends_future.result(timeout=remaining)
+-    except FuturesTimeoutError:
+-        gfriends_url = None
+-        any_timed_out = True
+-    except Exception:
+-        gfriends_url = None
+-
+-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
+-    try:
+-        avbase_result = avbase_future.result(timeout=remaining)
+-    except FuturesTimeoutError:
+-        avbase_result = None
+-        any_timed_out = True
+-    except Exception as exc:
+-        logger.warning("[avbase] fetch failed for %s: %s", name, type(exc).__name__)
+-        avbase_result = None
+-
+-    executor.shutdown(wait=False)
+-
+-    return _FetchedSources({
+-        "xcity": xcity_result or None,
+-        "wiki": wiki_result or None,
+-        "graphis": graphis_result or None,
+-        "gfriends": gfriends_url or None,
+-        "avbase": avbase_result or None,
+-    }, timed_out=any_timed_out)
++        futures = {k: executor.submit(observe, *job) for k, job in jobs.items()}
++        done, _ = wait(futures.values(), timeout=_FETCH_BUDGET_S)
++        results = _FetchedSources()
++        for key, future in futures.items():
++            value, issue = future.result() if future in done else (None, "timeout")
++            results[key] = value
++            if issue:
++                results.issues[key] = issue
++        results.timed_out = "timeout" in results.issues.values()
++        return results
++    finally:
++        executor.shutdown(wait=False, cancel_futures=True)
+ 
+ 
+ def get_actress_profile_preview(name: str, makers: list = None) -> dict:
+     sources = _fetch_all_sources(name, makers)
+-    return {"name": name, "sources": sources}
++    return {"name": name, "sources": sources, "source_issues": sources.issues}
+ 
+ 
+ def _sources_to_photo_candidates(sources: dict) -> list:
+@@ -241,16 +204,9 @@
  
  def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
      """Return a merged actress profile and preserve the legacy return shape."""
@@ -1048,11 +1392,28 @@
 -            del _cache[cache_key]  # 過期清理
 +    cached = get_cached_profile(name)
 +    if cached is not None:
-+        return ProfileResult(data=cached, timed_out=False)
++        return ProfileResult(data=cached, timed_out=False, source_issues=cached.get("source_issues", {}))
  
      sources = _fetch_all_sources(name, makers)
      xcity_result = sources["xcity"]
-@@ -323,10 +320,8 @@
+@@ -260,7 +216,7 @@
+ 
+     # Edge case: all routes returned nothing
+     if not any(sources.values()):
+-        return ProfileResult(data=None, timed_out=sources.timed_out)
++        return ProfileResult(data=None, timed_out=sources.timed_out, source_issues=sources.issues)
+ 
+     # C1 — each field takes the first non-empty value in source priority order.
+     merged = _merge_text_fields(sources, name)
+@@ -303,6 +259,7 @@
+         "photo_source": photo_source,                  # "graphis"|"gfriends"|"wiki"|"xcity"|None
+         "backdrop_url": backdrop_url,                  # Graphis-only, or None
+         "current_age": current_age,                    # int or None (TD-1 fix)
++        "source_issues": sources.issues,
+         "all_sources": dict(sources),                  # five unmerged dict/dict/dict/str/dict values
+ 
+         # === LEGACY flat shortcuts (derived) ===
+@@ -323,10 +280,8 @@
          "hobby":    (text or {}).get("hobby"),
      }
  
@@ -1063,14 +1424,201 @@
 -    }
 -
 -    return ProfileResult(data=result, timed_out=False)
-+    if not sources.timed_out:
++    if not sources.timed_out and not {"unreachable", "restricted", "layout"}.intersection(sources.issues.values()):
 +        with _cache_lock:
 +            _cache[_normalize_name(name)] = {'data': result, 'timestamp': time.monotonic()}
 +
-+    return ProfileResult(data=result, timed_out=sources.timed_out)
++    return ProfileResult(data=result, timed_out=sources.timed_out, source_issues=sources.issues)
+--- a/core/scrapers/actress/wiki_ja.py
++++ b/core/scrapers/actress/wiki_ja.py
+@@ -18,6 +18,8 @@
+ 
+ from core.logger import get_logger
+ from core.proxy_policy import proxy_kwargs
++
++from core.scrapers.actress import diagnostics
+ 
+ logger = get_logger(__name__)
+ 
+@@ -218,17 +220,20 @@
+     try:
+         r = requests.get(url, headers=HEADERS, timeout=15, **proxy_kwargs('actress'))
+     except requests.exceptions.Timeout:
+-        logger.warning(f"[wiki_ja] Timeout for {name}")
++        diagnostics.note('timeout')
+         return None
+     except requests.exceptions.RequestException as exc:
+-        logger.warning(f"[wiki_ja] Request error for {name}: {exc}")
++        diagnostics.network(exc)
+         return None
+ 
+     if r.status_code != 200:
++        diagnostics.http(r.status_code)
+         logger.debug(f"[wiki_ja] HTTP {r.status_code} for {name}")
+         return None
+ 
+     result = _parse_wiki_ja_html(r.text, name)
++    if not result:
++        diagnostics.page(r.text, 'not_found' if 'mw-content-text' in r.text else 'layout')
+     if result is not None:
+         logger.debug(
+             f"[wiki_ja] {name}: birth={result.get('birth')} "
+--- a/core/scrapers/actress/xcity.py
++++ b/core/scrapers/actress/xcity.py
+@@ -8,6 +8,7 @@
+ from bs4 import BeautifulSoup
+ 
+ from core.logger import get_logger
++from core.scrapers.actress import diagnostics
+ from core.proxy_policy import proxy_kwargs
+ 
+ 
+@@ -124,19 +125,31 @@
+     """Fetch an exact xcity match and return its parsed profile, or None."""
+     search_url = f"https://xcity.jp/idol/?genre=%2Fidol%2F&q={quote(name)}&sg=idol"
+     try:
+-        search = requests.get(search_url, headers=HEADERS, timeout=15, **proxy_kwargs('actress'))
++        # The public search page initializes this preference before a redirect.
++        search = requests.get(
++            search_url, headers=HEADERS, cookies={"xcity_js": "1"}, timeout=15,
++            **proxy_kwargs('actress'),
++        )
+         if search.status_code != 200:
++            diagnostics.http(search.status_code)
+             return None
+         actress_id = _find_exact_match(search.text, name)
+         if actress_id is None:
++            known = re.search(r'detail/\d+/|該当|見つかりません|0\s*件', search.text)
++            diagnostics.page(search.text, 'not_found' if known else 'layout')
+             return None
+         detail = requests.get(
+             f"https://xcity.jp/idol/detail/{actress_id}/", headers=HEADERS, timeout=15,
+             **proxy_kwargs('actress'),
+         )
+         if detail.status_code != 200:
++            diagnostics.http(detail.status_code)
+             return None
+-        return _parse_xcity_detail_html(detail.text, name)
+-    except requests.RequestException:
+-        logger.exception("[xcity] Request failed for %s", name)
++        profile = _parse_xcity_detail_html(detail.text, name)
++        if not profile:
++            diagnostics.page(detail.text)
++        return profile
++    except requests.RequestException as exc:
++        diagnostics.network(exc)
++        logger.warning("[xcity] Request failed (%s)", type(exc).__name__)
+         return None
 --- a/core/scrapers/avsox.py
 +++ b/core/scrapers/avsox.py
-@@ -123,18 +123,20 @@
+@@ -2,19 +2,21 @@
+ import re
+ import json
+ import requests
++from urllib.parse import urlsplit
+ from typing import Optional
+ 
+ from core.logger import get_logger
+ 
+ logger = get_logger(__name__)
+ from .base import BaseScraper
++from .errors import SourceBlocked, SourceUnreachable
+ from .models import Video, Actress, ScraperConfig
+ from .utils import rate_limit
+ from core.source_probe import ProbePlan, ProbeTarget
+ 
+ 
+ class CsrfExpired(Exception):
+-    """API 回 403 或 code != 200 指示 token 失效 → search() 清 cache 重抓 token 重試一次。"""
++    """Only an explicit expired session (419) is eligible for one refresh."""
+ 
+ 
+ class AVSOXScraper(BaseScraper):
+@@ -33,11 +35,7 @@
+     """
+ 
+     # 已知可用網域，可能需要更新
+-    BASE_DOMAINS = [
+-        "https://avsox.click",
+-        "https://avsox.monster",
+-        "https://avsox.website",
+-    ]
++    BASE_DOMAINS = ["https://avsox.shop"]
+ 
+     def __init__(self, config: Optional[ScraperConfig] = None):
+         super().__init__(config)
+@@ -58,8 +56,9 @@
+         targets = []
+         for domain in self.BASE_DOMAINS:
+             def send(domain=domain):
+-                return self._session.get(f"{domain}/cn", timeout=timeout, stream=True)
+-            targets.append(ProbeTarget(domain.split('//', 1)[1], send))
++                return self._session.get(f"{domain}/cn", timeout=timeout, stream=True, allow_redirects=False)
++            targets.append(ProbeTarget(domain.split('//', 1)[1], send, read='full_capped',
++                                       check=lambda pr: pr.status == 200 and b'csrf-token' in pr.head))
+         return ProbePlan(targets, mode='any')
+ 
+     def _ensure_session(self) -> tuple[Optional[str], Optional[str]]:
+@@ -76,8 +75,11 @@
+ 
+         for domain in self.BASE_DOMAINS:
+             try:
+-                resp = self._session.get(f"{domain}/cn", timeout=self.config.timeout)
+-                if resp.status_code != 200:
++                resp = self._session.get(f"{domain}/cn", timeout=self.config.timeout, allow_redirects=False)
++                if resp.status_code in (403, 429, 503):
++                    raise SourceBlocked('avsox: access denied')
++                if (resp.status_code != 200 or urlsplit(resp.url).scheme != 'https'
++                        or urlsplit(resp.url).netloc != urlsplit(domain).netloc):
+                     continue
+                 match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', resp.text)
+                 if not match:
+@@ -87,6 +89,8 @@
+                 self._working_domain = domain
+                 self._csrf_token = token
+                 return domain, token
++            except (SourceBlocked, SourceUnreachable):
++                raise
+             except Exception as e:
+                 logger.debug(f"AVSOX domain {domain} unavailable: {e}")
+                 continue
+@@ -97,8 +101,7 @@
+         """
+         POST {base}{path}，帶 x-csrf-token / x-requested-with / content-type。
+         回 parsed JSON dict。
+-        HTTP 403 或 json["code"] != 200 → raise CsrfExpired。
+-        其餘非 200 HTTP → raise Exception。
++        對方拒絕存取或版本不符即停止，僅 419 重新整理工作階段。
+         """
+         base = self._working_domain
+         url = f"{base}{path}"
+@@ -108,14 +111,20 @@
+             "content-type": "application/json",
+         }
+         resp = self._session.post(url, data=json.dumps(body), headers=headers,
+-                                  timeout=self.config.timeout)
+-        if resp.status_code == 403:
+-            raise CsrfExpired(f"HTTP 403 from {url}")
++                                  timeout=self.config.timeout, allow_redirects=False)
++        if resp.status_code in (403, 429, 503):
++            raise SourceBlocked('avsox: access denied')
++        if resp.status_code == 419:
++            raise CsrfExpired('token expired')
+         if resp.status_code != 200:
+-            raise Exception(f"AVSOX API {url} returned HTTP {resp.status_code}")
++            raise SourceUnreachable(f"avsox: HTTP {resp.status_code}")
+         parsed = resp.json()
++        if parsed.get('code') == 419:
++            raise CsrfExpired('token expired')
++        if parsed.get('code') in (403, 429, 503):
++            raise SourceBlocked('avsox: request rejected')
+         if parsed.get("code") != 200:
+-            raise CsrfExpired(f"API code={parsed.get('code')} from {url}")
++            raise SourceUnreachable('avsox: unexpected response')
+         return parsed
+ 
+     def _search_movie_id(self, number: str) -> Optional[str]:
+@@ -123,18 +132,20 @@
          搜尋番號，遍歷 data 用 _number_match 比對，回首個命中 movieId 或 None。
          """
          result = self._api_post("/javu/data/api/search", [{"search": number, "lang": "cn"}, 60, 1])
@@ -1095,7 +1643,7 @@
  
      def _build_video(self, number: str, base: str, data: dict) -> Video:
          """
-@@ -146,19 +148,20 @@
+@@ -146,19 +157,21 @@
          series = (data.get("series") or {}).get("seriesName", "") or ""
          actresses = [
              Actress(name=s["starName"])
@@ -1113,6 +1661,7 @@
              number=number,
 -            title=data.get("title_ja", ""),
 +            title=data.get("title_ja") or "",
++            title_is_original=bool(data.get("title_ja")),
              actresses=actresses,
 -            date=data.get("releaseDate", ""),
 +            date=data.get("releaseDate") or "",
@@ -1122,21 +1671,58 @@
              tags=tags,
              source=self.source_name,
              detail_url=detail_url,
-@@ -181,7 +184,10 @@
+@@ -181,7 +194,12 @@
          movie_id = self._search_movie_id(number)
          if not movie_id:
              return None  # 查無此番號（個別下架/未收；None 或空字串皆視為未命中）
 -        return self._build_video(number, base, self._get_movie(movie_id))
 +        data = self._get_movie(movie_id)
-+        if not data or not data.get("movieId"):
++        if not data or str(data.get("movieId")) != str(movie_id):
++            return None
++        if data.get('movieFanHao') and not self._number_match(data['movieFanHao'], number):
 +            return None
 +        return self._build_video(number, base, data)
  
      def search(self, raw: str) -> Optional[Video]:
          """
+@@ -200,7 +218,7 @@
+         try:
+             base, _ = self._ensure_session()
+             if not base:
+-                return None  # 全域名連不上（韌性 #4；canary probe False → skip）
++                raise SourceUnreachable('avsox: no valid origin')
+             try:
+                 return self._lookup(number, base)
+             except CsrfExpired:  # 韌性 #2：token 失效 → 清 cache 重抓一次重試
+@@ -208,10 +226,12 @@
+                 self._csrf_token = None
+                 base, _ = self._ensure_session()
+                 if not base:
+-                    return None
+-                return self._lookup(number, base)  # 只重試一次；再 CsrfExpired → 冒到下方 except → None
+-        except requests.Timeout as e:
+-            raise TimeoutError(f"AVSOX request timeout for {number}") from e  # 沿用舊行為（canary → skip）
++                    raise SourceUnreachable('avsox: session unavailable')
++                return self._lookup(number, base)
++        except (SourceBlocked, SourceUnreachable):
++            raise
++        except (requests.RequestException, CsrfExpired, ValueError) as exc:
++            raise SourceUnreachable('avsox: metadata request failed') from exc
+         except Exception as e:
+             logger.debug(f"AVSOX search failed for {number}: {e}")
+             return None  # 韌性 #4：任何解析/網路爆掉 → None，不崩
 --- a/core/scrapers/d2pass.py
 +++ b/core/scrapers/d2pass.py
-@@ -30,6 +30,11 @@
+@@ -8,6 +8,8 @@
+ 
+ logger = get_logger(__name__)
+ from .base import BaseScraper
++from .errors import SourceBlocked, SourceUnreachable
++from .source_health import VersionRejected
+ from .models import Video, Actress, ScraperConfig
+ from .utils import rate_limit
+ from core.source_probe import ProbePlan, ProbeTarget
+@@ -30,6 +32,11 @@
      """從 spec block 抓 itemprop="name" 包裝的女優名字（支援多位）。"""
      names = re.findall(r'<span itemprop="name">([^<]+)</span>', block)
      return [n.strip() for n in names if n.strip()]
@@ -1148,16 +1734,42 @@
  
  
  class D2PassScraper(BaseScraper):
-@@ -151,7 +156,7 @@
+@@ -125,16 +132,18 @@
+         url = self.SITES[site].format(id=movie_id)
+         try:
+             resp = self._session.get(url, timeout=self.config.timeout)
++            if resp.status_code in (403, 429, 503):
++                raise SourceBlocked('d2pass: access denied')
+             if resp.status_code == 404:
+                 logger.debug(f"D2Pass {site}: 404 for {movie_id}")
+                 return None
+             if resp.status_code != 200:
+-                logger.debug(f"D2Pass {site}: HTTP {resp.status_code} for {movie_id}")
+-                return None
++                raise SourceUnreachable(f'd2pass: HTTP {resp.status_code}')
+             return resp.json()
+-        except requests.Timeout:
+-            logger.debug(f"D2Pass {site}: timeout for {movie_id}")
+-            return None
++        except (SourceBlocked, SourceUnreachable):
++            raise
++        except (requests.RequestException, ValueError) as exc:
++            raise SourceUnreachable('d2pass: request failed') from exc
+         except Exception as e:
+             logger.debug(f"D2Pass {site}: error for {movie_id}: {e}")
+             return None
+@@ -151,7 +160,9 @@
          Returns:
              Video 物件，解析失敗返回 None
          """
 -        if not data.get('Status', False):
 +        if not data or not data.get('Status', False):
++            return None
++        if data.get('MovieID') and str(data['MovieID']).replace('_','-') != movie_id.replace('_','-'):
              return None
  
          title = data.get('Title') or data.get('TitleEn') or ''
-@@ -169,7 +174,7 @@
+@@ -169,7 +180,7 @@
              actress_names = [
                  v.get('NameJa') or v.get('NameEn', '')
                  for v in actress_list.values()
@@ -1166,7 +1778,7 @@
              ]
  
          actresses = [Actress(name=name) for name in actress_names if name]
-@@ -184,7 +189,7 @@
+@@ -184,7 +195,7 @@
          # 標籤（日文名優先）
          tags = data.get('UCNAME') or data.get('UCNAMEEn') or []
          # 過濾解析度標籤（如 "720p", "1080p"）
@@ -1175,7 +1787,7 @@
  
          # 詳情頁 URL
          detail_url = self.SITE_DETAIL_URL[site].format(id=movie_id)
-@@ -212,13 +217,13 @@
+@@ -212,13 +223,14 @@
                  pass
  
          # SampleImages
@@ -1185,13 +1797,23 @@
          return Video(
              number=movie_id,
              title=title,
++            title_is_original=bool(data.get('Title')),
              actresses=actresses,
 -            date=data.get('Release', ''),
 +            date=data.get('Release') or '',
              maker='',  # D2Pass JSON 無片商欄位
              cover_url=cover_url,
              tags=tags,
-@@ -310,7 +315,7 @@
+@@ -268,6 +280,8 @@
+         html_url = self.SITE_DETAIL_URL['caribbeancom'].format(id=movie_id)
+         try:
+             resp = self._session.get(html_url, timeout=self.config.timeout)
++            if resp.status_code in (403, 429, 503):
++                raise SourceBlocked('d2pass: page access denied')
+             if resp.status_code != 200:
+                 logger.debug(f"D2Pass caribbeancom HTML fallback: HTTP {resp.status_code} for {movie_id}")
+                 return None
+@@ -310,7 +324,7 @@
                  block = m.group(1)
                  tags = [t.strip() for t in re.findall(r'<a[^>]*>([^<]+)</a>', block) if t.strip()]
                  # 過濾解析度標籤
@@ -1200,7 +1822,18 @@
  
              # Gallery — images/l/NNN.jpg pattern（去重保序）
              nums = re.findall(r'images/l/(\d{3})\.jpg', html_text)
-@@ -374,6 +379,9 @@
+@@ -359,6 +373,10 @@
+                 sample_images=sample_images,
+                 summary=summary,
+             )
++        except (SourceBlocked, SourceUnreachable):
++            raise
++        except requests.RequestException as exc:
++            raise SourceUnreachable('d2pass: page unavailable') from exc
+         except Exception as e:
+             logger.debug(f"D2Pass caribbeancom HTML fallback failed: {e}")
+             return None
+@@ -374,7 +392,11 @@
              Video 物件，找不到返回 None
          """
          movie_id = self.normalize_number(number)
@@ -1208,8 +1841,30 @@
 +            logger.debug("D2Pass: skipping non-date number %s", movie_id)
 +            return None
          site_order = self._detect_site_order(movie_id)
++        error = None
  
          for site in site_order:
+             try:
+@@ -398,12 +420,19 @@
+                     rate_limit(self.config.delay)
+                     return video
+ 
++            except (SourceBlocked, VersionRejected):
++                raise
++            except SourceUnreachable as exc:
++                error = exc
++                continue
+             except requests.Timeout as e:
+                 raise TimeoutError(f"D2Pass request timeout for {number}") from e
+             except Exception as e:
+                 logger.warning(f"D2Pass search failed for {number} on {site}: {e}")
+                 continue
+ 
++        if error is not None:
++            raise error
+         return None
+ 
+     def search_by_keyword(self, keyword: str, limit: int = 20) -> list[Video]:
 --- /dev/null
 +++ b/core/scrapers/jable.py
 @@ -0,0 +1,300 @@
@@ -1515,7 +2170,63 @@
 +        return []
 --- a/core/scrapers/jav321.py
 +++ b/core/scrapers/jav321.py
-@@ -100,6 +100,9 @@
+@@ -5,13 +5,20 @@
+ from core.logger import get_logger
+ 
+ logger = get_logger(__name__)
+-from urllib.parse import urljoin
++from urllib.parse import urljoin, urlsplit
+ from bs4 import BeautifulSoup
+ from .base import BaseScraper
++from .errors import SourceBlocked, SourceUnreachable
+ from .models import Video, Actress
+-import requests
+ from .utils import DEFAULT_HEADERS, get_html, post_html, rate_limit
+ from core.source_probe import ProbePlan, ProbeTarget
++
++
++def _catalogue_key(value):
++    # Site IDs can use a zero-padded serial. Do not drop the maker or a
++    # trailing edition marker when comparing a search hit with its detail.
++    code = re.sub(r'[-_ ]', '', value.strip().upper())
++    return re.sub(r'^([A-Z]+)0+(?=\d)', r'\1', code)
+ 
+ 
+ def _force_https(url: str) -> str:
+@@ -48,7 +55,9 @@
+     def probe_plan(self, timeout):
+         """測試連線：與真搜尋同一個 POST 入口（post_html 吞狀態碼，所以這裡自己發）。"""
+         def send():
+-            return requests.post(self.SEARCH_URL, data={'sn': self.SAMPLE_NUMBER}, headers=DEFAULT_HEADERS, timeout=timeout, stream=True, **self._proxy_kwargs())
++            with self._new_session() as session:
++                return session.post(self.SEARCH_URL, data={'sn': self.SAMPLE_NUMBER},
++                                    headers=DEFAULT_HEADERS, timeout=timeout, stream=True)
+         return ProbePlan([ProbeTarget('www.jav321.com', send, ok_404=True)])
+ 
+     def _get_source_name(self) -> str:
+@@ -72,7 +81,8 @@
+         try:
+             # POST 搜尋
+             search_url = self.SEARCH_URL
+-            html = post_html(search_url, data={'sn': number}, timeout=self.config.timeout, **self._proxy_kwargs())
++            html = post_html(search_url, data={'sn': number}, timeout=self.config.timeout,
++                             source_id=self.source_name, **self._proxy_kwargs())
+ 
+             if not html:
+                 return None
+@@ -89,7 +99,10 @@
+                     return None
+ 
+                 detail_url = urljoin('https://www.jav321.com', str(link.get('href')))
+-                dh = get_html(detail_url, timeout=self.config.timeout, **self._proxy_kwargs())
++                if urlsplit(detail_url).netloc != 'www.jav321.com' or urlsplit(detail_url).scheme != 'https':
++                    return None
++                dh = get_html(detail_url, timeout=self.config.timeout, source_id=self.source_name,
++                              **self._proxy_kwargs())
+                 detail_html = dh if dh else ""
+                 
+                 if not detail_html:
+@@ -100,6 +113,9 @@
  
              # 標題
              title_elem = soup.select_one('h3')
@@ -1525,9 +2236,115 @@
              title = title_elem.get_text(strip=True) if title_elem else ''
              # 移除番號前綴
              title = re.sub(rf'^{re.escape(number)}\s*', '', title, flags=re.IGNORECASE)
+@@ -131,9 +147,9 @@
+ 
+             # 標籤
+             tags = []
+-            for a in soup.select('a[href*="/genre/"]'):
++            for a in soup.select('.col-md-9 a[href*="/genre/"], .col-md-9 a[href*="/genres/"]'):
+                 tag = a.get_text(strip=True)
+-                if tag:
++                if tag and tag not in tags:
+                     tags.append(tag)
+ 
+             # 補齊欄位：maker、duration、series（從 .col-md-9 解析）
+@@ -149,6 +165,15 @@
+                     if label == 'メーカー':
+                         a_tag = _find_next_a_before_next_b(b)
+                         maker = a_tag.get_text(strip=True) if a_tag else ''
++                    elif label.rstrip('：:') in ('品番', '番号'):
++                        parts = []
++                        for node in b.next_siblings:
++                            if node.name in ('br', 'b'):
++                                break
++                            parts.append(node.get_text(strip=True) if node.name else str(node))
++                        text = ''.join(parts).strip(' :：\r\n\t')
++                        if text and _catalogue_key(text) != _catalogue_key(number):
++                            return None
+                     elif label == '収録時間':
+                         sibling = b.next_sibling
+                         if sibling:
+@@ -218,6 +243,8 @@
+ 
+             return video
+ 
++        except (SourceBlocked, SourceUnreachable):
++            raise
+         except Exception as e:
+             logger.warning(f"JAV321 search failed for {number}: {e}")
+             return None
+@@ -235,7 +262,8 @@
+         """
+         try:
+             search_url = 'https://www.jav321.com/search'
+-            html = post_html(search_url, data={'sn': keyword}, timeout=self.config.timeout, **self._proxy_kwargs())
++            html = post_html(search_url, data={'sn': keyword}, timeout=self.config.timeout,
++                             source_id=self.source_name, **self._proxy_kwargs())
+ 
+             if not html:
+                 return []
+--- a/core/scrapers/javbus.py
++++ b/core/scrapers/javbus.py
+@@ -164,7 +164,7 @@
+     def _get_labels(self) -> dict:
+         return FIELD_LABELS.get(self.lang, FIELD_LABELS["zh-tw"])
+ 
+-    def search(self, number: str) -> Optional[Video]:
++    def search(self, number: str, *, title_only: bool = False) -> Optional[Video]:
+         """
+         搜尋影片資訊
+ 
+@@ -192,10 +192,42 @@
+             raise TimeoutError(f"Request timed out for {number}") from e
+ 
+         if resp.status_code != 200:
++            if title_only and resp.status_code in (403, 429, 503):
++                raise SourceBlocked(f"JavBus detail HTTP {resp.status_code}")
++            if title_only and resp.status_code != 404:
++                raise SourceUnreachable("JavBus detail unavailable")
+             return None
+ 
+         soup = BeautifulSoup(resp.text, "html.parser")
+-        return self._parse_detail_page(soup, number, url)
++        # Both a full card and a title check must refer to the requested ID.
++        info = soup.select_one('div.col-md-3.info')
++        if info is None:
++            return None
++        label = self._get_labels()['number']
++        declared = next((
++            line[len(label):].lstrip(' :：')
++            for p in info.find_all('p')
++            if (line := p.get_text(strip=True)).startswith(label)
++        ), '')
++        if declared and self.normalize_number(declared) != number:
++            return None
++        japanese = (self.lang == 'ja' and
++                    urlparse(getattr(resp, 'url', '') or '').path.rstrip('/').casefold()
++                    == urlparse(url).path.casefold())
++        if title_only:
++            if not japanese:
++                return None
++            heading = soup.find('h3')
++            image = soup.select_one('.bigImage img[title]')
++            value = heading.get_text(strip=True) if heading else ''
++            if not value and image:
++                value = image.get('title', '')
++            return Video(
++                number=number, source=self.source_name,
++                title=strip_number_prefix(value, number), title_is_original=bool(declared),
++            )
++        video = self._parse_detail_page(soup, number, url)
++        return video.model_copy(update={'title_is_original': True}) if video and japanese and declared else video
+ 
+     def _parse_detail_page(self, soup, number: str, detail_url: str) -> Optional[Video]:
+         """解析詳情頁 HTML，回傳 Video 物件。"""
 --- a/core/scrapers/javdb.py
 +++ b/core/scrapers/javdb.py
-@@ -4,6 +4,7 @@
+@@ -1,20 +1,22 @@
+ """JavDB 爬蟲"""
++import json
+ import locale
+ import re
  import sys
  from typing import Optional
  
@@ -1535,12 +2352,23 @@
  from core.logger import get_logger
  
  logger = get_logger(__name__)
-@@ -40,6 +41,15 @@
- _UNSET = object()
- _cainfo_override = _UNSET   # _UNSET=未算 / None=no-op 或降級 / bytes=CAINFO override
+-from urllib.parse import quote, urlparse
++from urllib.parse import quote, urljoin, urlparse
+ from urllib.request import getproxies, proxy_bypass
+ from bs4 import BeautifulSoup
+ from .base import BaseScraper
+ from .errors import SourceBlocked, SourceUnreachable
+ from .models import Video, Actress
+ from .utils import rate_limit, strip_number_prefix
+-from . import javdb_api
++from . import javdb_api, source_health
+ from core.source_probe import ProbePlan, ProbeTarget
+ 
+ # 嘗試載入 curl_cffi
+@@ -42,6 +44,15 @@
  _ca_warned = False
-+
-+
+ 
+ 
 +_CONTROL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
 +
 +
@@ -1548,10 +2376,83 @@
 +    """Basic sanitation used only when an advanced source lookup skips format checks."""
 +    text = text.strip()
 +    return bool(text) and len(text) <= 64 and not _CONTROL_CHARS.search(text)
- 
- 
++
++
  def _parse_rating_votes(text: str) -> tuple[Optional[float], Optional[int]]:
-@@ -209,6 +219,12 @@
+     """'4.58分, 由48人評價' → (4.58, 48)。抽不到的那一半回 None，不拋。"""
+     rating: Optional[float] = None
+@@ -53,6 +64,36 @@
+     if vm:
+         votes = int(vm.group(1))
+     return rating, votes
++
++
++_LABELS = {
++    '品番': '番號', '番号': '番號', 'id': '番號', 'dvd id': '番號',
++    '発売日': '日期', '配信日': '日期', 'released date': '日期', 'release date': '日期',
++    'メーカー': '片商', '制作': '片商', 'maker': '片商', 'studio': '片商',
++    'レーベル': '發行', '发行': '發行', 'publisher': '發行', 'label': '發行',
++    '収録時間': '時長', '再生時間': '時長', '時間': '時長', '时长': '時長', 'duration': '時長',
++    '監督': '導演', '导演': '導演', 'director': '導演', 'シリーズ': '系列', 'series': '系列',
++    '出演者': '演員', '出演': '演員', '演员': '演員', 'actor(s)': '演員', 'actors': '演員', 'cast': '演員',
++    'ジャンル': '類別', '类别': '類別', 'tags': '類別', 'genre(s)': '類別', 'genres': '類別',
++    '評価': '評分', '评分': '評分', 'rating': '評分',
++}
++
++
++def _label(node):
++    value = node.get_text(strip=True).rstrip(':：').strip().lower()
++    return _LABELS.get(value, value)
++
++
++def _check_web_page(text):
++    # A challenge can include large inline scripts. A Cloudflare analytics script
++    # in a normal film page, on the other hand, is not evidence of a challenge.
++    head = text[:64000].lower()
++    if ('cf-browser-verification' in head or 'window._cf_chl_opt' in head
++            or re.search(r'<title[^>]*>\s*just a moment', head)
++            or ('challenge-platform' in head and len(text) < 20000 and 'video-title' not in head
++                and 'video-detail' not in head)):
++        raise SourceBlocked('javdb: verification required')
++    return text
+ 
+ 
+ def _parse_panel_blocks(soup: BeautifulSoup) -> dict:
+@@ -75,7 +116,7 @@
+         if not label_elem:
+             continue
+ 
+-        label_text = label_elem.text.strip()
++        label_text = _label(label_elem)
+ 
+         # 日期
+         if '日期' in label_text and value:
+@@ -107,9 +148,13 @@
+ 
+         # 演員（只抓女優）
+         if '演員' in label_text:
+-            for a in panel.select('a'):
++            # The new layout marks credited actresses on the link itself.
++            # Older pages have a separate symbol following each actor link.
++            cast = panel.select('a.actor-female') or panel.select('a')
++            for a in cast:
+                 name = a.text.strip()
+-                if not name:
++                if (not name or 'actor-male' in a.get('class', [])
++                        or any(actor.name == name for actor in actresses)):
+                     continue
+ 
+                 # 檢查性別標記
+@@ -117,7 +162,7 @@
+ 
+                 # 跳過男優
+                 classes: list[str] = []
+-                if next_elem and hasattr(next_elem, 'get'):
++                if next_elem and next_elem.name != 'a' and hasattr(next_elem, 'get'):
+                     cls_val = next_elem.get('class')
+                     if isinstance(cls_val, list):
+                         classes = [str(c) for c in cls_val]
+@@ -209,34 +254,58 @@
  
      SAMPLE_NUMBER = "SONE-205"
  
@@ -1564,7 +2465,52 @@
      def _get_source_name(self) -> str:
          return "javdb"
  
-@@ -233,10 +249,13 @@
+-    def _api_sender(self, host, path, timeout):
++    def probe_plan(self, timeout):
++        """Probe one route. Never probe two API mirrors concurrently."""
++        if source_health.paused(javdb_api.CHANNEL):
++            def web():
++                with self._new_session() as session:
++                    return session.get('https://javdb.com/', timeout=timeout, stream=True)
++            return ProbePlan([ProbeTarget('javdb.com', web)])
++
++        host = javdb_api._API_HOSTS[0]
++
+         def send():
+-            return javdb_api._signed_get(host, path, javdb_api.probe_query(self.SAMPLE_NUMBER), timeout=timeout, stream=True, **self._proxy_kwargs())
+-        return send
+-
+-    def probe_plan(self, timeout):
+-        """測試連線：只測 App 資料通道（兩個鏡像 host，任一通即可）；不測網頁備援。"""
+-        path = javdb_api._SEARCH_PATH
+-        targets = [
+-            ProbeTarget(host.split('//', 1)[1], self._api_sender(host, path, timeout), check=javdb_api.envelope_ok, read='full_capped')
+-            for host in javdb_api._API_HOSTS
+-        ]
+-        return ProbePlan(targets, mode='any')
++            source_health.require(javdb_api.CHANNEL)
++            response = javdb_api._signed_get(
++                host, javdb_api._SEARCH_PATH, javdb_api.probe_query(self.SAMPLE_NUMBER),
++                timeout=timeout, stream=True, **self._proxy_kwargs())
++            return source_health.observe_response(javdb_api.CHANNEL, response, stream=True)
++
++        def check(pr):
++            if javdb_api.envelope_ok(pr):
++                return True
++            try:
++                source_health.observe(javdb_api.CHANNEL, pr.status, json.loads(pr.head))
++            except (ValueError, RecursionError, source_health.VersionRejected):
++                pass
++            return False
++
++        return ProbePlan([ProbeTarget(host.split('//', 1)[1], send, check=check, read='full_capped')])
+ 
+     def _get_html(self, url: str) -> Optional[str]:
+-        """使用 curl_cffi 發送請求（偽造 Chrome TLS 指紋）"""
++        """Read the public web route, independent of the API cooldown."""
++        source_health.require(self.source_name)
+         if not CURL_CFFI_AVAILABLE:
+             global _warned
              if not _warned:
                  _warned = True
                  if CURL_CFFI_IMPORT_ERROR is not None:
@@ -1581,11 +2527,42 @@
  
          _ca = _cainfo_override_bytes()
          extra = {"curl_options": {CurlOpt.CAINFO: _ca}} if _ca is not None else {}
-@@ -285,6 +304,51 @@
-             raise SourceUnreachable(f"javdb: {e}") from e
+@@ -258,18 +327,9 @@
+                 **({"proxies": _proxies} if _proxies else {}),
+             )
+ 
++            source_health.observe(self.source_name, response.status_code)
+             if response.status_code == 200:
+-                text = str(response.text)
+-                if len(text) < 20000:
+-                    text_lower = text.lower()
+-                    if (
+-                        "cf-browser-verification" in text_lower
+-                        or "just a moment" in text_lower
+-                        or "challenge-platform" in text_lower
+-                    ):
+-                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
+-                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
+-                return text
++                return _check_web_page(str(response.text))
+ 
+             if response.status_code in (403, 429, 503):
+                 logger.warning("JavDB blocked (%s) for %s", response.status_code, url)
+@@ -277,7 +337,8 @@
+                     f"javdb: HTTP {response.status_code} for {url}"
+                 )
+ 
+-            logger.warning("JavDB non-200 for %s: %s", url, response.status_code)
++            if response.status_code != 404:
++                raise SourceUnreachable(f'javdb: HTTP {response.status_code}')
+         except (SourceUnreachable, SourceBlocked):
+             raise
+         except Exception as e:
+@@ -286,15 +347,53 @@
  
          return None
-+
+ 
+-    def search_via_api(self, number: str) -> Optional[Video]:
 +    def _get_html_plain(self, url: str) -> Optional[str]:
 +        """Android fallback: no curl_cffi, but a browser-shaped requests GET."""
 +        session = self._new_session()
@@ -1605,22 +2582,13 @@
 +                allow_redirects=True,
 +                **({"proxies": proxies} if proxies else {}),
 +            )
-+            text = resp.text
 +            if resp.status_code == 200:
-+                if len(text) < 20000:
-+                    lower = text.lower()
-+                    if (
-+                        "cf-browser-verification" in lower
-+                        or "just a moment" in lower
-+                        or "challenge-platform" in lower
-+                    ):
-+                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
-+                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
-+                return text
++                return _check_web_page(resp.text)
 +            if resp.status_code in (403, 429, 503):
 +                logger.warning("JavDB blocked (%s) for %s", resp.status_code, url)
 +                raise SourceBlocked(f"javdb: HTTP {resp.status_code} for {url}")
-+            logger.warning("JavDB non-200 for %s: %s", url, resp.status_code)
++            if resp.status_code != 404:
++                raise SourceUnreachable(f'javdb: HTTP {resp.status_code}')
 +            return None
 +        except (SourceUnreachable, SourceBlocked):
 +            raise
@@ -1630,23 +2598,138 @@
 +            raise SourceUnreachable(f"javdb: {exc}") from exc
 +        finally:
 +            session.close()
- 
-     def search_via_api(self, number: str) -> Optional[Video]:
++
++    def search_via_api(self, number: str, *, title_only: bool = False) -> Optional[Video]:
          """走 App 資料介面。呼叫端必須傳入已正規化的番號。
-@@ -418,7 +482,9 @@
+ 
+         查無回 None；傳輸失敗照 B6 拋 SourceUnreachable / SourceBlocked
+         （由 search() 攔下並降級，見 CD-132b-5）。
+         """
++        if title_only:
++            return javdb_api.fetch_video(number, title_only=True, **self._proxy_kwargs())
+         return javdb_api.fetch_video(number, **self._proxy_kwargs())
+ 
+-    def search_via_html(self, number: str) -> Optional[Video]:
++    def search_via_html(self, number: str, *, title_only: bool = False) -> Optional[Video]:
+         """走網頁解析。呼叫端必須傳入已正規化的番號。
+ 
+         查無回 None；傳輸失敗照 132a 契約拋 SourceUnreachable / SourceBlocked。
+@@ -335,6 +434,12 @@
+                 return None
+ 
+             soup = BeautifulSoup(detail_html, 'html.parser')
++            for key in soup.select('.panel-block > strong:first-child'):
++                if _label(key) != '番號':
++                    continue
++                value = key.find_next_sibling(class_='value')
++                if value and re.sub(r'[-_ ]', '', value.get_text(strip=True).upper()) != re.sub(r'[-_ ]', '', number.upper()):
++                    return None
+ 
+             # 標題：日文原標題節點 → strong.current-title → 整段文字（避免混入按鈕與隱藏原文）
+             title_elem = soup.select_one('.video-detail h2, .title.is-4')
+@@ -349,14 +454,21 @@
+                 else:
+                     title = title_elem.get_text(separator=' ', strip=True)
+             title = strip_number_prefix(title, number)
++            if title_only:
++                return Video(
++                    number=number, title=title, source=self.source_name,
++                    title_is_original=bool(title_elem and origin and origin.get_text(strip=True)),
++                )
+ 
+             # 封面
+             cover_elem = soup.select_one('.video-cover img, .column-video-cover img')
+-            cover_url = str(cover_elem.get('src', '')) if cover_elem else ''
++            cover_url = str(cover_elem.get('data-src') or cover_elem.get('src') or '') if cover_elem else ''
++            if cover_url:
++                cover_url = urljoin(detail_url, cover_url)
+ 
+             # 劇照：必須限定 .preview-images，否則會混進「相關影片」封面
+             sample_images = [
+-                str(a['href'])
++                urljoin(detail_url, str(a['href']))
+                 for a in soup.select('.preview-images a.tile-item')
+                 if a.get('href')
+             ]
+@@ -388,6 +500,7 @@
+                 sample_images=sample_images,
+                 source=self.source_name,
+                 detail_url=detail_url,
++                title_is_original=bool(title_elem and origin and origin.get_text(strip=True)),
+             )
+ 
+             return video
+@@ -398,7 +511,7 @@
+             logger.warning(f"JavDB search failed for {number}: {e}")
+             return None
+ 
+-    def search(self, number: str) -> Optional[Video]:
++    def search(self, number: str, *, title_only: bool = False) -> Optional[Video]:
+         """
+         搜尋影片資訊。精準番號搜尋優先走資料介面，失敗或查無時自動退回網頁解析。
+ 
+@@ -408,9 +521,9 @@
+         Returns:
+             Video 物件或 None
+         """
+-        return self._search_number(number)
+-
+-    def _search_number(self, number: str) -> Optional[Video]:
++        return self._search_number(number, title_only=True) if title_only else self._search_number(number)
++
++    def _search_number(self, number: str, *, title_only: bool = False) -> Optional[Video]:
+         """`search()` 的番號查詢本體。
+ 
+         正規化與格式檢查留在這裡（CD-132b-13）：兩條路徑之前只做一次，
+@@ -418,11 +531,19 @@
          """
          number = self.normalize_number(number)
  
 -        if not self.validate_number(number):
 +        if not self.skip_format_check and not self.validate_number(number):
-+            raise ValueError(f"Invalid number format: {number}")
-+        if self.skip_format_check and not _is_sane_free_text(number):
              raise ValueError(f"Invalid number format: {number}")
- 
+-
++        if self.skip_format_check and not _is_sane_free_text(number):
++            raise ValueError(f"Invalid number format: {number}")
++
++        if source_health.paused(javdb_api.CHANNEL):
++            return self._search_number_html(number, title_only)
          try:
+-            video = self.search_via_api(number)
++            video = self.search_via_api(number, title_only=True) if title_only else self.search_via_api(number)
++        except SourceBlocked:
++            raise
++        except source_health.VersionRejected:
++            logger.warning("javdb: API version rejected, using the web source")
+         except Exception as api_err:
+             # 刻意攔 Exception 而不是只攔那兩個 typed exception：資料介面回了沒見過的
+             # 形狀時 Video(...) 會拋 pydantic ValidationError，只攔兩個就等於
+@@ -434,7 +555,10 @@
+                 return video
+             logger.info("javdb: API 查無 %s，改試 HTML", number)
+ 
+-        video = self.search_via_html(number)
++        return self._search_number_html(number, title_only)
++
++    def _search_number_html(self, number: str, title_only: bool) -> Optional[Video]:
++        video = self.search_via_html(number, title_only=True) if title_only else self.search_via_html(number)
+         if video is not None:
+             rate_limit(self.config.delay)
+         return video
 --- a/core/scrapers/javdb_api.py
 +++ b/core/scrapers/javdb_api.py
-@@ -106,14 +106,16 @@
+@@ -15,8 +15,10 @@
+ from core.scrapers.errors import SourceBlocked, SourceUnreachable
+ from core.scrapers.models import Actress, Video
+ from core.scrapers.utils import strip_number_prefix
++from . import source_health
+ 
+ logger = get_logger(__name__)
++CHANNEL = 'javdb:api'
+ 
+ # JavDB App 資料介面的請求簽名參數。這組值失效時（例如站方輪替簽章），
+ # API 路徑會整條失敗 → search() 自動降級回 HTML，使用者無感，
+@@ -106,16 +108,19 @@
  
  
  def envelope_ok(pr) -> bool:
@@ -1661,13 +2744,56 @@
 +    except (ValueError, RecursionError):
          return False
 -    return isinstance(envelope, dict) and _success_truthy(envelope.get("success"))
+-
+-
 +    if not isinstance(envelope, dict) or not isinstance(envelope.get('data'), dict):
 +        return False
 +    return envelope.get('success') in (True, '1', 'true', 'True')
- 
- 
++
++
++@source_health.guarded(CHANNEL)
  def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = None) -> dict:
-@@ -331,7 +333,7 @@
+     """對 javdb App API 發 GET，回傳信封裡的 data（dict）；失敗一律 raise。"""
+     query = dict(_PUBLIC_PARAMS)
+@@ -126,6 +131,7 @@
+     last_error: Optional[BaseException] = None
+ 
+     for host in _API_HOSTS:
++        source_health.require(CHANNEL)
+         url = host + path
+         try:
+             # 未被 proxy policy 選中時不傳 proxies kwarg；選中才帶。
+@@ -138,10 +144,11 @@
+             continue
+ 
+         status = resp.status_code
++        if status != 200:
++            source_health.observe_response(CHANNEL, resp)
+         if status in (403, 429, 503):
+             logger.warning("JavDB API blocked (%s) for %s", status, url)
+-            last_error = SourceBlocked(f"blocked {status} for {url}")
+-            continue
++            raise SourceBlocked(f"blocked {status} for {url}")
+ 
+         if status != 200:
+             logger.warning("JavDB API non-200 for %s: %s", url, status)
+@@ -154,6 +161,7 @@
+             last_error = SourceUnreachable(f"non-json for {url}")
+             continue
+ 
++        source_health.observe(CHANNEL, status, envelope)
+         if not isinstance(envelope, dict) or not _success_truthy(envelope.get("success")):
+             action = envelope.get("action") if isinstance(envelope, dict) else None
+             logger.warning("JavDB API rejected (%s) for %s", action, url)
+@@ -305,6 +313,7 @@
+         # 與 HTML 那條走同一支正規化（javdb.py:210）：兩條路的標題處理必須逐字相同，
+         # 否則站方哪天在 title 前加上番號，只有其中一條會清掉（F4 破口，review P3）。
+         title=strip_number_prefix(_s(detail.get("origin_title")) or _s(detail.get("title")), number),
++        title_is_original=bool(_s(detail.get("origin_title"))),
+         actresses=actresses,
+         date=_s(detail.get("release_date")),
+         maker=_s(detail.get("maker_name")),
+@@ -331,7 +340,7 @@
      return True
  
  
@@ -1676,7 +2802,7 @@
      """CD-132b-7：cover / sample 的網址必須是**圖片代理收得下**的形狀。
  
      問的不是「host 有沒有登記」而是 `proxy_verdict()`（review round-2 P2）。
-@@ -348,7 +350,7 @@
+@@ -348,7 +357,7 @@
      urls.extend(u for u in (video.sample_images or []) if u)
  
      for url in urls:
@@ -1685,8 +2811,28 @@
          if not verdict.allowed:
              raise ValueError(
                  f"javdb: 圖片網址不可代理（{verdict.reason}）: "
-@@ -373,6 +375,6 @@
+@@ -356,7 +365,7 @@
+             )
+ 
+ 
+-def fetch_video(number: str, proxies: Optional[dict] = None) -> Optional[Video]:
++def fetch_video(number: str, proxies: Optional[dict] = None, *, title_only: bool = False) -> Optional[Video]:
+     """依番號查詢影片並映射成 Video 物件；查無或無效回傳 None。"""
+     # 未選中時上游不多帶 proxies kwarg（保住既有呼叫簽名）
+     _pk = {"proxies": proxies} if proxies else {}
+@@ -371,8 +380,17 @@
+         return None
+ 
      detail = api_movie_detail(str(movie["id"]), **_pk)
++    if not isinstance(detail, dict) or (detail.get('number') and not _match_movie(detail, number)):
++        return None
++    if title_only:
++        # Do not resolve artwork hosts, or discard the origin_title provenance.
++        original = _s(detail.get("origin_title")).strip()
++        return Video(
++            number=number, source="javdb", title_is_original=bool(original),
++            title=strip_number_prefix(original or _s(detail.get("title")), number),
++        )
      video = to_video(detail, number)
      if video.title or video.cover_url:
 -        _assert_image_urls_proxyable(video)
@@ -1704,9 +2850,322 @@
      if _is_cf_challenge(page_title, html):
          raise CfChallengeRequired("CF challenge detected")
  
+@@ -475,7 +475,8 @@
+             director=str(fields.get("director") or ""),
+             maker=str(fields.get("maker") or ""),
+             label=str(fields.get("label") or ""),
+-            rating=fields.get("score"),
++            # Site and NFO are out of ten. The internal Video model uses five.
++            rating=fields["score"] / 2 if fields.get("score") is not None else None,
+             cover_url=str(fields.get("cover") or ""),
+             tags=fields.get("genres") or [],
+             actresses=actresses,
+--- a/core/scrapers/models.py
++++ b/core/scrapers/models.py
+@@ -18,6 +18,8 @@
+ 
+     number: str = Field(..., description="番號（如 SONE-205）")
+     title: str = Field(default="", description="影片標題")
++    # Internal evidence for original-name checks, never part of a display card.
++    title_is_original: bool = Field(default=False, exclude=True)
+     actresses: list[Actress] = Field(default_factory=list, description="女優列表")
+     date: str = Field(default="", description="發行日期 (YYYY-MM-DD)")
+     maker: str = Field(default="", description="片商名稱")
+--- /dev/null
++++ b/core/scrapers/source_health.py
+@@ -0,0 +1,171 @@
++"""Stop calls to an incompatible metadata channel without disabling other routes."""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import threading
++import time
++from functools import wraps
++from pathlib import Path
++
++from core.scrapers.errors import SourceUnreachable
++
++COOLDOWN = 6 * 60 * 60
++_now = time.time
++_lock = threading.RLock()
++_deadlines: dict[str, float] = {}
++_loaded = None
++_CODES = frozenset(
++    (
++        'upgraderequired',
++        'updateclientrequired',
++        'clientupgraderequired',
++        'appupgraderequired',
++        'clientversiontoolow',
++        'clientversiontooold',
++        'appversiontoolow',
++        'appversiontooold',
++        'unsupportedclientversion',
++        'unsupportedappversion',
++        'forceupdate',
++        'mandatoryupgrade',
++        'versiontooold',
++        'versiontoolow',
++        'versionunsupported',
++        'appupdaterequired',
++    )
++)
++
++
++class VersionRejected(SourceUnreachable):
++    """A version refusal is definitive for this channel, including mirrors."""
++
++
++def _path():
++    folder = os.environ.get('OPENAVER_DATA_DIR')
++    if folder and os.environ.get('OPENAVER_MOBILE') == '1':
++        return Path(folder) / 'source-version-breaks.json'
++    return None
++
++
++def _load():
++    global _loaded
++    path = _path()
++    if not path or path == _loaded:
++        return
++    _loaded = path
++    _deadlines.clear()
++    try:
++        data = json.loads(path.read_text('utf8'))
++        now = _now()
++        if isinstance(data, dict):
++            for key, end in data.items():
++                if isinstance(end, (float, int)) and now < end <= now + COOLDOWN:
++                    _deadlines[key] = end
++    except (OSError, ValueError, OverflowError):
++        pass
++
++
++def paused(channel):
++    with _lock:
++        _load()
++        end = _deadlines.get(channel, 0)
++        if end > _now():
++            return True
++        _deadlines.pop(channel, None)
++        return False
++
++
++def require(channel):
++    if channel and paused(channel):
++        raise VersionRejected('version_rejected')
++
++
++def _reject(channel):
++    with _lock:
++        _load()
++        if not paused(channel):
++            _deadlines[channel] = _now() + COOLDOWN
++            path = _path()
++            if path:
++                try:
++                    from core.atomic_write import atomic_write
++
++                    path.parent.mkdir(parents=True, exist_ok=True)
++                    with atomic_write(path, mode='w', encoding='utf-8') as fp:
++                        json.dump(_deadlines, fp)
++                except OSError:
++                    pass  # Keep the in-process pause even on a full filesystem.
++    raise VersionRejected('version_rejected')
++
++
++def version_error(data):
++    """Inspect protocol error codes, not text in a movie or an error description."""
++    if not isinstance(data, dict) or data.get('success') in (True, '1', 'true', 'True'):
++        return False
++    nodes = [data, data.get('error')]
++    if isinstance(data.get('errors'), list):
++        for error in data['errors'][:10]:
++            if isinstance(error, dict):
++                nodes.extend((error, error.get('extensions')))
++    for node in nodes:
++        if not isinstance(node, dict):
++            continue
++        for field in ('action', 'code', 'error_code', 'errorCode', 'error'):
++            value = node.get(field)
++            if (
++                isinstance(value, str)
++                and len(value) < 80
++                and re.sub(r'[-_ ]', '', value).lower() in _CODES
++            ):
++                return True
++    return False
++
++
++def observe(channel, status, body=None):
++    if channel and (status == 426 or version_error(body)):
++        _reject(channel)
++
++
++def observe_response(channel, response, *, stream=False):
++    if not channel:
++        return response
++    if response.status_code == 426:
++        response.close()
++        _reject(channel)
++    if stream:
++        return response
++    content_type = response.headers.get('Content-Type', '').lower()
++    if 'json' in content_type or response.content[:48].lstrip().startswith(b'{'):
++        try:
++            data = response.json()
++        except (ValueError, RecursionError):
++            return response
++        observe(channel, response.status_code, data)
++    return response
++
++
++def guarded(channel):
++    """Serialize the version check and first request to an untested API."""
++    mutex = threading.Lock()
++    seen_ok = False
++
++    def decorator(fn):
++        @wraps(fn)
++        def call(*args, **kwargs):
++            nonlocal seen_ok
++            require(channel)
++            if not seen_ok:
++                with mutex:
++                    require(channel)
++                    if not seen_ok:
++                        result = fn(*args, **kwargs)
++                        seen_ok = True
++                        return result
++            return fn(*args, **kwargs)
++
++        return call
++
++    return decorator
 --- a/core/scrapers/utils.py
 +++ b/core/scrapers/utils.py
-@@ -121,6 +121,7 @@
+@@ -5,6 +5,8 @@
+ from typing import Optional
+ 
+ from core.logger import get_logger
++from . import source_health
++from .errors import SourceBlocked, SourceUnreachable
+ 
+ logger = get_logger(__name__)
+ 
+@@ -17,9 +19,18 @@
+ }
+ 
+ 
++def _check_source_response(source_id, response):
++    if source_id:
++        source_health.observe_response(source_id, response)
++        if response.status_code in (403, 429, 503):
++            raise SourceBlocked(f'{source_id}: access denied')
++        if response.status_code not in (200, 404):
++            raise SourceUnreachable(f'{source_id}: HTTP {response.status_code}')
++
++
+ def get_html(url: str, timeout: int = DEFAULT_TIMEOUT,
+              headers: Optional[dict[str, str]] = None, cookies: Optional[dict[str, str]] = None,
+-             proxies: Optional[dict] = None) -> Optional[str]:
++             proxies: Optional[dict] = None, source_id: Optional[str] = None) -> Optional[str]:
+     """
+     GET 請求獲取 HTML
+ 
+@@ -38,18 +49,25 @@
+         if headers:
+             h.update(headers)
+ 
++        source_health.require(source_id)
+         resp = requests.get(url, headers=h, cookies=cookies, timeout=timeout, **({'proxies': proxies} if proxies else {}))
++        _check_source_response(source_id, resp)
+         resp.encoding = resp.apparent_encoding
+ 
+         if resp.status_code == 200:
+             return resp.text
++    except (SourceBlocked, SourceUnreachable):
++        raise
+     except Exception as e:
++        if source_id and isinstance(e, requests.RequestException):
++            raise SourceUnreachable(f'{source_id}: GET failed') from e
+         logger.debug(f"GET {url} failed: {e}")
+     return None
+ 
+ 
+ def post_html(url: str, data: Optional[dict[str, object]] = None, timeout: int = DEFAULT_TIMEOUT,
+-              headers: Optional[dict[str, str]] = None, proxies: Optional[dict] = None) -> Optional[str]:
++              headers: Optional[dict[str, str]] = None, proxies: Optional[dict] = None,
++              source_id: Optional[str] = None) -> Optional[str]:
+     """
+     POST 請求獲取 HTML
+ 
+@@ -68,12 +86,18 @@
+         if headers:
+             h.update(headers)
+ 
++        source_health.require(source_id)
+         resp = requests.post(url, data=data, headers=h, timeout=timeout, **({'proxies': proxies} if proxies else {}))
++        _check_source_response(source_id, resp)
+         resp.encoding = resp.apparent_encoding
+ 
+         if resp.status_code == 200:
+             return resp.text
++    except (SourceBlocked, SourceUnreachable):
++        raise
+     except Exception as e:
++        if source_id and isinstance(e, requests.RequestException):
++            raise SourceUnreachable(f'{source_id}: POST failed') from e
+         logger.debug(f"POST {url} failed: {e}")
+     return None
+ 
+@@ -88,6 +112,33 @@
+ FC2_TOKEN_PATTERN = r'(?<![A-Za-z0-9])FC2[ \t　_-]*(?:PPV[ \t　_-]*)?(?P<fc2digits>\d+)'
+ 
+ 
++_DOMAIN_PREFIX = re.compile(r'^.*?\.(?:com|net|org|cc|tv|me)@', re.I)
++_CATALOGUE_IN_NAME = re.compile(
++    r'(?<![a-z0-9])(?:[a-z]{1,7}[ _-]\d{3,5}|[a-z]{2,7}\d{3,5}|'
++    r'[a-z]+\d+-\d{2,5}|\d{3}[a-z]{3,5}-?\d+)(?!\d)', re.I
++)
++_MEDIA_SUFFIX = re.compile(
++    r'[-_. \[(【（]+(?:(?:cd|dvd|disc|disk|pt|part|r)0?[1-9]|part[a-i]|'
++    r'[hx]\.?26[45]|hevc|av1|[248]k|(?:480|720|1080|1440|2160|4320)p)'
++    r'(?=[-_.\s\])】）]|$)', re.I
++)
++
++
++def catalogue_stem(stem: str) -> str:
++    """Remove distribution prefixes and media hints for ID parsing only.
++
++    A real leading ID is required. T28-103 and R18-123 are valid numbers.
++    Keep the original stem for title parsing, grouping and any file operations.
++    """
++    stem = _DOMAIN_PREFIX.sub('', stem, count=1)
++    found = _CATALOGUE_IN_NAME.search(stem)
++    if found:
++        suffix = _MEDIA_SUFFIX.search(stem, found.end())
++        if suffix:
++            return stem[:suffix.start()]
++    return stem
++
++
+ def extract_number(filename: str) -> Optional[str]:
+     """
+     從檔名中提取番號
+@@ -107,7 +158,7 @@
+         'T28-103'
+     """
+     from pathlib import Path
+-    basename = Path(filename).stem
++    basename = catalogue_stem(Path(filename).stem)
+ 
+     # 預處理 - 清理常見後綴（需有分隔符，避免誤刪 JUC-123 等合法前綴）
+     basename = re.sub(
+@@ -121,6 +172,7 @@
          r'(\d{6}_\d{2,})',             # 120415_201 / 082912_01 底線格式（無碼）
          r'([A-Za-z]+\d+-\d+)',          # T28-103 混合格式
          r'\[([A-Za-z]{1,7}-\d{3,5})\]', # [ABC-123] 方括號
@@ -1714,7 +3173,7 @@
          r'([A-Za-z]{1,7}-\d{3,5})',     # ABC-123 帶橫線
          r'([A-Za-z]{2,7})(\d{3,5})',    # ABC12345 不帶橫線（index 6，兩 group → 插 hyphen）
          r'([nkcmsNKCMS]\d{4})(?!\d)',      # n0762 單字母 + 恰 4 位（Tokyo Hot 無碼，前綴限 n/k/c/m/s（spec-73 US2 權威模型），右側無更多數字）
-@@ -132,11 +133,11 @@
+@@ -132,11 +184,11 @@
          if match:
              if i == 0:
                  return normalize_number_impl(match.group('fc2'))
@@ -1728,7 +3187,7 @@
      return None
  
  
-@@ -382,6 +383,10 @@
+@@ -382,6 +434,10 @@
      # 單字母 + 恰 4 位（如 N0762, K0150）→ Tokyo Hot 無碼番號，不插 hyphen
      if re.match(r'^[A-Z]\d{4}$', number):
          return number
@@ -1739,7 +3198,7 @@
      # ABC123 → ABC-123
      match = re.match(r'^([A-Z]+)(\d+)$', number)
      if match:
-@@ -406,6 +411,9 @@
+@@ -406,6 +462,9 @@
  # - 不註冊為 search provider（CD-70b：exact-only；模糊搜尋的來源由 core/search_providers/registry.py 決定）。
  # - 必須在 SOURCE_ORDER 建立後才 append，否則 SOURCE_ORDER tuple 已含 javlibrary（污染 fan-out）。
  CENSORED_SOURCES.append('javlibrary')
@@ -1749,7 +3208,7 @@
  # CD-118a-1：fc-javten 無碼 manual_only BETA。鏡射 javlibrary 的 append 時機（SOURCE_ORDER 建立後）。
  UNCENSORED_SOURCES.append('fc-javten')
  
-@@ -419,6 +427,7 @@
+@@ -419,6 +478,7 @@
      'fc2': 'FC2',
      'avsox': 'AVSOX',
      'javlibrary': 'JavLibrary',
@@ -1759,6 +3218,22 @@
  
 --- a/core/search_providers/dmm.py
 +++ b/core/search_providers/dmm.py
+@@ -1,12 +1,12 @@
+-"""DMM 的 Provider：關鍵字與實體（女優／系列／導演／label／片商）列表、官方番號、守衛 belongs、逐部補詳情。
++"""DMM 的 Provider：關鍵字與實體（女優／系列／導演／label／片商）列表、官方番號、守衛 belongs、批次補詳情。
+ 
+ - 175a-T5 把 scraper.py 的 DMM「列表＋逐部補詳情」包入；175c-T7 加名稱→實體 resolve；175c-T8 起宣告
+   ACTOR／SERIES／DIRECTOR／LABEL／KEYWORD：名稱經 resolve 換成 DMM id，list_entity 用 filter 列出該實體的完整作品
+   （含預購未發行），順序同站方（預購最前、新→舊，不重排）；175c-T9 起再宣告 MAKER（與 run_maker 同時就位）。
+-- 關鍵字與實體共用同一個頁面組裝：一次 list_contents ＋ 恰一次 fetch_facts（先於回傳，也就先於 seed）；
++- 關鍵字與實體共用同一個頁面組裝：一次 list_contents ＋ 恰一次 fetch_details（先於回傳，也就先於 seed）；
+   列表階段的番號用官方 makerContentId，缺值才退 cid 推導（精準搜尋與進階搜尋打 cid 不變）。
+   傳輸失敗（被擋／連不上）原樣往外丟，由 relay 換下一家；contents 為空才是「查無」。
+-- 守衛 belongs 全由列表階段已取得的事實算出（enrich 內除 _fetch_by_id 外零網路）；實體路徑自補 _source。
++- 守衛 belongs 全由列表階段已取得的事實算出（enrich 內零網路）；實體路徑自補 _source。
+ - run_maker（片商膠囊與打字片商）：比對候選＝label 與各拼法各自經對照表展開（正名＋別名）後去重保序 → _resolve_maker
+   → list_entity 視窗 → run_window(guard=False)；膠囊只送片庫寫法（如 S1），DMM 站上的片商名靠展開才比得中。
+   DMM 以片商 id 精查，不需要片庫樣本、不寫 JavBus 的片商對照表；呼叫端傳入的鍵與拼法、回傳值都不改寫。
 @@ -19,9 +19,11 @@
  
  from collections import Counter
@@ -1815,13 +3290,53 @@
  
  
  def _same_name(candidate, wanted) -> bool:
-@@ -298,6 +335,16 @@
-             raise ValueError(f"dmm list_entity: unsupported kind {ref.kind}")
+@@ -191,14 +228,14 @@
+     return frozenset(i for i in ids if i)
+ 
+ 
+-def _row_item(scraper, row: dict, fact: Facts | None) -> WorkItem:
+-    """列表一列（已確認有 id）→ WorkItem。ref＝(cid, shallow, facts 或 None, 該列女優 id 集合, 該列片商 id)，
++def _row_item(scraper, row: dict, fact: Facts | None, video: Video | None) -> WorkItem:
++    """列表一列（已確認有 id）→ WorkItem。ref＝(cid, video, facts 或 None, 該列女優 id 集合, 該列片商 id)，
+     守衛 belongs 與補詳情都只讀它，不再發請求。"""
+     content_id = row["id"]
+     number = _official_number(scraper, content_id, fact)
+     shallow = _shallow_video(scraper, row, content_id, number)
+     maker_id = _ident((row.get("maker") or {}).get("id"))
+-    ref = (content_id, shallow, fact, _row_actress_ids(row), maker_id)
++    ref = (content_id, video or shallow, fact, _row_actress_ids(row), maker_id)
+     return WorkItem(number, shallow.title, shallow.cover_url, shallow.date, None, SOURCE, ref=ref)
+ 
+ 
+@@ -279,11 +316,10 @@
+         return None
+ 
+     def _page(self, result: ListResult) -> Page:
+-        """列表一頁 → Page（關鍵字與實體共用）：丟掉缺 id 的列，對其餘列的 id 做恰一次 fetch_facts
+-        （空視窗 0 次；先於回傳＝先於 seed），逐列組 WorkItem。fetch_facts 失敗原樣往外丟（與列表同主機同進退）。"""
++        """批次取得官方番號、實體與詳情。單列缺失退回列表，整批連線失敗交由 relay 換來源。"""
+         rows = [r for r in result.rows if r.get("id")]
+-        facts = self._scraper.fetch_facts(list(dict.fromkeys(r["id"] for r in rows))) if rows else {}
+-        items = [_row_item(self._scraper, row, facts.get(row["id"])) for row in rows]
++        details = self._scraper.fetch_details(list(dict.fromkeys(r["id"] for r in rows))) if rows else {}
++        items = [_row_item(self._scraper, row, *details.get(row["id"], (None, None))) for row in rows]
+         return Page(items, has_next=result.has_next, total=result.total)
+ 
+     def search_keyword(self, q: str, w: Window) -> Page:
+@@ -299,20 +335,23 @@
          flt = {key: {"ids": [{"id": ref.id}], "op": "OR"}}
          return self._page(self._scraper.list_contents(None, filter=flt, limit=w.limit, offset=w.offset))
-+
+ 
+-    def _detail_or_shallow(self, content_id: str, shallow: Video) -> Video:
+-        """詳情卡；失敗（例外或回 None）退 shallow（與今天相同）。"""
+-        try:
+-            video = self._scraper._fetch_by_id(content_id)
+-        except Exception:
+-            logger.error("DMM enrichment failed: %s", content_id)
+-            return shallow
+-        return shallow if video is None else video
 +    def list_actors_page(self, refs: list[EntityRef], w: Window, now: datetime, seen: set) -> ActorsPage:
-+        """多位女優一次 OR 查詢的一頁，套「近 90 天＋預購、女優 ≤4 人」；kept 恰一次 fetch_facts。
++        """多位女優一次 OR 查詢的一頁，套「近 90 天＋預購、女優 ≤4 人」；kept 恰一次 fetch_details。
 +        seen 跨頁共用（去重）。列表失敗原樣往外拋。"""
 +        flt = {"actressIds": {"ids": [{"id": r.id} for r in refs], "op": "OR"}}
 +        result = self._scraper.list_contents(None, filter=flt, limit=w.limit, offset=w.offset)
@@ -1830,8 +3345,20 @@
 +        page = self._page(result._replace(rows=[by_id[k.content_id] for k in kept]))
 +        return ActorsPage(page.items, len(result.rows), result.has_next, reached)
  
-     def _detail_or_shallow(self, content_id: str, shallow: Video) -> Video:
-         """詳情卡；失敗（例外或回 None）退 shallow（與今天相同）。"""
+     def enrich(self, item: WorkItem, ref=None) -> Enriched:
+-        """ref＝實體參照（梯子／片商路徑）或 None（KEYWORD）。卡片沿用 _fetch_by_id；belongs 全由 item.ref 的
+-        列表事實算出（零網路）；卡的 number 為空時補 item.number；只有實體路徑自補 _source（梯子沒有 run 的收尾補）。"""
+-        content_id, shallow, facts, actress_ids, maker_id = item.ref
+-        card = self._detail_or_shallow(content_id, shallow).to_legacy_dict()
++        """卡片與實體歸屬都從當頁結果取得，保留原始順序，缺少官方番號才用列表推導值。"""
++        from core.scraper import internal_nfo_carriers
++
++        _, video, facts, actress_ids, maker_id = item.ref
++        card = video.to_legacy_dict()
++        card.update({k: v for k, v in internal_nfo_carriers(video).items() if v not in (None, '')})
+         if not card.get("number"):
+             card["number"] = item.number
+         if ref is None:
 --- /dev/null
 +++ b/core/source_activity.py
 @@ -0,0 +1,34 @@

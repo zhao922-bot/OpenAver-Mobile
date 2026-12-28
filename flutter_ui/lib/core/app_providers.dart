@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart' show Color, ThemeData;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'api_client.dart';
 import 'app_theme.dart';
@@ -44,6 +45,25 @@ class ThemeModeNotifier extends Notifier<AppThemeMode> {
 final themeModeProvider = NotifierProvider<ThemeModeNotifier, AppThemeMode>(
   ThemeModeNotifier.new,
 );
+
+class AccentColorNotifier extends Notifier<Color?> {
+  @override
+  Color? build() => null;
+
+  void setAccent(Color? color) => state = color;
+}
+
+final accentColorProvider = NotifierProvider<AccentColorNotifier, Color?>(
+  AccentColorNotifier.new,
+);
+
+// Changing tabs shouldn't create a new ThemeData and animate every hidden tab.
+final appThemeProvider = Provider<ThemeData>((ref) {
+  return buildOpenAverTheme(
+    ref.watch(themeModeProvider),
+    accent: ref.watch(accentColorProvider),
+  );
+});
 
 class LocaleNotifier extends Notifier<String> {
   @override

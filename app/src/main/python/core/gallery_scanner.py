@@ -9,9 +9,11 @@ generator 則負責靜態 HTML 的輸出。VideoScanner 是主要入口，
 
 import os
 import re
+import stat
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, fields as dataclass_fields
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -33,7 +35,7 @@ from core.nfo_read import (
 )
 from core.nfo_stat import NFO_MTIME_REFRESH, nfo_mtime_or_none
 from core.nfo_title_format import resolve_title_body
-from core.nfo_utils import find_sidecar_nfos, sanitize_nfo_bytes
+from core.nfo_utils import find_sidecar_nfos, order_sidecar_nfos, sanitize_nfo_bytes
 from core.path_utils import (
     file_uri_to_server_path,
     is_path_under_dir,
@@ -42,7 +44,7 @@ from core.path_utils import (
     uri_to_fs_path,
     uri_to_local_fs_path,
 )
-from core.scrapers.utils import FC2_TOKEN_PATTERN, normalize_number_impl
+from core.scrapers.utils import FC2_TOKEN_PATTERN, catalogue_stem, normalize_number_impl
 from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, ZERO_SIZE_EXTENSIONS
 
 logger = get_logger(__name__)
@@ -387,6 +389,89 @@ def fast_scan_directory(
     return results
 
 
+class ScanDirectoryIndex:
+    """Read-only lookup shared by files in one scan, never by write operations."""
+
+    def __init__(self):
+        # Bound retained names even if a library spans thousands of folders.
+        self._cached = lru_cache(maxsize=16)(self._read)
+
+    @staticmethod
+    def _read(parent: Path, stamp: tuple):
+        names: dict[str, list[str]] = {}
+        nfos: dict[str, list[Path]] = {}
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                stem, ext = os.path.splitext(entry.name)
+                if ext.lower() == ".nfo":
+                    nfos.setdefault(stem.casefold(), []).append(Path(entry.path))
+                elif ext.lower() in IMAGE_EXTENSIONS:
+                    names.setdefault(entry.name.casefold(), []).append(entry.name)
+        return names, nfos
+
+    def _lookup(self, parent: Path):
+        info = parent.stat()
+        # Rebuild after entry creation, removal, rename or directory replacement.
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        return self._cached(parent, stamp)
+
+    def nfos(self, video_path: Path) -> list[Path]:
+        try:
+            _, by_stem = self._lookup(video_path.parent)
+        except OSError:
+            return find_sidecar_nfos(video_path)
+        matches = []
+        for candidate in by_stem.get(video_path.stem.casefold(), ()):
+            # Never follow an entry that has been replaced with a symlink.
+            try:
+                if stat.S_ISREG(candidate.lstat().st_mode):
+                    matches.append(candidate)
+            except OSError:
+                continue
+        return order_sidecar_nfos(video_path.stem, matches)
+
+    def image_names(self, parent: Path) -> Optional[dict[str, list[str]]]:
+        try:
+            return self._lookup(parent)[0]
+        except OSError:
+            # A directory may be searchable without listing permission.
+            return None
+
+    def cover_selection_changed(self, path: str, cover_uri: str, path_mappings: dict) -> bool:
+        """Detect a new higher-priority image even when the old one still exists."""
+        video = Path(path)
+        old = Path(uri_to_local_fs_path(cover_uri, path_mappings))
+        if old == video.with_suffix(".jpg"):
+            return False
+        preferred = _named_cover(video, self)
+        return preferred is not None and preferred != old
+
+
+def _named_cover(video: Path, index: Optional[ScanDirectoryIndex]) -> Optional[Path]:
+    """Prefer the video's own artwork, then shared standard filenames."""
+    parent = video.parent
+    names = index.image_names(parent) if index else None
+    stem = video.stem
+    for base in (stem, f"{stem}-fanart", f"{stem}-poster", "fanart", "poster", "cover", "folder"):
+        for ext in IMAGE_EXTENSIONS:
+            name = base + ext
+            matches = names.get(name.casefold()) if names is not None else None
+            if names is not None and not matches:
+                continue
+            path = parent / name
+            if path.is_file():
+                return path
+            # On case-sensitive storage accept .JPG / .Png without ever
+            # borrowing the artwork of a differently cased video stem.
+            if matches:
+                alternatives = [item for item in matches if os.path.splitext(item)[0] == base]
+                if len(alternatives) == 1:
+                    candidate = parent / alternatives[0]
+                    if candidate.is_file():
+                        return candidate
+    return None
+
+
 class VideoScanner:
     """影片掃描器"""
 
@@ -422,7 +507,9 @@ class VideoScanner:
          lambda m: f"HEYZO-{m.group(3)}"),
     ]
 
-    def __init__(self, path_mappings: dict = None, nfo_title_format: str = '[{num}]{title}'):
+    def __init__(self, path_mappings: dict = None, nfo_title_format: str = '[{num}]{title}',
+                 *, scan_index: Optional[ScanDirectoryIndex] = None):
+        self.scan_index = scan_index
         self.path_mappings = path_mappings or {}
         self.nfo_title_format = nfo_title_format
         self.prefix_mapping = load_prefix_mapping()
@@ -456,8 +543,7 @@ class VideoScanner:
 
     def find_num_from_filename(self, filename: str) -> str:
         """從檔名提取番號"""
-        # 移除副檔名
-        name = Path(filename).stem
+        name = catalogue_stem(Path(filename).stem)
 
         for pattern, extractor in self.NUM_PATTERNS:
             match = re.match(pattern, name, re.IGNORECASE)
@@ -638,28 +724,10 @@ class VideoScanner:
         """
         video_path = Path(video_path)
         video_dir = video_path.parent
-        video_stem = video_path.stem
-
-        # L1: 同名圖片
-        for ext in IMAGE_EXTENSIONS:
-            img_path = video_dir / f"{video_stem}{ext}"
-            if img_path.exists():
-                return str(img_path)
-
-        # L1.5: {stem}-fanart / {stem}-poster（外部管理器工具慣用命名：MDCX/Javinizer + OpenAver jellyfin/emby 輸出）
-        #       -fanart 優先（全圖橫版，showcase 顯示一致），-poster 次之
-        for suffix in ['-fanart', '-poster']:
-            for ext in IMAGE_EXTENSIONS:
-                img_path = video_dir / f"{video_stem}{suffix}{ext}"
-                if img_path.exists():
-                    return str(img_path)
-
-        # L2: 標準名稱
-        for name in ['fanart', 'poster', 'cover', 'folder']:
-            for ext in IMAGE_EXTENSIONS:
-                img_path = video_dir / f"{name}{ext}"
-                if img_path.exists():
-                    return str(img_path)
+        # L1 / L1.5 / L2 share the same precedence with incremental scans.
+        named = _named_cover(video_path, self.scan_index)
+        if named:
+            return str(named)
 
         # L3: NFO <thumb>
         if nfo_thumb:
@@ -729,7 +797,8 @@ class VideoScanner:
             pass
 
         # 嘗試讀取 NFO（副檔名大小寫不敏感，兼容 Windows 拷入的 .NFO）
-        nfo_candidates = find_sidecar_nfos(video_path)
+        nfo_candidates = (self.scan_index.nfos(video_path) if self.scan_index
+                          else find_sidecar_nfos(video_path))
         nfo_path = nfo_candidates[0] if nfo_candidates else None
         t_nfo_check = time.time()
         if nfo_path is not None:

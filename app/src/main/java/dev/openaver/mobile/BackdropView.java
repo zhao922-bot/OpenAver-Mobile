@@ -11,7 +11,7 @@ import android.view.View;
 /** Calm ambient canvas matching the WebView's cinema-dark and clean-light surfaces. */
 public final class BackdropView extends View {
     private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private RadialGradient coralGlow;
+    private RadialGradient accentGlow;
     private RadialGradient slateGlow;
     private boolean lightMode;
 
@@ -29,17 +29,18 @@ public final class BackdropView extends View {
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         if (width <= 0 || height <= 0) {
-            coralGlow = null;
+            accentGlow = null;
             slateGlow = null;
             return;
         }
         float minSide = Math.min(width, height);
         int baseTransparent = lightMode ? 0x00F5F6F8 : 0x00111317;
-        coralGlow = new RadialGradient(
+        int hue = NativeUiTheme.accent(getContext(), lightMode) & 0x00FFFFFF;
+        accentGlow = new RadialGradient(
                 width * 0.85f,
                 height * 0.10f,
                 minSide * 0.72f,
-                new int[]{lightMode ? 0x16D14E12 : 0x1CFF8A4C, lightMode ? 0x06D14E12 : 0x08FF8A4C, baseTransparent},
+                new int[]{hue | (lightMode ? 0x16000000 : 0x1C000000), hue | (lightMode ? 0x06000000 : 0x08000000), baseTransparent},
                 new float[]{0f, 0.45f, 1f},
                 Shader.TileMode.CLAMP
         );
@@ -58,8 +59,8 @@ public final class BackdropView extends View {
         super.onDraw(canvas);
         canvas.drawColor(lightMode ? 0xFFF5F6F8 : 0xFF111317);
 
-        if (coralGlow != null) {
-            glowPaint.setShader(coralGlow);
+        if (accentGlow != null) {
+            glowPaint.setShader(accentGlow);
             canvas.drawRect(0f, 0f, getWidth(), getHeight(), glowPaint);
         }
         if (slateGlow != null) {

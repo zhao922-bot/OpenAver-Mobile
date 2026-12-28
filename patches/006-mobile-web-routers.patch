@@ -1730,7 +1730,16 @@
 +    )
 --- a/web/routers/gallery_media.py
 +++ b/web/routers/gallery_media.py
-@@ -11,17 +11,24 @@
+@@ -4,6 +4,8 @@
+ 端點：
+ - GET  /api/gallery/image                 — 代理圖片請求（解決 file:// 限制）
+ - GET  /api/gallery/video                 — 代理影片請求，支援 Range 請求（影片 seek）
++- GET  /api/gallery/subtitles             — 列出該分段的同名 SRT
++- GET  /api/gallery/subtitle              — 讀取指定尾綴的同名 SRT，轉成 WebVTT
+ - GET  /api/gallery/player                — 影片播放頁面（HTML5 player）
+ """
+ 
+@@ -11,17 +13,25 @@
  import os
  import time
  from pathlib import Path
@@ -1741,7 +1750,7 @@
  
  from fastapi import APIRouter, Query, Request
 -from fastapi.responses import Response, FileResponse, HTMLResponse, StreamingResponse
-+from fastapi.responses import Response, FileResponse, HTMLResponse
++from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
  
  from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, uri_to_local_fs_path
 -from core.config import load_config, iter_gallery_sources, get_gallery_source_paths
@@ -1756,11 +1765,12 @@
 +from core.i18n import SUPPORTED_LOCALES
  from core.multipart_group import resolve_group
 -from core.video_extensions import get_proxy_extensions
++from core.mobile_subtitles import list_sidecars, read_webvtt
 +from core.video_extensions import get_proxy_extensions, get_video_extensions
  from core.readonly_paths import resolve_output_root
  from core import thumbnail_cache
  from core.logger import get_logger
-@@ -29,6 +36,24 @@
+@@ -29,6 +39,24 @@
  logger = get_logger(__name__)
  
  router = APIRouter(prefix="/api/gallery", tags=["gallery"])
@@ -1785,7 +1795,7 @@
  
  # TASK-73: 白名單目錄 dual-form TTL 快取（key: (raw_dir, frozen_mappings), value: (forms, expire_monotonic)）
  _dir_forms_cache: dict = {}
-@@ -106,21 +131,10 @@
+@@ -106,21 +134,10 @@
      return dirs
  
  
@@ -1808,7 +1818,7 @@
      # 0. 字面式早退（PR#178 R2 缺陷C）：在任何 realpath 之前，用純字面（lexical）URI
      # 判斷來源是否已知斷線。safe_realpath 與 _dir_candidate_forms 都會對位在斷線來源上
      # 的路徑呼叫 os.path.realpath()（跑在 sync def 的 threadpool worker），滿頁封面請求
-@@ -128,9 +142,11 @@
+@@ -128,9 +145,11 @@
      # IO 之前，不呼叫 realpath / safe_realpath / _dir_candidate_forms / os.path.exists。
      # config/gallery_config/path_mappings 從原本「3. 目錄白名單」段落整段上移到這裡
      # （不多呼叫一次 load_config()，下方該段落改用這裡算好的變數）。
@@ -1821,7 +1831,7 @@
  
      from core.source_reachability import is_path_on_unreachable_source
      lexical_uri = to_file_uri(os.path.normpath(local_path), path_mappings)
-@@ -142,16 +158,7 @@
+@@ -142,16 +161,7 @@
  
      # 2. 副檔名白名單（只允許圖片格式）
      ext = os.path.splitext(local_path)[1].lower()
@@ -1839,7 +1849,7 @@
          logger.warning("get_image: 拒絕非圖片副檔名請求 ext=%s", ext)
          return Response(status_code=403, content="不允許的檔案類型")
  
-@@ -181,10 +188,10 @@
+@@ -181,10 +191,10 @@
      # 就已經先付過遠端成本，第二道也救不了牆），行為等同本 branch 之前。
  
      # 4. 檔案存在性
@@ -1852,7 +1862,7 @@
      return FileResponse(
          local_path,
          media_type=media_type,
-@@ -192,15 +199,13 @@
+@@ -192,15 +202,13 @@
      )
  
  
@@ -1870,7 +1880,7 @@
      gallery_config = config.get('gallery', {})
      path_mappings = gallery_config.get('path_mappings', {})
  
-@@ -232,7 +237,7 @@
+@@ -232,7 +240,7 @@
          return Response(status_code=403, content="路徑不在允許的資料夾範圍內")
  
      # 5. 檔案存在性
@@ -1879,7 +1889,7 @@
          return Response(status_code=404, content="檔案不存在")
  
      # 6. MIME 類型映射
-@@ -246,59 +251,7 @@
+@@ -246,58 +254,78 @@
      }
      media_type = video_mime.get(ext, 'application/octet-stream')
  
@@ -1935,12 +1945,82 @@
 -            "Content-Disposition": "inline",
 -            "Accept-Ranges": "bytes",
 -        },
--    )
-+    return FileResponse(local_path, media_type=media_type, headers={"Content-Disposition": "inline"})
++    from core.mobile_media import pause_playback
++    pause_playback()
++    response = FileResponse(local_path, media_type=media_type, headers={"Content-Disposition": "inline"})
++    if os.environ.get("OPENAVER_MOBILE") == "1":
++        # Fewer Python/ASGI handoffs for local sequential video reads.
++        # FileResponse still owns Range, HEAD and partial final reads.
++        response.chunk_size = 512 * 1024
++    return response
++
++
++def _subtitle_entries(path: str):
++    """Require an actual playable video under a current source, excluding output roots."""
++    config = _read_config()
++    gallery = config.get("gallery", {})
++    mappings = gallery.get("path_mappings", {})
++    extensions = get_proxy_extensions(config)
++    try:
++        video = Path(uri_to_local_fs_path(path, mappings))
++        if (not video.is_absolute() or ".." in video.parts or video.drive.startswith("\\\\")
++                or video.suffix.lower() not in extensions):
++            return Response(status_code=403)
++        # Check scope before reporting existence. An absent outside file must
++        # have exactly the same response as an existing outside file.
++        video = video.resolve()
++        roots = (
++            Path(uri_to_local_fs_path(raw, mappings))
++            for raw in get_gallery_source_paths(gallery) if raw.strip()
++        )
++        if video.suffix.lower() not in extensions or not any(
++            root.is_absolute() and video.is_relative_to(root.resolve()) for root in roots
++        ):
++            return Response(status_code=403)
++        if not video.is_file() or video.resolve(strict=True) != video:
++            return Response(status_code=404)
++        return list_sidecars(video)
++    except (OSError, ValueError, RuntimeError):
++        return Response(status_code=404)
++
++
++@router.get("/subtitles")
++def video_subtitles(path: str = Query(...)):
++    entries = _subtitle_entries(path)
++    if isinstance(entries, Response):
++        return entries
++    tracks = [
++        {
++            "name": track.tail,
++            "label": ".srt" if track.tail.lower() == ".srt" else track.tail[:-4],
++            "url": f"/api/gallery/subtitle?path={quote(path, safe='')}&name={quote(track.tail, safe='')}",
++            "default": index == 0,
++        }
++        for index, track in enumerate(entries)
++    ]
++    return JSONResponse({"success": True, "subtitles": tracks}, headers={"Cache-Control": "no-store"})
++
++
++@router.get("/subtitle")
++def video_subtitle(path: str = Query(...), name: str = Query(...)):
++    entries = _subtitle_entries(path)
++    if isinstance(entries, Response):
++        return entries
++    track = next((entry for entry in entries if entry.tail == name), None)
++    try:
++        text = read_webvtt(track) if track else None
++    except (OSError, ValueError):
++        text = None
++    if not text:
++        return Response(status_code=404)
++    return Response(
++        content=text,
++        media_type="text/vtt",
++        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+     )
  
  
- def _render_player_html(
-@@ -344,7 +297,11 @@
+@@ -344,7 +372,11 @@
  
  
  @router.get("/player")
@@ -1953,7 +2033,7 @@
      """影片播放頁面 — 用 HTML5 <video> 標籤在新分頁播放"""
      from html import escape as html_escape
      from core.i18n import t as i18n_t
-@@ -360,11 +317,11 @@
+@@ -360,11 +392,11 @@
      # video_url 也做 HTML escape（防禦性，避免 src 屬性注入）
      video_url_safe = html_escape(video_url)
  
@@ -1968,7 +2048,7 @@
      html_lang_safe = html_escape(html_lang)
      hint_text_network = html_escape(i18n_t('showcase.video.player_unavailable', locale=html_lang))
      hint_text_format = html_escape(i18n_t('showcase.video.player_unavailable_format', locale=html_lang))
-@@ -372,39 +329,78 @@
+@@ -372,39 +404,78 @@
      gallery_config = config.get('gallery', {})
      path_mappings = gallery_config.get('path_mappings', {})
  
@@ -2059,7 +2139,7 @@
              extra_script='\n    <script type="module" src="/static/js/pages/player.js"></script>',
          ))
  
-@@ -415,17 +411,6 @@
+@@ -415,17 +486,6 @@
          hint_text_network=hint_text_network,
          hint_text_format=hint_text_format,
      ))
@@ -2077,15 +2157,53 @@
  
  
  def _serve_thumb_file(tf: Path, request: Request) -> Response:
-@@ -458,7 +443,6 @@
+@@ -458,8 +518,32 @@
  
      P2-A（TASK-71c）：不呼叫 unquote(path)。FastAPI 已自動 decode query string 一次；
      再 unquote 造成 double-decode → 檔名含字面 % 的影片 key 失配 → 404。
 -    get_image / get_video 的 unquote 是 pre-existing 不同建構鏈，留作 follow-up。
      """
++    # The diagnostic client sends a per-load sequence number, never an asset
++    # identifier. Ordinary requests do not emit logs or probe storage twice.
++    token = request.headers.get("x-oa-perf", "")
++    if not (0 < len(token) <= 10 and token.isascii() and token.isdecimal()):
++        return _get_thumb(request, path)
++    start = time.perf_counter_ns()
++    status = 500
++    receipt = {}
++    try:
++        response = _get_thumb(request, path, receipt)
++        status = response.status_code
++        return response
++    finally:
++        try:
++            print("OA_PERF " + json.dumps({
++                "event": "thumb", "id": int(token), "status": status,
++                "source": receipt.get("source", "fallback") if status < 400 else "error",
++                "us": (time.perf_counter_ns() - start) // 1000,
++                **{k: receipt[k] for k in ("slot_us", "decode_us", "encode_us") if k in receipt},
++            }, separators=(",", ":")), flush=True)
++        except (OSError, ValueError):
++            pass  # Logging must not change an HTTP response.
++
++
++def _get_thumb(request: Request, path: str, receipt: Optional[dict] = None):
      tf = thumbnail_cache.thumb_file_for(path)
  
-@@ -484,21 +468,28 @@
+     # hit：零 DB、零 NAS（只一次本地 stat）— 驗收 4.A 核心
+@@ -469,7 +553,10 @@
+     # 拋出時降級 fall through 到下方 miss 重生路徑（DB 有 cover → 重生；無 → 404），不 500。
+     if tf.exists():
+         try:
+-            return _serve_thumb_file(tf, request)
++            response = _serve_thumb_file(tf, request)
++            if receipt is not None:
++                receipt["source"] = "hit"
++            return response
+         except OSError as e:
+             logger.warning("thumb hit 後並發失效，降級重生: path=%s err=%s", path, e)
+ 
+@@ -484,21 +571,28 @@
          return Response(status_code=404, content="無封面")
  
      # 路徑轉換一步（不疊 normalize_path）；DB 背書取代 realpath 安全鏈
@@ -2122,7 +2240,7 @@
      if is_path_on_unreachable_source(cover_uri, gallery_config):
          return Response(status_code=404, content="來源目前無法存取")
  
-@@ -506,7 +497,7 @@
+@@ -506,10 +600,10 @@
      # 用戶關閉快取 + clear 後，stale 分頁的 miss 請求不應重建剛清的目錄。
      # disabled → fall through 到下方 fallback 原圖（D6 不破圖）。
      # hit 路徑（tf.exists() → _serve_thumb_file）不 gate：已存在直接 serve 是 harmless。
@@ -2130,8 +2248,12 @@
 +    if not config.get("thumbnail_cache_enabled", False):
          # disabled：跳過 generate，fall through 到 fallback 原圖
          pass
-     elif thumbnail_cache.generate(cover_fs, tf):
-@@ -524,9 +515,17 @@
+-    elif thumbnail_cache.generate(cover_fs, tf):
++    elif thumbnail_cache.generate(cover_fs, tf, metrics=receipt):
+         # Codex P1（round-1 + round-2）：generate 用的 cover_fs 是 miss 進來時的 DB 值。
+         # 生成期間若 enrich/rescrape 並發換封面，剛寫的 thumb 可能是 stale。re-read DB 一次
+         # （miss 路徑本就碰本地 DB，不違反 D4「serve hit 不碰 NAS」）：
+@@ -524,9 +618,17 @@
              thumbnail_cache.invalidate(path)
              return Response(status_code=404, content="影片已不存在")
          # TASK-91-T2b #10：同函式同一個 path_mappings（上方 #9 已算好）
@@ -2150,7 +2272,24 @@
              cover_fs = fresh_fs
              # fall through 到 fallback：serve 當前封面（cover_fs 已重指）
          else:
-@@ -544,7 +543,7 @@
+@@ -534,17 +636,23 @@
+             # generate 後 thumb 被並發刪（DB row 刪除 + invalidate）→ OSError，fall through
+             # 到 fallback（round-2 P2：此 serve 過去在 try 外，會冒成 500）。
+             try:
+-                return _serve_thumb_file(tf, request)
++                response = _serve_thumb_file(tf, request)
++                if receipt is not None:
++                    receipt["source"] = "generated"
++                return response
+             except OSError as e:
+                 logger.warning("thumb miss→generate 後並發失效，降級 fallback: path=%s err=%s", path, e)
+ 
++    # Background maintenance should never pull a full-resolution original.
++    if request.headers.get("x-oa-preload") == "1":
++        return Response(status_code=404)
+     # generate 失敗 → fallback 原圖（D6 不破圖；非 404）
+     # Codex P2(a)：fallback 前先確認 cover 原圖存在；不存在（並發刪/搬移）→ 回 404，
+     # 讓前端破圖三態接手，而非讓 FileResponse 在 send 階段 stat 失敗冒成 500。
      if not os.path.isfile(cover_fs):
          return Response(status_code=404, content="封面檔不存在")
      ext = os.path.splitext(cover_fs)[1].lower()
@@ -2407,7 +2546,7 @@
          return resp
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
-@@ -17,46 +17,126 @@
+@@ -17,46 +17,127 @@
  
  import asyncio
  import base64
@@ -2434,6 +2573,7 @@
  
 -from core.gallery_scanner import VideoScanner, fast_scan_directory, VideoInfo, _run_sample_images_cleanup_pass, is_nas_system_dir_name  # noqa: PLC2701 — scanner 的 rescan 端點需要在特定時機主動觸發 gallery_scanner 內部的樣本圖清理 pass（該 pass 平常只在 scanner 自身流程內被呼叫），避免把整段清理邏輯複製一份到 router 層
 +from core.gallery_scanner import (
++    ScanDirectoryIndex,
 +    VideoInfo,
 +    VideoScanner,
 +    fast_scan_directory,
@@ -2532,7 +2672,7 @@
 +)
 +from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
 +from core.source_config import get_manual_only_sources, validate_source_id
-+from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, StrictBool
  from core.logger import get_logger
 +from core.i18n import get_config_locale, t as i18n_t
  from core.platform_info import DSM_PERMISSION_HINT, is_synology
@@ -2543,7 +2683,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +145,52 @@
+@@ -65,11 +146,52 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -2596,7 +2736,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +218,36 @@
+@@ -97,21 +219,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -2645,7 +2785,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +278,7 @@
+@@ -142,7 +279,7 @@
          summary["partial"] += 1
  
  
@@ -2654,7 +2794,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +289,39 @@
+@@ -153,25 +290,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -2700,7 +2840,7 @@
              })
  
  
-@@ -188,6 +338,7 @@
+@@ -188,6 +339,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -2708,7 +2848,7 @@
  
      def _work():
          try:
-@@ -206,39 +357,58 @@
+@@ -206,39 +358,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -2778,7 +2918,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +416,385 @@
+@@ -246,29 +417,408 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -2841,6 +2981,7 @@
 +    all_files: list[dict[str, Any]],
 +    db_index: dict,
 +    path_mappings: dict,
++    scan_index: Optional[ScanDirectoryIndex] = None,
 +) -> tuple[list[dict[str, Any]], set[str], set[str]]:
 +    """Classify scanned files without mutating the database."""
 +    needs_scan = []
@@ -2852,7 +2993,10 @@
 +        current_paths.add(file_uri)
 +
 +        db_entry = db_index.get(file_uri)
-+        if scan_entry_needs_refresh(db_entry, file_info, path_mappings):
++        refresh = scan_entry_needs_refresh(db_entry, file_info, path_mappings)
++        if not refresh and scan_index is not None and len(db_entry) >= 5:
++            refresh = scan_index.cover_selection_changed(path, db_entry[3], path_mappings)
++        if refresh:
 +            # 新檔案、mtime/NFO/劇照變更，或 DB 仍缺基本資料／可服務封面。
 +            needs_scan.append(file_info)
 +            if (
@@ -2902,6 +3046,17 @@
 +                    video.preserve_existing_metadata(existing)
 +                else:
 +                    video.preserve_missing_metadata(existing)
++                if not video_info.img and existing.cover_path:
++                    # Preserve unavailable/managed paths, but do not advertise a
++                    # deleted sidecar in a local folder we just scanned.
++                    old = Path(uri_to_local_fs_path(existing.cover_path, scanner.path_mappings))
++                    if old.parent == Path(file_info['path']).parent:
++                        try:
++                            old.stat()
++                        except FileNotFoundError:
++                            video.cover_path = ""
++                        except OSError:
++                            pass
 +            video.mtime = file_info['mtime']
 +            video.nfo_mtime = file_info.get('nfo_mtime', 0)
 +            videos_to_upsert.append(video)
@@ -3035,6 +3190,7 @@
 +            all_files,
 +            db_index,
 +            path_mappings,
++            getattr(scanner, "scan_index", None),
 +        )
 +
 +        # 清理已刪除的檔案（限定在此目錄下）。partial scan 只做 insert/update，
@@ -3092,6 +3248,13 @@
 +
 +        if videos_to_upsert:
 +            inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
++            for video in videos_to_upsert:
++                old = existing_by_uri.get(video.path)
++                if old is not None and old.cover_path != video.cover_path:
++                    try:
++                        thumbnail_cache.invalidate(video.path)
++                    except OSError:
++                        logger.warning("Unable to invalidate replaced thumbnail", exc_info=True)
 +            stats["inserted"] = inserted
 +            stats["updated"] = updated
 +
@@ -3119,7 +3282,7 @@
 +        stats["scan_errors"] = scan_errors
 +        stats["session_added_paths"] = session_added_paths
 +        try:
-+            current_rows = repo.get_all()
++            current_rows = repo.get_count_rows()
 +            current_logical_count = len(
 +                _logical_groups_for_paths(
 +                    current_rows,
@@ -3174,7 +3337,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +813,12 @@
+@@ -287,7 +837,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3188,7 +3351,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,26 +826,75 @@
+@@ -295,34 +850,89 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3265,13 +3428,20 @@
 +                "scanner",
 +                "db_count",
 +                locale,
-+                count=logical_video_count(repo.get_all(), path_mappings),
++                count=logical_video_count(repo.get_count_rows(), path_mappings),
 +            ),
 +        })
  
          # 初始化掃描器
-         scanner = VideoScanner(path_mappings=path_mappings, nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'))
-@@ -323,6 +903,7 @@
+-        scanner = VideoScanner(path_mappings=path_mappings, nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'))
++        scan_index = ScanDirectoryIndex()
++        scanner = VideoScanner(
++            path_mappings=path_mappings,
++            nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'),
++            scan_index=scan_index,
++        )
+ 
+         total_dirs = len(directories)
          total_inserted = 0
          total_updated = 0
          total_deleted = 0
@@ -3279,7 +3449,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +950,39 @@
+@@ -369,161 +979,39 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3467,7 +3637,7 @@
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1005,46 @@
+@@ -546,13 +1034,48 @@
              except ValueError:
                  continue
  
@@ -3484,6 +3654,8 @@
 +            and video_matches_scan_filters(v, video_extensions, min_size_bytes)
 +        ]
 +
++        thumbnail_cache.refresh_cached_covers(all_db_videos, path_mappings)
++
 +        # The generated page can render without an NFO, but title writeback and
 +        # later metadata maintenance need one. Surface this before the user
 +        # discovers it while translating a title.
@@ -3494,7 +3666,7 @@
 +            1
 +            for group in all_db_groups
 +            if any(
-+                not _video_has_nfo(video, path_mappings)
++                not _video_has_nfo(video, path_mappings, scan_index=scan_index)
 +                for video in group.members
 +            )
 +        )
@@ -3518,7 +3690,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1054,7 @@
+@@ -562,6 +1085,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -3526,7 +3698,18 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -593,19 +1086,57 @@
+@@ -573,8 +1097,9 @@
+         if session_added_paths:
+             # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
+             session_cache = {}
++            added_rows = repo.get_by_paths(session_added_paths)
+             for path in session_added_paths:
+-                video = repo.get_by_path(path)
++                video = added_rows.get(path)
+                 if video:
+                     session_cache[path] = {
+                         'nfo_mtime': video.nfo_mtime,
+@@ -593,19 +1118,57 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -3583,13 +3766,13 @@
 +                "scanner",
 +                "db_total",
 +                locale,
-+                count=logical_video_count(repo.get_all(), path_mappings),
++                count=logical_video_count(repo.get_count_rows(), path_mappings),
 +            ),
 +        })
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1146,16 @@
+@@ -615,7 +1178,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -3607,7 +3790,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1167,9 @@
+@@ -627,7 +1199,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -3618,7 +3801,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1183,13 @@
+@@ -641,12 +1215,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -3634,7 +3817,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1247,7 @@
+@@ -704,7 +1279,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -3643,7 +3826,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1266,73 @@
+@@ -723,28 +1298,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -3725,7 +3908,7 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1342,7 @@
+@@ -754,6 +1374,7 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
@@ -3733,7 +3916,7 @@
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1361,15 @@
+@@ -772,10 +1393,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -3751,7 +3934,7 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -786,6 +1380,141 @@
+@@ -786,6 +1412,141 @@
  # `request.is_disconnected()`，非搶 iterate_in_threadpool 的同一組 receive
  # channel（該輪詢與 StreamingResponse 內部行為互不干擾，spike 已驗證）。
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
@@ -3893,7 +4076,7 @@
  
  
  @router.get("/generate")
-@@ -803,52 +1532,29 @@
+@@ -803,52 +1564,29 @@
      # 反方向——若設定頁正在切換模式（purge 窗口中），回 False → 拒絕開始產生，避免背景
      # producer 讀到舊唯讀來源、把剛被 purge 的卡 _upsert 補回（切模式後殭屍卡）。
      if not try_mark_generate_active(cancel_event):
@@ -3960,7 +4143,7 @@
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1567,7 @@
+@@ -861,6 +1599,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -3968,7 +4151,7 @@
      return response
  
  
-@@ -874,7 +1581,15 @@
+@@ -874,7 +1613,15 @@
              return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
  
          repo = VideoRepository(db_path)
@@ -3979,13 +4162,13 @@
 +        video_extensions = get_video_extensions(config)
 +        min_size_bytes = gallery_config.get("min_size_mb", 0) * 1024 * 1024
 +        total = logical_video_count(
-+            [v for v in repo.get_all() if video_matches_scan_filters(v, video_extensions, min_size_bytes)],
++            [v for v in repo.get_count_rows() if video_matches_scan_filters(v, video_extensions, min_size_bytes)],
 +            path_mappings,
 +        )
  
          return {
              "success": True,
-@@ -887,7 +1602,10 @@
+@@ -887,7 +1634,10 @@
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -3997,7 +4180,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1615,21 @@
+@@ -897,9 +1647,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4020,7 +4203,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1637,17 @@
+@@ -907,10 +1669,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4040,7 +4223,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1696,876 @@
+@@ -959,6 +1728,876 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -4917,7 +5100,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +2578,293 @@
+@@ -971,73 +2610,297 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -4962,7 +5145,8 @@
 +        }
 +
 +
-+def _video_has_nfo(video: Video, path_mappings: dict) -> bool:
++def _video_has_nfo(video: Video, path_mappings: dict, *,
++                   scan_index: Optional[ScanDirectoryIndex] = None) -> bool:
 +    """Return whether a row has a usable NFO.
 +
 +    Check the two real locations (source sidecar and output folder) whenever
@@ -4984,6 +5168,8 @@
 +                ):
 +                    return True
 +        if video_path_accessible:
++            if scan_index is not None:
++                return bool(scan_index.nfos(Path(video_path)))
 +            return bool(get_nfo_path_from_video(video.path, path_mappings))
 +    except (OSError, ValueError, TypeError):
 +        pass
@@ -5131,6 +5317,7 @@
 +            for candidate in missing_plot_candidates
 +        ]
 +
++        scan_index = ScanDirectoryIndex()
 +        for group in groups:
 +            members = group.members
 +            untranslated_members = [
@@ -5175,7 +5362,7 @@
 +            nfo_missing_members = []
 +            cover_missing_members = []
 +            for video in members:
-+                if not _video_has_nfo(video, path_mappings):
++                if not _video_has_nfo(video, path_mappings, scan_index=scan_index):
 +                    nfo_missing_members.append(video)
 +                has_cover = False
 +                if video.cover_path:
@@ -5243,7 +5430,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2873,2266 @@
+@@ -1046,125 +2909,2434 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -7023,6 +7210,174 @@
 +            mark_generate_done(cancel_event)
 +
 +
++class NameCheckRequest(BaseModel):
++    plan_id: str = ""
++    selection: list[str] = Field(default_factory=list)
++    title: Optional[str] = None
++    source: str = "auto"
++    job_id: str = ""
++    confirmed: StrictBool = False
++    force_refresh: StrictBool = False
++
++
++@router.post("/name-check/{action}")
++def name_check(action: str, body: NameCheckRequest):
++    """Keep local scans offline and bind online checks to a reviewed catalogue."""
++    from core import mobile_name_check as names
++    from core import mobile_name_online as online
++    try:
++        missing_only = action == "online-missing"
++        start = action in ("online-start", "online-retry", "online-missing")
++        poll = action in ("online-status", "online-cancel", "online-result")
++        if not start and not poll and action not in ("preview", "lookup", "apply", "repair-nfo"):
++            return {"success": False, "error": "selection"}
++        if start and (not body.confirmed or body.selection or body.title is not None):
++            return {"success": False, "error": "selection"}
++        if action == "repair-nfo" and (not body.confirmed or not body.selection or body.title is not None):
++            return {"success": False, "error": "selection"}
++        config = load_config()
++        db = get_db_path()
++        owner = (db, names.gallery_scope(config))
++        snapshot = None
++        if not poll and action != "preview":
++            with _rename_plan_cache_lock:
++                cached = _rename_plan_cache.get(body.plan_id)
++            if (not cached or "records" not in cached[1]
++                    or cached[1].get("owner") != owner
++                    or time.monotonic() - cached[0] > _RENAME_PLAN_TTL_SECONDS):
++                return {"success": False, "error": "plan_expired"}
++            snapshot = cached[1]
++        if action == "apply":
++            return _apply_name_check(snapshot, body.selection)
++        if action == "repair-nfo":
++            return _repair_name_nfos(snapshot, body.selection)
++        report = None
++        if poll:
++            report = online.jobs.get(owner, body.job_id, action)
++            if action != "online-result":
++                return {"success": True, **report}
++        videos = VideoRepository(db).get_all() if db.exists() else []
++        local = action == "preview" or missing_only
++        providers = online.providers() if not start or local else ()
++        if action == "lookup":
++            resolver = None
++            if body.title is None:
++                resolver = online.Resolver(
++                    search_jav, online.select(body.source, snapshot["providers"]),
++                    cache=online.TitleCache(db), force_refresh=body.force_refresh,
++                )
++            updated = names.lookup(snapshot, videos, config, body.selection, resolver, body.title)
++        else:
++            updated = names.preview(
++                videos, config, snapshot["suggestions"] if missing_only else None,
++                verified=names.confirmations(db) if local else None,
++                online=report, catalog_only=start and not missing_only,
++                cached_title=online.TitleCache(db).reader(providers) if local else None,
++            )
++        if start:
++            status = online.jobs.start(
++                owner, snapshot, updated, body.source, search_jav, retry=action == "online-retry",
++                force_refresh=body.force_refresh,
++                missing_only=missing_only,
++            )
++            return {"success": True, **status}
++        updated["providers"] = providers
++        updated["owner"] = owner
++        _remember_rename_plan(updated)
++        result = names.public(updated)
++        result["sources"] = online.options(updated["providers"])
++        if action == "preview":
++            result["online_job"] = online.jobs.latest(owner)
++        return result
++    except names.CheckError as exc:
++        return {"success": False, "error": str(exc)}
++    except Exception as exc:
++        logger.warning("Name check failed: %s", type(exc).__name__)
++        return {"success": False, "error": "rename_failed"}
++
++
++def _repair_name_nfos(snapshot, selection):
++    from core import mobile_name_check as names, mobile_name_online, mobile_nfo_repair
++    from core.user_tags_write import hold_nfo_write
++
++    if not _rename_execute_lock.acquire(blocking=False):
++        return {"success": False, "error": "busy"}
++    token = object()
++    try:
++        if not try_mark_generate_active(token):
++            return {"success": False, "error": "busy"}
++        try:
++            with hold_nfo_write():
++                db, config = get_db_path(), load_config()
++                if (db, names.gallery_scope(config)) != snapshot["owner"]:
++                    raise names.CheckError("changed")
++                videos = VideoRepository(db).get_all()
++                current = names.preview(
++                    videos, config, snapshot["suggestions"], verified=names.confirmations(db),
++                    online=snapshot["online"],
++                    cached_title=mobile_name_online.TitleCache(db).reader(mobile_name_online.providers()),
++                )
++                with _rename_plan_cache_lock:
++                    if snapshot["plan_id"] not in _rename_plan_cache:
++                        raise names.CheckError("plan_expired")
++                updated = mobile_nfo_repair.execute(db, snapshot, current, videos, selection)
++                with _rename_plan_cache_lock:
++                    _rename_plan_cache.pop(snapshot["plan_id"], None)
++                return {"success": True, "updated": updated}
++        finally:
++            mark_generate_done(token)
++    finally:
++        _rename_execute_lock.release()
++
++
++def _apply_name_check(snapshot, selection):
++    from core.mobile_download import with_renamed_downloads
++    from core import mobile_name_check as names
++    if not _rename_execute_lock.acquire(blocking=False):
++        return {"success": False, "error": "busy"}
++    token = object()
++    try:
++        if not try_mark_generate_active(token):
++            return {"success": False, "error": "busy"}
++        try:
++            db = get_db_path()
++            repo = VideoRepository(db)
++            plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
++            with _rename_plan_cache_lock:
++                if _rename_plan_cache.pop(snapshot["plan_id"], None) is None:
++                    return {"success": False, "error": "plan_expired"}
++            result = with_renamed_downloads(
++                plan, lambda: execute_combined_rename_plan(
++                    plan, repo, manifest_dir=db.parent / "rename-manifests",
++                )
++            )
++            if result.get("error") == "busy":
++                return result
++            if not result.get("success"):
++                return {"success": False, "error": (
++                    "rename_failed" if result.get("rollback_ok") else "rollback_failed"
++                )}
++            try:
++                names.remember_applied(db, snapshot, selection)
++            except OSError as exc:
++                # The rename already committed. Only the next offline check
++                # might request confirmation again.
++                logger.warning("Name verification record failed: %s", type(exc).__name__)
++                result["manifest_finalized"] = False
++            for group in plan["items"]:
++                for video in group["videos"]:
++                    try:
++                        thumbnail_cache.invalidate(video["db_old_uri"])
++                    except Exception as exc:
++                        logger.warning("Thumbnail refresh failed: %s", type(exc).__name__)
++            return {"success": True, "updated": len(plan["items"]),
++                    "log_saved": result.get("manifest_finalized", True)}
++        finally:
++            mark_generate_done(token)
++    finally:
++        _rename_execute_lock.release()
++
++
 +@router.get("/rename-preview")
 +def rename_preview(scope: str = Query("files")):
 +    """Preview filename or direct-child folder normalization without writes."""
@@ -7073,7 +7428,7 @@
 +    if request.scope == "combined":
 +        with _rename_plan_cache_lock:
 +            cached = _rename_plan_cache.pop(request.plan_id, None)
-+        if cached is None:
++        if cached is None or "records" in cached[1]:
 +            return {
 +                "success": False,
 +                "error": "plan_expired",
@@ -7581,7 +7936,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +5145,25 @@
+@@ -1177,12 +5349,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7609,7 +7964,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +5172,43 @@
+@@ -1191,30 +5376,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7671,7 +8026,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +5218,29 @@
+@@ -1224,17 +5422,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7703,7 +8058,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +5252,31 @@
+@@ -1246,13 +5456,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7737,7 +8092,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +5285,129 @@
+@@ -1261,45 +5489,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7884,7 +8239,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5451,13 @@
+@@ -1343,6 +5655,13 @@
      return result
  
  
@@ -7898,7 +8253,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5474,21 @@
+@@ -1359,348 +5678,37 @@
  
  
  @router.get("/jellyfin-update")
@@ -8258,9 +8613,25 @@
 -    return result
 +    """列舉資料夾目錄與影片檔案清單（委派 scanner_extras）。"""
 +    return _browse_dir_impl(path=path, expand=expand)
++
++
++@router.post("/rating-audit", dependencies=[Depends(require_local_browser)])
++async def rating_audit(request: Request):
++    """唯讀檢查本機片庫的歷史 NFO 站點評分，僅接受設定中的目錄。"""
++    from core.mobile_rating_audit import audit_ratings
++
++    def stream(cancel_event):
++        try:
++            for event in audit_ratings(load_config(), should_cancel=cancel_event.is_set):
++                yield _sse_event(event)
++        except Exception:
++            # Filesystem errors may contain private paths.
++            yield _sse_event({"type": "error", "code": "rating_audit_failed"})
++
++    return await _cancelable_sse_response(request, stream)
 --- /dev/null
 +++ b/web/routers/scanner_extras.py
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,531 @@
 +"""
 +Scanner auxiliary endpoints & helpers extracted from web/routers/scanner.py:
 +- HTML gallery view proxy (/api/gallery/view)
@@ -8284,6 +8655,7 @@
 +from fastapi.responses import HTMLResponse, JSONResponse
 +from pydantic import BaseModel
 +
++from core import android_storage
 +from core.config import iter_gallery_sources, load_config, validate_gallery_output_filename
 +from core.data_root import resolve_gallery_output_path
 +from core.database import VideoRepository, get_db_path
@@ -8719,7 +9091,18 @@
 +    parent_fn = _scanner_attr("_compute_parent", _compute_parent)
 +
 +    config = load_cfg()
-+    if path is None or (path == "" and not is_win()):
++    # Mirror the existing drive picker. Android can deny access to the
++    # parent of shared storage while allowing access to each mounted volume.
++    volumes = android_storage.browse_roots()
++    if volumes and (path in ("", "/storage", "/storage/emulated")
++                    or (path is None and len(volumes) > 1)):
++        result = {"current_path": "", "parent_path": None, "entries": volumes}
++        if expand == "videos":
++            result["files"] = []
++        return result
++    if volumes and path is None:
++        current_path = volumes[0]["path"]
++    elif path is None or (path == "" and not is_win()):
 +        current_path = start_dir_fn(config)
 +    else:
 +        current_path = path
@@ -8768,7 +9151,10 @@
 +    if expand == "videos":
 +        video_files.sort(key=lambda p: (os.path.basename(p).casefold(), p))
 +
-+    parent_path = parent_fn(resolved_path)
++    if any(volume["path"] == resolved_path for volume in volumes):
++        parent_path = "" if len(volumes) > 1 else None
++    else:
++        parent_path = parent_fn(resolved_path)
 +    result = {
 +        "current_path": resolved_path,
 +        "parent_path": parent_path,
@@ -8779,11 +9165,12 @@
 +    return result
 --- a/web/routers/scraper.py
 +++ b/web/routers/scraper.py
-@@ -12,20 +12,31 @@
+@@ -12,24 +12,36 @@
  import json
  import os
  from dataclasses import asdict
 +from pathlib import Path
++from threading import Event
  from urllib.parse import urlparse
  
 -from fastapi import APIRouter, HTTPException
@@ -8793,7 +9180,7 @@
  from pydantic import BaseModel
  from typing import Any, Dict, List, Literal, Optional
  
-+from core import cover_upload
++from core import cover_upload, dmm_prefetched
 +from core.ai_services import post_ingest
 +from core.actress_photo import CONTENT_TYPE_MAP
  from core.database import VideoRepository, organize_failures
@@ -8814,7 +9201,12 @@
  from core.scraper import (
      search_jav, search_jav_single_source, access_error_info,
      search_javlib_versions, fetch_javlib_by_detail_url, internal_nfo_carriers,
-@@ -40,6 +51,8 @@
+-    smart_search, is_number_format,
++    smart_search, is_number_format, prefetch_dmm,
+ )
+ from core.scrapers.errors import SourceBlocked, SourceUnreachable
+ from web.routers._custom_gate import refusal_for # noqa: PLC2701 — 卡片指定的 web 內部底線模組（165-T7b），同 router 層共用 gate 句表，尚未升格為公開名
+@@ -40,6 +52,8 @@
  from core.scrapers.javlibrary import JAVLIBRARY_ORIGIN
  from core.logger import get_logger
  from core.config import load_config, STEM_IMAGE_MODES
@@ -8823,7 +9215,7 @@
  from core.readonly_source import is_path_readonly, readonly_source_prefixes, writable_source_prefixes
  from core.readonly_paths import resolve_owning_output_root
  from core.readonly_producer import (
-@@ -51,8 +64,15 @@
+@@ -51,8 +65,15 @@
  from core import auto_organize_state
  from web.routers.notifications import emit_notification as _emit_notif
  from core.wishlist_reconcile import reconcile_wishlist, format_wishlist_removed_message
@@ -8839,7 +9231,7 @@
  
  # 互動 CF 的 site → origin 查表。值來自各 scraper 模組的公開常數（CD-118a-12）。
  # 新增 manual_only CF 來源時必須同步這張表（F-1 parity 測試會擋漂移）。
-@@ -77,16 +97,17 @@
+@@ -77,16 +98,17 @@
      return "cf_needed"
  
  
@@ -8860,7 +9252,7 @@
          "cf_needed": True,
          "cf_source": source,
      }
-@@ -120,21 +141,17 @@
+@@ -120,21 +142,17 @@
      number: Optional[str] = None
      # 前端可直接傳入 metadata，避免重新搜尋
      metadata: Optional[dict] = None
@@ -8888,7 +9280,7 @@
  
  # P1 revert + reject (round-3 review 2026-07-21，owner-confirmed)：Codex PR#113
  # round-3 threaded a write_nfo=false skip-NFO gate into the readonly produce
-@@ -146,9 +163,7 @@
+@@ -146,9 +164,7 @@
  # db_to_sidecar above (both are granular flags the holistic produce model
  # doesn't support), instead of threading a skip flag down into
  # _produce_one/_write_movie_assets.
@@ -8899,7 +9291,7 @@
  
  
  def _readonly_source_error(file_path: str) -> Optional[dict]:
-@@ -171,14 +186,98 @@
+@@ -171,14 +187,98 @@
      路由（如 batch_enrich）須改為「入口一次載入 config → readonly_source_prefixes 算一次
      → 逐項 is_path_readonly 純比對」，勿在 event loop 上裸呼叫本 helper（async-offload 守衛）。
      """
@@ -9000,7 +9392,7 @@
  
  
  @router.post("/scrape-single")
-@@ -196,6 +295,8 @@
+@@ -196,6 +296,8 @@
      auto_organize_state.mark_manual_activity()
      file_path = request.file_path
      number = request.number
@@ -9009,7 +9401,7 @@
  
      # U7 readonly guard：只依 file_path 判斷所屬來源是否唯讀（readonly）。
      # 是 → 不搬檔、不刮削、不解析番號，回既有錯誤形狀 plain dict。
-@@ -204,6 +305,15 @@
+@@ -204,6 +306,15 @@
      if _err:
          return _err
  
@@ -9025,7 +9417,7 @@
      # 如果沒有提供番號，嘗試從檔名提取
      if not number:
          from core.scraper import extract_number
-@@ -212,11 +322,9 @@
+@@ -212,11 +323,9 @@
      if not number:
          return {
              "success": False,
@@ -9038,7 +9430,7 @@
      scraper_config = config.get('scraper', {})
      path_mappings = config.get('gallery', {}).get('path_mappings', {})
  
-@@ -235,14 +343,21 @@
+@@ -235,14 +344,21 @@
          if not metadata:
              return {
                  "success": False,
@@ -9062,7 +9454,7 @@
  
      # 覆蓋保護：目標路徑已存在時回傳 duplicate 狀態（不覆蓋）
      if result.get('duplicate'):
-@@ -270,10 +385,11 @@
+@@ -270,10 +386,11 @@
                  # 命名空間，否則 get_by_path miss、既有 user_tags 靜默遺失。
                  path_uri = to_file_uri(new_filename, path_mappings)
                  repo = VideoRepository()
@@ -9078,7 +9470,7 @@
          except Exception:
              logger.warning("scrape_single: DB upsert user_tags 失敗，result 仍回傳", exc_info=True)
  
-@@ -324,6 +440,11 @@
+@@ -324,6 +441,11 @@
              except Exception:
                  logger.warning("scrape_single: 首刮 focal 排程失敗（不影響整理結果）", exc_info=True)
  
@@ -9090,7 +9482,7 @@
      return {**result, "db_sync_status": db_sync_status}
  
  
-@@ -348,6 +469,38 @@
+@@ -348,6 +470,38 @@
      metadata: Optional[Dict[str, Any]] = None
      allow_number_change: bool = False
      preserve_title: bool = False
@@ -9129,7 +9521,7 @@
  
  
  class BatchEnrichItem(BaseModel):
-@@ -355,6 +508,20 @@
+@@ -355,6 +509,20 @@
      number: str
      source: Optional[str] = None       # per-item override（優先於 batch default）
      javbus_lang: Optional[str] = None  # per-item override
@@ -9150,7 +9542,7 @@
  
  
  class BatchEnrichRequest(BaseModel):
-@@ -371,6 +538,7 @@
+@@ -371,6 +539,7 @@
  class RescrapePreviewRequest(BaseModel):
      number: str
      source: str = "auto"
@@ -9158,7 +9550,7 @@
  
  
  @router.post("/rescrape/preview")
-@@ -382,10 +550,11 @@
+@@ -382,10 +551,11 @@
      回傳成功 dict + success:True；not-found（None）→ 200 {success:False}。
      不下載 cover（cover 是遠端 URL，原樣回前端，無 SSRF 面）。
      """
@@ -9171,7 +9563,7 @@
          if request.source == 'javlibrary':
              versions = search_javlib_versions(request.number)  # Cf* 例外由外層 except 接
              if not versions:
-@@ -396,12 +565,12 @@
+@@ -396,12 +566,12 @@
          elif request.source == "auto":
              result = search_jav(
                  request.number,
@@ -9186,7 +9578,7 @@
              )
  
          if result is None:
-@@ -410,27 +579,27 @@
+@@ -410,27 +580,27 @@
      except CfChallengeRequired:
          outcome = _begin_solve_for_source(request.source)
          if outcome is None:
@@ -9224,7 +9616,7 @@
      """Fetch a javlibrary detail_url candidate for the readonly gear-rescrape
      branch (TASK-104-T3). Reuses the exact SSRF guard + CfChallengeRequired/
      CfTransportUnavailable handling as `enrich_single_endpoint`'s own (non-
-@@ -445,9 +614,10 @@
+@@ -445,9 +615,10 @@
      `scraper_data` is the `to_legacy_dict()` + `internal_nfo_carriers()` merge
      and `error_response` is None.
      """
@@ -9236,7 +9628,7 @@
      try:
          video = fetch_javlib_by_detail_url(request.detail_url, request.number)
      except CfChallengeRequired:
-@@ -462,7 +632,7 @@
+@@ -462,7 +633,7 @@
      except CfTransportUnavailable:
          return None, {"success": False, "cf_unavailable": True}
      if video is None:
@@ -9245,7 +9637,7 @@
      # to_legacy_dict 省略 _summary/_rating 內部 carrier；補回以對齊既有 javlibrary
      # 重刮的 NFO 輸出（search_jav 走 internal_nfo_carriers 注入同組，PR #89 Codex P2）
      scraper_data = video.to_legacy_dict()
-@@ -488,8 +658,9 @@
+@@ -488,8 +659,9 @@
  METADATA_ALLOWED_FIELDS = METADATA_WHITELIST_STR | METADATA_WHITELIST_LIST_STR | {"duration", "_rating"}
  
  
@@ -9256,7 +9648,7 @@
      whitelist_str = METADATA_WHITELIST_STR
      whitelist_list_str = METADATA_WHITELIST_LIST_STR
      ignored_keys = METADATA_IGNORED_KEYS
-@@ -507,77 +678,99 @@
+@@ -507,77 +679,99 @@
              # test_cover_canonical_contract 整份契約表的前提（PR #167 Codex P2）。
              if k == "source":
                  if not isinstance(v, str):
@@ -9378,7 +9770,7 @@
  
  
  def _clean_metadata_for_scraper_data(metadata: dict) -> dict:
-@@ -615,14 +808,21 @@
+@@ -615,14 +809,21 @@
          _emit_notif("warn", "notif.wishlist_reconcile_failed", task_type="wishlist_reconcile")
          return
      if _wl_removed:
@@ -9402,7 +9794,7 @@
      # CD-62-4 分裂陷阱智慧防呆：refresh_full + overwrite=false 時，若這組設定不會寫出任何
      # sidecar（NFO/cover）卻仍 _db_upsert，就是純分裂。一個 sidecar「會寫」需 write 旗標開 + 檔案缺
      # （此分支 overwrite 已為 false，既有檔不覆寫）。兩者皆不會寫 → 擋；任一會寫則放行（quick-enrich
-@@ -667,13 +867,14 @@
+@@ -667,13 +868,14 @@
          if not will_write_nfo and not will_write_cover and not will_write_external:
              raise HTTPException(
                  status_code=400,
@@ -9418,7 +9810,7 @@
      # TASK-91-T3：讀取端 path_mappings，供 resolve_nfo_cover_paths / uri_to_local_fs_path /
      # enrich_single 共用一次算好的同一組值（避免重複 .get() chain）。
      path_mappings = config.get("gallery", {}).get("path_mappings", {})
-@@ -687,7 +888,7 @@
+@@ -687,7 +889,7 @@
      canonical = coerce_to_file_uri(request.file_path, path_mappings)  # uri-no-reverse: coerce_to_file_uri forward URI build, D2 complement
      owning = resolve_owning_output_root(canonical, config)
      action = (request.readonly_action or ('rescrape' if request.metadata is not None else 'ingest')) if owning is not None else None
@@ -9427,7 +9819,7 @@
      if owning is not None:
          source, output_root, output_uri = owning
          # Codex PR#113 one-pass alignment (2026-07-21): readonly branch now returns
-@@ -705,7 +906,7 @@
+@@ -705,7 +907,7 @@
          # EnrichResult rather than silently doing a full ingest/rescrape instead
          # (this branch otherwise ignores request.mode entirely).
          if request.mode == 'db_to_sidecar':
@@ -9436,7 +9828,7 @@
          # P1 revert + reject (round-3 review 2026-07-21): readonly produce is
          # holistic (a library entry always has an NFO) — write_nfo=false is
          # rejected the same way db_to_sidecar is above, rather than threading
-@@ -713,16 +914,16 @@
+@@ -713,16 +915,16 @@
          # _READONLY_NO_NFO_ERROR_MSG). The frontend never sends
          # write_nfo=false, so this is zero UI impact.
          if not request.write_nfo:
@@ -9457,7 +9849,7 @@
              if _cand_err:
                  return _cand_err
              if request.metadata is not None:
-@@ -744,24 +945,32 @@
+@@ -744,24 +946,32 @@
                  scraper_data=scraper_data, scrape_source=request.source,
                  javbus_lang=request.javbus_lang, write_cover=resolved_write_cover,
                  overwrite_existing=request.overwrite_existing, preserve_title=request.preserve_title,
@@ -9496,7 +9888,7 @@
  
      try:
          scraper_data = None
-@@ -769,7 +978,7 @@
+@@ -769,7 +979,7 @@
              # SSRF guard：拒絕非 javlibrary origin 的 detail_url（不 fetch、不洩 URL）
              if not _is_javlibrary_url(request.detail_url):
                  logger.warning("enrich_single: 拒絕非法 detail_url origin")
@@ -9505,7 +9897,7 @@
              try:
                  video = fetch_javlib_by_detail_url(request.detail_url, request.number)
              except CfChallengeRequired:
-@@ -784,13 +993,13 @@
+@@ -784,13 +994,13 @@
              except CfTransportUnavailable:
                  return {"success": False, "cf_unavailable": True}
              if video is None:
@@ -9521,7 +9913,7 @@
              if _cand_err:
                  return _cand_err
          if request.metadata is not None:
-@@ -808,6 +1017,8 @@
+@@ -808,6 +1018,8 @@
              javbus_lang=request.javbus_lang,
              scraper_data=scraper_data,
              path_mappings=path_mappings, preserve_title=request.preserve_title,
@@ -9530,7 +9922,7 @@
          )
          # feature/71 T8: 換封面成功 → 失效舊縮圖（下次進畫面時重生，CD-9 / spec 2.A.7）。
          # request.file_path 已是 DB 的 file:/// URI（前端送 currentLightboxVideo.path /
-@@ -815,14 +1026,23 @@
+@@ -815,14 +1027,23 @@
          # hash（generate/serve 同源），故 invalidate 必須用同一 URI 原值——用冪等
          # coerce_to_file_uri（已是 URI 就原樣回），不可再套 to_file_uri 造成 file:///file:///
          # double-encode 砍錯 hash（PR #60 Codex P2）。
@@ -9556,7 +9948,7 @@
          if outcome == "cf_unavailable":
              return {"success": False, "cf_unavailable": True}
          return {"success": False, "cf_needed": True, "cf_source": request.source}
-@@ -830,17 +1050,119 @@
+@@ -830,17 +1051,119 @@
          return {"success": False, "cf_unavailable": True}
      except Exception:
          logger.exception("enrich_single_endpoint 失敗")
@@ -9677,7 +10069,7 @@
      # TASK-91-T3：站台5 outer to_file_uri 補傳 path_mappings（inner uri_to_fs_path 維持不變，
      # 見 TASK-91-T3.md 站台5 inner/outer 分析結論）。
      path_mappings = config.get("gallery", {}).get("path_mappings", {})
-@@ -853,96 +1175,216 @@
+@@ -853,96 +1176,245 @@
      owning = resolve_owning_output_root(canonical, config)
      if owning is not None:
          source, output_root, output_uri = owning
@@ -9920,6 +10312,35 @@
 +        return _samples_failure(
 +            "internal_error", _sample_text(locale, "error_internal")
 +        )
++
++
++def _prefetch_batch_enrichment(items, batch, mappings, readonly, writable, cancel):
++    """Only group automatic refreshes that would definitely query a source."""
++    numbers = []
++    for item in items:
++        if (item.source or batch.source or 'auto') != 'auto':
++            continue
++        mode, _ = _enrich_dispatch(batch.mode, item.category)
++        if mode != 'refresh_full':
++            continue
++        try:
++            uri = coerce_to_file_uri(item.file_path, mappings)  # uri-no-reverse: forward URI build
++            if is_path_readonly(uri, readonly, writable):
++                continue
++            if not os.path.exists(uri_to_local_fs_path(item.file_path, mappings)):
++                continue
++        except (OSError, ValueError, TypeError):
++            continue  # The regular per-item path handles invalid file paths.
++        numbers.append(item.number)
++    if len(set(numbers)) < 2:
++        return {}
++    return prefetch_dmm(numbers, cancel_event=cancel).outcomes
++
++
++def _enrichment_context(outcomes, source, mode):
++    # Never let an automatic miss affect another item's explicit source choice.
++    with dmm_prefetched.bound(outcomes if source == 'auto' and mode == 'refresh_full' else {}):
++        return contextvars.copy_context()
  
  
  @router.post("/batch-enrich")
@@ -9947,7 +10368,7 @@
  
      # 90c-T1 唯讀 guard（async-safe）：config 已於上方 to_thread 載入，這裡從既載入的
      # config 算一次唯讀前綴集（純比對、無 I/O），逐項用 is_path_readonly 純比對——不可在
-@@ -955,7 +1397,7 @@
+@@ -955,7 +1427,7 @@
      # 去重（按 file_path）
      seen_paths: set = set()
      deduped_items = []
@@ -9956,7 +10377,7 @@
          if item.file_path not in seen_paths:
              seen_paths.add(item.file_path)
              deduped_items.append(item)
-@@ -968,7 +1410,7 @@
+@@ -968,18 +1440,27 @@
          # 53b-T3: 補完開始通知
          _emit_notif(
              "info", "notif.batch_enrich_started",
@@ -9965,7 +10386,12 @@
              task_type="batch_enrich",
          )
          # scraper cache：只對 refresh_full 生效（100% 需要 scraper data）
-@@ -978,8 +1420,15 @@
+-        # fill_missing 由 enrich_single 內部判斷是否需要打外站，不 pre-fetch
++        # 一般 fill_missing 仍由 enrich_single 內部判斷是否需要打外站
+         # value 為 dict（成功）或 {}（search_jav 回 None，負向 cache）
+         scraper_cache: dict = {}
++        dmm_outcomes = {}
++        cancel = Event()
  
          try:
              for idx, item in enumerate(deduped_items, start=1):
@@ -9983,7 +10409,7 @@
                  # 未知 / 非法 source guard：不靜默轉成無效 cache_key，退回 'auto'（最小驚訝）。
                  if not _custom_refused and effective_source != "auto" and not validate_source_id(effective_source):
                      logger.warning(
-@@ -987,7 +1436,10 @@
+@@ -987,15 +1468,27 @@
                          effective_source, item.number,
                      )
                      effective_source = "auto"
@@ -9995,7 +10421,16 @@
  
                  # progress 事件
                  yield f"data: {json.dumps({'type': 'progress', 'current': idx, 'total': total, 'number': item.number})}\n\n"
-@@ -995,7 +1447,7 @@
++
++                if idx == 1 and total > 1 and batch.mode != 'db_to_sidecar':
++                    dmm_outcomes = await asyncio.to_thread(
++                        _prefetch_batch_enrichment, deduped_items, batch,
++                        _ro_mappings, _ro_prefixes, _ro_writable, cancel,
++                    )
++                    if await request.is_disconnected():
++                        yield f"data: {json.dumps({'type': 'done', 'cancelled': True, 'success': 0, 'failed': 0})}\n\n"
++                        return
+ 
                  if _custom_refused:
                      # spec §8：自訂來源不參與批次補完（含已驗收已啟用者）；純字串判斷，不抓取不寫入
                      failed_count += 1
@@ -10004,7 +10439,7 @@
                      continue
  
                  # TASK-104-T3 (CD-104-5)：唯讀項不再拒絕，改道 output_dir（action 固定
-@@ -1007,29 +1459,40 @@
+@@ -1007,29 +1500,40 @@
                  # item/canonical 用預設參數綁定，避免 for-loop 變數 late-binding
                  # （同既有 :559 lambda 慣例）。
                  # uri-no-reverse: coerce_to_file_uri forward URI build, D2 complement
@@ -10057,7 +10492,7 @@
                          # TASK-109-T3: 產出核心（URI→FS 轉換到組 EnrichResult 為止）薄搬移進
                          # core.readonly_producer.enrich_one_readonly；closure 只保留三個刻意
                          # 缺口——reject guard + output_dir 解析（上方已做，C3）、javlib 預抓
-@@ -1047,25 +1510,41 @@
+@@ -1047,25 +1551,41 @@
                          # （scraper.py:899-938，改前 main 67ebb620），與單片相反（單片
                          # compute 先，見 entry docstring 該參數段）。不傳＝預設 False 會悄悄
                          # 套用單片順序，翻轉這條既有行為——顯式傳 True 找回來。
@@ -10118,7 +10553,7 @@
  
                      try:
                          loop = asyncio.get_running_loop()
-@@ -1076,7 +1555,7 @@
+@@ -1076,7 +1596,7 @@
                              # 其他 mode 維持 success（refresh_full 可能只更新 DB）。⚠️ 前端
                              # didEnrichSomething() 沒有這道 mode 閘，多出 refresh_full 呼叫端時兩邊一起補。
                              # 今天 fill_missing 零行為變化（readonly nfo_written=True 無條件）；縮圖失效仍掛 ok。
@@ -10127,7 +10562,7 @@
                                  success_count += 1
                              else:
                                  failed_count += 1
-@@ -1084,13 +1563,16 @@
+@@ -1084,13 +1604,16 @@
                              # OSError）——失敗不可讓外層 except 捕獲，否則同一成功項會
                              # success+failed 雙記、done 匯總 success+failed > total（誤報
                              # 成失敗）。故各自 try/except 吞掉，不影響主結果。
@@ -10151,7 +10586,7 @@
                              # feature/109 T3: closure 呼叫的共用入口
                              # `enrich_one_readonly` 已回傳完整的 `EnrichResult`（payload
                              # 本身），不再需要在此手動重建 enrich_success(...)——直接
-@@ -1119,7 +1601,7 @@
+@@ -1119,7 +1642,7 @@
                              reason = 'not_found' if status == 'no_scrape' else 'error'
                              result_item = {
                                  'type': 'result-item', 'number': item.number, 'file_path': item.file_path,
@@ -10160,7 +10595,7 @@
                              }
                              yield f"data: {json.dumps(result_item)}\n\n"
                      except Exception:
-@@ -1136,7 +1618,7 @@
+@@ -1136,7 +1659,7 @@
                          failed_count += 1
                          result_item = {
                              'type': 'result-item', 'number': item.number, 'file_path': item.file_path,
@@ -10169,7 +10604,7 @@
                          }
                          yield f"data: {json.dumps(result_item)}\n\n"
                      continue
-@@ -1144,9 +1626,11 @@
+@@ -1144,12 +1667,14 @@
                  try:
                      loop = asyncio.get_running_loop()
  
@@ -10182,8 +10617,12 @@
 +                    if batch.mode == "refresh_full":
                          cache_key = (item.number.upper(), effective_source, effective_lang)
                          if cache_key not in scraper_cache:
-                             _pf_ctx = contextvars.copy_context()
-@@ -1160,71 +1644,103 @@
+-                            _pf_ctx = contextvars.copy_context()
++                            _pf_ctx = _enrichment_context(dmm_outcomes, effective_source, item_mode)
+                             _prefetch = functools.partial(
+                                 search_jav, item.number, source=effective_source, javbus_lang=effective_lang,
+                             )
+@@ -1160,73 +1685,107 @@
                              scraper_cache[cache_key] = fetched if fetched else {}
                          cached_data = scraper_cache[cache_key]
  
@@ -10204,7 +10643,7 @@
 -                        path_mappings=_ro_mappings,
 +                    group_results = []
 +                    for group_file_path in group_file_paths:
-+                        _en_ctx = contextvars.copy_context()
++                        _en_ctx = _enrichment_context(dmm_outcomes, effective_source, item_mode)
 +                        _enrich = functools.partial(
 +                            enrich_single,
 +                            file_path=group_file_path,
@@ -10323,16 +10762,28 @@
                  task_type="batch_enrich",
              )
              raise
++        finally:
++            cancel.set()
+ 
+     return StreamingResponse(event_generator(), media_type="text/event-stream")
 --- a/web/routers/search.py
 +++ b/web/routers/search.py
-@@ -11,15 +11,17 @@
+@@ -5,21 +5,24 @@
+ - GET  /api/proxy-image              — 代理外部圖片請求（解決防盜鏈問題）
+ - GET  /api/search                   — 搜尋 JAV 資訊（REST，支援番號/女優/局部番號）
+ - GET  /api/search/stream            — 搜尋 JAV 資訊（SSE 串流，即時回報狀態與結果）
++- POST /api/search/dmm-batch         — 批次向 DMM 預查番號（最多 50 筆）
+ - GET  /api/search/sources           — 取得可用的搜尋來源列表
+ - GET  /api/search/favorite-files    — 取得我的最愛資料夾的影片檔案列表
+ - POST /api/search/filter-files      — 過濾檔案列表（移除非影片或過小檔案）
  - GET  /api/search/local-status      — 批次查詢番號在本地庫的存在狀態
  """
  
 -from fastapi import APIRouter, Query, Request
 +from fastapi import APIRouter, HTTPException, Query, Request
  from fastapi.responses import Response, StreamingResponse, JSONResponse
- from typing import Annotated, Optional, List, Dict
+-from typing import Annotated, Optional, List, Dict
++from typing import Annotated, Optional, List, Dict, Literal
  import calendar
  import datetime
 +from io import BytesIO
@@ -10344,7 +10795,7 @@
  from collections import Counter
  from pathlib import Path
  from queue import Queue
-@@ -32,7 +34,9 @@
+@@ -32,7 +35,9 @@
  from core.video_extensions import ZERO_SIZE_EXTENSIONS, get_video_extensions
  logger = get_logger(__name__)
  
@@ -10355,7 +10806,7 @@
  from core.image_codec import (
      decode_image_payload,
      image_media_type,
-@@ -51,6 +55,7 @@
+@@ -51,20 +56,34 @@
  from core.scrapers.javbus import JAVBUS_LIST_PAGE_SIZE
  from core.auto_organize_state import mark_manual_activity, request_abort, get_status
  from core.config import get_configured_gallery_dirs, load_config, mutate_config
@@ -10363,7 +10814,15 @@
  from core.favorite_scan import resolve_favorite_folder
  from core.proxy_policy import proxy_kwargs
  from web import auto_organize_scheduler
-@@ -63,8 +68,19 @@
+ 
++from core import dmm_prefetched
+ from core.scraper import (
+     search_jav, smart_search, search_partial, search_actress,
+-    search_maker_latest, MakerSearchResult,
++    search_maker_latest, MakerSearchResult, dmm_prefetch_key, prefetch_dmm,
+ )
++from core.scrapers.errors import SourceUnreachable
+ from core.scrapers.utils import SOURCE_NAMES
  from core.query_intent import classify_query
  from core.maker_names import known_makers
  from core.search_providers.relay import maker_capsule_policy
@@ -10383,7 +10842,7 @@
  
  
  # 168d：指定來源搜尋的 CF 錯誤句主詞。javlibrary 與舊版逐字相同（含站名後的空格）；其餘來源中性。
-@@ -78,7 +94,7 @@
+@@ -78,7 +97,7 @@
  
  # ── 173：片商最新作品（容量端點 ＋ stream／REST 的 maker 分支）──
  
@@ -10392,7 +10851,7 @@
  
  
  def _since_twelve_months_ago(today: datetime.date) -> str:
-@@ -135,6 +151,16 @@
+@@ -135,6 +154,16 @@
          return {"success": False}
  
  
@@ -10409,7 +10868,7 @@
  def _maker_param_error(maker_key: str, spellings, offset: int) -> Optional[str]:
      """maker 分支入口驗證；回 None 表示通過。"""
      if not 1 <= len(maker_key) <= 200:
-@@ -168,6 +194,8 @@
+@@ -168,6 +197,8 @@
      """解析＋列表（由呼叫端放進背景執行緒）；未預期例外一律當連不上，不當找不到。"""
      label = maker or maker_key
      try:
@@ -10418,7 +10877,7 @@
          db_path = get_db_path()
          init_db(db_path)
          titles = _library_titles(db_path)
-@@ -203,10 +231,13 @@
+@@ -203,10 +234,13 @@
      return extras
  
  
@@ -10434,7 +10893,7 @@
      meta: dict = {}
      result = _run_maker_search(maker_key, maker, spellings, offset, cursor=cursor, meta=meta)
      extras = _maker_result_extras(maker_key, result.results, result)
-@@ -217,21 +248,31 @@
+@@ -217,21 +251,31 @@
              "actress_profile": None, **extras, **_cursor_fields(meta),
          }
      return {
@@ -10471,7 +10930,7 @@
      if not verdict.allowed:
          logger.warning(
              "proxy_image 拒絕: host=%s scheme=%s 原因=%s",
-@@ -253,12 +294,25 @@
+@@ -253,12 +297,25 @@
      return _image_verdict(url).allowed
  
  
@@ -10498,7 +10957,7 @@
      if not verdict.allowed:
          return Response(status_code=403)
      try:
-@@ -278,32 +332,43 @@
+@@ -278,32 +335,43 @@
  
          # SSRF guard: 不跟隨 redirect（CD-113c-7）。白名單只驗原始 URL，
          # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
@@ -10567,7 +11026,7 @@
      except Exception:
          # CD-113c-8 的同一條原則（圖片 URL 常帶簽名／token，不記完整 URL）套用到
          # 例外路徑：原本這行記的是**完整 url**——含 query 的 token，以及 T3b 之後
-@@ -331,6 +396,10 @@
+@@ -331,6 +399,10 @@
      maker: Optional[str] = Query(None, description="片商顯示名"),
      spellings: Annotated[Optional[List[str]], Query(description="片商的片庫寫法（可重複）")] = None,
      cursor: CursorParam = None,
@@ -10578,7 +11037,7 @@
  ) -> dict:
      """
      搜尋 JAV 資訊
-@@ -350,31 +419,40 @@
+@@ -350,31 +422,40 @@
      - **limit**: 每頁結果數（預設 20，最大 50）
      - **offset**: 跳過前 N 個結果，用於載入更多
      """
@@ -10626,7 +11085,7 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      # discovery 僅在明確指定 actress/partial/prefix 模式時生效
-@@ -401,6 +479,7 @@
+@@ -401,6 +482,7 @@
              try:
                  data = search_jav_single_source(
                      q, source, surface_access_errors=True,
@@ -10634,7 +11093,7 @@
                  )
              # CD-70c-4: search entry does NOT wire the interactive CF flow (no begin_solve,
              # no cf_needed). The JavLibrary pill is hidden in search context when
-@@ -412,7 +491,11 @@
+@@ -412,7 +494,11 @@
                  logger.warning("search: CfChallengeRequired for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10647,7 +11106,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -423,7 +506,11 @@
+@@ -423,7 +509,11 @@
                  logger.warning("search: CfTransportUnavailable for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10660,7 +11119,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -435,7 +522,7 @@
+@@ -435,7 +525,7 @@
                  logger.warning("search: parse_empty source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -10669,7 +11128,7 @@
                      "custom_error": "parse_empty",
                      "source": source,
                      "data": [],
-@@ -445,7 +532,7 @@
+@@ -445,7 +535,7 @@
                      "actress_profile": None,
                  }
              except (SourceBlocked, SourceUnreachable) as e:
@@ -10678,7 +11137,7 @@
                  logger.warning("search: %s source=%s q=%s", info["access_error"], source, q)
                  return {
                      "success": False,
-@@ -509,7 +596,7 @@
+@@ -509,7 +599,7 @@
  
      base_response = {
          "success": False,
@@ -10687,7 +11146,7 @@
          "data": [],
          "total": 0,
          "mode": detected_mode,
-@@ -721,10 +808,16 @@
+@@ -721,16 +811,25 @@
      ))
  
      if not numbers:
@@ -10705,16 +11164,75 @@
 +        )
  
      results = {}
++    outcomes = prefetch_dmm(numbers).outcomes if len(numbers) > 1 else {}
  
-@@ -762,6 +855,7 @@
+     def _search_one(num: str):
+         try:
+-            data = smart_search(num, limit=1)
++            # ThreadPoolExecutor does not inherit the caller's context.
++            with dmm_prefetched.bound(outcomes):
++                data = smart_search(num, limit=1)
+             if data:
+                 entry = data[0]
+                 entry['found'] = True
+@@ -748,6 +847,8 @@
+     if not body.include_covers:
+         for entry in results.values():
+             entry.pop('cover_url', None)
++            entry.pop('cover', None)
++            entry.pop('preview_cover_url', None)
  
+     found_count = sum(1 for e in results.values() if e.get('found'))
+     return {
+@@ -760,8 +861,39 @@
+     }
+ 
+ 
++class DmmBatchRequest(BaseModel):
++    numbers: List[str]
++
++
++@router.post("/search/dmm-batch", summary="批次 DMM 預查")
++def search_dmm_batch(body: DmmBatchRequest) -> dict:
++    """Return raw query keys so the caller can resume misses with /search/stream."""
++    if len(body.numbers) > 50:
++        return JSONResponse(status_code=422, content={"success": False, "error": _search_text("batch_limit")})
++    mark_manual_activity()
++    prefetch = prefetch_dmm(body.numbers)
++    results = {}
++    with dmm_prefetched.bound(prefetch.outcomes):
++        for raw, key in prefetch.keys.items():
++            outcome = prefetch.outcomes[key]
++            if outcome is None:
++                results[raw] = {"status": "miss"}
++            elif isinstance(outcome, type):
++                results[raw] = {"status": "unreachable"}
++            else:
++                try:
++                    cards = smart_search(raw, limit=1)
++                except Exception as exc:
++                    logger.warning('[DMM] Batch card unavailable (%s)', type(exc).__name__)
++                    continue
++                if cards:
++                    results[raw] = {"status": "hit", "data": cards[0]}
++    return {"results": results}
++
++
  @router.get("/search/stream")
  async def search_stream(
 +    request: Request,
      q: Optional[str] = Query(None, description="番號、局部番號、或女優名"),
      limit: int = Query(20, description="每頁結果數", ge=1, le=50),
      offset: int = Query(0, description="跳過前 N 個結果（用於分頁）", ge=0),
-@@ -779,18 +873,19 @@
+@@ -769,6 +901,7 @@
+     maker: Optional[str] = Query(None, description="片商顯示名"),
+     spellings: Annotated[Optional[List[str]], Query(description="片商的片庫寫法（可重複）")] = None,
+     cursor: CursorParam = None,
++    dmm: Optional[Literal['miss', 'unreachable']] = None,
+ ):
+     """
+     串流搜尋 API（SSE）- 即時回報搜尋狀態
+@@ -779,18 +912,19 @@
      """
      mark_manual_activity()
      cursor = _cursor_arg(cursor)
@@ -10738,7 +11256,18 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      status_queue = Queue()
-@@ -828,121 +923,118 @@
+@@ -819,7 +953,9 @@
+         if is_maker:
+             maker_out.append(_run_maker_search(maker_key, maker, spellings, offset, status_callback, result_callback, cursor, meta))
+             return maker_out[0].results
+-        return smart_search(q, limit=limit, offset=offset, status_callback=status_callback, uncensored_mode=uncensored_mode, result_callback=result_callback, resolve_makers=True, meta=meta, cursor=cursor)
++        outcomes = {} if dmm is None else {dmm_prefetch_key(q): None if dmm == 'miss' else SourceUnreachable}
++        with dmm_prefetched.bound(outcomes):
++            return smart_search(q, limit=limit, offset=offset, status_callback=status_callback, uncensored_mode=uncensored_mode, result_callback=result_callback, resolve_makers=True, meta=meta, cursor=cursor)
+ 
+     async def event_generator():
+         nonlocal sent_seed
+@@ -828,121 +964,118 @@
          yield f"data: {json.dumps({'type': 'mode', 'mode': mode})}\n\n"
  
          # 啟動搜尋線程
@@ -10949,7 +11478,7 @@
      for source_id in switchable_ids:
          sources.append({
              "id": source_id,
-@@ -974,6 +1066,7 @@
+@@ -974,6 +1107,7 @@
      from core.favorite_scan import list_favorite_video_files, resolve_favorite_folder
  
      config = load_config()
@@ -10957,7 +11486,7 @@
      original_folder = config.get('search', {}).get('favorite_folder', '').strip()
  
      # 處理資料夾路徑
-@@ -983,7 +1076,7 @@
+@@ -983,7 +1117,7 @@
          logger.error("路徑轉換失敗: %s", e)
          return {
              "success": False,
@@ -10966,7 +11495,7 @@
              "folder": original_folder
          }
  
-@@ -994,7 +1087,11 @@
+@@ -994,7 +1128,11 @@
      if not folder_path.exists():
          return {
              "success": False,
@@ -10979,7 +11508,7 @@
              "folder": original_folder or folder
          }
  
-@@ -1004,14 +1101,14 @@
+@@ -1004,14 +1142,14 @@
      except PermissionError:
          return {
              "success": False,
@@ -10996,7 +11525,7 @@
              "folder": folder
          }
  
-@@ -1159,8 +1256,13 @@
+@@ -1159,8 +1297,13 @@
              "total_rejected": 0
          }
      """
@@ -11012,7 +11541,7 @@
      return await asyncio.to_thread(_filter_files_sync, paths)
  
  
-@@ -1173,7 +1275,17 @@
+@@ -1173,7 +1316,17 @@
  
      Returns:
          {
@@ -11031,7 +11560,7 @@
              "ABW-001": { "exists": false }
          }
  
-@@ -1195,23 +1307,72 @@
+@@ -1195,23 +1348,72 @@
      init_db()  # 確保 DB 存在
      repo = VideoRepository()
      videos_by_number = repo.get_by_numbers(number_list)
@@ -11268,9 +11797,11 @@
 +    return {"success": True, "message": "probe already pending"}
 --- a/web/routers/showcase.py
 +++ b/web/routers/showcase.py
-@@ -7,22 +7,28 @@
+@@ -6,23 +6,30 @@
+ - GET /api/showcase/video?path=   — 取得單筆影片資料（供 T3 enrich 後刷新卡片）
  """
  
++import json
  import os
 +import random
 +import threading
@@ -11298,7 +11829,7 @@
  from core.path_utils import (
      is_path_under_dir,
      uri_to_local_fs_path,
-@@ -30,21 +36,31 @@
+@@ -30,21 +37,31 @@
  from core.logger import get_logger
  from core.platform_info import DSM_PERMISSION_HINT, is_synology
  from core.config import load_config, get_gallery_source_paths, get_configured_gallery_dirs
@@ -11316,8 +11847,9 @@
 +from core.title_writeback import apply_title_writeback
  from core.focal import device_state, format_focal, parse_focal
  from core.focal.subprocess_runner import run_detection
- from core import thumbnail_cache
+-from core import thumbnail_cache
 -from core.multipart_group import group_rows, resolve_group
++from core import thumbnail_cache, mobile_media, mobile_works
 +from core.multipart_group import VideoGroup, group_rows, part_token, resolve_group
 +from core.i18n import get_config_locale, t as i18n_t
  
@@ -11338,7 +11870,7 @@
  
  
  class DetectFocalRequest(BaseModel):
-@@ -70,12 +86,61 @@
+@@ -70,12 +87,61 @@
      original_title: Optional[str] = None
  
  
@@ -11406,7 +11938,7 @@
      """將 Video ORM 物件序列化為前端 JSON dict（列表端點與單筆端點共用）。
  
      feature/71 T4：thumbnail_cache_enabled 開關決定 cover_url 走 thumb / image 分支。
-@@ -97,6 +162,29 @@
+@@ -97,6 +163,29 @@
      for img_uri in (v.sample_images or []):
          local_path = uri_to_local_fs_path(img_uri, path_mappings)
          sample_urls.append(f"/api/gallery/image?path={quote(local_path, safe='')}")
@@ -11436,7 +11968,7 @@
  
      return {
          "path": v.path,                                          # file:/// URI（開啟影片用）
-@@ -119,47 +207,207 @@
+@@ -119,47 +208,243 @@
          "user_tags": v.user_tags or [],              # list[str]，空時回空 list
          "user_rating": v.user_rating or 0,            # 精選標記（spec-123）；無條件輸出，未精選為 0（FE-ALPINE-06）
          "has_cover": bool(v.cover_path),             # DB 初判（不做 IO）
@@ -11480,7 +12012,7 @@
 +
 +
 +def _playable_indices(group):
-+    return group.playable_indices if isinstance(group, _BrowseGroup) else range(len(group.members))
++    return getattr(group, 'playable_indices', range(len(group.members)))
 +
 +
 +def _serialize_group(
@@ -11590,6 +12122,38 @@
 +_etag_matches = etag_matches
 +
 +
++def _mobile_card(work, facts, mappings, thumbs, locale):
++    def version(group):
++        data = _serialize_group(group, mappings, thumbs, locale)
++        data['media'] = mobile_works.media_for(group, facts)
++        return data
++
++    card = version(work.lead)
++    card['other_versions'] = [version(v) for v in work.others]
++    return card
++
++
++class MediaPulse(BaseModel):
++    active: bool = True
++    retry: bool = False
++
++
++@router.post("/media-status")
++def media_status(body: MediaPulse):
++    """No paths from the caller. Only the gallery view registers files."""
++    index = mobile_media.library_index(get_db_path())
++    return index.pulse(active=body.active, retry=body.retry)
++
++
++class EditionChoice(BaseModel):
++    path: str
++
++
++@router.post("/media-version")
++def remember_version(body: EditionChoice):
++    return {"success": mobile_media.library_index(get_db_path()).choose(body.path)}
++
++
 +def _load_showcase_groups(
 +    db_path: Path,
 +    configured_dir_uris: set[str],
@@ -11658,6 +12222,10 @@
 +    tag: Optional[str] = None,
 +    favorites_only: bool = False,
 +    random_seed: Optional[int] = None,
++    missing_thumbnails: bool = False,
++    mobile_view: bool = False,
++    quality: str = '',
++    anchor_path: str = '',
 +):
      """取得所有影片資料（用於 Showcase 頁面客戶端渲染）。
 +
@@ -11671,7 +12239,16 @@
  
      帶 ETag（CD-145a-8/11/12）：涵蓋 DB 內部寫入 revision、DB/-wal 檔案指紋（涵蓋外部
      抽換或還原備份）、無機密設定投影（來源資料夾／path_mappings／縮圖開關）三項，
-@@ -182,89 +430,243 @@
+@@ -172,6 +457,8 @@
+ 
+         # 空庫情境：資料庫檔案不存在
+         if not db_path.exists():
++            if missing_thumbnails:
++                return JSONResponse({"success": True, "thumbnails": [], "total_pages": 0})
+             return JSONResponse({
+                 "success": True,
+                 "videos": [],
+@@ -182,93 +469,342 @@
  
          # 只取「當前設定資料夾」底下的記錄（DB 保留全部當 cache）
          config = load_config()
@@ -11725,7 +12302,8 @@
 +        revision = get_showcase_revision()
 +        db_fingerprint = compute_db_fingerprint(db_path)
 +        etag = None
-+        if requested_sort != 'random':
++        # Cache-file existence changes independently of the DB revision.
++        if not mobile_view and not missing_thumbnails and requested_sort != 'random':
 +            etag = compute_etag(
 +                revision,
 +                db_fingerprint,
@@ -11757,25 +12335,65 @@
 +            db_fingerprint=db_fingerprint,
 +        )
 +
-+        if has_browse_filters:
++        if mobile_view:
++            index = mobile_media.library_index(db_path)
++            index.register((v for group in groups for v in mobile_works.playable(group)),
++                           config, partial=bool(actress_names),
++                           snapshot_key=(revision, db_fingerprint, tuple(sorted(video_extensions)), min_size_bytes))
++            facts = index.snapshot()
++            groups = mobile_works.group_works(
++                groups, facts, index.choices(), quality=quality,
++                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, favorites_only))
++                if has_browse_filters else None,
++            )
++        elif has_browse_filters:
 +            groups = [
 +                group for group in groups
 +                if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only)
 +            ]
 +        total = len(groups)
 +        total_pages = 1
++        anchor_index = -1
 +        if use_pagination:
 +            groups = _sort_groups(
 +                groups, requested_sort, requested_order,
 +                random_seed=random_seed, filtered=has_browse_filters,
 +            )
++            if mobile_view and anchor_path:
++                anchor_index = next((i for i, w in enumerate(groups)
++                                     if any(v.path == anchor_path for g in (w.lead, *w.others)
++                                            for v in g.members)), -1)
 +            total_pages = max(1, (total + per_page - 1) // per_page)
 +            page = min(page, total_pages)
 +            start = (page - 1) * per_page
 +            groups = groups[start:start + per_page]
 +
++        if missing_thumbnails:
++            # Only return in-scope, visible representatives. No source image reads
++            # or generation in the listing. The normal thumb route revalidates
++            # paths when work is actually admitted.
++            if not use_pagination or not thumb_enabled:
++                return JSONResponse({"success": True, "thumbnails": [], "total_pages": 0})
++            pending, preview = [], []
++            for index, group in enumerate(groups):
++                video = group.members[0]
++                if not video.cover_path:
++                    continue
++                local_url = f"/api/gallery/thumb?path={quote(video.path, safe='')}"
++                # Include the next screen in library order. Flutter budgets how
++                # many to decode using the actual grid width and free image cache.
++                if page == 1 and index < 24:
++                    preview.append(local_url)
++                if not thumbnail_cache.thumb_file_for(video.path).is_file():
++                    pending.append(local_url)
++            return JSONResponse({
++                "success": True, "page": page, "total_pages": total_pages,
++                "thumbnails": pending, "preview": preview,
++            }, headers={"Cache-Control": "no-store"})
++
 +        videos_json = [
-+            _serialize_group(g, path_mappings, thumb_enabled, locale)
++            _mobile_card(g, facts, path_mappings, thumb_enabled, locale) if mobile_view
++            else _serialize_group(g, path_mappings, thumb_enabled, locale)
 +            for g in groups
 +        ]
  
@@ -11789,6 +12407,7 @@
 +            "total_pages": total_pages if use_pagination else 1,
 +            "paged": use_pagination,
 +            "actress_filter": actress_name,
++            **({"media_status": index.status(), "anchor_index": anchor_index} if mobile_view else {}),
          })
 -        resp.headers["ETag"] = etag
 +        if etag:
@@ -11835,6 +12454,7 @@
 +    path: Optional[str] = None,
 +    number: Optional[str] = None,
 +    title: Optional[str] = None,
++    mobile_view: bool = False,
 +):
 +    """Find one logical Showcase video by path, exact number, or exact title."""
 +    locale = None
@@ -11853,6 +12473,11 @@
 +            for video in _find_showcase_videos(
 +                repo, in_scope, path, (number or '').strip(), (title or '').strip(),
 +            ):
++                if mobile_view:
++                    card = _mobile_for_path(db_path, video.path, config, locale)
++                    if card is not None:
++                        return JSONResponse({"success": True, "video": card})
++                    continue
 +                group = _resolve_browse_group(repo, video, in_scope, path_mappings, config)
 +                if group is None:
 +                    continue
@@ -11875,7 +12500,8 @@
 +
 +
  @router.get("/video")
- def get_video(path: str = Query(..., description="file:/// URI")):
+-def get_video(path: str = Query(..., description="file:/// URI")):
++def get_video(path: str = Query(..., description="file:/// URI"), mobile_view: bool = False):
      """取得單筆影片資料（用於 T3 refreshVideoData enrich 後刷新卡片）"""
 +    locale = _showcase_locale()
      try:
@@ -11906,6 +12532,12 @@
 +        def in_scope(candidate):
 +            return any(is_path_under_dir(candidate, uri) for uri in configured_dir_uris)
 +
++        if mobile_view:
++            card = _mobile_for_path(db_path, path, config, locale) if in_scope(path) else None
++            if card is not None:
++                return JSONResponse({"success": True, "video": card})
++            return JSONResponse({"success": False, "error": _showcase_text("video_not_found", locale)},
++                                status_code=404)
 +        v = repo.get_by_path(path) if in_scope(path) else None
 +        group = _resolve_browse_group(repo, v, in_scope, path_mappings, config) if v is not None else None
 +        if group is None:
@@ -11944,10 +12576,72 @@
 +            },
 +            status_code=500,
 +        )
++
++
++def _mobile_for_path(db_path, path, config, locale):
++    """Use the mobile edition and exact segment in every navigation path."""
++    roots, mappings = get_configured_gallery_dirs(config)
++    extensions = get_video_extensions(config)
++    minimum = config.get('gallery', {}).get('min_size_mb', 0) * 1024 * 1024
++    revision, fingerprint = get_showcase_revision(), compute_db_fingerprint(db_path)
++    groups = _load_showcase_groups(
++        db_path, roots, mappings, None, video_extensions=extensions,
++        min_size_bytes=minimum, revision=revision, db_fingerprint=fingerprint,
++    )
++    index = mobile_media.library_index(db_path)
++    index.register((r for g in groups for r in mobile_works.playable(g)), config,
++                   snapshot_key=(revision, fingerprint, tuple(sorted(extensions)), minimum))
++    facts = index.snapshot()
++    folder = path.rpartition('/')[0]
++    nearby = [g for g in groups if g.members[0].path.rpartition('/')[0] == folder]
++    for work in mobile_works.group_works(nearby, facts, {}):
++        editions = (work.lead, *work.others)
++        for edition in editions:
++            if any(member.path == path for member in edition.members):
++                chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
++                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale)
++    return None
++
++
++def _confirmed_edition(db_path, path, expected):
++    """Never expand a stale playlist or trust client paths."""
++    try:
++        playlist = json.loads(expected)
++    except (TypeError, ValueError, RecursionError):
++        return None
++    if not isinstance(playlist, list) or not playlist or not all(isinstance(p, str) for p in playlist):
++        return None
++    config = load_config()
++    card = _mobile_for_path(db_path, path, config, _showcase_locale(config))
++    if not card or card['path'] != path:
++        return None
++    confirmed = card['part_paths'] or [path]
++    return confirmed if confirmed == playlist else None
  
  
  @router.delete("/video")
-@@ -319,6 +721,7 @@
+-def delete_video(path: str = Query(..., description="file:/// URI")):
++def delete_video(path: str = Query(..., description="file:/// URI"), expected: Optional[str] = None):
+     """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
+ 
+     只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
+@@ -294,6 +830,15 @@
+ 
+     init_db(db_path)
+     repo = VideoRepository(db_path)
++
++    if expected is not None:
++        confirmed = _confirmed_edition(db_path, path, expected)
++        if not confirmed:
++            return JSONResponse({"deleted": 0, "error": "edition_changed"}, status_code=409)
++        n = repo.delete_by_paths(confirmed)
++        for member in confirmed:
++            thumbnail_cache.invalidate(member)
++        return JSONResponse({"deleted": n})
+ 
+     group = None
+     try:
+@@ -319,6 +864,7 @@
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  _MANUAL_DETECT_WALL_BUDGET_S = 5.0
  _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
@@ -11955,7 +12649,7 @@
  
  
  @router.post("/video/detect-focal")
-@@ -353,30 +756,58 @@
+@@ -353,30 +899,58 @@
      ⚠️ 停用狀態已於上方端點層短路，不會走到這裡，所以「關掉之後直接進手動」不受鎖排隊影響。
      **不進 capabilities（不揭露）。**
      """
@@ -12019,7 +12713,7 @@
  
          # 152d-T-D8：停用時在這裡就回，不要進 run_detection ——
          # pre_spawn_check 跑在全域 _slot_lock 裡面（subprocess_runner.py:298→309），
-@@ -405,17 +836,24 @@
+@@ -405,17 +979,24 @@
          def _on_outcome(o):
              decision["just_disabled"] = device_state.record_manual_outcome(o)
  
@@ -12052,7 +12746,7 @@
          focal = outcome.focal if outcome.kind == "FOUND" else None
          auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
          reason = device_state.classify_manual_reason(
-@@ -429,8 +867,14 @@
+@@ -429,8 +1010,14 @@
          })
  
      except Exception as e:
@@ -12069,7 +12763,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +895,164 @@
+@@ -451,148 +1038,164 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -12339,7 +13033,7 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1062,29 @@
+@@ -602,25 +1205,29 @@
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """

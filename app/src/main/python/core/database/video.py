@@ -28,6 +28,11 @@ _SCAN_TAG_BASELINE_MATCHES = (
 )
 
 
+class _CountRow(NamedTuple):
+    path: str
+    size_bytes: Optional[int]
+
+
 class MtimeIndexEntry(NamedTuple):
     """Incremental-scan snapshot for one DB row.
 
@@ -1238,6 +1243,16 @@ class VideoRepository:
                 )
                 result.extend(cursor.fetchall())
             return result
+        finally:
+            conn.close()
+
+    def get_count_rows(self) -> List[_CountRow]:
+        """Read only what eligibility filtering and multipart grouping require."""
+        conn = self._get_connection()
+        try:
+            return [_CountRow(*row) for row in conn.execute(
+                "SELECT path, size_bytes FROM videos ORDER BY id"
+            )]
         finally:
             conn.close()
 

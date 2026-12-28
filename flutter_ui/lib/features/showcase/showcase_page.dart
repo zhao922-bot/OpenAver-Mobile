@@ -12,7 +12,9 @@ import '../../core/models/actress_models.dart';
 import '../../core/models/video_item.dart';
 import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
+import '../shared/thumbnail_warmup.dart';
 import 'actress_detail_page.dart';
+import 'library_media.dart';
 import 'continue_watching_tile.dart';
 import 'video_detail_sheet.dart';
 
@@ -29,6 +31,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
   bool _loading = true;
   bool _loadingMore = false;
+  bool _filtering = false;
   String? _error;
   List<VideoItem> _videos = const [];
   List<ActressProfile> _actresses = const [];
@@ -47,6 +50,15 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   Timer? _reloadTimer;
   CancelToken? _loadCancel;
   Future<void>? _pendingMore;
+  final _media = ValueNotifier(const LibraryReadStatus());
+  String _quality = '';
+  Timer? _mediaTimer;
+  bool _readingMedia = false;
+  bool _retryMedia = false;
+  bool _refreshAfterMedia = false;
+  int _columns = 1;
+  double _rowExtent = 1;
+  double _listHeight = 96;
 
   @override
   void initState() {
@@ -65,6 +77,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
   @override
   void dispose() {
+    _mediaTimer?.cancel();
+    _media.dispose();
     _reloadTimer?.cancel();
     _cancelLoad();
     _searchCtrl.dispose();
@@ -84,6 +98,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
   void _resetLoadingState() {
     _loading = true;
+    _filtering = false;
     _loadingMore = false;
     _error = null;
     _page = 1;
@@ -94,8 +109,21 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   void _scheduleLoad(Duration delay) {
     _reloadTimer?.cancel();
     _cancelLoad();
-    setState(_resetLoadingState);
-    _reloadTimer = Timer(delay, _loadData);
+    // Keep rendered covers alive across keystrokes. Block taps and pagination
+    // on stale results, but leave the search field and filters interactive.
+    final keepGrid = delay > Duration.zero && !_actressMode && !_loading &&
+        _error == null && _videos.isNotEmpty;
+    if (keepGrid) {
+      if (!_filtering) {
+        setState(() {
+          _filtering = true;
+          _loadingMore = false;
+        });
+      }
+    } else {
+      setState(_resetLoadingState);
+    }
+    _reloadTimer = Timer(delay, () => _loadData(keepGrid: keepGrid));
   }
 
   void _onFilterChanged(String? previous, String? next) {
@@ -105,7 +133,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   }
 
   void _onScroll() {
-    if (_actressMode || _loading || _loadingMore || _page >= _totalPages) return;
+    if (_actressMode || _loading || _filtering || _loadingMore || _page >= _totalPages) return;
     if (!_gridScroll.hasClients) return;
     final pos = _gridScroll.position;
     if (pos.pixels >= pos.maxScrollExtent - 320) {
@@ -113,15 +141,57 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     }
   }
 
-  int _effectiveColumns(double width) {
-    if (_columnOverride != null) return _columnOverride!;
-    if (width >= 1000) return 5;
-    if (width >= 720) return 4;
-    if (width >= 520) return 3;
-    return 3;
+  void _scheduleMedia([int ms = 2200]) {
+    _mediaTimer?.cancel();
+    if (_media.value.pending == 0 && !_retryMedia && !_refreshAfterMedia) return;
+    _mediaTimer = Timer(Duration(milliseconds: ms), _updateMedia);
   }
 
-  Future<Map<String, dynamic>> _fetchVideoPage(int page, CancelToken cancel) {
+  Future<void> _updateMedia() async {
+    if (!mounted || _readingMedia) return;
+    final paused = ref.read(thumbnailWarmupProvider).held ||
+        (_gridScroll.hasClients && _gridScroll.position.isScrollingNotifier.value);
+    if (_refreshAfterMedia && (_loading || _filtering || _actressMode || _loadingMore ||
+        paused || ModalRoute.of(context)?.isCurrent == false)) {
+      _scheduleMedia();
+      return;
+    }
+    if (_refreshAfterMedia && !_retryMedia) {
+      _refreshAfterMedia = false;
+      await _refreshLibrary();
+      return;
+    }
+    _readingMedia = true;
+    final api = ref.read(apiClientProvider);
+    final retry = _retryMedia;
+    _retryMedia = false;
+    try {
+      final result = await api.postJson('/api/showcase/media-status',
+          data: {'active': !paused, 'retry': retry});
+      if (!mounted || ref.read(apiClientProvider) != api || result['pending'] is! num) return;
+      final state = LibraryReadStatus.fromJson(result);
+      _media.value = state;
+      if (state.pending == 0) _refreshAfterMedia = true;
+    } catch (_) {
+      if (mounted && retry) _toast(ref.read(stringsProvider).loadLibraryFailed);
+    } finally {
+      _readingMedia = false;
+      if (mounted) _scheduleMedia(_refreshAfterMedia ? 150 : 2200);
+    }
+  }
+
+  Future<void> _chooseQuality(AppStrings strings) async {
+    final next = await showMediaOptions(context, strings, _quality, _media, () {
+      _retryMedia = true;
+      _scheduleMedia(0);
+    });
+    if (!mounted || next == null || next == _quality) return;
+    setState(() => _quality = next);
+    await _loadData();
+  }
+
+  Future<Map<String, dynamic>> _fetchVideoPage(int page, CancelToken cancel,
+      {String? anchor}) {
     final query = _searchCtrl.text.trim();
     final actress = ref.read(showcaseActressFilterProvider);
     final tag = ref.read(showcaseTagFilterProvider);
@@ -129,6 +199,9 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       '/api/showcase/videos',
       queryParameters: {
         'paged': true,
+        'mobile_view': true,
+        if (_quality.isNotEmpty) 'quality': _quality,
+        'anchor_path': ?anchor,
         'page': page,
         'per_page': _perPage,
         'sort': _sort,
@@ -143,14 +216,26 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     );
   }
 
-  Future<void> _loadData() async {
+  Future<void> _refreshLibrary() => _loadData(restore: true);
+
+  Future<void> _loadData({bool keepGrid = false, bool restore = false}) async {
     if (!mounted) return;
+    restore = restore && !_actressMode && !_loading && !_filtering &&
+        _error == null && _videos.isNotEmpty && _gridScroll.hasClients;
+    final pixels = restore ? _gridScroll.offset : 0.0;
+    final stride = _rowExtent;
+    final columns = _columns;
+    final row = (max(0.0, pixels - 6) / stride).floor();
+    final oldIndex = _videos.isEmpty ? 0 : min(row * columns, _videos.length - 1);
+    final anchor = pixels > 6 ? _videos[oldIndex] : null;
+    final offset = pixels - row * stride;
     _reloadTimer?.cancel();
     _reloadTimer = null;
     _cancelLoad();
     final cancel = CancelToken();
     _loadCancel = cancel;
-    setState(_resetLoadingState);
+    if (!keepGrid && !restore) setState(_resetLoadingState);
+    if (restore) _loadingMore = false;
 
     if (_actressMode) {
       await _loadActresses(cancel);
@@ -159,27 +244,65 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final strings = ref.read(stringsProvider);
 
     try {
-      final resp = await _fetchVideoPage(1, cancel);
+      final resp = await _fetchVideoPage(1, cancel, anchor: anchor?.path);
       if (!_ownsLoad(cancel)) return;
       if (resp['success'] != true) {
         setState(() {
+          _resetLoadingState();
           _loading = false;
           _error = (resp['error'] ?? strings.loadLibraryFailed).toString();
         });
         return;
       }
       final parsed = VideosPageResponse.fromJson(resp);
+      final before = _videos;
+      final fresh = parsed.videos;
+      var page = parsed.page;
+      if (anchor != null) {
+        final hint = (resp['anchor_index'] as num?)?.toInt() ?? -1;
+        final target = min(parsed.total - 1, (hint < 0 ? oldIndex : hint) + _perPage ~/ 2);
+        // Keep the visible page and its prefix so scrolling back stays seamless.
+        while (fresh.length <= target && page < parsed.totalPages) {
+          final next = await _fetchVideoPage(page + 1, cancel);
+          if (!_ownsLoad(cancel)) return;
+          final part = VideosPageResponse.fromJson(next);
+          if (next['success'] != true || part.page <= page || part.videos.isEmpty) break;
+          fresh.addAll(_newCards(fresh, part.videos));
+          page = part.page;
+        }
+      }
+      if (resp['media_status'] is Map) {
+        _media.value = LibraryReadStatus.fromJson(resp['media_status']);
+        _scheduleMedia(500);
+      }
+      if (keepGrid && _gridScroll.hasClients) _gridScroll.jumpTo(0);
       setState(() {
-        _videos = parsed.videos;
+        _filtering = false;
+        _videos = fresh;
         _total = parsed.total;
-        _page = parsed.page;
+        _page = page;
         _totalPages = parsed.totalPages;
         _loading = false;
       });
+      if (anchor != null && fresh.isNotEmpty) {
+        final index = restoreCardIndex(before, oldIndex, fresh);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!_ownsLoad(cancel) || !_gridScroll.hasClients) return;
+          final pos = _gridScroll.position;
+          if (pos.isScrollingNotifier.value) return;
+          final target = (index ~/ _columns) * _rowExtent + offset;
+          _gridScroll.jumpTo(target.clamp(0.0, pos.maxScrollExtent));
+        });
+      }
     } catch (e) {
       if (!_ownsLoad(cancel)) return;
       debugPrint('Showcase _loadData error: $e');
+      if (restore) {
+        _toast(strings.loadLibraryFailed);
+        return;
+      }
       setState(() {
+        _resetLoadingState();
         _loading = false;
         _error = e.toString();
       });
@@ -190,10 +313,27 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final pending = _pendingMore;
     if (pending != null) return pending;
     final cancel = _loadCancel;
-    if (cancel == null || _loading || _actressMode || _page >= _totalPages) {
+    if (cancel == null || _loading || _filtering || _actressMode || _page >= _totalPages) {
       return Future.value();
     }
     return _pendingMore = _requestMore(_page + 1, cancel);
+  }
+
+  List<VideoItem> _newCards(List<VideoItem> current, List<VideoItem> page) {
+    // A background read can change a card's leading version between pages.
+    final seen = <String>{};
+    bool unique(VideoItem item) {
+      if (seen.contains(item.path)) return false;
+      for (final version in [item, ...item.otherVersions]) {
+        seen.add(version.path);
+        seen.addAll(version.partPaths);
+      }
+      return true;
+    }
+    for (final item in current) {
+      unique(item);
+    }
+    return page.where(unique).toList();
   }
 
   Future<void> _requestMore(int page, CancelToken cancel) async {
@@ -203,8 +343,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       if (!_ownsLoad(cancel)) return;
       if (resp['success'] == true) {
         final parsed = VideosPageResponse.fromJson(resp);
-        final seen = _videos.map((e) => e.path).toSet();
-        final appended = parsed.videos.where((v) => seen.add(v.path)).toList();
+        final appended = _newCards(_videos, parsed.videos);
         setState(() {
           _videos = [..._videos, ...appended];
           _page = parsed.page;
@@ -463,9 +602,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                 },
           onVideoUpdated: (updated) {
             if (!mounted || ref.read(apiClientProvider) != api) return;
-            final idx = _videos.indexWhere((v) => v.path == updated.path);
+            final idx = _videos.indexWhere((v) => v.containsPath(updated.path));
             final previous = idx == -1 ? null : _videos[idx];
-            if (previous == null || !listEquals(previous.userTags, updated.userTags)) {
+            if (previous == null || (previous.path == updated.path &&
+                !listEquals(previous.userTags, updated.userTags))) {
               if (detailClosed) {
                 refresh();
                 return;
@@ -473,7 +613,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               userTagsChanged = true;
             }
             if (cancel != null && !_ownsLoad(cancel)) return;
-            if (_searchCtrl.text.trim().isNotEmpty ||
+            if ((_quality.isNotEmpty && previous?.path != updated.path) ||
+                _searchCtrl.text.trim().isNotEmpty ||
                 ref.read(showcaseTagFilterProvider) != null ||
                 (_favoritesOnly && previous?.isFavorite != updated.isFavorite) ||
                 (_sort == 'title' && previous?.title != updated.title)) {
@@ -513,7 +654,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     if (userTagsChanged) {
       refresh();
     } else if (browseChanged && mounted && (cancel == null || _ownsLoad(cancel))) {
-      _loadData();
+      _refreshLibrary();
     }
   }
 
@@ -654,6 +795,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final api = ref.watch(apiClientProvider);
     final strings = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
+    final toolbarStyle = searchToolbarStyle(context);
     final actressFilter = ref.watch(showcaseActressFilterProvider);
     final tagFilter = ref.watch(showcaseTagFilterProvider);
 
@@ -669,7 +811,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
         _scheduleLoad(Duration.zero);
       }
     });
-    ref.listen(libraryRevisionProvider, (_, _) => _loadData());
+    ref.listen(libraryRevisionProvider, (_, _) => _refreshLibrary());
 
     return Scaffold(
       body: SafeArea(
@@ -680,35 +822,63 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               child: Row(
                 children: [
                   Expanded(
-                    child: TextField(
-                      controller: _searchCtrl,
-                      decoration: InputDecoration(
-                        hintText: strings.searchLibraryHint,
-                        prefixIcon: const Icon(Icons.search_rounded, size: 20),
-                        suffixIcon: _searchCtrl.text.isEmpty
-                            ? null
-                            : IconButton(
-                                icon: const Icon(Icons.clear_rounded, size: 18),
-                                onPressed: () {
-                                  _searchCtrl.clear();
-                                  _loadData();
-                                },
-                              ),
+                    child: ValueListenableBuilder(
+                      valueListenable: _searchCtrl,
+                      builder: (context, value, _) => TextField(
+                        controller: _searchCtrl,
+                        decoration: InputDecoration(
+                          hintText: strings.searchLibraryHint,
+                          prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                          suffixIcon: value.text.isEmpty
+                              ? null
+                              : IconButton(
+                                  icon: const Icon(Icons.clear_rounded, size: 18),
+                                  onPressed: () {
+                                    _searchCtrl.clear();
+                                    _loadData();
+                                  },
+                                ),
+                        ),
+                        onChanged: (_) => _scheduleLoad(const Duration(milliseconds: 280)),
                       ),
-                      onChanged: (_) => _scheduleLoad(const Duration(milliseconds: 280)),
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (_actressMode)
+                  if (!_actressMode)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ValueListenableBuilder<LibraryReadStatus>(
+                        valueListenable: _media,
+                        builder: (_, status, _) => IconButton.filledTonal(
+                          style: toolbarStyle,
+                          tooltip: strings.qualityFilter,
+                          onPressed: () => _chooseQuality(strings),
+                          icon: Stack(alignment: Alignment.center, children: [
+                            if (_quality.isEmpty)
+                              const Icon(Icons.hd_outlined)
+                            else
+                              Text(_quality == 'unknown' ? '?' : _quality, style:
+                                TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: palette.accent)),
+                            if (status.pending > 0 && status.total > 0)
+                              Positioned(bottom: 0, left: 1, right: 1,
+                                child: LinearProgressIndicator(minHeight: 2,
+                                  value: (status.total - status.pending) / status.total)),
+                          ]),
+                        ),
+                      ),
+                    )
+                  else
                     Padding(
                       padding: const EdgeInsets.only(right: 6),
                       child: IconButton.filledTonal(
+                        style: toolbarStyle,
                         tooltip: strings.addFavoriteActress,
                         onPressed: _showAddActressDialog,
                         icon: const Icon(Icons.person_add_alt_1_rounded),
                       ),
                     ),
                   IconButton.filledTonal(
+                    style: toolbarStyle,
                     tooltip: strings.sortAndDisplay,
                     onPressed: () => _showSortSheet(strings),
                     icon: const Icon(Icons.tune_rounded),
@@ -723,14 +893,17 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               child: Row(
                 children: [
                   FilterChip(
+                    showCheckmark: false,
+                    avatar: const Icon(Icons.grid_view_rounded, size: 16),
                     label: Text('${strings.allVideos} ($_total)'),
-                    selected: !_actressMode && !_favoritesOnly && actressFilter == null && tagFilter == null,
+                    selected: !_actressMode && !_favoritesOnly && _quality.isEmpty && actressFilter == null && tagFilter == null,
                     onSelected: (_) {
                       final hasFilters = ref.read(showcaseActressFilterProvider) != null ||
                           ref.read(showcaseTagFilterProvider) != null;
                       setState(() {
                         _actressMode = false;
                         _favoritesOnly = false;
+                        _quality = '';
                       });
                       ref.read(showcaseActressFilterProvider.notifier).setActress(null);
                       ref.read(showcaseTagFilterProvider.notifier).setTag(null);
@@ -739,10 +912,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   ),
                   const SizedBox(width: 8),
                   FilterChip(
+                    showCheckmark: false,
                     avatar: Icon(
-                      Icons.favorite_rounded,
+                      _favoritesOnly ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                       size: 16,
-                      color: _favoritesOnly ? palette.favoritePink : palette.textMuted,
                     ),
                     label: Text(strings.favoritesOnly),
                     selected: _favoritesOnly,
@@ -756,6 +929,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   ),
                   const SizedBox(width: 8),
                   FilterChip(
+                    showCheckmark: false,
                     avatar: const Icon(Icons.people_alt_outlined, size: 16),
                     label: Text(strings.actresses),
                     selected: _actressMode,
@@ -789,40 +963,64 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               ),
             ),
 
-            if (!_loading && !_actressMode && !_favoritesOnly &&
+            if (!_loading && !_filtering && !_actressMode && !_favoritesOnly && _quality.isEmpty &&
                 actressFilter == null && tagFilter == null &&
-                _searchCtrl.text.trim().isEmpty && ref.watch(activeTabProvider) == 0 &&
-                ModalRoute.isCurrentOf(context) == true)
-              ContinueWatchingTile(key: ValueKey((api, _loadCancel)), api: api),
+                _searchCtrl.text.trim().isEmpty)
+              Consumer(builder: (context, ref, _) {
+                if (ref.watch(activeTabProvider) != 0 || ModalRoute.isCurrentOf(context) != true) {
+                  return const SizedBox.shrink();
+                }
+                return ContinueWatchingTile(key: ValueKey((api, _loadCancel)), api: api);
+              }),
             Expanded(
               child: LayoutBuilder(
                 builder: (_, constraints) {
-                  final columns = _effectiveColumns(constraints.maxWidth);
-                  final itemWidthPx = ((constraints.maxWidth / columns) * MediaQuery.devicePixelRatioOf(context))
-                      .round()
-                      .clamp(200, 900);
-                  return RefreshIndicator(
-                    onRefresh: _loadData,
-                    child: _loading
-                        ? const Center(child: CircularProgressIndicator())
-                        : _error != null
-                            ? ListView(
-                                children: [
-                                  Padding(
-                                    padding: const EdgeInsets.all(32),
-                                    child: Column(
+                  final columns = _columnOverride ?? defaultGridColumns(constraints.maxWidth);
+                  _columns = _listView ? 1 : columns;
+                  _listHeight = max(96.0, MediaQuery.textScalerOf(context).scale(44) + 52);
+                  _rowExtent = _listView ? _listHeight + 8 :
+                      max(1.0, (constraints.maxWidth - 20 - (columns - 1) * 8) /
+                          columns / (columns >= 4 ? 0.68 : 0.72) + 8);
+                  final itemWidthPx = libraryThumbnailWidth(
+                    constraints.maxWidth,
+                    MediaQuery.devicePixelRatioOf(context),
+                    columns: columns,
+                  );
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AbsorbPointer(
+                        absorbing: _filtering,
+                        child: RefreshIndicator(
+                          onRefresh: _refreshLibrary,
+                          child: _loading
+                              ? const Center(child: CircularProgressIndicator())
+                              : _error != null
+                                  ? ListView(
                                       children: [
-                                        Text(_error!, style: TextStyle(color: palette.danger)),
-                                        const SizedBox(height: 12),
-                                        FilledButton(onPressed: _loadData, child: Text(strings.retry)),
+                                        Padding(
+                                          padding: const EdgeInsets.all(32),
+                                          child: Column(
+                                            children: [
+                                              Text(_error!, style: TextStyle(color: palette.danger)),
+                                              const SizedBox(height: 12),
+                                              FilledButton(onPressed: _loadData, child: Text(strings.retry)),
+                                            ],
+                                          ),
+                                        ),
                                       ],
-                                    ),
-                                  ),
-                                ],
-                              )
-                            : (_actressMode
-                                ? _buildActressGrid(api, palette, strings, columns, itemWidthPx)
-                                : _buildVideoView(api, palette, strings, columns, itemWidthPx)),
+                                    )
+                                  : (_actressMode
+                                      ? _buildActressGrid(api, palette, strings, columns, itemWidthPx)
+                                      : _buildVideoView(api, palette, strings, columns, itemWidthPx)),
+                        ),
+                      ),
+                      if (_filtering)
+                        const Align(
+                          alignment: Alignment.topCenter,
+                          child: LinearProgressIndicator(minHeight: 2),
+                        ),
+                    ],
                   );
                 },
               ),
@@ -847,7 +1045,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             padding: const EdgeInsets.symmetric(vertical: 72, horizontal: 24),
             child: Column(
               children: [
-                Icon(Icons.video_library_outlined, size: 48, color: palette.textMuted),
+                Icon(Icons.video_library_outlined, size: 48, color: palette.accent),
                 const SizedBox(height: 12),
                 Text(strings.emptyVideos, style: TextStyle(color: palette.textMuted)),
               ],
@@ -875,7 +1073,9 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             );
           }
           final v = _videos[index];
-          return Card(
+          return SizedBox(
+            height: _listHeight,
+            child: Card(
             child: ListTile(
               contentPadding: const EdgeInsets.all(8),
               leading: ClipRRect(
@@ -901,6 +1101,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               subtitle: Text(
                 [
                   if (v.number.isNotEmpty) v.number,
+                  if (v.media.known) v.media.tier,
+                  if (v.otherVersions.isNotEmpty) '${v.otherVersions.length + 1}×',
                   if (v.actresses.isNotEmpty) v.actresses.take(2).join(', '),
                   if (v.releaseDate.isNotEmpty) v.releaseDate,
                 ].join(' · '),
@@ -909,9 +1111,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                 style: TextStyle(fontSize: 11.5, color: palette.textMuted),
               ),
               trailing: v.isFavorite
-                  ? Icon(Icons.favorite_rounded, color: palette.favoritePink, size: 18)
+                  ? Icon(Icons.favorite_rounded, color: palette.accent, size: 18)
                   : null,
               onTap: () => _openDetail(index),
+            ),
             ),
           );
         },
@@ -935,85 +1138,102 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                 final v = _videos[index];
                 return GestureDetector(
                   onTap: () => _openDetail(index),
-                  child: Container(
-                    decoration: BoxDecoration(
+                  // Use one rounded rectangle for the whole tile. Avoid a
+                  // general ClipPath and border painter on every scroll frame.
+                  child: ClipRRect(
+                    borderRadius: const BorderRadius.all(Radius.circular(10)),
+                    clipBehavior: Clip.hardEdge,
+                    child: ColoredBox(
                       color: palette.surface,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: palette.stroke),
-                    ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Expanded(
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              OpenAverNetworkImage(
-                                api: api,
-                                url: v.coverUrl,
-                                alignment: v.focalAlignment,
-                                targetDecodeWidth: decodeWidth,
-                                errorIcon: Icons.movie_outlined,
-                              ),
-                              if (v.isFavorite)
-                                Positioned(
-                                  top: 5,
-                                  right: 5,
-                                  child: Container(
-                                    padding: const EdgeInsets.all(3),
-                                    decoration: const BoxDecoration(
-                                      color: Colors.black54,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: Icon(Icons.favorite_rounded, size: 13, color: palette.favoritePink),
-                                  ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                OpenAverNetworkImage(
+                                  api: api,
+                                  url: v.coverUrl,
+                                  alignment: v.focalAlignment,
+                                  targetDecodeWidth: decodeWidth,
+                                  errorIcon: Icons.movie_outlined,
                                 ),
-                              if (v.isMultipart)
-                                Positioned(
-                                  left: 5,
-                                  bottom: 5,
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: Colors.black87,
-                                      borderRadius: BorderRadius.circular(5),
-                                    ),
-                                    child: Text(
-                                      '${v.partPaths.length}P',
-                                      style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700),
+                                if (v.isFavorite)
+                                  Positioned(
+                                    top: 5,
+                                    right: 5,
+                                    child: Container(
+                                      padding: const EdgeInsets.all(3),
+                                      decoration: const BoxDecoration(
+                                        color: Colors.black87,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(Icons.favorite_rounded, size: 13, color: palette.overVideo),
                                     ),
                                   ),
-                                ),
-                            ],
+                                if (v.media.known || v.otherVersions.isNotEmpty)
+                                  Positioned(
+                                    top: 5, left: 5,
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(color: Colors.black87,
+                                          borderRadius: BorderRadius.circular(5)),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                        child: Text([
+                                          if (v.media.known) v.media.tier,
+                                          if (v.otherVersions.isNotEmpty) '${v.otherVersions.length+1}×',
+                                        ].join(' · '), style: const TextStyle(
+                                            fontSize: 10, color: Colors.white, fontWeight: FontWeight.w700)),
+                                      ),
+                                    ),
+                                  ),
+                                if (v.isMultipart)
+                                  Positioned(
+                                    left: 5,
+                                    bottom: 5,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black87,
+                                        borderRadius: BorderRadius.circular(5),
+                                      ),
+                                      child: Text(
+                                        '${v.partPaths.length}P',
+                                        style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.w700),
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(6, 5, 6, 6),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              if (v.number.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(6, 5, 6, 6),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                if (v.number.isNotEmpty)
+                                  Text(
+                                    v.number,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: palette.accent,
+                                    ),
+                                  ),
                                 Text(
-                                  v.number,
+                                  v.title.isNotEmpty ? v.title : v.number,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: palette.accent,
-                                  ),
+                                  style: TextStyle(fontSize: 11, color: palette.textPrimary),
                                 ),
-                              Text(
-                                v.title.isNotEmpty ? v.title : v.number,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 11, color: palette.textPrimary),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 );
@@ -1109,13 +1329,13 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                           child: Container(
                             padding: const EdgeInsets.all(4),
                             decoration: const BoxDecoration(
-                              color: Colors.black54,
+                              color: Colors.black87,
                               shape: BoxShape.circle,
                             ),
                             child: Icon(
                               a.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                               size: 15,
-                              color: a.isFavorite ? palette.favoritePink : Colors.white70,
+                              color: palette.overVideo,
                             ),
                           ),
                         ),

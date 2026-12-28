@@ -250,6 +250,30 @@ void main() {
   );
 
   testWidgets(
+    'photo picker explains individual sources and never prints arbitrary errors',
+    (tester) async {
+      final api = _DelayedCandidates(_Server((_) => null));
+      await mount(tester, api, actressPage());
+      await press(tester, find.text(strings.changeCoverPhoto));
+      await tester.pump(const Duration(milliseconds: 400));
+      api.batches.single.add(const SseEvent({
+        'type': 'done', 'total': 0,
+        'source_issues': {
+          'wiki': 'timeout', 'xcity': 'restricted', 'gfriends': 'not_found',
+          'private': 'sensitive URL',
+        },
+      }));
+      unawaited(api.batches.single.close());
+      await tester.pumpAndSettle();
+      expect(find.textContaining('XCity · Access restricted'), findsOneWidget);
+      expect(find.textContaining('Gfriends · No match'), findsOneWidget);
+      expect(find.textContaining('Wikipedia · Timed out'), findsOneWidget);
+      expect(find.textContaining('sensitive'), findsNothing);
+      expect(find.text(strings.uploadLocalPhoto), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'photo rejection is visible and a dismissed native picker cannot upload',
     (tester) async {
       final picked = Completer<Object?>();

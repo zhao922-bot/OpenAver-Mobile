@@ -11,7 +11,7 @@ from typing import Any
 
 from core import android_storage
 from core.path_utils import to_file_uri, uri_to_fs_path
-from core.rename_names import _path_key
+from core.rename_names import SUBTITLE_EXTENSIONS, _path_key
 
 
 def _rename_file(source: str, target: str) -> None:
@@ -23,6 +23,8 @@ def _rename_file(source: str, target: str) -> None:
         raise FileNotFoundError(source)
     if target_path.exists():
         raise FileExistsError(target)
+    if source_path.suffix.lower() in SUBTITLE_EXTENSIONS:
+        return _move_file(source, target)
     android_storage.rename(source, target)
 
 
@@ -93,6 +95,11 @@ def _create_directory(target: str) -> None:
 
 
 def _move_file(source: str, target: str) -> None:
+    if Path(source).suffix.lower() in SUBTITLE_EXTENSIONS:
+        # Preserve the organizer's exclusive reservation and checked SAF
+        # fallback for cross-folder moves, renames and rollback alike.
+        from core.organizer import _move_new_file
+        return _move_new_file(source, target)
     android_storage.move(source, target)
 
 

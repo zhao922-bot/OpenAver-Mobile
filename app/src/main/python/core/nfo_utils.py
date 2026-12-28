@@ -58,8 +58,7 @@ def find_sidecar_nfos(video_path) -> list[Path]:
     except OSError:
         return []
 
-    exact: list[Path] = []
-    folded: list[Path] = []
+    matches: list[Path] = []
     for entry in entries:
         try:
             if not entry.is_file(follow_symlinks=False):
@@ -69,15 +68,16 @@ def find_sidecar_nfos(video_path) -> list[Path]:
         stem, ext = os.path.splitext(entry.name)
         if ext.lower() != ".nfo":
             continue
-        candidate = Path(entry.path)
-        if stem == expected_stem:
-            exact.append(candidate)
-        elif stem.casefold() == expected_stem.casefold():
-            folded.append(candidate)
+        if stem.casefold() == expected_stem.casefold():
+            matches.append(Path(entry.path))
+    return order_sidecar_nfos(expected_stem, matches)
 
-    selected = exact or folded
+
+def order_sidecar_nfos(expected_stem: str, matches: list[Path]) -> list[Path]:
+    """Apply the same tie-breakers to direct and indexed case-folded matches."""
+    exact = [candidate for candidate in matches if candidate.stem == expected_stem]
     return sorted(
-        selected,
+        exact or matches,
         key=lambda candidate: (
             candidate.suffix != ".nfo",
             candidate.name.casefold(),

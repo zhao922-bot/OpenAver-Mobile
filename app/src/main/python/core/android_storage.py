@@ -51,6 +51,18 @@ def _bridge():
         return None
 
 
+def browse_roots() -> list[dict[str, str]]:
+    """Get mounted volumes without accessing SAF or enumerating /storage."""
+    bridge = _bridge()
+    if bridge is None:
+        return []
+    try:
+        return [{"name": str(name), "path": str(path)} for name, path in bridge.browseRoots()]
+    except Exception:
+        logger.debug("Storage volume listing unavailable", exc_info=True)
+        return []
+
+
 def has_access(path: str) -> bool:
     bridge = _bridge()
     if bridge is None:

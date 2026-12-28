@@ -13,7 +13,7 @@
 ![Python 3.13](https://img.shields.io/badge/Python-3.13%20Embedded-3776AB?logo=python&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[**下载最新 APK**](https://github.com/zhao922-bot/OpenAver-Mobile/releases/latest/download/openaver-v0.18.17-android-r103-arm64-v8a.apk) ·
+[**下载最新 APK**](https://github.com/zhao922-bot/OpenAver-Mobile/releases/latest) ·
 [**全部版本与更新日志**](https://github.com/zhao922-bot/OpenAver-Mobile/releases) ·
 [**快速上手**](#-下载与安装) ·
 [**本地构建**](#-本地构建与测试) ·
@@ -25,14 +25,16 @@
 
 ## ✨ 为什么选择 OpenAver Mobile
 
-将完整的 OpenAver 后端直接打包进单个 Android APK：扫描片库、SQLite 索引、元数据刮削、NFO/封面/剧照写回、AI 翻译与视觉标签以及本地视频播放全部在手机端独立完成，**视频文件始终保留在原目录中**。
+在手机上扫描和浏览本地片库、播放视频、管理下载，也可以按需联网查询资料。扫描与原名校验不会移动视频。整理文件或修复 NFO 前，可先查看受影响的项目。
 
 | 模块 | 核心能力 |
 | :--- | :--- |
-| **原生 Flutter 界面** | 展示库 / 搜索 / 片库管理 / 片库分析 / 设置五大模块；支持 **影院灰 · 纯黑 · 浅色** 三套主题与 **简中 · 繁中 · 日文 · 英文 · 韩文** 五语切换；保留一键切换经典 WebView 视图排错 |
-| **片库与女优墙** | 封面网格与列表浏览、服务端/客户端完整排序与多维筛选、分集视频（`cd1/cd2`）合并、女优资料与照片更换、原生 NDK 人脸检测与手动焦点裁剪 |
+| **原生 Flutter 界面** | 支持影院灰、纯黑、浅色和自定义主题色，提供简中、繁中、日文、英文、韩文界面。保留经典 WebView 视图 |
+| **片库与女优墙** | 按实际画质筛选，同片多版本与分段分开处理。支持演员资料与照片更换、原生 NDK 人脸检测与手动焦点裁剪 |
+| **下载与入库** | 从搜索页添加视频直链或 M3U8 点播链接，设置总限速、同时下载文件数与每个文件的线程数。自动创建同名文件夹并在完成后入库 |
+| **原名与评分检查** | 对照文件名、目录和本地 NFO，按需选择联网来源。先预览差异，再决定是否改名或修复 NFO。历史评分检查只读 |
 | **多源聚合搜索** | 流式搜索与翻页加载、片商与常收女优胶囊、批量搜番号、以图查番、愿望单书签；内置 WebView Cloudflare 验证通路（JavLibrary / FC2-javten / Jable）与 Metatube 扩展 |
-| **内置与外置播放** | 内置 `MediaKit` 播放器支持倍速记忆、横屏沉浸、分集自动续播与本地 HTTP Range 拖动；支持随时调用系统外部播放器 |
+| **内置与外置播放** | 内置播放器支持独立版本进度、同名 SRT 字幕、分段续播、倍速记忆和本地 HTTP Range 拖动，也可调用外部播放器 |
 | **片库维护与 AI** | 前台服务保活后台扫描；一键补齐 NFO / 简介 / 标题翻译 / 剧照；统一文件名与目录规范化；片库健康分析与异常番号修复；支持 Ollama / Gemini / Claude / OpenAI 翻译、封面相似度、远端人脸与 AI 视觉标签 |
 | **安全与存储兼容** | 仅监听 `127.0.0.1` 随机端口 + 进程内随机 Token 鉴权；支持 Android SAF 外置 SD 卡目录授权写回与数据库 ZIP 一键备份/恢复 |
 
@@ -40,12 +42,12 @@
 
 ## 📦 下载与安装
 
-> 当前发布版基于上游 OpenAver `v0.18.17` + 移动端补丁层构建，完整改动请查看 [Release Notes](https://github.com/zhao922-bot/OpenAver-Mobile/releases/latest) 或 [r103 发布说明](docs/releases/v0.18.17-android-r103.md)。
+> 移动版沿用 `v0.18.17` 版本线。本次移植了上游截至 `v0.20.11` 的部分功能，详见 [r104 更新说明](docs/releases/v0.18.17-android-r104.md)。
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **直接下载** | [`openaver-v0.18.17-android-r103-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/latest/download/openaver-v0.18.17-android-r103-arm64-v8a.apk) |
-| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r103` (`versionCode 18103`) |
+| **直接下载** | [`openaver-v0.18.17-android-r104-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r104/openaver-v0.18.17-android-r104-arm64-v8a.apk) |
+| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r104` (`versionCode 18104`) |
 | **系统与架构要求** | Android 10+ (API 29+) · 仅 `arm64-v8a` |
 | **校验文件** | 见 Release 附件中的 `SHA256SUMS.txt` |
 
@@ -63,7 +65,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│  Flutter UI (Riverpod · 5 Tabs · MediaKit Player)        │
+│  Flutter UI (Riverpod · Library · MediaKit Player)       │
 │    ↕ HTTP/SSE (127.0.0.1 + Bearer Token)                 │
 │    ↕ MethodChannel (SAF · 文件选择 · 外置播放 · 保活)      │
 ├──────────────────────────────────────────────────────────┤
@@ -83,6 +85,7 @@
 - **网络回退**：Android 无 `curl_cffi` 原生轮子，JavDB / AVBase 使用行为兼容的 `requests` 回退；自定义来源 `fetch: cf` 使用标准浏览器请求模式，不保证覆盖所有 Cloudflare 站点；Jable 站方不提供剧照图集。
 - **人脸对焦策略**：自动对焦遵循上游规则（有码/普通厂牌默认标准右裁，可在影片详情页随时点击“人脸 / 封面焦点”手动检测或拖拽微调）。
 - **无自动更新**：内置桌面更新检查已关闭，新版本请前往 [Releases](https://github.com/zhao922-bot/OpenAver-Mobile/releases) 下载覆盖安装。
+- **下载范围** 仅使用有权保存的 HTTP(S) 文件或已结束的 HLS 点播列表。不支持直播录制和 DRM。选择重新封装时请预留源文件和输出文件所需的空间。
 - **非官方声明**：本项目为社区非官方 Android 移植版，与 OpenAver 上游作者无隶属或背书关系。
 
 ---
@@ -129,6 +132,7 @@ python tools/verify_python_sync.py \
 
 #### 签名与自动化发布
 - **CI 检查**：向 `main` 推送或提交 PR 时，`Build APK` workflow 自动运行 Flutter 测试、上游补丁同步校验、pytest、JS 语法检查、Android JVM 单测并产出未签名 `arm64-v8a` APK。
+- **模拟器测试** 同一次推送还会在 Android 15 的 x86_64 模拟器上用自制样片运行 `Android emulator smoke`。
 - **正式发布**：推送 `v*` tag 会触发 `Publish Android Release`，需在仓库 Secrets 配置 `ANDROID_KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`；本地构建可通过环境变量 `ANDROID_KEYSTORE_PATH` 等传入签名信息。
 
 </details>
@@ -138,4 +142,4 @@ python tools/verify_python_sync.py \
 ## 📄 致谢与许可证
 
 感谢 [slive777/OpenAver](https://github.com/slive777/OpenAver) 原项目及其贡献者。
-上游 OpenAver 与本仓库所有改动均基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+OpenAver 项目代码采用 [MIT License](LICENSE)。随包分发的第三方组件沿用各自的许可证。HLS 重新封装组件使用 FFmpeg 9.1，详见 [构建与替换说明](app/remux/README.md)、[组件声明](app/src/main/assets/licenses/FFmpeg-NOTICE.txt) 和 [LGPL 2.1](app/src/main/assets/licenses/FFmpeg-LGPL-2.1.txt)。

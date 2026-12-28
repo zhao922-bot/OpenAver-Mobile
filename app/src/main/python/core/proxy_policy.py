@@ -108,11 +108,28 @@ def proxy_kwargs(
     return {'proxies': {'http': addr, 'https': addr}}
 
 
-class _ProxiedSession(requests.Session):
+class _SourceSession(requests.Session):
+    """Apply the same source health policy with and without a proxy."""
+
+    def __init__(self, source_id=None):
+        super().__init__()
+        self._source_id = source_id
+
+    def request(self, method, url, **kwargs):
+        if not self._source_id:
+            return super().request(method, url, **kwargs)
+        from .scrapers import source_health
+
+        source_health.require(self._source_id)
+        response = super().request(method, url, **kwargs)
+        return source_health.observe_response(self._source_id, response, stream=kwargs.get('stream', False))
+
+
+class _ProxiedSession(_SourceSession):
     """每個 request 預設帶 `proxies=`；呼叫端自帶則尊重。"""
 
-    def __init__(self, proxies: dict):
-        super().__init__()
+    def __init__(self, proxies: dict, source_id=None):
+        super().__init__(source_id)
         self._policy_proxies = proxies
 
     def request(self, method, url, **kwargs):
@@ -149,8 +166,8 @@ def new_session(
 ) -> requests.Session:
     kwargs = proxy_kwargs('source_query', source_id=source_id, settings=settings)
     if not kwargs:
-        return _mount_retry(requests.Session())
-    return _mount_retry(_ProxiedSession(kwargs['proxies']))
+        return _mount_retry(_SourceSession(source_id))
+    return _mount_retry(_ProxiedSession(kwargs['proxies'], source_id))
 
 
 # ---------------------------------------------------------------------------

@@ -142,7 +142,9 @@ def group_rows(rows: List[T], fs_path_of: Callable[[T], str]) -> List['VideoGrou
         # 比對用 part **number** 而非 token 字面：`cd1` 與 `pt1` 字面不同但都是第 1 段，
         # 同樣是衝突（這條順手把 Codex 沒點名的同款漏洞一起堵掉）。
         part_numbers = [n for _, _, n in parsed]
-        if not all(tokens) or len(set(part_numbers)) != len(part_numbers):
+        identifiers = {str(getattr(r, 'number', '') or '').strip().upper() for r in members}
+        identifiers.discard('')
+        if not all(tokens) or len(set(part_numbers)) != len(part_numbers) or len(identifiers) > 1:
             for row in members:
                 groups.append(VideoGroup(members=[row], part_tokens=[]))
             continue

@@ -16,6 +16,8 @@ from core.database.alias import AliasRepository
 from core.logger import get_logger
 from core.proxy_policy import proxy_kwargs
 
+from core.scrapers.actress import diagnostics
+
 logger = get_logger(__name__)
 
 _BASE = "https://data.graphis.ne.jp/free/model/"
@@ -115,12 +117,14 @@ def _search_entries(query, timeout):
         resp = requests.get(f"https://graphis.ne.jp/monthly/?K={quote(query)}", headers=_UA,
                             timeout=timeout, **proxy_kwargs('actress'))
         resp.raise_for_status()
-    except requests.RequestException:
+    except requests.RequestException as exc:
+        diagnostics.network(exc)
         return None
     soup = BeautifulSoup(resp.text, 'html.parser')
     imgs = soup.select('div.gp-model-box ul li a img')
     names = [e.get_text(strip=True) for e in soup.select('li.name-jp span')]
     if len(imgs) != len(names):
+        diagnostics.page(resp.text)
         return None
     out = []
     for img, name in zip(imgs, names, strict=True):

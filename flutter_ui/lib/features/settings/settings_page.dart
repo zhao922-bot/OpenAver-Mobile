@@ -10,6 +10,9 @@ import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/native_bridge.dart';
 import '../shared/browse_dir_sheet.dart';
+import '../shared/openaver_image.dart';
+import '../shared/thumbnail_warmup.dart';
+import 'accent_picker.dart';
 import 'ai_backfill_bar.dart';
 import 'source_feedback.dart';
 
@@ -25,6 +28,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
   bool _saving = false;
   int _draftRevision = 0;
   int _savedRevision = 0;
+  // Legacy web configs may say 'light' even when native startup is 'dim'.
+  // Discard restores what was actually on screen before the draft.
+  AppThemeMode? _savedTheme;
+  String? _savedLocale;
   String? _error;
   String _activeSection = 'all';
 
@@ -135,7 +142,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     setState(() => _directoryAccess = access ?? const {});
   }
 
-  Future<void> _loadAll({bool syncUiPrefs = false}) async {
+  Future<void> _loadAll({bool syncUiPrefs = false, bool discard = false}) async {
     final strings = ref.read(stringsProvider);
     final revision = ++_loadRevision;
     setState(() {
@@ -154,23 +161,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
       final data = resp['data'];
       if (data is Map) {
         final decoded = jsonDecode(jsonEncode(data)) as Map<String, dynamic>;
+        ref.read(thumbnailWarmupProvider).configure(decoded['thumbnail_cache_enabled'] == true);
         final general = decoded['general'];
         if (general is Map) {
           final savedFont = (general['font_size'] ?? '').toString();
           if (savedFont.isNotEmpty) {
             ref.read(fontSizeProvider.notifier).setFontSize(savedFont);
           }
-          if (syncUiPrefs) {
-            final savedTheme = AppThemeMode.fromString(general['theme']?.toString());
+          if (syncUiPrefs || discard) {
+            final savedTheme = discard && _savedTheme != null
+                ? _savedTheme!
+                : AppThemeMode.fromString(general['theme']?.toString());
             ref.read(themeModeProvider.notifier).setTheme(savedTheme);
             NativeBridge.instance.syncNativeTheme(savedTheme.id);
-            final savedLocale = (general['locale'] ?? '').toString();
+            final savedAccent = parseAccent(general['accent_color']);
+            ref.read(accentColorProvider.notifier).setAccent(savedAccent);
+            unawaited(NativeBridge.instance.syncNativeAccent(accentHex(savedAccent)));
+            final savedLocale = discard && _savedLocale != null
+                ? _savedLocale!
+                : (general['locale'] ?? '').toString();
             if (AppStrings.supportedLocales.contains(savedLocale)) {
               ref.read(localeProvider.notifier).setLocale(savedLocale);
               NativeBridge.instance.syncUiLocale(savedLocale);
             }
           }
         }
+        _savedTheme = ref.read(themeModeProvider);
+        _savedLocale = ref.read(localeProvider);
         setState(() {
           _config = decoded;
           _applyMetatubeStatus(mtStatus, api);
@@ -236,12 +253,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     setState(() => _saving = true);
     try {
       final snapshot = jsonDecode(jsonEncode(_config)) as Map<String, dynamic>;
+      final activeTheme = ref.read(themeModeProvider);
+      final activeLocale = ref.read(localeProvider);
       final resp = await api.dio.put<dynamic>('/api/config', data: snapshot);
       final body = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : const <String, dynamic>{};
       final saved = resp.statusCode == 200 && body['success'] == true;
-      if (saved) refresh();
+      if (saved) {
+        refresh();
+        _savedTheme = activeTheme;
+        _savedLocale = activeLocale;
+        unawaited(NativeBridge.instance.syncNativeTheme(activeTheme.id));
+        final accent = parseAccent(snapshot['general']?['accent_color']);
+        unawaited(NativeBridge.instance.syncNativeAccent(accentHex(accent)));
+      }
       if (!mounted || ref.read(apiClientProvider) != api) return;
       if (saved) {
+        ref.read(thumbnailWarmupProvider).configure(snapshot['thumbnail_cache_enabled'] == true);
         if (_draftRevision == revision) {
           _savedRevision = revision;
           _toast(strings.saved);
@@ -262,7 +289,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     _markDirty(() {
       _section('general')['theme'] = mode.id;
     });
-    await NativeBridge.instance.syncNativeTheme(mode.id);
+    await NativeBridge.instance.syncNativeTheme(mode.id, preview: true);
   }
 
   Future<void> _applyLocale(String locale) async {
@@ -505,7 +532,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
       child: Text(
         [provider['id'], label, ?checked].join(' · '),
         style: TextStyle(color: !available || retryable ? palette.warning :
-            checked == null ? palette.textMuted : palette.success),
+            checked == null ? palette.textMuted : palette.accent),
       ),
     );
   }
@@ -1052,7 +1079,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
       final resp = await api.dio.post<dynamic>('/api/database/import', data: form);
       final body = resp.data is Map ? Map<String, dynamic>.from(resp.data as Map) : const <String, dynamic>{};
       final restored = resp.statusCode == 200 && body['ok'] == true;
-      if (restored) refresh();
+      if (restored && refresh()) {
+        unawaited(NativeBridge.instance.saveGalleryRevision(OpenAverNetworkImage.refreshGallery(api)));
+      }
       if (!mounted || ref.read(apiClientProvider) != api) return;
       if (restored) {
         _toast(strings.restoreDone);
@@ -1102,6 +1131,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     final api = ref.read(apiClientProvider);
     final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
+      await ref.read(thumbnailWarmupProvider).clear();
+      if (!mounted || ref.read(apiClientProvider) != api) return;
       final resp = await api.postJson('/api/gallery/thumb/clear');
       if (mounted && ref.read(apiClientProvider) != api) return;
       if (resp['cleared'] != true || resp['success'] == false) {
@@ -1109,6 +1140,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
         return;
       }
       if (!refresh()) return;
+      unawaited(NativeBridge.instance.saveGalleryRevision(OpenAverNetworkImage.refreshGallery(api)));
       PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
       if (mounted && ref.read(apiClientProvider) == api) _toast(strings.thumbCacheCleared);
@@ -1130,6 +1162,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     final palette = OpenAverPalette.of(context);
     final strings = ref.watch(stringsProvider);
     final activeTheme = ref.watch(themeModeProvider);
+    final selectedAccent = ref.watch(accentColorProvider);
     final activeLocale = ref.watch(localeProvider);
     final boot = ref.watch(bootstrapProvider);
     ref.listen(apiClientProvider, (_, _) {
@@ -1274,6 +1307,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                             Text(strings.themeTitle, style: const TextStyle(fontWeight: FontWeight.w600)),
                             const SizedBox(height: 8),
                             SegmentedButton<AppThemeMode>(
+                              expandedInsets: EdgeInsets.zero,
+                              showSelectedIcon: false,
                               segments: [
                                 ButtonSegment(value: AppThemeMode.dim, label: Text(strings.themeDim)),
                                 ButtonSegment(value: AppThemeMode.dark, label: Text(strings.themeDark)),
@@ -1283,22 +1318,45 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                               onSelectionChanged: (v) => _applyTheme(v.first),
                             ),
                             const SizedBox(height: 14),
+                            AccentPicker(
+                              strings: strings,
+                              selected: selectedAccent,
+                              defaultColor: basePalette(activeTheme).accent,
+                              onChanged: (color) {
+                                if (selectedAccent == color) return;
+                                ref.read(accentColorProvider.notifier).setAccent(color);
+                                _markDirty(() => general['accent_color'] = accentHex(color));
+                              },
+                            ),
+                            const SizedBox(height: 14),
                             Text(strings.languageTitle, style: const TextStyle(fontWeight: FontWeight.w600)),
                             const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              children: AppStrings.supportedLocales.map((loc) {
-                                return ChoiceChip(
-                                  label: Text(loc),
-                                  selected: activeLocale == loc,
-                                  onSelected: (_) => _applyLocale(loc),
-                                );
-                              }).toList(),
+                            SegmentedButton<String>(
+                              expandedInsets: EdgeInsets.zero,
+                              showSelectedIcon: false,
+                              style: const ButtonStyle(
+                                padding: WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 3)),
+                                textStyle: WidgetStatePropertyAll(
+                                  TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              segments: [
+                                for (final locale in AppStrings.supportedLocales)
+                                  ButtonSegment(
+                                    value: locale,
+                                    label: Text(AppStrings(locale).languageShortName),
+                                    tooltip: AppStrings(locale).languageName,
+                                  ),
+                              ],
+                              selected: {activeLocale},
+                              onSelectionChanged: (v) => _applyLocale(v.first),
                             ),
                             const SizedBox(height: 14),
                             Text(strings.fontSizeTitle, style: const TextStyle(fontWeight: FontWeight.w600)),
                             const SizedBox(height: 8),
                             SegmentedButton<String>(
+                              expandedInsets: EdgeInsets.zero,
+                              showSelectedIcon: false,
                               segments: const [
                                 ButtonSegment(value: 'xs', label: Text('XS')),
                                 ButtonSegment(value: 'sm', label: Text('S')),
@@ -1341,15 +1399,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                         children: [
                           ListTile(
                             leading: Icon(
-                              storageGranted ? Icons.verified_user_outlined : Icons.warning_amber_rounded,
-                              color: storageGranted ? palette.success : palette.warning,
+                              storageGranted || _permissionsPending
+                                  ? Icons.verified_user_outlined
+                                  : Icons.warning_amber_rounded,
+                              color: storageGranted || _permissionsPending ? palette.accent : palette.warning,
                             ),
                             title: Text(strings.storagePermissionTitle),
                             subtitle: Text(_permissionsPending ? strings.checkingAccess : switch (_storageGranted) {
                               true => strings.granted,
                               false => strings.notGranted,
                               null => strings.folderAccess(null),
-                            }),
+                            }, style: TextStyle(color: _permissionsPending ? palette.textMuted :
+                                storageGranted ? palette.accent : palette.warning)),
                             trailing: TextButton(
                               onPressed: () async {
                                 await NativeBridge.instance.openStoragePermission();
@@ -1371,7 +1432,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                                   Text(strings.folderAccess(null))
                                 else if (_treeInfo.saved) ...[
                                   Text(_treeInfo.description),
-                                  Text(_treeInfo.granted ? strings.granted : strings.notGranted),
+                                  Text(_treeInfo.granted ? strings.granted : strings.notGranted,
+                                      style: TextStyle(color: _treeInfo.granted ? palette.accent : palette.warning)),
                                 ] else
                                   Text(strings.safNotConfigured),
                                 Wrap(
@@ -1423,7 +1485,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                                       Text(
                                         _directoryAccess == null ? strings.checkingAccess : strings.folderAccess(access),
                                         style: TextStyle(color: switch (access) {
-                                          'direct' || 'saf' => palette.success,
+                                          'direct' || 'saf' => palette.accent,
                                           'unavailable' => palette.danger,
                                           _ => _directoryAccess == null ? palette.textMuted : palette.warning,
                                         }),
@@ -1793,7 +1855,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                                     Text(
                                       probeState.summary(strings),
                                       style: TextStyle(color: switch (probeState.state) {
-                                        'ok' => palette.success,
+                                        'ok' => palette.accent,
                                         'reachable' => palette.accent,
                                         'unverified' => palette.warning,
                                         'skipped' => palette.textMuted,
@@ -2415,7 +2477,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                           ),
                           const Divider(height: 1),
                           ListTile(
-                            leading: Icon(Icons.web_rounded, color: palette.blue),
+                            leading: Icon(Icons.web_rounded, color: palette.accent),
                             title: Text(strings.switchClassicWebTitle),
                             subtitle: Text(strings.switchClassicWebSub),
                             onTap: () => NativeBridge.instance.switchToClassicWeb(path: '/settings'),
@@ -2437,17 +2499,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                 ),
                 child: OverflowBar(
                   alignment: MainAxisAlignment.spaceBetween,
-                  overflowAlignment: OverflowBarAlignment.start,
+                  overflowAlignment: OverflowBarAlignment.end,
                   spacing: 12,
-                  overflowSpacing: 4,
+                  overflowSpacing: 6,
                   children: [
-                    Text(strings.unsavedChanges, style: TextStyle(color: palette.warning, fontWeight: FontWeight.w600)),
+                    Text(strings.unsavedChanges, style: TextStyle(
+                      color: palette.textSecondary, fontSize: 13, fontWeight: FontWeight.w500,
+                    )),
                     Wrap(
+                      alignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       spacing: 8,
                       runSpacing: 4,
                       children: [
                         TextButton(
-                          onPressed: _saving ? null : () => _loadAll(syncUiPrefs: true),
+                          onPressed: _saving ? null : () => _loadAll(discard: true),
                           child: Text(strings.discardChanges),
                         ),
                         FilledButton.icon(
@@ -2580,6 +2646,7 @@ class _SettingsDropdown extends StatelessWidget {
   Widget build(BuildContext context) => _SettingsField(
         label: label,
         child: DropdownButtonFormField<String>(
+          iconEnabledColor: OpenAverPalette.of(context).accent,
           initialValue: initialValue,
           decoration: _settingsInputDecoration,
           isExpanded: true,
@@ -2599,14 +2666,27 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
-      child: Text(
-        title,
-        style: TextStyle(
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-          color: palette.textSecondary,
-        ),
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 7),
+      child: Row(
+        children: [
+          Container(
+            width: 4,
+            height: 15,
+            decoration: BoxDecoration(
+              color: palette.accent,
+              borderRadius: BorderRadius.circular(3),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: Text(
+            title,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w700,
+              color: palette.textPrimary,
+            ),
+          )),
+        ],
       ),
     );
   }
@@ -2716,7 +2796,7 @@ class _AiStatusBanner extends StatelessWidget {
         message!,
         style: TextStyle(
           fontSize: 12,
-          color: ok ? palette.success : palette.danger,
+          color: ok ? palette.accent : palette.danger,
         ),
       ),
     );

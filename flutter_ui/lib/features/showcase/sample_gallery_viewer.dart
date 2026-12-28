@@ -1,3 +1,4 @@
+import '../../core/app_theme.dart';
 import 'package:flutter/material.dart';
 import '../../core/api_client.dart';
 import '../shared/openaver_image.dart';
@@ -65,7 +66,7 @@ class _SampleGalleryViewerState extends State<SampleGalleryViewer> {
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                     decoration: BoxDecoration(
-                      color: Colors.black54,
+                      color: Colors.black87,
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
@@ -76,8 +77,8 @@ class _SampleGalleryViewerState extends State<SampleGalleryViewer> {
                   const Spacer(),
                   IconButton.filled(
                     style: IconButton.styleFrom(
-                      backgroundColor: Colors.black54,
-                      foregroundColor: Colors.white,
+                      backgroundColor: Colors.black87,
+                      foregroundColor: OpenAverPalette.of(context).overVideo,
                     ),
                     icon: const Icon(Icons.close_rounded),
                     onPressed: () => Navigator.of(context).pop(),

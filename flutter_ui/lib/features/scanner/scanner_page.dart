@@ -8,11 +8,17 @@ import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/name_check_strings.dart';
 import '../../core/native_bridge.dart';
+import '../../core/rating_audit_page.dart';
+import '../../core/rating_audit_strings.dart';
 import '../settings/ai_backfill_bar.dart';
+import '../shared/openaver_image.dart';
+import '../shared/thumbnail_warmup.dart';
 import '../shared/prompt_dialog.dart';
 import '../task_center/task_center.dart';
 import 'metadata_source_sheet.dart';
+import 'name_check_page.dart';
 
 class ScannerPage extends ConsumerStatefulWidget {
   const ScannerPage({super.key});
@@ -167,6 +173,10 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       offerRetry();
     }
 
+    final warmup = ref.read(thumbnailWarmupProvider);
+    var artworkUpdated = false;
+    final changesLibrary = kind == TaskKind.scan || kind == TaskKind.metadataBackfill;
+    final releaseIdle = changesLibrary ? warmup.pause() : null;
     try {
       await for (final event in api.streamSse(
         path,
@@ -205,6 +215,11 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           }
           var doneLine = msg;
           final skipped = _taskInt(summary['skipped']) ?? 0;
+          final savedFields = summary['fields_filled'];
+          if (kind == TaskKind.metadataBackfill && savedFields is Map) {
+            artworkUpdated = (_taskInt(savedFields['cover']) ?? 0) > 0 ||
+                (_taskInt(savedFields['samples']) ?? 0) > 0;
+          }
           final success = _taskInt(summary['success']);
           var allFailed = false;
           if (!cancelled && kind == TaskKind.metadataBackfill) {
@@ -338,6 +353,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         );
       }
       keepAlive.release();
+      releaseIdle?.call();
       if (mounted) {
         setState(() {
           _centerJob = null;
@@ -345,10 +361,14 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         });
         center.actionsChanged();
         _loadStats();
-        ref.read(libraryRevisionProvider.notifier).bump();
-        if (kind == TaskKind.scan && job?.status == TaskStatus.succeeded) {
-          unawaited(AiBackfillTask.refreshKnown(api));
+        final scanned = kind == TaskKind.scan && job?.status == TaskStatus.succeeded;
+        if ((scanned || artworkUpdated) && ref.read(apiClientProvider) == api) {
+          final revision = OpenAverNetworkImage.refreshGallery(api);
+          unawaited(NativeBridge.instance.saveGalleryRevision(revision));
+          warmup.afterScan();
+          if (scanned) unawaited(AiBackfillTask.refreshKnown(api));
         }
+        ref.read(libraryRevisionProvider.notifier).bump();
       }
     }
   }
@@ -963,70 +983,98 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               onTap: _runningTask ? null : _openMetadataSources,
             ),
             _BackfillTile(
-              icon: Icons.g_translate_rounded,
-              title: strings.translatePendingPlots,
-              onTap: _runningTask || _loadingTranslation ? null : _translatePendingPlots,
-            ),
-            _BackfillTile(
-              icon: Icons.translate_rounded,
-              title: strings.backfillTitles,
+              key: const Key('check-original-names'),
+              icon: Icons.find_in_page_outlined,
+              title: strings.nameText('heading'),
+              subtitle: strings.nameText('hint'),
               onTap: _runningTask
                   ? null
-                  : () => _runSseTask(
-                        label: strings.backfillTitles,
-                        path: '/api/gallery/backfill-titles',
-                        method: 'POST',
+                  : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute(builder: (_) => const NameCheckPage()),
                       ),
             ),
-            _BackfillTile(
-              icon: Icons.image_outlined,
-              title: strings.backfillJellyfin,
-              subtitle: strings.backfillJellyfinDesc,
-              onTap: _runningTask
-                  ? null
-                  : () => _runSseTask(label: strings.backfillJellyfin, path: '/api/gallery/jellyfin-update'),
-            ),
-
-            const SizedBox(height: 14),
-            ExpansionTile(
-              key: const PageStorageKey('scannerMaintenance'),
-              title: Text(strings.advancedMaintenance, style: const TextStyle(fontWeight: FontWeight.w700)),
+            // Keep maintenance actions together for keyboard and accessibility focus.
+            Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
                 _BackfillTile(
-                  icon: Icons.sell_outlined,
-                  title: strings.batchTagSourceTitle,
-                  subtitle: strings.batchTagSourceDesc,
-                  onTap: _runningTask ? null : _openTagSourceSheet,
+                  key: const Key('check-nfo-ratings'),
+                  icon: Icons.star_border_rounded,
+                  title: strings.ratingAuditText('heading'),
+                  subtitle: strings.ratingAuditText('hint'),
+                  onTap: _runningTask
+                      ? null
+                      : () => Navigator.of(context).push<void>(
+                            MaterialPageRoute(builder: (_) => const RatingAuditPage()),
+                          ),
                 ),
                 _BackfillTile(
-                  icon: Icons.drive_file_rename_outline_rounded,
-                  title: strings.renameNormalize,
-                  subtitle: strings.renameNormalizeDesc,
-                  onTap: _runningTask ? null : _openRenameSheet,
+                  icon: Icons.g_translate_rounded,
+                  title: strings.translatePendingPlots,
+                  onTap: _runningTask || _loadingTranslation ? null : _translatePendingPlots,
                 ),
                 _BackfillTile(
-                  icon: Icons.health_and_safety_outlined,
-                  title: strings.collectionAnalysis,
-                  subtitle: strings.collectionAnalysis,
-                  onTap: _runningTask ? null : _openCollectionAnalysisSheet,
+                  icon: Icons.translate_rounded,
+                  title: strings.backfillTitles,
+                  onTap: _runningTask
+                      ? null
+                      : () => _runSseTask(
+                            label: strings.backfillTitles,
+                            path: '/api/gallery/backfill-titles',
+                            method: 'POST',
+                          ),
                 ),
                 _BackfillTile(
-                  icon: Icons.face_retouching_natural_outlined,
-                  title: strings.actressAliasesManage,
-                  subtitle: strings.actressAliasesManage,
-                  onTap: _runningTask ? null : () => _openAliasManager(actressMode: true),
+                  icon: Icons.image_outlined,
+                  title: strings.backfillJellyfin,
+                  subtitle: strings.backfillJellyfinDesc,
+                  onTap: _runningTask
+                      ? null
+                      : () => _runSseTask(label: strings.backfillJellyfin, path: '/api/gallery/jellyfin-update'),
                 ),
-                _BackfillTile(
-                  icon: Icons.label_outline_rounded,
-                  title: strings.tagAliasesManage,
-                  subtitle: strings.tagAliasesManage,
-                  onTap: _runningTask ? null : () => _openAliasManager(actressMode: false),
-                ),
-                _BackfillTile(
-                  icon: Icons.delete_sweep_outlined,
-                  title: strings.clearCache,
-                  subtitle: strings.clearCacheDesc,
-                  onTap: _runningTask ? null : _confirmClearCache,
+
+                const SizedBox(height: 14),
+                ExpansionTile(
+                  key: const PageStorageKey('scannerMaintenance'),
+                  title: Text(strings.advancedMaintenance, style: const TextStyle(fontWeight: FontWeight.w700)),
+                  children: [
+                    _BackfillTile(
+                      icon: Icons.sell_outlined,
+                      title: strings.batchTagSourceTitle,
+                      subtitle: strings.batchTagSourceDesc,
+                      onTap: _runningTask ? null : _openTagSourceSheet,
+                    ),
+                    _BackfillTile(
+                      icon: Icons.drive_file_rename_outline_rounded,
+                      title: strings.renameNormalize,
+                      subtitle: strings.renameNormalizeDesc,
+                      onTap: _runningTask ? null : _openRenameSheet,
+                    ),
+                    _BackfillTile(
+                      icon: Icons.health_and_safety_outlined,
+                      title: strings.collectionAnalysis,
+                      subtitle: strings.collectionAnalysis,
+                      onTap: _runningTask ? null : _openCollectionAnalysisSheet,
+                    ),
+                    _BackfillTile(
+                      icon: Icons.face_retouching_natural_outlined,
+                      title: strings.actressAliasesManage,
+                      subtitle: strings.actressAliasesManage,
+                      onTap: _runningTask ? null : () => _openAliasManager(actressMode: true),
+                    ),
+                    _BackfillTile(
+                      icon: Icons.label_outline_rounded,
+                      title: strings.tagAliasesManage,
+                      subtitle: strings.tagAliasesManage,
+                      onTap: _runningTask ? null : () => _openAliasManager(actressMode: false),
+                    ),
+                    _BackfillTile(
+                      icon: Icons.delete_sweep_outlined,
+                      title: strings.clearCache,
+                      subtitle: strings.clearCacheDesc,
+                      onTap: _runningTask ? null : _confirmClearCache,
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1169,6 +1217,7 @@ class _TagSourceSheetState extends State<_TagSourceSheet> {
 
 class _BackfillTile extends StatelessWidget {
   const _BackfillTile({
+    super.key,
     required this.icon,
     required this.title,
     this.subtitle,

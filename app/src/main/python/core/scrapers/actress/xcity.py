@@ -8,6 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from core.logger import get_logger
+from core.scrapers.actress import diagnostics
 from core.proxy_policy import proxy_kwargs
 
 
@@ -124,19 +125,31 @@ def scrape_xcity(name: str) -> Optional[Dict]:
     """Fetch an exact xcity match and return its parsed profile, or None."""
     search_url = f"https://xcity.jp/idol/?genre=%2Fidol%2F&q={quote(name)}&sg=idol"
     try:
-        search = requests.get(search_url, headers=HEADERS, timeout=15, **proxy_kwargs('actress'))
+        # The public search page initializes this preference before a redirect.
+        search = requests.get(
+            search_url, headers=HEADERS, cookies={"xcity_js": "1"}, timeout=15,
+            **proxy_kwargs('actress'),
+        )
         if search.status_code != 200:
+            diagnostics.http(search.status_code)
             return None
         actress_id = _find_exact_match(search.text, name)
         if actress_id is None:
+            known = re.search(r'detail/\d+/|該当|見つかりません|0\s*件', search.text)
+            diagnostics.page(search.text, 'not_found' if known else 'layout')
             return None
         detail = requests.get(
             f"https://xcity.jp/idol/detail/{actress_id}/", headers=HEADERS, timeout=15,
             **proxy_kwargs('actress'),
         )
         if detail.status_code != 200:
+            diagnostics.http(detail.status_code)
             return None
-        return _parse_xcity_detail_html(detail.text, name)
-    except requests.RequestException:
-        logger.exception("[xcity] Request failed for %s", name)
+        profile = _parse_xcity_detail_html(detail.text, name)
+        if not profile:
+            diagnostics.page(detail.text)
+        return profile
+    except requests.RequestException as exc:
+        diagnostics.network(exc)
+        logger.warning("[xcity] Request failed (%s)", type(exc).__name__)
         return None

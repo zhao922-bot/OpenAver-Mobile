@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../downloads/downloads.dart';
 import 'task_center.dart';
 
 class TaskCenterPage extends ConsumerWidget {
@@ -13,6 +14,7 @@ class TaskCenterPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final strings = ref.watch(stringsProvider);
     final center = TaskCenter.forApi(ref.watch(apiClientProvider));
+    final hasDownloads = ref.watch(downloadsProvider.select((jobs) => jobs.isNotEmpty));
 
     return Scaffold(
       appBar: AppBar(title: Text(strings.taskCenterTitle)),
@@ -26,13 +28,17 @@ class TaskCenterPage extends ConsumerWidget {
               listenable: center,
               builder: (context, _) {
                 final jobs = center.jobs;
-                if (jobs.isEmpty) return _EmptyTasks(strings: strings);
+                if (jobs.isEmpty && !hasDownloads) return _EmptyTasks(strings: strings);
 
                 final active = jobs.where((job) => job.isActive).toList();
                 final recent = jobs.where((job) => !job.isActive).toList();
                 return ListView(
                   padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
                   children: [
+                    if (hasDownloads) ...[
+                      const DownloadShortcut(),
+                      const SizedBox(height: 16),
+                    ],
                     if (active.isNotEmpty) ...[
                       _SectionHeading(title: strings.taskCenterCurrent),
                       for (final job in active) _taskCard(job, strings),
@@ -73,7 +79,7 @@ class _EmptyTasks extends StatelessWidget {
             Icon(
               Icons.task_alt_rounded,
               size: 36,
-              color: palette.textSecondary,
+              color: palette.accent,
             ),
             const SizedBox(height: 12),
             Text(strings.taskCenterEmpty, textAlign: TextAlign.center),
@@ -172,7 +178,7 @@ class _TaskCardState extends State<_TaskCard> {
     final statusColor = switch (job.status) {
       TaskStatus.running || TaskStatus.starting => palette.accent,
       TaskStatus.succeeded when job.failureCount > 0 => palette.warning,
-      TaskStatus.succeeded => palette.success,
+      TaskStatus.succeeded => palette.accent,
       TaskStatus.failed => palette.danger,
       TaskStatus.cancelling ||
       TaskStatus.stopped ||
@@ -224,7 +230,7 @@ class _TaskCardState extends State<_TaskCard> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(icon, size: 22, color: palette.textSecondary),
+                    Icon(icon, size: 22, color: palette.accent),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(title, style: theme.textTheme.titleMedium),

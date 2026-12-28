@@ -5,13 +5,20 @@ from typing import Optional
 from core.logger import get_logger
 
 logger = get_logger(__name__)
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 from .base import BaseScraper
+from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress
-import requests
 from .utils import DEFAULT_HEADERS, get_html, post_html, rate_limit
 from core.source_probe import ProbePlan, ProbeTarget
+
+
+def _catalogue_key(value):
+    # Site IDs can use a zero-padded serial. Do not drop the maker or a
+    # trailing edition marker when comparing a search hit with its detail.
+    code = re.sub(r'[-_ ]', '', value.strip().upper())
+    return re.sub(r'^([A-Z]+)0+(?=\d)', r'\1', code)
 
 
 def _force_https(url: str) -> str:
@@ -48,7 +55,9 @@ class JAV321Scraper(BaseScraper):
     def probe_plan(self, timeout):
         """測試連線：與真搜尋同一個 POST 入口（post_html 吞狀態碼，所以這裡自己發）。"""
         def send():
-            return requests.post(self.SEARCH_URL, data={'sn': self.SAMPLE_NUMBER}, headers=DEFAULT_HEADERS, timeout=timeout, stream=True, **self._proxy_kwargs())
+            with self._new_session() as session:
+                return session.post(self.SEARCH_URL, data={'sn': self.SAMPLE_NUMBER},
+                                    headers=DEFAULT_HEADERS, timeout=timeout, stream=True)
         return ProbePlan([ProbeTarget('www.jav321.com', send, ok_404=True)])
 
     def _get_source_name(self) -> str:
@@ -72,7 +81,8 @@ class JAV321Scraper(BaseScraper):
         try:
             # POST 搜尋
             search_url = self.SEARCH_URL
-            html = post_html(search_url, data={'sn': number}, timeout=self.config.timeout, **self._proxy_kwargs())
+            html = post_html(search_url, data={'sn': number}, timeout=self.config.timeout,
+                             source_id=self.source_name, **self._proxy_kwargs())
 
             if not html:
                 return None
@@ -89,7 +99,10 @@ class JAV321Scraper(BaseScraper):
                     return None
 
                 detail_url = urljoin('https://www.jav321.com', str(link.get('href')))
-                dh = get_html(detail_url, timeout=self.config.timeout, **self._proxy_kwargs())
+                if urlsplit(detail_url).netloc != 'www.jav321.com' or urlsplit(detail_url).scheme != 'https':
+                    return None
+                dh = get_html(detail_url, timeout=self.config.timeout, source_id=self.source_name,
+                              **self._proxy_kwargs())
                 detail_html = dh if dh else ""
                 
                 if not detail_html:
@@ -134,9 +147,9 @@ class JAV321Scraper(BaseScraper):
 
             # 標籤
             tags = []
-            for a in soup.select('a[href*="/genre/"]'):
+            for a in soup.select('.col-md-9 a[href*="/genre/"], .col-md-9 a[href*="/genres/"]'):
                 tag = a.get_text(strip=True)
-                if tag:
+                if tag and tag not in tags:
                     tags.append(tag)
 
             # 補齊欄位：maker、duration、series（從 .col-md-9 解析）
@@ -152,6 +165,15 @@ class JAV321Scraper(BaseScraper):
                     if label == 'メーカー':
                         a_tag = _find_next_a_before_next_b(b)
                         maker = a_tag.get_text(strip=True) if a_tag else ''
+                    elif label.rstrip('：:') in ('品番', '番号'):
+                        parts = []
+                        for node in b.next_siblings:
+                            if node.name in ('br', 'b'):
+                                break
+                            parts.append(node.get_text(strip=True) if node.name else str(node))
+                        text = ''.join(parts).strip(' :：\r\n\t')
+                        if text and _catalogue_key(text) != _catalogue_key(number):
+                            return None
                     elif label == '収録時間':
                         sibling = b.next_sibling
                         if sibling:
@@ -221,6 +243,8 @@ class JAV321Scraper(BaseScraper):
 
             return video
 
+        except (SourceBlocked, SourceUnreachable):
+            raise
         except Exception as e:
             logger.warning(f"JAV321 search failed for {number}: {e}")
             return None
@@ -238,7 +262,8 @@ class JAV321Scraper(BaseScraper):
         """
         try:
             search_url = 'https://www.jav321.com/search'
-            html = post_html(search_url, data={'sn': keyword}, timeout=self.config.timeout, **self._proxy_kwargs())
+            html = post_html(search_url, data={'sn': keyword}, timeout=self.config.timeout,
+                             source_id=self.source_name, **self._proxy_kwargs())
 
             if not html:
                 return []

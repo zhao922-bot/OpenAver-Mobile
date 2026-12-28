@@ -8,9 +8,12 @@ import '../../core/models/search_models.dart';
 import '../../core/models/video_item.dart';
 import '../../core/native_bridge.dart';
 import '../player/builtin_player_page.dart';
+import '../downloads/downloads.dart';
+import '../shared/detail_layout.dart';
 import '../shared/openaver_image.dart';
 import '../showcase/sample_gallery_viewer.dart';
 import '../showcase/video_detail_sheet.dart';
+import 'search_cover.dart';
 
 class SearchResultDetailPage extends ConsumerStatefulWidget {
   const SearchResultDetailPage({
@@ -119,7 +122,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
     try {
       final resp = await api.getJson(
         '/api/showcase/video',
-        queryParameters: {'path': local.primaryPath},
+        queryParameters: {'path': local.primaryPath, 'mobile_view': true},
       );
       if (!mounted || !ownsLookup()) return;
       if (resp['success'] == true && resp['video'] is Map) {
@@ -172,12 +175,6 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
     }
   }
 
-  String _proxyImage(String raw) {
-    if (raw.isEmpty) return '';
-    if (raw.startsWith('/api/')) return raw;
-    return '/api/proxy-image?url=${Uri.encodeQueryComponent(raw)}';
-  }
-
   @override
   Widget build(BuildContext context) {
     final api = ref.watch(apiClientProvider);
@@ -206,8 +203,8 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
           final local = widget.localStatus[number];
           final saved = _wishlisted.contains(item.number.toUpperCase());
           final translated = _translatedTitles[item.number] ?? item.translatedTitle;
-          final coverUrl = _proxyImage(item.cover);
-          final sampleProxies = item.sampleImages.map(_proxyImage).where((u) => u.isNotEmpty).toList();
+          final coverUrl = proxySearchImage(item.cover);
+          final sampleProxies = item.sampleImages.map(proxySearchImage).where((u) => u.isNotEmpty).toList();
           final gallery = [if (coverUrl.isNotEmpty) coverUrl, ...sampleProxies];
 
           return ListView(
@@ -230,44 +227,37 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
                   borderRadius: BorderRadius.circular(14),
                   child: AspectRatio(
                     aspectRatio: 16 / 10,
-                    child: OpenAverNetworkImage(
-                      api: api,
-                      url: coverUrl,
-                      errorIcon: Icons.movie_outlined,
-                    ),
+                    child: SearchCover(api: api, item: item, detail: true),
                   ),
                 ),
               ),
               const SizedBox(height: 14),
-              Row(
+              Wrap(
+                spacing: 8, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   if (item.number.isNotEmpty)
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                       decoration: BoxDecoration(
-                        color: palette.accent.withValues(alpha: 0.16),
+                        color: Theme.of(context).colorScheme.primaryContainer,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
                         item.number,
-                        style: TextStyle(fontWeight: FontWeight.w700, color: palette.accent),
+                        style: TextStyle(fontWeight: FontWeight.w700, color: Theme.of(context).colorScheme.onPrimaryContainer),
                       ),
                     ),
-                  if (item.source.isNotEmpty) ...[
-                    const SizedBox(width: 8),
-                    Chip(label: Text(item.source)),
-                  ],
-                  const Spacer(),
+                  if (item.source.isNotEmpty) Chip(label: Text(item.source)),
                   if (local?.exists == true)
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                       decoration: BoxDecoration(
-                        color: palette.success.withValues(alpha: 0.16),
+                        color: Theme.of(context).colorScheme.primaryContainer,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Text(
                         strings.inLibraryBadge,
-                        style: TextStyle(color: palette.success, fontSize: 12, fontWeight: FontWeight.w600),
+                        style: TextStyle(color: Theme.of(context).colorScheme.onPrimaryContainer, fontSize: 12, fontWeight: FontWeight.w600),
                       ),
                     ),
                 ],
@@ -287,9 +277,7 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
                 Text(item.title, style: TextStyle(fontSize: 12.5, color: palette.textMuted)),
               ],
               const SizedBox(height: 10),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
+              DetailActions(
                 children: [
                   if (local?.exists == true) ...[
                     FilledButton.icon(
@@ -333,47 +321,43 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
                       icon: const Icon(Icons.library_books_outlined, size: 18),
                       label: Text(strings.viewInLibrary),
                     ),
-                  ] else
+                  ] else ...[
                     FilledButton.icon(
+                      onPressed: () => openDownload(context, item: item),
+                      icon: const Icon(Icons.download_rounded, size: 20),
+                      label: Text(strings.dl('direct'), textAlign: TextAlign.center),
+                    ),
+                    OutlinedButton.icon(
                       onPressed: () => _toggleBookmark(item),
                       icon: Icon(saved ? Icons.bookmark_rounded : Icons.bookmark_add_outlined),
                       label: Text(saved ? strings.wishlisted : strings.addWishlist),
                     ),
-                  ActionChip(
-                    avatar: _translating
+                  ],
+                  OutlinedButton.icon(
+                    icon: _translating
                         ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.translate_rounded, size: 16),
                     label: Text(strings.translateAi),
                     onPressed: _translating ? null : () => _translateTitle(item),
                   ),
                   if (item.url.isNotEmpty)
-                    ActionChip(
-                      avatar: const Icon(Icons.public_rounded, size: 16),
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.public_rounded, size: 16),
                       label: Text(strings.openOriginalUrl),
                       onPressed: () => NativeBridge.instance.openExternalUrl(item.url),
                     ),
                 ],
               ),
               const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: palette.surface,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: palette.stroke),
-                ),
-                child: Wrap(
-                  spacing: 14,
-                  runSpacing: 6,
-                  children: [
-                    if (item.date.isNotEmpty) _InfoPair(label: strings.releaseLabel, value: item.date),
-                    if (item.duration != null) _InfoPair(label: strings.durationLabel, value: '${item.duration} min'),
-                    if (item.maker.isNotEmpty) _InfoPair(label: strings.makerLabel, value: item.maker),
-                    if (item.director.isNotEmpty) _InfoPair(label: strings.directorLabel, value: item.director),
-                    if (item.series.isNotEmpty) _InfoPair(label: strings.seriesLabel, value: item.series),
-                    if (item.label.isNotEmpty) _InfoPair(label: strings.labelLabel, value: item.label),
-                  ],
-                ),
+              DetailMetadata(
+                entries: [
+                  if (item.date.isNotEmpty) DetailEntry(strings.releaseLabel, item.date),
+                  if (item.duration != null) DetailEntry(strings.durationLabel, '${item.duration} min'),
+                  if (item.maker.isNotEmpty) DetailEntry(strings.makerLabel, item.maker),
+                  if (item.director.isNotEmpty) DetailEntry(strings.directorLabel, item.director),
+                  if (item.series.isNotEmpty) DetailEntry(strings.seriesLabel, item.series),
+                  if (item.label.isNotEmpty) DetailEntry(strings.labelLabel, item.label),
+                ],
               ),
               if (item.actors.isNotEmpty) ...[
                 const SizedBox(height: 14),
@@ -450,27 +434,6 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
             ],
           );
         },
-      ),
-    );
-  }
-}
-
-class _InfoPair extends StatelessWidget {
-  const _InfoPair({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = OpenAverPalette.of(context);
-    return RichText(
-      text: TextSpan(
-        style: TextStyle(fontSize: 12, color: palette.textSecondary),
-        children: [
-          TextSpan(text: '$label: ', style: TextStyle(color: palette.textMuted)),
-          TextSpan(text: value, style: TextStyle(color: palette.textPrimary, fontWeight: FontWeight.w500)),
-        ],
       ),
     );
   }

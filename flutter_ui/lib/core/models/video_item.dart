@@ -1,5 +1,71 @@
 import 'package:flutter/painting.dart';
 
+class FileMedia {
+  const FileMedia({
+    this.tier = '',
+    this.width = 0,
+    this.height = 0,
+    this.codec = '',
+    this.fps = 0,
+    this.durationMs = 0,
+    this.bitrate = 0,
+    this.audioCodec = '',
+    this.audioTracks = 0,
+    this.audioChannels = 0,
+  });
+
+  final String tier;
+  final int width;
+  final int height;
+  final String codec;
+  final double fps;
+  final int durationMs;
+  final int bitrate;
+  final String audioCodec;
+  final int audioTracks;
+  final int audioChannels;
+
+  String get firstAudio => [
+    if (audioCodec.isNotEmpty) audioCodec,
+    if (audioChannels > 0) '$audioChannels ch',
+  ].join(' · ');
+
+  bool get known => width > 0 && height > 0;
+  String get description => [
+    if (known) '$width × $height',
+    if (codec.isNotEmpty) codec,
+    if (fps > 0) '${fps == fps.round() ? fps.toInt() : fps} FPS',
+    if (bitrate > 0) '${(bitrate / 1000000).toStringAsFixed(1)} Mbps',
+  ].join(' · ');
+
+  String get clock {
+    if (durationMs <= 0) return '';
+    final value = Duration(milliseconds: durationMs);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return [
+      if (value.inHours > 0) value.inHours.toString(),
+      two(value.inMinutes % 60),
+      two(value.inSeconds % 60),
+    ].join(':');
+  }
+
+  factory FileMedia.fromJson(dynamic json) {
+    if (json is! Map) return const FileMedia();
+    return FileMedia(
+      tier: (json['tier'] ?? '').toString(),
+      width: (json['width'] as num?)?.toInt() ?? 0,
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      codec: (json['codec'] ?? '').toString(),
+      fps: (json['fps'] as num?)?.toDouble() ?? 0,
+      durationMs: (json['duration_ms'] as num?)?.toInt() ?? 0,
+      bitrate: (json['bitrate'] as num?)?.toInt() ?? 0,
+      audioCodec: (json['audio_codec'] ?? '').toString(),
+      audioTracks: (json['audio_tracks'] as num?)?.toInt() ?? 0,
+      audioChannels: (json['audio_channels'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 class VideoItem {
   const VideoItem({
     required this.path,
@@ -29,6 +95,8 @@ class VideoItem {
     required this.cropMode,
     required this.partTokens,
     required this.partPaths,
+    this.media = const FileMedia(),
+    this.otherVersions = const [],
   });
 
   final String path;
@@ -58,6 +126,57 @@ class VideoItem {
   final String cropMode;
   final List<String> partTokens;
   final List<String> partPaths;
+  final FileMedia media;
+  final List<VideoItem> otherVersions;
+  static final _subtitledSuffix = RegExp(
+    r'(?:[-_. ](?:c|ch|zh|cht|chs)|中字|中文字幕)(?:[-_. ]|$)',
+    caseSensitive: false,
+  );
+  bool get isSubtitledEdition => _subtitledSuffix.hasMatch(filename);
+
+  bool containsPath(String uri) =>
+      path == uri ||
+      partPaths.contains(uri) ||
+      otherVersions.any((v) => v.path == uri || v.partPaths.contains(uri));
+
+  String get filename {
+    final name = path.split('/').last;
+    try {
+      return Uri.decodeComponent(name);
+    } on FormatException {
+      return name;
+    } on ArgumentError {
+      return name;
+    }
+  }
+
+  VideoItem selectVersion(VideoItem item) {
+    if (item.path == path || !otherVersions.any((v) => v.path == item.path)) {
+      return this;
+    }
+    return item.copyWith(
+      otherVersions: [
+        copyWith(otherVersions: const []),
+        ...otherVersions.where((e) => e.path != item.path),
+      ],
+    );
+  }
+
+  VideoItem refreshedWith(VideoItem update) {
+    if (path != update.path) return update;
+    return update.copyWith(
+      media: update.media.known ? update.media : media,
+      otherVersions: update.otherVersions.isNotEmpty
+          ? update.otherVersions
+          : otherVersions,
+      partPaths: isMultipart && !update.isMultipart
+          ? partPaths
+          : update.partPaths,
+      partTokens: isMultipart && !update.isMultipart
+          ? partTokens
+          : update.partTokens,
+    );
+  }
 
   bool get isFavorite => userRating > 0;
   bool get isMultipart => partPaths.length > 1;
@@ -97,6 +216,10 @@ class VideoItem {
     bool? canTranslate,
     String? autoFocal,
     String? cropMode,
+    FileMedia? media,
+    List<VideoItem>? otherVersions,
+    List<String>? partTokens,
+    List<String>? partPaths,
   }) {
     return VideoItem(
       path: path,
@@ -124,19 +247,28 @@ class VideoItem {
       canTranslate: canTranslate ?? this.canTranslate,
       autoFocal: autoFocal ?? this.autoFocal,
       cropMode: cropMode ?? this.cropMode,
-      partTokens: partTokens,
-      partPaths: partPaths,
+      partTokens: partTokens ?? this.partTokens,
+      partPaths: partPaths ?? this.partPaths,
+      media: media ?? this.media,
+      otherVersions: otherVersions ?? this.otherVersions,
     );
   }
 
   factory VideoItem.fromJson(Map<String, dynamic> json) {
     List<String> splitCsv(dynamic raw) {
       if (raw is List) {
-        return raw.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList();
+        return raw
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
       }
       final text = (raw ?? '').toString();
       if (text.trim().isEmpty) return const [];
-      return text.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      return text
+          .split(',')
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
     }
 
     List<String> stringList(dynamic raw) {
@@ -172,6 +304,15 @@ class VideoItem {
       cropMode: (json['crop_mode'] as String?) ?? 'auto',
       partTokens: stringList(json['part_tokens']),
       partPaths: stringList(json['part_paths']),
+      media: FileMedia.fromJson(json['media']),
+      otherVersions: [
+        for (final v
+            in (json['other_versions'] as List? ?? const []).whereType<Map>())
+          if (v['path'] is String && v['path'] != json['path'])
+            VideoItem.fromJson(
+              Map<String, dynamic>.from(v)..remove('other_versions'),
+            ),
+      ],
     );
   }
 }
@@ -225,10 +366,10 @@ class LibraryActressGroup {
   final String photoUrl;
 
   factory LibraryActressGroup.fromJson(Map<String, dynamic> json) {
-    final name = (json['primary_name'] as String?) ??
-        (json['name'] as String?) ??
-        '';
-    final rawAliases = (json['aliases'] as List?) ?? (json['names'] as List?) ?? const [];
+    final name =
+        (json['primary_name'] as String?) ?? (json['name'] as String?) ?? '';
+    final rawAliases =
+        (json['aliases'] as List?) ?? (json['names'] as List?) ?? const [];
     final aliases = rawAliases
         .map((e) => e.toString().trim())
         .where((e) => e.isNotEmpty && e != name)

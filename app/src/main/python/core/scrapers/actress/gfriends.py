@@ -1,6 +1,6 @@
 """
 gfriends CDN 查表模組
-透過片商映射 + jsDelivr CDN HEAD request 定位女優圖片
+透過片商映射 + GitHub 原圖或備援 CDN 定位女優圖片
 不下載 Filetree.json，不 clone repo，零額外儲存
 """
 
@@ -8,8 +8,10 @@ from typing import Optional
 from urllib.parse import quote
 import requests
 from core.proxy_policy import proxy_kwargs
+from core.scrapers.actress import diagnostics
 
-CDN_BASE = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content"
+CDN_BASE = "https://raw.githubusercontent.com/gfriends/gfriends/master/Content"
+BACKUP_BASE = "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content"
 FALLBACK_FOLDER = "9-AVDBS"
 
 # maker_mapping.json 的 maker name → gfriends Content/ 資料夾
@@ -86,26 +88,25 @@ def _check_gfriends_url(folder: str, name: str) -> Optional[str]:
     都 fallback 原版，避免 flaky timeout 讓整個 lookup abort。
     """
     # AI-Fix 優先（人工增強版）
-    directory = f"{CDN_BASE}/{quote(folder, safe='')}"
+    folder = quote(folder, safe='')
     filename = quote(name, safe='') + ".jpg"
-    ai_fix_url = f"{directory}/AI-Fix-{filename}"
-    try:
-        resp = requests.head(ai_fix_url, timeout=3, **proxy_kwargs('actress'))
-        if resp.status_code == 200:
-            return ai_fix_url
-    except Exception:  # noqa: S110 — network probe; pass is intentional, fall through to original
-        # AI-Fix probe failed — fall through to original
-        pass
-
-    # Fallback 原版
-    url = f"{directory}/{filename}"
-    try:
-        resp2 = requests.head(url, timeout=3, **proxy_kwargs('actress'))
-        if resp2.status_code == 200:
-            return url
-    except Exception:  # noqa: S110 — network probe; pass is intentional, return None below
-        pass
-
+    for base in (CDN_BASE, BACKUP_BASE):
+        unavailable = False
+        for prefix in ('AI-Fix-', ''):
+            url = f"{base}/{folder}/{prefix}{filename}"
+            try:
+                resp = requests.head(url, timeout=2, **proxy_kwargs('actress'))
+            except requests.RequestException as exc:
+                diagnostics.network(exc)
+                unavailable = True
+                break
+            if resp.status_code == 200:
+                return url
+            if resp.status_code != 404:
+                diagnostics.http(resp.status_code)
+                unavailable = True
+        if not unavailable:  # Two authoritative misses, no duplicate lookups.
+            break
     return None
 
 

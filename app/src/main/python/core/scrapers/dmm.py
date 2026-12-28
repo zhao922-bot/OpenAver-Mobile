@@ -4,8 +4,9 @@ import re
 import requests
 from bs4 import BeautifulSoup
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Iterable, NamedTuple, Optional
 
+from core import dmm_prefetched
 from core.logger import get_logger
 from core.name_match import split_paren_name
 
@@ -41,6 +42,42 @@ _MAX_OFFSET = 10000  # 站方上限：offset > 10000 回 200＋validation error�
 _MAX_LIMIT = 100     # 單頁上限
 _MAX_FACTS = 100     # fetch_facts 單次 alias 批次的 id 上限（呼叫端視窗上限即 _MAX_LIMIT）
 _BLOCKED_STATUS = frozenset({403, 429, 503})
+_MAX_DETAILS = 50
+_BATCH_CORE_FIELDS = (
+    'id title makerContentId description packageImage { largeUrl } makerReleasedAt duration '
+    'actresses { name } directors { id name } series { id name } label { id name } maker { name }'
+)
+_BATCH_OPTIONAL = {
+    'genres': 'genres', 'sampleImages': 'samples', 'imageUrl': 'samples',
+    'reviewSummary': 'review', 'average': 'review',
+}
+_ALL_OPTIONAL = frozenset(_BATCH_OPTIONAL.values())
+
+
+def _batch_groups_to_drop(response):
+    """Retry schema errors once, keeping every optional group known to be valid."""
+    try:
+        errors = response.json()['errors']
+    except (KeyError, ValueError, TypeError):
+        return _ALL_OPTIONAL
+    if not isinstance(errors, list) or not errors:
+        return _ALL_OPTIONAL
+    drop = set()
+    for error in errors:
+        message = error.get('message') if isinstance(error, dict) else None
+        field = re.search(r'"([^"]+)"', message) if isinstance(message, str) else None
+        if not field or field[1] not in _BATCH_OPTIONAL:
+            return _ALL_OPTIONAL
+        drop.add(_BATCH_OPTIONAL[field[1]])
+    return drop
+
+
+class _BatchCancelled(Exception):
+    """A job stopped or the source was disabled before the next request."""
+
+
+class _BatchUnsupported(SourceUnreachable):
+    """The server rejected an aliased query, but may still support single lookups."""
 
 
 class Named(NamedTuple):
@@ -565,6 +602,18 @@ class DMMScraper(BaseScraper):
             return f"{alpha}-{stripped}"
         return content_id
 
+    @staticmethod
+    def _pick_content_id(contents, prefix):
+        # Only accept the exact series segment, never a substring in another series.
+        for content in contents:
+            cid = content.get('id') if isinstance(content, dict) else None
+            if not isinstance(cid, str):
+                continue
+            match = re.fullmatch(r'(?:(?:h_)?\d+)?([a-z]+)\d+', cid.lower())
+            if match and match[1] == prefix:
+                return cid
+        return None
+
     def _search_content_id(self, number: str) -> Optional[str]:
         """
         用搜索 API 查找正確的 content_id（MDCX 方法）
@@ -598,21 +647,7 @@ class DMMScraper(BaseScraper):
             if not contents:
                 return None
 
-            # 找系列段精確匹配番號前綴的結果（防誤學：搜 ERK-116 不應命中 gerk116，
-            # 搜 ID-xxx 不應命中 midv 系）。結構 {dmm_prefix}{series}{num}，series 段
-            # 必須 == prefix；找不到精確匹配 → 返回 None（不盲取第一個，避免誤刮）。
-            for content in contents:
-                cid = content['id']
-                m = re.match(
-                    r'^((?:h_\d+)|(?:\d+))?([a-z]+)(\d+)$',
-                    cid.lower()
-                )
-                if m and m.group(2) == prefix:
-                    return cid
-
-            # 沒找到精確匹配 → 返回 None（原邏輯 return contents[0]['id'] 會誤刮
-            # 子串相近的其他系列，例如 ERK-116 → gerk116）
-            return None
+            return self._pick_content_id(contents, prefix)
 
         except (SourceBlocked, SourceUnreachable):
             raise
@@ -622,6 +657,71 @@ class DMMScraper(BaseScraper):
             raise SourceUnreachable(f"DMM: {type(e).__name__}") from e
         except Exception:
             return None
+
+    @staticmethod
+    def _facts_from_item(item: dict) -> Facts:
+        maker_content_id = item.get('makerContentId')
+        directors = item.get('directors')
+        return Facts(
+            maker_content_id=maker_content_id if isinstance(maker_content_id, str) and maker_content_id else None,
+            series=_named(item.get('series')),
+            label=_named(item.get('label')),
+            directors=[n for n in map(_named, directors if isinstance(directors, list) else []) if n is not None],
+        )
+
+    def _video_from_item(self, content_id, item, *, tags, label, sample_images, rating) -> Video:
+        actresses = [
+            Actress(name=_actress_main_name(a['name']))
+            for a in (item.get('actresses') or [])
+            if isinstance(a, dict) and a.get('name')
+        ]
+
+        release_date = item.get('makerReleasedAt') or ''
+        if release_date and 'T' in release_date:
+            release_date = release_date.split('T')[0]
+
+        # 新欄位提取
+        directors_list = [
+            d
+            for d in (item.get('directors') or [])
+            if isinstance(d, dict) and d.get('name')
+        ]
+        director = directors_list[0]['name'] if directors_list else ''
+
+        raw_duration = item.get('duration')
+        duration = raw_duration // 60 if raw_duration is not None else None
+
+        series = (item.get('series') or {}).get('name') or ''
+
+        # null 防護：amateur 等內容的 largeUrl/makerReleasedAt 可能為 null，
+        # 直接傳 None 給 pydantic str 欄位會 ValidationError（被 except 吞掉→整片失敗）。
+        # 統一 or '' 歸一為空串。
+        cover_url = (item.get('packageImage') or {}).get('largeUrl') or ''
+        # amateur 封面兜底：老式無前綴 cid（如 erk116）無 largeUrl，
+        # 但 DMM 封面有規律 {cid}jp.jpg（digital/amateur 目錄，1458×1458 方形）。
+        # 帶前綴新 cid（hpet/hoip/herk 等）走 digital/video 目錄、largeUrl 有值，不觸發。
+        if not cover_url and re.match(r'^[a-z]+\d+$', content_id):
+            cover_url = (f"https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/"
+                         f"{content_id}/{content_id}jp.jpg")
+
+        return Video(
+            number=item.get('makerContentId') or '',
+            title=item.get('title') or '',
+            actresses=actresses,
+            date=release_date,
+            maker=(item.get('maker') or {}).get('name') or '',
+            cover_url=cover_url,
+            tags=tags,
+            source=self.source_name,
+            detail_url=f"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid={content_id}/",
+            director=director,
+            duration=duration,
+            label=label,
+            series=series,
+            sample_images=sample_images,
+            summary=item.get('description') or '',
+            rating=rating,
+        )
 
     def _fetch_by_id(self, content_id: str) -> Optional[Video]:
         """用 content_id 取得影片詳細資訊"""
@@ -650,16 +750,6 @@ class DMMScraper(BaseScraper):
 
             item = data['data']['ppvContent']
 
-            actresses = [
-                Actress(name=_actress_main_name(a['name']))
-                for a in (item.get('actresses') or [])
-                if isinstance(a, dict) and a.get('name')
-            ]
-
-            release_date = item.get('makerReleasedAt') or ''
-            if release_date and 'T' in release_date:
-                release_date = release_date.split('T')[0]
-
             # T5a: GraphQL probe → T5b: HTML fallback
             tags, label = self._probe_genres(content_id)
             if not tags:
@@ -668,51 +758,9 @@ class DMMScraper(BaseScraper):
             sample_images = self._probe_sample_images(content_id)
 
             rating = self._probe_review(content_id)
-
-            # 新欄位提取
-            directors_list = [
-                d
-                for d in (item.get('directors') or [])
-                if isinstance(d, dict) and d.get('name')
-            ]
-            director = directors_list[0]['name'] if directors_list else ''
-
-            raw_duration = item.get('duration')
-            duration = raw_duration // 60 if raw_duration is not None else None
-
-            series = (item.get('series') or {}).get('name') or ''
-
-            # null 防護：amateur 等內容的 largeUrl/makerReleasedAt 可能為 null，
-            # 直接傳 None 給 pydantic str 欄位會 ValidationError（被 except 吞掉→整片失敗）。
-            # 統一 or '' 歸一為空串；title 不加防護（內容標識保險絲，為空寧可失敗）。
-            cover_url = (item.get('packageImage') or {}).get('largeUrl') or ''
-            # amateur 封面兜底：老式無前綴 cid（如 erk116）無 largeUrl，
-            # 但 DMM 封面有規律 {cid}jp.jpg（digital/amateur 目錄，1458×1458 方形）。
-            # 帶前綴新 cid（hpet/hoip/herk 等）走 digital/video 目錄、largeUrl 有值，不觸發。
-            if not cover_url and re.match(r'^[a-z]+\d+$', content_id):
-                cover_url = (f"https://awsimgsrc.dmm.co.jp/pics_dig/digital/amateur/"
-                             f"{content_id}/{content_id}jp.jpg")
-
-            video = Video(
-                number=item.get('makerContentId') or '',
-                title=item.get('title') or '',
-                actresses=actresses,
-                date=release_date,
-                maker=(item.get('maker') or {}).get('name') or '',
-                cover_url=cover_url,
-                tags=tags,
-                source=self.source_name,
-                detail_url=f"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid={content_id}/",
-                director=director,
-                duration=duration,
-                label=label,
-                series=series,
-                sample_images=sample_images,
-                summary=item.get('description') or '',
-                rating=rating,
+            return self._video_from_item(
+                content_id, item, tags=tags, label=label, sample_images=sample_images, rating=rating
             )
-
-            return video
 
         except (SourceBlocked, SourceUnreachable):
             raise
@@ -749,6 +797,12 @@ class DMMScraper(BaseScraper):
         # 不支援 FC2
         if 'FC2' in number_upper:
             return None
+
+        found, outcome = dmm_prefetched.lookup(number_upper)
+        if found:
+            if isinstance(outcome, type) and issubclass(outcome, (SourceBlocked, SourceUnreachable)):
+                raise outcome('DMM: batch lookup failed')
+            return outcome
 
         # 1. 用前綴映射轉換（快）
         converted_cid = self._convert_with_hints(number)
@@ -803,16 +857,121 @@ class DMMScraper(BaseScraper):
         # 4. 完全失敗
         return None
 
-    def _graphql(self, payload: dict) -> dict:
-        """POST 一次 GraphQL 並解析 body；失敗必須長得像失敗（BE-PY-03），不吞例外。
+    def _search_content_ids(self, keys, before_request):
+        """Resolve missed catalogue numbers with one aliased discovery query."""
+        parts = []
+        prefixes = []
+        for i, key in enumerate(keys):
+            prefix, num = self._parse_number(key)
+            prefixes.append(prefix)
+            word = json.dumps(f'{prefix.upper()} {num}')
+            parts.append(
+                f'a{i}: legacySearchPPV(limit: 5, sort: RELEASE_DATE, queryWord: {word}) '
+                '{ result { contents { id } } }'
+            )
+        before_request()
+        data = self._graphql({'query': f"query BatchSearch {{ {' '.join(parts)} }}"}, partial=True).get('data')
+        if not isinstance(data, dict):
+            raise SourceUnreachable('DMM: unexpected batch search response')
+        found = {}
+        for i, key in enumerate(keys):
+            search = data.get(f'a{i}')
+            result = search.get('result') if isinstance(search, dict) else None
+            contents = result.get('contents') if isinstance(result, dict) else None
+            if isinstance(contents, list):
+                found[key] = self._pick_content_id(contents, prefixes[i])
+        return found
 
-        403／429／503 → SourceBlocked；其他非 200、requests 例外、200 但非 JSON／非物件／帶非空 errors
-        → SourceUnreachable。回傳解析後的 body（dict），結構細節由呼叫端判斷。
+    def search_many(self, numbers: Iterable[str], *, title_only=False, required_fields=None,
+                    cancel_event=None, allowed=None) -> dict[str, object]:
+        """Return a Video, a definite miss, or a transport exception class per normalized key.
+
+        Absent keys have no reliable verdict. The ordinary search path can retry them.
+        Keep the padded, plain and discovery checks identical to the single search.
+        required_fields maps normalized catalogue numbers to missing mobile fields.
         """
+        keys = list(dict.fromkeys(
+            key for raw in numbers
+            if (key := self.normalize_number(raw)) and 'FC2' not in key and self._parse_number(key)[0]
+        ))
+        results = {}
+        sent = False
+
+        def before_request():
+            nonlocal sent
+            if sent:
+                if cancel_event is None:
+                    rate_limit(self.config.delay)
+                else:
+                    cancel_event.wait(self.config.delay)
+            if (cancel_event is not None and cancel_event.is_set()) or (allowed and not allowed()):
+                raise _BatchCancelled
+            sent = True
+
+        def lookup(candidates, *, strict):
+            if not candidates:
+                return
+            selection = None
+            if title_only or required_fields is not None:
+                # Different spellings can resolve to one content ID. Take the
+                # union for that ID alone, including on discovery retries.
+                selection = {}
+                for key, cid in candidates.items():
+                    selection.setdefault(cid, set()).update(() if title_only else required_fields[key])
+            details = self.fetch_details(candidates.values(), selection=selection, before_request=before_request)
+            for key, cid in candidates.items():
+                _, video = details.get(cid, (None, None))
+                if video is None:
+                    continue
+                if strict:
+                    matched = self._number_matches(video.number, key)
+                else:
+                    matched = not self._number_conflicts(video.number, key)
+                if matched:
+                    results[key] = video
+
+        for start in range(0, len(keys), _MAX_DETAILS):
+            chunk = keys[start:start + _MAX_DETAILS]
+            try:
+                padded = {key: self._convert_with_hints(key) for key in chunk}
+                lookup(padded, strict=False)
+                plain = {
+                    key: cid for key in chunk
+                    if key not in results and (cid := self._convert_with_hints(key, zfill=False)) != padded[key]
+                }
+                lookup(plain, strict=True)
+                missing = [key for key in chunk if key not in results]
+                if not missing:
+                    continue
+                searched = self._search_content_ids(missing, before_request)
+                discovered = {key: cid for key, cid in searched.items() if cid}
+                for key, cid in searched.items():
+                    if cid is None:
+                        results[key] = None
+                lookup(discovered, strict=True)
+                for key in discovered:
+                    results.setdefault(key, None)
+            except (_BatchCancelled, _BatchUnsupported):
+                break
+            except (SourceBlocked, SourceUnreachable) as exc:
+                for key in keys[start:]:
+                    results.setdefault(key, type(exc))
+                break
+            except Exception as exc:
+                logger.warning('[DMM] Batch lookup failed (%s)', type(exc).__name__)
+                break
+        return results
+
+    def _post_graphql(self, payload):
         try:
-            resp = self._session.post(self.API_URL, json=payload, timeout=self.config.timeout)
+            return self._session.post(self.API_URL, json=payload, timeout=self.config.timeout)
         except requests.RequestException as e:
             raise SourceUnreachable(f"DMM: {type(e).__name__}") from e
+
+    @staticmethod
+    def _graphql_body(resp, *, partial):
+        if partial and resp.status_code in (400, 413, 422):
+            raise _BatchUnsupported(f'DMM: batch HTTP {resp.status_code}')
         if resp.status_code != 200:
             raise _http_error(resp.status_code)
         try:
@@ -821,9 +980,13 @@ class DMMScraper(BaseScraper):
             raise SourceUnreachable("DMM: non-JSON response") from e
         if not isinstance(body, dict):
             raise SourceUnreachable("DMM: unexpected response body")
-        if body.get('errors'):
+        if body.get('errors') and not partial:
             raise SourceUnreachable("DMM: GraphQL errors")
         return body
+
+    def _graphql(self, payload: dict, *, partial=False) -> dict:
+        """Only batched aliases can keep data alongside partial GraphQL errors."""
+        return self._graphql_body(self._post_graphql(payload), partial=partial)
 
     def list_contents(self, query_word: Optional[str] = None, filter: Optional[dict] = None, *,
                       limit: int, offset: int) -> ListResult:
@@ -885,15 +1048,102 @@ class DMMScraper(BaseScraper):
             item = data.get(f"a{i}")
             if not isinstance(item, dict):
                 continue
-            maker_content_id = item.get('makerContentId')
-            directors = item.get('directors')
-            facts[cid] = Facts(
-                maker_content_id=maker_content_id if isinstance(maker_content_id, str) and maker_content_id else None,
-                series=_named(item.get('series')),
-                label=_named(item.get('label')),
-                directors=[n for n in map(_named, directors if isinstance(directors, list) else []) if n is not None],
-            )
+            facts[cid] = self._facts_from_item(item)
         return facts
+
+    @staticmethod
+    def _build_batch_query(chunk, drop, selection):
+        parts = []
+        for i, cid in enumerate(chunk):
+            wanted = selection[cid] if selection is not None else None
+            if wanted is None:
+                fields = _BATCH_CORE_FIELDS
+            else:
+                fields = 'id title makerContentId'
+                if 'cover' in wanted:
+                    fields += ' packageImage { largeUrl }'
+                if 'plot' in wanted:
+                    fields += ' description'
+            if 'genres' not in drop and (wanted is None or 'tags' in wanted):
+                fields += ' genres { name }'
+            if 'samples' not in drop and (wanted is None or 'samples' in wanted):
+                fields += ' sampleImages { imageUrl }'
+            value = json.dumps(cid)
+            parts.append(f'a{i}: ppvContent(id: {value}) {{ {fields} }}')
+            if wanted is None and 'review' not in drop:
+                parts.append(f'r{i}: reviewSummary(contentId: {value}) {{ average }}')
+        return f"query BatchDetails {{ {' '.join(parts)} }}"
+
+    def _batch_details(self, chunk, selection, before_request):
+        def send(query):
+            if before_request:
+                before_request()
+            return self._post_graphql({'query': query})
+
+        drop = frozenset()
+        query = self._build_batch_query(chunk, drop, selection)
+        response = send(query)
+        if response.status_code == 422:
+            drop = _batch_groups_to_drop(response)
+            reduced = self._build_batch_query(chunk, drop, selection)
+            if reduced != query:
+                response = send(reduced)
+        body = self._graphql_body(response, partial=True)
+        data = body.get('data')
+        if not isinstance(data, dict):
+            raise SourceUnreachable('DMM: unexpected batch details response')
+        if body.get('errors') and not any(isinstance(data.get(f'a{i}'), dict) for i in range(len(chunk))):
+            raise SourceUnreachable('DMM: GraphQL errors')
+        return data, drop
+
+    def _parse_detail(self, cid, item, review, drop, title_only):
+        if not isinstance(item.get('title'), str) or not item['title'].strip():
+            return None
+        if title_only:
+            return Video(number=item.get('makerContentId') or '', title=item.get('title') or '',
+                         source=self.source_name)
+        tags = [] if 'genres' in drop else [
+            g['name'] for g in item.get('genres') or [] if isinstance(g, dict) and g.get('name')
+        ]
+        samples = [] if 'samples' in drop else [
+            re.sub(r'(?<!jp)-(\d+)\.jpg$', r'jp-\1.jpg', sample['imageUrl'])
+            for sample in item.get('sampleImages') or []
+            if isinstance(sample, dict) and isinstance(sample.get('imageUrl'), str) and sample['imageUrl']
+        ]
+        rating = None
+        if 'review' not in drop and isinstance(review, dict) and review.get('average') is not None:
+            try:
+                average = float(review['average'])
+                if 0 <= average <= 5:
+                    rating = average
+            except (ValueError, TypeError, OverflowError):
+                pass
+        return self._video_from_item(
+            cid, item, tags=tags, label=(item.get('label') or {}).get('name') or '',
+            sample_images=samples, rating=rating,
+        )
+
+    def fetch_details(self, content_ids, *, selection=None, before_request=None) -> dict[str, tuple[Facts, Optional[Video]]]:
+        """Fetch facts and cards together. Missing or corrupt rows never shift adjacent results."""
+        ids = list(dict.fromkeys(content_ids))
+        results = {}
+        for start in range(0, len(ids), _MAX_DETAILS):
+            chunk = ids[start:start + _MAX_DETAILS]
+            if start and not before_request:
+                rate_limit(self.config.delay)
+            data, drop = self._batch_details(chunk, selection, before_request)
+            for i, cid in enumerate(chunk):
+                item = data.get(f'a{i}')
+                if not isinstance(item, dict) or (item.get('id') and item['id'] != cid):
+                    continue
+                facts = self._facts_from_item(item)
+                try:
+                    title_only = selection is not None and not selection[cid]
+                    video = self._parse_detail(cid, item, data.get(f'r{i}'), drop, title_only)
+                except (AttributeError, TypeError, ValueError, KeyError):
+                    video = None
+                results[cid] = (facts, video)
+        return results
 
     def search_by_keyword(self, keyword: str, limit: int = 20, offset: int = 0) -> list[Video]:
         """關鍵字搜尋（女優名、片商名等日文關鍵字）"""
@@ -924,17 +1174,17 @@ class DMMScraper(BaseScraper):
             if not contents:
                 return []
 
+            try:
+                details = self.fetch_details(row['id'] for row in contents if row.get('id'))
+            except (SourceBlocked, SourceUnreachable):
+                details = {}
             results = []
             for item in contents:
                 content_id = item.get('id', '')
                 if not content_id:
                     continue
 
-                # Enrichment: 逐筆 _fetch_by_id 取得完整 Video
-                try:
-                    video = self._fetch_by_id(content_id)
-                except Exception:
-                    video = None
+                _, video = details.get(content_id, (None, None))
                 if video is None:
                     # Fallback: 從搜尋結果建構 shallow Video
                     actresses = [
@@ -952,7 +1202,6 @@ class DMMScraper(BaseScraper):
                         detail_url=f"https://www.dmm.co.jp/digital/videoa/-/detail/=/cid={content_id}/",
                     )
                 results.append(video)
-                rate_limit(self.config.delay)
 
             return results
 

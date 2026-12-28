@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="launcher_ff8a4c">#FF8A4C</color>
+    <color name="launcher_edb742">#EDB742</color>
+    <color name="launcher_30c496">#30C496</color>
+    <color name="launcher_38b8e0">#38B8E0</color>
+    <color name="launcher_638bff">#638BFF</color>
+    <color name="launcher_a78bfa">#A78BFA</color>
+    <color name="launcher_ef729b">#EF729B</color>
+    <color name="launcher_f35157">#F35157</color>
+    <color name="launcher_ee5530">#EE5530</color>
+    <color name="launcher_ffdb52">#FFDB52</color>
+    <color name="launcher_b5d843">#B5D843</color>
+    <color name="launcher_5cd85d">#5CD85D</color>
+    <color name="launcher_24cfcc">#24CFCC</color>
+    <color name="launcher_3490f4">#3490F4</color>
+    <color name="launcher_7764ef">#7764EF</color>
+    <color name="launcher_b755f2">#B755F2</color>
+    <color name="launcher_f45fcb">#F45FCB</color>
+    <color name="launcher_b87452">#B87452</color>
+    <color name="launcher_e4e9f1">#E4E9F1</color>
+    <color name="launcher_a2adbe">#A2ADBE</color>
+    <color name="launcher_495770">#495770</color>
+    <color name="launcher_181d29">#181D29</color>
+    <color name="launcher_2858ce">#2858CE</color>
+    <color name="launcher_19886e">#19886E</color>
+    <color name="launcher_bf3852">#BF3852</color>
+    <color name="launcher_822cca">#822CCA</color>
+    <color name="launcher_95e9ff">#95E9FF</color>
+    <color name="launcher_f1c9f8">#F1C9F8</color>
+</resources>

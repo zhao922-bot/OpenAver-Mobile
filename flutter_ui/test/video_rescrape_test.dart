@@ -206,6 +206,33 @@ Future<void> _submit(WidgetTester tester, {bool doubleTap = false}) async {
 
 void main() {
   testWidgets(
+    'detail tools use aligned equal columns on a phone and wrap on narrow layouts',
+    (tester) async {
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.binding.setSurfaceSize(const Size(416, 930));
+      await _detail(tester);
+      Rect bounds(String text) =>
+          tester.getRect(find.widgetWithText(ActionChip, text).first);
+      final scrape = bounds('Rescrape');
+      final focal = bounds('Face / Crop Focus');
+      final tag = bounds('AI Tags');
+      final remove = bounds('Remove from library');
+      expect(scrape.width, greaterThan(165));
+      expect(focal.width, closeTo(scrape.width, .5));
+      expect(focal.top, closeTo(scrape.top, .5));
+      expect(focal.right, closeTo(remove.right, .5));
+      expect(scrape.left, closeTo(tag.left, .5));
+      expect(scrape.overlaps(focal), isFalse);
+      await tester.binding.setSurfaceSize(const Size(310, 880));
+      await tester.pumpAndSettle();
+      expect(
+        bounds('Rescrape').bottom,
+        lessThanOrEqualTo(bounds('Face / Crop Focus').top),
+      );
+    },
+  );
+
+  testWidgets(
     'all fields start skipped, deselecting disables submission, and closing discards choices',
     (tester) async {
       final server = await _detail(tester);

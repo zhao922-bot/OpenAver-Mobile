@@ -297,11 +297,11 @@ public final class TaskKeepAliveService extends Service {
         String message = showFlutterTasks && taskSummary != null
                 ? taskSummary : getString(R.string.task_keepalive_message);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_openaver)
+                .setSmallIcon(R.drawable.ic_openaver_mono)
                 .setContentTitle(getString(R.string.task_keepalive_title))
                 .setContentText(message)
                 .setContentIntent(contentIntent)
-                .setColor(getColor(R.color.accent))
+                .setColor(NativeUiTheme.accent(this, NativeUiTheme.isLight(this)))
                 .setCategory(Notification.CATEGORY_PROGRESS)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)

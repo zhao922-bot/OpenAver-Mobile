@@ -50,6 +50,12 @@ final class FlutterEngineManager {
         }
     }
 
+    static void saveGalleryRevision(Context context, Number revision) {
+        if (revision == null || revision.longValue() <= 0L) return;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putLong("gallery_revision", revision.longValue()).apply();
+    }
+
     static void installBackgroundBridge(MethodChannel channel, Context context) {
         Context appContext = context.getApplicationContext();
         channel.setMethodCallHandler((call, result) -> {
@@ -57,8 +63,18 @@ final class FlutterEngineManager {
                 case "getBootstrapInfo":
                     result.success(buildBootstrapPayload(appContext));
                     break;
+                case "saveGalleryRevision":
+                    saveGalleryRevision(appContext, call.argument("revision"));
+                    result.success(null);
+                    break;
+                case "syncNativeAccent":
+                    NativeUiTheme.persistAccent(appContext, call.argument("accentColor"));
+                    result.success(null);
+                    break;
                 case "syncNativeTheme":
-                    NativeUiTheme.persist(appContext, call.argument("theme"));
+                    if (!Boolean.TRUE.equals(call.argument("preview"))) {
+                        NativeUiTheme.persist(appContext, call.argument("theme"));
+                    }
                     result.success(null);
                     break;
                 case "syncUiLocale": {
@@ -74,6 +90,10 @@ final class FlutterEngineManager {
                 }
                 case "consumeTaskCenterRequest":
                     result.success(false);
+                    break;
+                case "probeVideoDownload":
+                case "videoDownloads":
+                    VideoDownloads.run(appContext, call.argument("request"), "probeVideoDownload".equals(call.method), result);
                     break;
                 case "setTaskKeepAlive":
                     TaskKeepAliveService.setFlutterActive(
@@ -133,6 +153,8 @@ final class FlutterEngineManager {
         info.put("openaverCommit", BuildConfig.OPENAVER_COMMIT);
         info.put("abi", MobileRuntimeSession.getAbi());
         info.put("uiLocale", prefs.getString(PREF_UI_LOCALE, DEFAULT_UI_LOCALE));
+        info.put("galleryRevision", prefs.getLong("gallery_revision", 0L));
+        info.put("accentColor", themePrefs.getString("accentColor", ""));
         info.put("theme", themePrefs.getString("theme", "dim"));
         info.put("hasStorageAccess", OpenAverFlutterActivity.hasStorageAccess(context));
         info.put("hasTreeAccess", StorageBridge.hasTreeAccess());
@@ -140,7 +162,28 @@ final class FlutterEngineManager {
         return info;
     }
 
+    // System task removal can destroy the bootstrap activity first. Keep JNI
+    // alive until FlutterActivity has finished detaching its rendering surface.
+    private static Object hostToken;
+    private static boolean destroyAfterDetach;
+
+    static void attached(Object token) {
+        hostToken = token;
+        destroyAfterDetach = false;
+    }
+
+    static void detached(Object token) {
+        if (hostToken != token) return;
+        hostToken = null;
+        if (destroyAfterDetach) destroy();
+    }
+
     static void destroy() {
+        if (hostToken != null) {
+            destroyAfterDetach = true;
+            return;
+        }
+        destroyAfterDetach = false;
         FlutterEngineCache cache = FlutterEngineCache.getInstance();
         FlutterEngine engine = cache.get(MobileRuntimeSession.FLUTTER_ENGINE_ID);
         if (engine != null) {

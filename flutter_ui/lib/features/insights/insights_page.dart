@@ -7,6 +7,30 @@ import '../../core/models/insights_models.dart';
 import '../shared/openaver_image.dart';
 import 'insights_chart_cache.dart';
 
+// Adjacent slices alternate between light and deep tones of the same hue.
+// The legend also shows counts so color is never the only identifier.
+List<Color> makerChartColors(OpenAverPalette palette) {
+  final accent = palette.accent;
+  final end = palette.brightness == Brightness.dark ? Colors.white : Colors.black;
+  if (contrastRatio(accent, end) < 1.3) {
+    // White on dark (or black on light) leaves no room to lighten further.
+    return [
+      for (final t in [0.0, .36, .14, .49, .22, .42, .075, .29])
+        Color.lerp(accent, palette.surface, t)!,
+    ];
+  }
+  return [
+    accent,
+    Color.lerp(accent, palette.surface, .44)!,
+    Color.lerp(accent, end, .36)!,
+    Color.lerp(accent, palette.surface, .21)!,
+    Color.lerp(accent, end, .60)!,
+    Color.lerp(accent, palette.surface, .33)!,
+    Color.lerp(accent, end, .19)!,
+    Color.lerp(accent, palette.surface, .53)!,
+  ];
+}
+
 class InsightsPage extends ConsumerStatefulWidget {
   const InsightsPage({super.key});
 
@@ -22,17 +46,6 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
 
   int? _selectedYear;
   String? _selectedMaker;
-
-  static const List<Color> _makerColors = [
-    Color(0xFFFF8A4C),
-    Color(0xFF60A5FA),
-    Color(0xFF34D399),
-    Color(0xFFA78BFA),
-    Color(0xFFF472B6),
-    Color(0xFFFBBF24),
-    Color(0xFF2DD4BF),
-    Color(0xFF94A3B8),
-  ];
 
   @override
   void initState() {
@@ -116,6 +129,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
   @override
   Widget build(BuildContext context) {
     final palette = OpenAverPalette.of(context);
+    final makerColors = makerChartColors(palette);
     final strings = ref.watch(stringsProvider);
     final api = ref.watch(apiClientProvider);
 
@@ -160,7 +174,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                   padding: const EdgeInsets.symmetric(vertical: 96, horizontal: 24),
                   child: Column(
                     children: [
-                      Icon(Icons.pie_chart_outline_rounded, size: 48, color: palette.textMuted),
+                      Icon(Icons.pie_chart_outline_rounded, size: 48, color: palette.accent),
                       const SizedBox(height: 12),
                       Text(strings.insightsEmpty, style: TextStyle(color: palette.textMuted)),
                     ],
@@ -258,6 +272,18 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                           ),
                         ),
                         barTouchData: BarTouchData(
+                          touchTooltipData: BarTouchTooltipData(
+                            getTooltipColor: (_) => Theme.of(context).colorScheme.primaryContainer,
+                            getTooltipItem: (group, index, rod, _) => BarTooltipItem(
+                              rod.toY.toInt().toString(),
+                              TextStyle(
+                                color: Theme.of(context).colorScheme.onPrimaryContainer,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            fitInsideHorizontally: true,
+                            fitInsideVertically: true,
+                          ),
                           touchCallback: (event, resp) {
                             if (event is FlTapUpEvent && resp?.spot != null) {
                               final idx = resp!.spot!.touchedBarGroupIndex;
@@ -280,8 +306,8 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                                   width: sortedYears.length > 16 ? 8 : 14,
                                   borderRadius: BorderRadius.circular(4),
                                   color: _selectedYear == sortedYears[i]
-                                      ? palette.blue
-                                      : palette.accent,
+                                      ? palette.accent
+                                      : Color.lerp(palette.accent, palette.surface, .15),
                                 ),
                               ],
                             ),
@@ -312,7 +338,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                                   value: topMakers[i].value.toDouble(),
                                   title: '',
                                   radius: _selectedMaker == topMakers[i].key ? 36 : 28,
-                                  color: _makerColors[i % _makerColors.length],
+                                  color: makerColors[i % makerColors.length],
                                 ),
                             ],
                           ),
@@ -337,7 +363,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                                         width: 10,
                                         height: 10,
                                         decoration: BoxDecoration(
-                                          color: _makerColors[i % _makerColors.length],
+                                          color: makerColors[i % makerColors.length],
                                           shape: BoxShape.circle,
                                         ),
                                       ),
@@ -347,7 +373,11 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                                           topMakers[i].key,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(fontSize: 12, color: palette.textPrimary),
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: _selectedMaker == topMakers[i].key
+                                                ? palette.accent : palette.textPrimary,
+                                          ),
                                         ),
                                       ),
                                       Text(
@@ -408,7 +438,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage> {
                                   if (fav != null)
                                     Padding(
                                       padding: const EdgeInsets.only(right: 6),
-                                      child: Icon(Icons.favorite_rounded, size: 15, color: palette.favoritePink),
+                                      child: Icon(Icons.favorite_rounded, size: 15, color: palette.accent),
                                     ),
                                   Text(
                                     strings.videosUnit(count),

@@ -164,7 +164,7 @@ class JavBusScraper(BaseScraper):
     def _get_labels(self) -> dict:
         return FIELD_LABELS.get(self.lang, FIELD_LABELS["zh-tw"])
 
-    def search(self, number: str) -> Optional[Video]:
+    def search(self, number: str, *, title_only: bool = False) -> Optional[Video]:
         """
         搜尋影片資訊
 
@@ -192,10 +192,42 @@ class JavBusScraper(BaseScraper):
             raise TimeoutError(f"Request timed out for {number}") from e
 
         if resp.status_code != 200:
+            if title_only and resp.status_code in (403, 429, 503):
+                raise SourceBlocked(f"JavBus detail HTTP {resp.status_code}")
+            if title_only and resp.status_code != 404:
+                raise SourceUnreachable("JavBus detail unavailable")
             return None
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        return self._parse_detail_page(soup, number, url)
+        # Both a full card and a title check must refer to the requested ID.
+        info = soup.select_one('div.col-md-3.info')
+        if info is None:
+            return None
+        label = self._get_labels()['number']
+        declared = next((
+            line[len(label):].lstrip(' :：')
+            for p in info.find_all('p')
+            if (line := p.get_text(strip=True)).startswith(label)
+        ), '')
+        if declared and self.normalize_number(declared) != number:
+            return None
+        japanese = (self.lang == 'ja' and
+                    urlparse(getattr(resp, 'url', '') or '').path.rstrip('/').casefold()
+                    == urlparse(url).path.casefold())
+        if title_only:
+            if not japanese:
+                return None
+            heading = soup.find('h3')
+            image = soup.select_one('.bigImage img[title]')
+            value = heading.get_text(strip=True) if heading else ''
+            if not value and image:
+                value = image.get('title', '')
+            return Video(
+                number=number, source=self.source_name,
+                title=strip_number_prefix(value, number), title_is_original=bool(declared),
+            )
+        video = self._parse_detail_page(soup, number, url)
+        return video.model_copy(update={'title_is_original': True}) if video and japanese and declared else video
 
     def _parse_detail_page(self, soup, number: str, detail_url: str) -> Optional[Video]:
         """解析詳情頁 HTML，回傳 Video 物件。"""

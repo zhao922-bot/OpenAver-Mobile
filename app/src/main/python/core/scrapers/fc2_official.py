@@ -3,8 +3,7 @@
 與 core/scrapers/fc2_javten.py（javten 鏡像站版，來源 id `fc-javten`）並存，本檔取代它成為
 `fc2` 來源的 dispatch 目標（core/scraper.py）。本檔零耦合 fc2_javten.py。
 
-失敗語意與其他七支來源相同：逾時／連不上／非 200／解析不出商品頁，
-一律回 None（不拋自訂例外）。
+查無商品回 None，連線與存取失敗另行回報。
 """
 import json
 import re
@@ -16,6 +15,7 @@ from bs4 import BeautifulSoup
 from core.logger import get_logger
 
 from .base import BaseScraper
+from .errors import SourceBlocked, SourceUnreachable
 from .models import Actress, ScraperConfig, Video
 from .utils import rate_limit
 from core.source_probe import ProbePlan, ProbeTarget
@@ -32,9 +32,8 @@ class FC2OfficialScraper(BaseScraper):
     - 單次 GET，無 search step
 
     注意：
-    - 賣家名同時作為片商與唯一「女優」代表（FC2 無女優資訊）
-    - 軟 404（HTTP 200 但查無資料）與連不上／逾時／非 200 一律回 None，
-      與其他來源的靜默 miss 慣例一致
+    - 賣家只作為片商，沒有明確出演者資料時保留空白。
+    - 軟 404 回 None，連線錯誤和存取受限另行回報。
     """
 
     BASE_URL = "https://adult.contents.fc2.com"
@@ -152,8 +151,33 @@ class FC2OfficialScraper(BaseScraper):
                 tags.append(text)
         return [t for t in tags if t not in ("無修正", "无修正")]
 
+    @staticmethod
+    def _cast(product: Optional[dict]) -> list[str]:
+        """Only explicitly credited people may populate the cast."""
+        names = []
+        for key in ('actor', 'performer'):
+            credits = (product or {}).get(key)
+            for entry in credits if isinstance(credits, list) else [credits]:
+                if isinstance(entry, dict):
+                    if entry.get('@type') not in (None, 'Person'):
+                        continue
+                    entry = entry.get('name')
+                if isinstance(entry, str) and entry.strip() and entry.strip() not in names:
+                    names.append(entry.strip())
+        return names
+
+    @staticmethod
+    def _summary(product: Optional[dict], title: str) -> str:
+        description = (product or {}).get('description')
+        if not isinstance(description, str) or not description.strip():
+            return ''
+        text = description.strip()
+        if '<' in text or '&' in text:
+            text = BeautifulSoup(text, 'html.parser').get_text(' ', strip=True)
+        return text if text != title else ''
+
     def _get_seller(self, html) -> str:
-        """賣家：sellerBox 的 h4//a 文字（同時填 maker 與 actresses[0]，CD-118b-18）"""
+        """賣家：sellerBox 的 h4//a 文字，僅用於片商欄。"""
         nodes = html.select('[class*="items_comment_sellerBox"] h4 a')
         if not nodes:
             return ""
@@ -219,23 +243,24 @@ class FC2OfficialScraper(BaseScraper):
             number: 番號（如 FC2-PPV-1234567 / 1234567）
 
         Returns:
-            Video 物件；查無此片（軟 404 / id 不符）或連不上／逾時／非 200
-            一律回 None（與其他來源靜默 miss 慣例一致）
+            Video 物件；查無此片（軟 404 / id 不符）回 None。
         """
         fc2_number = self._normalize_fc2_number(number)
+        if not fc2_number.isdigit():
+            return None
         url = f"{self.BASE_URL}/article/{fc2_number}/?lang=ja"
 
         try:
             resp = self._session.get(url, timeout=self.config.timeout)
         except requests.RequestException as e:
-            # requests.Timeout / ConnectionError 皆是 RequestException 子類，單一
-            # except 即覆蓋兩者
-            logger.debug(f"FC2 official request failed for {fc2_number}: {e}")
-            return None
+            raise SourceUnreachable('fc2: connection failed') from e
 
-        if resp.status_code != 200:
-            logger.debug("FC2 official non-200 for %s: %s", fc2_number, resp.status_code)
+        if resp.status_code == 404:
             return None
+        if resp.status_code in (403, 429, 503):
+            raise SourceBlocked('fc2: access denied')
+        if resp.status_code != 200:
+            raise SourceUnreachable(f'fc2: HTTP {resp.status_code}')
 
         try:
             html = BeautifulSoup(resp.content, "html.parser")
@@ -254,7 +279,7 @@ class FC2OfficialScraper(BaseScraper):
             sample_images = self._get_sample_images(html)
             rating = self._get_rating(ld)
 
-            actresses = [Actress(name=seller)] if seller else []
+            actresses = [Actress(name=name) for name in self._cast(ld)]
 
             video = Video(
                 number=f"FC2-{fc2_number}",
@@ -267,7 +292,7 @@ class FC2OfficialScraper(BaseScraper):
                 source=self.source_name,
                 detail_url=f"{self.BASE_URL}/article/{fc2_number}/",
                 sample_images=sample_images,
-                summary="",
+                summary=self._summary(ld, title),
                 rating=rating,
             )
 

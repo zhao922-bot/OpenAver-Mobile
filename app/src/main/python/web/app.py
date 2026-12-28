@@ -7,6 +7,7 @@ from pathlib import Path
 import asyncio
 import contextlib
 import os
+import re
 import sys
 import threading
 
@@ -575,6 +576,31 @@ def _is_loopback_host(host):
 # ============ 輔助函數 ============
 
 
+def _web_accent(value):
+    """Provide high-contrast CSS pairs for both modes of the classic WebView."""
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        return None
+    seed = bytes.fromhex(value[1:])
+
+    def luminance(rgb):
+        def linear(c):
+            s = c / 255
+            return s / 12.92 if s <= .04045 else ((s + .055) / 1.055) ** 2.4
+        return sum(weight * linear(c) for weight, c in zip((.2126, .7152, .0722), rgb))
+
+    def pair(dark):
+        # Preserve the chosen color when legible on cards and the sidebar.
+        rgb = seed
+        for step in range(21):
+            rgb = bytes(round(c + ((255 if dark else 0) - c) * step / 20) for c in seed)
+            level = luminance(rgb)
+            if (dark and level >= .28) or (not dark and level <= .15):
+                break
+        return "#" + rgb.hex().upper(), "#000000" if dark else "#FFFFFF"
+
+    return {"dim": pair(True), "light": pair(False)}
+
+
 def get_common_context(request: Request) -> dict:
     """取得共用的模板 Context (包含設定)"""
     from core.config import load_config, mutate_config
@@ -659,6 +685,7 @@ def get_common_context(request: Request) -> dict:
         "cf_sites": _cf_avail["sites"],
         "cf_preparing": _cf_avail["preparing"],
         "theme": config.get('general', {}).get('theme', 'light'),
+        "web_accent": _web_accent(config.get('general', {}).get('accent_color')),
         "sidebar_collapsed": config.get('general', {}).get('sidebar_collapsed', False),
         "font_size": font_size,
         "font_size_px": font_size_px,

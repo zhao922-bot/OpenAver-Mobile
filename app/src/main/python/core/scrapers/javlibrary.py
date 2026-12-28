@@ -475,7 +475,8 @@ class JavLibraryScraper(BaseScraper):
             director=str(fields.get("director") or ""),
             maker=str(fields.get("maker") or ""),
             label=str(fields.get("label") or ""),
-            rating=fields.get("score"),
+            # Site and NFO are out of ten. The internal Video model uses five.
+            rating=fields["score"] / 2 if fields.get("score") is not None else None,
             cover_url=str(fields.get("cover") or ""),
             tags=fields.get("genres") or [],
             actresses=actresses,

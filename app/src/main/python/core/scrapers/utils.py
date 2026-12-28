@@ -5,6 +5,8 @@ import requests
 from typing import Optional
 
 from core.logger import get_logger
+from . import source_health
+from .errors import SourceBlocked, SourceUnreachable
 
 logger = get_logger(__name__)
 
@@ -17,9 +19,18 @@ DEFAULT_HEADERS = {
 }
 
 
+def _check_source_response(source_id, response):
+    if source_id:
+        source_health.observe_response(source_id, response)
+        if response.status_code in (403, 429, 503):
+            raise SourceBlocked(f'{source_id}: access denied')
+        if response.status_code not in (200, 404):
+            raise SourceUnreachable(f'{source_id}: HTTP {response.status_code}')
+
+
 def get_html(url: str, timeout: int = DEFAULT_TIMEOUT,
              headers: Optional[dict[str, str]] = None, cookies: Optional[dict[str, str]] = None,
-             proxies: Optional[dict] = None) -> Optional[str]:
+             proxies: Optional[dict] = None, source_id: Optional[str] = None) -> Optional[str]:
     """
     GET 請求獲取 HTML
 
@@ -38,18 +49,25 @@ def get_html(url: str, timeout: int = DEFAULT_TIMEOUT,
         if headers:
             h.update(headers)
 
+        source_health.require(source_id)
         resp = requests.get(url, headers=h, cookies=cookies, timeout=timeout, **({'proxies': proxies} if proxies else {}))
+        _check_source_response(source_id, resp)
         resp.encoding = resp.apparent_encoding
 
         if resp.status_code == 200:
             return resp.text
+    except (SourceBlocked, SourceUnreachable):
+        raise
     except Exception as e:
+        if source_id and isinstance(e, requests.RequestException):
+            raise SourceUnreachable(f'{source_id}: GET failed') from e
         logger.debug(f"GET {url} failed: {e}")
     return None
 
 
 def post_html(url: str, data: Optional[dict[str, object]] = None, timeout: int = DEFAULT_TIMEOUT,
-              headers: Optional[dict[str, str]] = None, proxies: Optional[dict] = None) -> Optional[str]:
+              headers: Optional[dict[str, str]] = None, proxies: Optional[dict] = None,
+              source_id: Optional[str] = None) -> Optional[str]:
     """
     POST 請求獲取 HTML
 
@@ -68,12 +86,18 @@ def post_html(url: str, data: Optional[dict[str, object]] = None, timeout: int =
         if headers:
             h.update(headers)
 
+        source_health.require(source_id)
         resp = requests.post(url, data=data, headers=h, timeout=timeout, **({'proxies': proxies} if proxies else {}))
+        _check_source_response(source_id, resp)
         resp.encoding = resp.apparent_encoding
 
         if resp.status_code == 200:
             return resp.text
+    except (SourceBlocked, SourceUnreachable):
+        raise
     except Exception as e:
+        if source_id and isinstance(e, requests.RequestException):
+            raise SourceUnreachable(f'{source_id}: POST failed') from e
         logger.debug(f"POST {url} failed: {e}")
     return None
 
@@ -86,6 +110,33 @@ def post_html(url: str, data: Optional[dict[str, object]] = None, timeout: int =
 # （第 3 輪 review 由 grok/sonnet 各自獨立命中）。H 的 fullmatch 與 B 的 (.*[\W_])? 前綴
 # 都不受這條影響（位置 0 或前一字元本來就是非英數）。
 FC2_TOKEN_PATTERN = r'(?<![A-Za-z0-9])FC2[ \t　_-]*(?:PPV[ \t　_-]*)?(?P<fc2digits>\d+)'
+
+
+_DOMAIN_PREFIX = re.compile(r'^.*?\.(?:com|net|org|cc|tv|me)@', re.I)
+_CATALOGUE_IN_NAME = re.compile(
+    r'(?<![a-z0-9])(?:[a-z]{1,7}[ _-]\d{3,5}|[a-z]{2,7}\d{3,5}|'
+    r'[a-z]+\d+-\d{2,5}|\d{3}[a-z]{3,5}-?\d+)(?!\d)', re.I
+)
+_MEDIA_SUFFIX = re.compile(
+    r'[-_. \[(【（]+(?:(?:cd|dvd|disc|disk|pt|part|r)0?[1-9]|part[a-i]|'
+    r'[hx]\.?26[45]|hevc|av1|[248]k|(?:480|720|1080|1440|2160|4320)p)'
+    r'(?=[-_.\s\])】）]|$)', re.I
+)
+
+
+def catalogue_stem(stem: str) -> str:
+    """Remove distribution prefixes and media hints for ID parsing only.
+
+    A real leading ID is required. T28-103 and R18-123 are valid numbers.
+    Keep the original stem for title parsing, grouping and any file operations.
+    """
+    stem = _DOMAIN_PREFIX.sub('', stem, count=1)
+    found = _CATALOGUE_IN_NAME.search(stem)
+    if found:
+        suffix = _MEDIA_SUFFIX.search(stem, found.end())
+        if suffix:
+            return stem[:suffix.start()]
+    return stem
 
 
 def extract_number(filename: str) -> Optional[str]:
@@ -107,7 +158,7 @@ def extract_number(filename: str) -> Optional[str]:
         'T28-103'
     """
     from pathlib import Path
-    basename = Path(filename).stem
+    basename = catalogue_stem(Path(filename).stem)
 
     # 預處理 - 清理常見後綴（需有分隔符，避免誤刪 JUC-123 等合法前綴）
     basename = re.sub(

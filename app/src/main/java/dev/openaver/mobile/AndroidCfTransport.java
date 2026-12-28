@@ -180,6 +180,10 @@ public final class AndroidCfTransport {
         });
     }
 
+    boolean hasWebViews() {
+        return !sites.isEmpty();
+    }
+
     public void onPause() {
         Runnable pauseTask = () -> {
             for (SiteView site : sites.values()) {

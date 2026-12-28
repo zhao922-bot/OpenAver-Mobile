@@ -1,10 +1,16 @@
 import 'dart:async';
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 import 'core/app_providers.dart';
 import 'core/app_theme.dart';
 import 'core/native_bridge.dart';
+import 'core/performance_metrics.dart';
+import 'features/shared/diagnostic_image.dart';
+import 'features/shared/openaver_image.dart';
+import 'features/shared/thumbnail_warmup.dart';
 import 'features/insights/insights_page.dart';
 import 'features/player/builtin_player_page.dart';
 import 'features/scanner/scanner_page.dart';
@@ -16,6 +22,10 @@ import 'features/task_center/task_center_page.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  if (performanceEnabled) {
+    CachedNetworkImageProvider.defaultCacheManager = DiagnosticCacheManager();
+    UiWindow.install();
+  }
   MediaKit.ensureInitialized();
   runApp(const ProviderScope(child: OpenAverApp()));
 }
@@ -27,7 +37,14 @@ class OpenAverApp extends ConsumerStatefulWidget {
   ConsumerState<OpenAverApp> createState() => _OpenAverAppState();
 }
 
-class _OpenAverAppState extends ConsumerState<OpenAverApp> {
+class _OpenAverAppState extends ConsumerState<OpenAverApp> with WidgetsBindingObserver {
+  ThumbnailWarmup? _warmup;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _warmup?.foreground = state == AppLifecycleState.resumed;
+  }
+
   static const _taskCenterTab = 5;
 
   final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
@@ -44,6 +61,7 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     NativeBridge.instance.onOpenBuiltInPlayer = (path, part, parts) {
       final api = ref.read(apiClientProvider);
       final partPaths = parts.isNotEmpty ? parts.map((e) => e.path).toList() : [path];
@@ -83,6 +101,7 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _bootstrapPoll?.cancel();
     final bridge = NativeBridge.instance;
     if (bridge.onTaskCenterRequested == _onTaskCenterRequested) {
@@ -119,6 +138,8 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
     _bootstrapApplied = true;
     _bootstrapPoll?.cancel();
     ref.read(bootstrapProvider.notifier).setBootstrap(info);
+    OpenAverNetworkImage.restoreGalleryRevision(ref.read(apiClientProvider), info.galleryRevision);
+    ref.read(accentColorProvider.notifier).setAccent(parseAccent(info.accentColor));
     final theme = AppThemeMode.fromString(info.theme);
     ref.read(themeModeProvider.notifier).setTheme(theme);
     ref.read(localeProvider.notifier).setLocale(info.uiLocale);
@@ -138,8 +159,18 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
       if (!mounted) return;
       final data = resp['data'];
       if (data is! Map) return;
+      final warmup = ref.read(thumbnailWarmupProvider);
+      _warmup = warmup;
+      warmup.viewport = () => _navKey.currentContext;
+      warmup.foreground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+      warmup.configure(data['thumbnail_cache_enabled'] == true);
       final general = data['general'];
       if (general is! Map) return;
+      final accent = parseAccent(general['accent_color']);
+      if (accent != ref.read(accentColorProvider)) {
+        ref.read(accentColorProvider.notifier).setAccent(accent);
+        unawaited(NativeBridge.instance.syncNativeAccent(accentHex(accent)));
+      }
       final fontSize = (general['font_size'] ?? '').toString();
       if (fontSize.isNotEmpty) {
         ref.read(fontSizeProvider.notifier).setFontSize(fontSize);
@@ -171,6 +202,7 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
       }
       // Engine was pre-warmed while Chaquopy Python was still booting: apply visual theme early
       // and wait for onRuntimeReady (with a light polling safety net).
+      ref.read(accentColorProvider.notifier).setAccent(parseAccent(info.accentColor));
       final earlyTheme = AppThemeMode.fromString(info.theme);
       ref.read(themeModeProvider.notifier).setTheme(earlyTheme);
       ref.read(localeProvider.notifier).setLocale(info.uiLocale);
@@ -199,7 +231,7 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
   @override
   Widget build(BuildContext context) {
     if (!_initialTaskRequest.isCompleted) return const SizedBox.shrink();
-    final mode = ref.watch(themeModeProvider);
+    final theme = ref.watch(appThemeProvider);
     final fontSize = ref.watch(fontSizeProvider);
     final strings = ref.watch(stringsProvider);
     final activeTab = ref.watch(activeTabProvider);
@@ -221,13 +253,33 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
       navigatorKey: _navKey,
       debugShowCheckedModeBanner: false,
       title: 'OpenAver Mobile',
-      theme: buildOpenAverTheme(mode),
+      theme: theme,
       builder: (context, child) {
-        if (child == null || scale == 1.0) return child ?? const SizedBox.shrink();
-        final media = MediaQuery.of(context);
-        return MediaQuery(
-          data: media.copyWith(textScaler: TextScaler.linear(scale)),
-          child: child,
+        if (child == null) return const SizedBox.shrink();
+        final colors = Theme.of(context).colorScheme;
+        final light = colors.brightness == Brightness.light;
+        return AnnotatedRegion<SystemUiOverlayStyle>(
+          value: (light ? SystemUiOverlayStyle.dark : SystemUiOverlayStyle.light).copyWith(
+            statusBarColor: colors.surfaceContainerLowest,
+            systemNavigationBarColor: colors.surface,
+            systemNavigationBarIconBrightness: light ? Brightness.dark : Brightness.light,
+          ),
+          child: Listener(
+            onPointerDown: (_) => _warmup?.interaction(),
+            onPointerSignal: (_) => _warmup?.interaction(),
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (notification) {
+                _warmup?.scroll(notification);
+                return false;
+              },
+              child: scale == 1.0
+                  ? child
+                  : MediaQuery(
+                      data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+                      child: child,
+                    ),
+            ),
+          ),
         );
       },
       home: !_initialized
@@ -304,7 +356,10 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
                                   index: activeTab,
                                   children: [
                                     for (var i = 0; i < destinations.length; i++)
-                                      _visitedTabs[i] ?? const SizedBox.shrink(),
+                                      TickerMode(
+                                        enabled: i == activeTab,
+                                        child: _visitedTabs[i] ?? const SizedBox.shrink(),
+                                      ),
                                   ],
                                 ),
                         ),
@@ -314,7 +369,8 @@ class _OpenAverAppState extends ConsumerState<OpenAverApp> {
                         ? null
                         : NavigationBar(
                             selectedIndex: activeTab,
-                            labelBehavior: constraints.maxWidth < 420
+                            labelBehavior: constraints.maxWidth < 320 ||
+                                (constraints.maxWidth < 530 && destinations.any((item) => item.$2.length > 4))
                                 ? NavigationDestinationLabelBehavior.onlyShowSelected
                                 : NavigationDestinationLabelBehavior.alwaysShow,
                             onDestinationSelected: _selectTab,

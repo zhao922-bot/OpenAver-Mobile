@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/api_client.dart';
+import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 
 const metadataBackfillPath = '/api/gallery/backfill-elements';
@@ -132,6 +133,7 @@ class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
               for (final field in MetadataField.values) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
+                  iconEnabledColor: OpenAverPalette.of(context).accent,
                   key: ValueKey(field.name),
                   decoration: InputDecoration(labelText: field.label(strings)),
                   initialValue: '',

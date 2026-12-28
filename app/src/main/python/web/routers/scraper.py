@@ -13,6 +13,7 @@ import json
 import os
 from dataclasses import asdict
 from pathlib import Path
+from threading import Event
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
@@ -20,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import Any, Dict, List, Literal, Optional
 
-from core import cover_upload
+from core import cover_upload, dmm_prefetched
 from core.ai_services import post_ingest
 from core.actress_photo import CONTENT_TYPE_MAP
 from core.database import VideoRepository, organize_failures
@@ -40,7 +41,7 @@ from core.android_storage import AndroidStoragePermissionError, AndroidStorageWr
 from core.scraper import (
     search_jav, search_jav_single_source, access_error_info,
     search_javlib_versions, fetch_javlib_by_detail_url, internal_nfo_carriers,
-    smart_search, is_number_format,
+    smart_search, is_number_format, prefetch_dmm,
 )
 from core.scrapers.errors import SourceBlocked, SourceUnreachable
 from web.routers._custom_gate import refusal_for # noqa: PLC2701 — 卡片指定的 web 內部底線模組（165-T7b），同 router 層共用 gate 句表，尚未升格為公開名
@@ -1367,6 +1368,35 @@ def _fetch_samples_impl(req: FetchSamplesRequest, cancel_event=None) -> dict:
         )
 
 
+def _prefetch_batch_enrichment(items, batch, mappings, readonly, writable, cancel):
+    """Only group automatic refreshes that would definitely query a source."""
+    numbers = []
+    for item in items:
+        if (item.source or batch.source or 'auto') != 'auto':
+            continue
+        mode, _ = _enrich_dispatch(batch.mode, item.category)
+        if mode != 'refresh_full':
+            continue
+        try:
+            uri = coerce_to_file_uri(item.file_path, mappings)  # uri-no-reverse: forward URI build
+            if is_path_readonly(uri, readonly, writable):
+                continue
+            if not os.path.exists(uri_to_local_fs_path(item.file_path, mappings)):
+                continue
+        except (OSError, ValueError, TypeError):
+            continue  # The regular per-item path handles invalid file paths.
+        numbers.append(item.number)
+    if len(set(numbers)) < 2:
+        return {}
+    return prefetch_dmm(numbers, cancel_event=cancel).outcomes
+
+
+def _enrichment_context(outcomes, source, mode):
+    # Never let an automatic miss affect another item's explicit source choice.
+    with dmm_prefetched.bound(outcomes if source == 'auto' and mode == 'refresh_full' else {}):
+        return contextvars.copy_context()
+
+
 @router.post("/batch-enrich")
 async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
     """批次 enrich — SSE streaming，最多 20 筆，按 file_path 去重"""
@@ -1414,9 +1444,11 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
             task_type="batch_enrich",
         )
         # scraper cache：只對 refresh_full 生效（100% 需要 scraper data）
-        # fill_missing 由 enrich_single 內部判斷是否需要打外站，不 pre-fetch
+        # 一般 fill_missing 仍由 enrich_single 內部判斷是否需要打外站
         # value 為 dict（成功）或 {}（search_jav 回 None，負向 cache）
         scraper_cache: dict = {}
+        dmm_outcomes = {}
+        cancel = Event()
 
         try:
             for idx, item in enumerate(deduped_items, start=1):
@@ -1443,6 +1475,15 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
 
                 # progress 事件
                 yield f"data: {json.dumps({'type': 'progress', 'current': idx, 'total': total, 'number': item.number})}\n\n"
+
+                if idx == 1 and total > 1 and batch.mode != 'db_to_sidecar':
+                    dmm_outcomes = await asyncio.to_thread(
+                        _prefetch_batch_enrichment, deduped_items, batch,
+                        _ro_mappings, _ro_prefixes, _ro_writable, cancel,
+                    )
+                    if await request.is_disconnected():
+                        yield f"data: {json.dumps({'type': 'done', 'cancelled': True, 'success': 0, 'failed': 0})}\n\n"
+                        return
 
                 if _custom_refused:
                     # spec §8：自訂來源不參與批次補完（含已驗收已啟用者）；純字串判斷，不抓取不寫入
@@ -1633,7 +1674,7 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
                     if batch.mode == "refresh_full":
                         cache_key = (item.number.upper(), effective_source, effective_lang)
                         if cache_key not in scraper_cache:
-                            _pf_ctx = contextvars.copy_context()
+                            _pf_ctx = _enrichment_context(dmm_outcomes, effective_source, item_mode)
                             _prefetch = functools.partial(
                                 search_jav, item.number, source=effective_source, javbus_lang=effective_lang,
                             )
@@ -1646,7 +1687,7 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
 
                     group_results = []
                     for group_file_path in group_file_paths:
-                        _en_ctx = contextvars.copy_context()
+                        _en_ctx = _enrichment_context(dmm_outcomes, effective_source, item_mode)
                         _enrich = functools.partial(
                             enrich_single,
                             file_path=group_file_path,
@@ -1744,5 +1785,7 @@ async def batch_enrich_endpoint(request: Request, batch: BatchEnrichRequest):
                 task_type="batch_enrich",
             )
             raise
+        finally:
+            cancel.set()
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

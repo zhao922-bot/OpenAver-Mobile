@@ -75,6 +75,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
     private MethodChannel.Result pendingPickFileResult;
     private MethodChannel.Result pendingPermissionResult;
     private boolean taskCenterRequested;
+    private final Object engineHost = new Object();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,7 +83,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         taskCenterRequested = savedInstanceState == null ? fromNotification
                 : savedInstanceState.getBoolean(STATE_TASK_CENTER_REQUESTED);
         super.onCreate(savedInstanceState);
-        NativeUiTheme.applyStored(this);
+        NativeUiTheme.launchBars(this);
         boolean classicSelected = "web".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(PREF_UI_MODE, "flutter"));
         // MainActivity owns the runtime and receives the UI switch and exit results.
@@ -175,6 +176,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         }
         ioExecutor.shutdownNow();
         super.onDestroy();
+        FlutterEngineManager.detached(engineHost);
     }
 
     @Override
@@ -220,6 +222,8 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         FlutterEngine cached = FlutterEngineCache.getInstance().get(MobileRuntimeSession.FLUTTER_ENGINE_ID);
         if (cached != flutterEngine) {
             super.configureFlutterEngine(flutterEngine);
+        } else {
+            FlutterEngineManager.attached(engineHost);
         }
         bridgeChannel = new MethodChannel(
                 flutterEngine.getDartExecutor().getBinaryMessenger(),
@@ -285,6 +289,10 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 result.success(requested);
                 break;
             }
+            case "probeVideoDownload":
+            case "videoDownloads":
+                VideoDownloads.run(this, call.argument("request"), "probeVideoDownload".equals(call.method), result);
+                break;
             case "setTaskKeepAlive": {
                 TaskKeepAliveService.setFlutterActive(
                         this, Boolean.TRUE.equals(call.argument("active")));
@@ -363,10 +371,18 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 }
                 break;
             }
+            case "saveGalleryRevision":
+                FlutterEngineManager.saveGalleryRevision(this, call.argument("revision"));
+                result.success(null);
+                break;
+            case "syncNativeAccent":
+                NativeUiTheme.persistAccent(this, call.argument("accentColor"));
+                result.success(null);
+                break;
             case "syncNativeTheme": {
                 String theme = call.argument("theme");
                 if (theme != null) {
-                    NativeUiTheme.apply(this, theme);
+                    NativeUiTheme.apply(this, theme, !Boolean.TRUE.equals(call.argument("preview")));
                 }
                 result.success(null);
                 break;

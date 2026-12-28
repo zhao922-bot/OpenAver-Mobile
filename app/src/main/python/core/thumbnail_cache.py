@@ -10,13 +10,15 @@
 - generate 失敗（損圖/讀取/save 失敗）→ logger.warning 後回 False，不拋例外（D6）。
 """
 import hashlib
+import os
 import shutil
 import threading
+import time
 import weakref
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image
+from PIL import Image, features
 
 from core.atomic_write import atomic_write
 from core.data_root import get_data_root
@@ -105,7 +107,23 @@ def thumb_file_for(video_path_uri: str) -> Path:
     return _thumb_dir() / h[:2] / f"{h}.webp"
 
 
-def generate(cover_fs_path: str, dst: Path) -> bool:
+def _encode_android_webp(cover_fs_path: str, metrics: Optional[dict] = None) -> bytes:
+    """Use the platform codec when Chaquopy Pillow was built without libwebp."""
+    from java import jclass
+
+    encoder = jclass("dev.openaver.mobile.ThumbnailEncoder")
+    if metrics is None:
+        payload = bytes(encoder.encode(str(cover_fs_path), THUMB_WIDTH, THUMB_QUALITY))
+    else:
+        result = encoder.encodeTimed(str(cover_fs_path), THUMB_WIDTH, THUMB_QUALITY)
+        payload = bytes(result.payload)
+        metrics.update(decode_us=int(result.decodeMicros), encode_us=int(result.encodeMicros))
+    if payload[:4] != b"RIFF" or payload[8:12] != b"WEBP" or len(payload) <= 12:
+        raise ValueError("Invalid WebP thumbnail")
+    return payload
+
+
+def generate(cover_fs_path: str, dst: Path, *, metrics: Optional[dict] = None) -> bool:
     """從封面 fs path 產出寬 THUMB_WIDTH 的 WebP 縮圖，原子寫到 dst。
 
     成功回 True；損圖/讀取失敗/save 失敗 → logger.warning 後回 False（不拋，D6）。
@@ -123,7 +141,17 @@ def generate(cover_fs_path: str, dst: Path) -> bool:
         if dst.exists():
             return True
         try:
+            queued = time.perf_counter_ns() if metrics is not None else 0
             with _generate_slots:
+                if metrics is not None:
+                    acquired = time.perf_counter_ns()
+                    metrics["slot_us"] = (acquired - queued) // 1000
+                if os.environ.get("OPENAVER_MOBILE") == "1" and not features.check("webp"):
+                    payload = _encode_android_webp(cover_fs_path, metrics)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with atomic_write(dst) as f:
+                        f.write(payload)
+                    return True
                 with Image.open(cover_fs_path) as img:
                     img = img.convert("RGB")  # 去 alpha/CMYK，WebP 友善
                     # 等比縮到寬 THUMB_WIDTH；原圖更窄則不放大
@@ -131,9 +159,14 @@ def generate(cover_fs_path: str, dst: Path) -> bool:
                         new_h = max(1, round(img.height * THUMB_WIDTH / img.width))
                         img = img.resize((THUMB_WIDTH, new_h), Image.LANCZOS)
 
+                    if metrics is not None:
+                        encode_start = time.perf_counter_ns()
+                        metrics["decode_us"] = (encode_start - acquired) // 1000
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     with atomic_write(dst) as f:
                         img.save(f, "WEBP", quality=THUMB_QUALITY, method=THUMB_METHOD)
+                        if metrics is not None:
+                            metrics["encode_us"] = (time.perf_counter_ns() - encode_start) // 1000
             return True
         except Exception as e:
             logger.warning("thumbnail generate failed: cover=%s err=%s", cover_fs_path, e)
@@ -151,6 +184,29 @@ def get_or_create(video_path_uri: str, cover_fs_path: str) -> Optional[Path]:
     if generate(cover_fs_path, tf):
         return tf
     return None
+
+
+def refresh_cached_covers(videos, path_mappings: dict) -> None:
+    """Check external edits at scan time. Cache hits never need to open the SD card."""
+    from core.path_utils import uri_to_local_fs_path
+
+    if not _thumb_dir().is_dir():
+        return
+    for video in videos:
+        if not video.cover_path:
+            continue
+        try:
+            thumb = thumb_file_for(video.path)
+            if not thumb.is_file():
+                continue
+            with _lock_for_thumb(thumb):
+                cached = thumb.stat().st_mtime_ns
+                cover = Path(uri_to_local_fs_path(video.cover_path, path_mappings))
+                if cover.stat().st_mtime_ns > cached:
+                    thumb.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # A removable source can be temporarily offline. Keep the cache.
+            continue
 
 
 def invalidate(video_path_uri: str) -> None:

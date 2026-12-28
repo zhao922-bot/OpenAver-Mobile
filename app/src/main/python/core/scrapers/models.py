@@ -18,6 +18,8 @@ class Video(BaseModel):
 
     number: str = Field(..., description="番號（如 SONE-205）")
     title: str = Field(default="", description="影片標題")
+    # Internal evidence for original-name checks, never part of a display card.
+    title_is_original: bool = Field(default=False, exclude=True)
     actresses: list[Actress] = Field(default_factory=list, description="女優列表")
     date: str = Field(default="", description="發行日期 (YYYY-MM-DD)")
     maker: str = Field(default="", description="片商名稱")

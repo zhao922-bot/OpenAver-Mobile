@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -21,6 +22,8 @@ class BootstrapInfo {
     required this.hasTreeAccess,
     required this.treeDescription,
     this.openaverCommit = '',
+    this.accentColor = '',
+    this.galleryRevision = 0,
   });
 
   final bool ready;
@@ -34,6 +37,8 @@ class BootstrapInfo {
   final String abi;
   final String uiLocale;
   final String theme;
+  final String accentColor;
+  final int galleryRevision;
   final bool hasStorageAccess;
   final bool hasTreeAccess;
   final String treeDescription;
@@ -51,6 +56,8 @@ class BootstrapInfo {
       abi: (map['abi'] as String?) ?? '',
       uiLocale: (map['uiLocale'] as String?) ?? 'zh-CN',
       theme: (map['theme'] as String?) ?? 'dim',
+      accentColor: map['accentColor'] is String ? map['accentColor'] as String : '',
+      galleryRevision: map['galleryRevision'] is int ? map['galleryRevision'] as int : 0,
       hasStorageAccess: map['hasStorageAccess'] == true,
       hasTreeAccess: map['hasTreeAccess'] == true,
       treeDescription: (map['treeDescription'] as String?) ?? '',
@@ -357,6 +364,14 @@ class NativeBridge {
     }
   }
 
+  Future<Map<String, dynamic>> videoDownloads(Map<String, dynamic> request) async {
+    final method = request['op'] == 'probe' ? 'probeVideoDownload' : 'videoDownloads';
+    final raw = await _channel.invokeMethod<String>(method, {
+      'request': jsonEncode(request),
+    });
+    return jsonDecode(raw!) as Map<String, dynamic>;
+  }
+
   Future<bool> hasStorageAccess() async {
     final result = await _channel.invokeMethod<bool>('hasStorageAccess');
     return result ?? false;
@@ -419,9 +434,25 @@ class NativeBridge {
     });
   }
 
-  Future<void> syncNativeTheme(String theme) async {
+  Future<void> saveGalleryRevision(int revision) async {
     try {
-      await _channel.invokeMethod<void>('syncNativeTheme', {'theme': theme});
+      await _channel.invokeMethod<void>('saveGalleryRevision', {'revision': revision});
+    } catch (_) {
+      debugPrint('Could not persist the artwork cache revision');
+    }
+  }
+
+  Future<void> syncNativeAccent(String value) async {
+    try {
+      await _channel.invokeMethod<void>('syncNativeAccent', {'accentColor': value});
+    } catch (error) {
+      debugPrint('Cannot mirror the accent to the native launch screen');
+    }
+  }
+
+  Future<void> syncNativeTheme(String theme, {bool preview = false}) async {
+    try {
+      await _channel.invokeMethod<void>('syncNativeTheme', {'theme': theme, if (preview) 'preview': true});
     } catch (e) {
       debugPrint('syncNativeTheme error: $e');
     }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
@@ -8,11 +9,36 @@ import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/models/video_item.dart';
 import '../../core/native_bridge.dart';
+import '../downloads/downloads.dart' show downloadsProvider;
 import '../player/builtin_player_page.dart';
 import '../scanner/metadata_source_sheet.dart';
+import '../shared/detail_cover.dart';
+import '../shared/detail_layout.dart';
 import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
+import '../shared/thumbnail_warmup.dart';
 import 'sample_gallery_viewer.dart';
+import 'library_media.dart';
+
+class DelayedDetailRefresh {
+  DelayedDetailRefresh(this.isCurrent, this.refresh);
+  final bool Function() isCurrent;
+  final VoidCallback refresh;
+  Timer? _timer;
+  bool _started = false;
+
+  void schedule() {
+    if (_started || !isCurrent() || _timer != null) return;
+    _timer = Timer(const Duration(milliseconds: 120), () {
+      _timer = null;
+      if (!isCurrent()) return;
+      _started = true;
+      refresh();
+    });
+  }
+
+  void dispose() => _timer?.cancel();
+}
 
 class VideoDetailPage extends ConsumerStatefulWidget {
   const VideoDetailPage({
@@ -42,7 +68,8 @@ class VideoDetailPage extends ConsumerStatefulWidget {
   ConsumerState<VideoDetailPage> createState() => _VideoDetailPageState();
 }
 
-class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
+class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
+    with WidgetsBindingObserver {
   late final PageController _pageController;
   late final ApiClient _api;
   late List<VideoItem> _videos;
@@ -50,6 +77,10 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
   late int _totalVideos;
   late bool _hasMoreVideos;
   bool _loadingMoreVideos = false;
+  Timer? _coverTimer;
+  VoidCallback? _releaseCover;
+  int _direction = 1;
+  bool _lowMemory = false;
 
   @override
   void initState() {
@@ -60,12 +91,57 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
       0,
       _videos.isEmpty ? 0 : _videos.length - 1,
     );
-    _pageController = PageController(initialPage: _currentIndex);
+    WidgetsBinding.instance.addObserver(this);
+    _pageController = PageController(
+      initialPage: _currentIndex,
+      onAttach: (position) => position.isScrollingNotifier.addListener(_scheduleCover),
+      onDetach: (position) => position.isScrollingNotifier.removeListener(_scheduleCover),
+    );
     _totalVideos = widget.totalVideos ?? _videos.length;
     _hasMoreVideos = widget.loadMoreVideos != null;
-    if (_hasMoreVideos) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _prefetchVideos());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _scheduleCover();
+      _prefetchVideos();
+    });
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    _lowMemory = true;
+    _stopCover();
+  }
+
+  void _stopCover() {
+    _coverTimer?.cancel();
+    _releaseCover?.call();
+    _releaseCover = null;
+  }
+
+  // A new gesture cancels queued work. A cover already being decoded is
+  // shared with the page that may now be on screen.
+  void _scheduleCover() {
+    _coverTimer?.cancel();
+    final next = _currentIndex + _direction;
+    if (_lowMemory || !_pageController.hasClients ||
+        _pageController.position.isScrollingNotifier.value ||
+        next < 0 || next >= _videos.length ||
+        _videos[next].coverFullUrl.isEmpty) {
+      return;
     }
+    // Start reading native transfer state before the quiet interval.
+    ref.read(downloadsProvider);
+    _coverTimer = Timer(const Duration(milliseconds: 300), () {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+          ref.read(apiClientProvider) != _api ||
+          ref.read(downloadsProvider).any((job) => job.active) ||
+          next != _currentIndex + _direction || next >= _videos.length) {
+        return;
+      }
+      _releaseCover = precacheLibraryCover(
+        context, ref.read(thumbnailWarmupProvider), _videos[next].coverFullUrl,
+      ) ?? _releaseCover;
+    });
   }
 
   Future<void> _prefetchVideos() async {
@@ -86,6 +162,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
         _videos.addAll(result.videos.where((video) => seen.add(video.path)));
         _hasMoreVideos = result.hasMore;
       });
+      _scheduleCover();
     } finally {
       _loadingMoreVideos = false;
     }
@@ -93,6 +170,8 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopCover();
     _pageController.dispose();
     super.dispose();
   }
@@ -101,6 +180,13 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
     if (!mounted) return;
     final removedIndex = _videos.indexWhere((video) => video.path == path);
     if (removedIndex == -1) return;
+    final alternatives = _videos[removedIndex].otherVersions;
+    if (alternatives.isNotEmpty) {
+      final next = alternatives.first.copyWith(otherVersions: alternatives.skip(1).toList());
+      setState(() => _videos[removedIndex] = next);
+      widget.onVideoUpdated(next);
+      return;
+    }
     final previousIndex = _currentIndex;
     final currentPath = _videos[previousIndex].path;
     setState(() {
@@ -114,6 +200,8 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
       }
     });
 
+    _stopCover();
+    _scheduleCover();
     if (_videos.isEmpty) {
       final route = ModalRoute.of(context);
       if (route == null || !route.isActive || route.isFirst) return;
@@ -167,7 +255,13 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
           return index == -1 ? null : index;
         },
         onPageChanged: (index) {
+          final direction = (index - _currentIndex).sign;
+          if (direction != 0 && direction != _direction) {
+            _stopCover();
+            _direction = direction;
+          }
           setState(() => _currentIndex = index);
+          _scheduleCover();
           _prefetchVideos();
         },
         itemBuilder: (_, index) {
@@ -181,12 +275,25 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
               if (!mounted || ref.read(apiClientProvider) != _api) return null;
               return _videos.where((video) => video.path == item.path).firstOrNull;
             },
+            onEdition: (edition) {
+              if (!mounted || _currentIndex != index || _videos[index].path != item.path) return;
+              final next = _videos[index].selectVersion(edition);
+              if (next.path == item.path) return;
+              setState(() => _videos[index] = next);
+              notifyUpdated(next);
+              _scheduleCover();
+              unawaited(_rememberEdition(_api, next.path));
+            },
             onUpdated: (updated) {
-              if (mounted) {
-                final index = _videos.indexWhere((video) => video.path == updated.path);
-                if (index != -1) setState(() => _videos[index] = updated);
+              if (!mounted) {
+                notifyUpdated(updated);
+                return;
               }
-              notifyUpdated(updated);
+              final index = _videos.indexWhere((video) => video.path == updated.path);
+              if (index == -1) return;
+              final merged = _videos[index].refreshedWith(updated);
+              setState(() => _videos[index] = merged);
+              notifyUpdated(merged);
             },
             onDeleted: (deletedPath) {
               notifyDeleted(deletedPath);
@@ -211,12 +318,21 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage> {
   }
 }
 
+Future<void> _rememberEdition(ApiClient api, String path) async {
+  try {
+    await api.postJson('/api/showcase/media-version', data: {'path': path});
+  } catch (_) {
+    // Selecting and playing a local file does not depend on saving a preference.
+  }
+}
+
 class _VideoDetailBody extends ConsumerStatefulWidget {
   const _VideoDetailBody({
     super.key,
     required this.video,
     required this.isCurrentVideo,
     required this.readLatestVideo,
+    required this.onEdition,
     required this.onUpdated,
     required this.onDeleted,
     required this.onSelectActress,
@@ -227,6 +343,7 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
   final VideoItem video;
   final bool Function() isCurrentVideo;
   final VideoItem? Function() readLatestVideo;
+  final ValueChanged<VideoItem> onEdition;
   final ValueChanged<VideoItem> onUpdated;
   final ValueChanged<String> onDeleted;
   final ValueChanged<String> onSelectActress;
@@ -274,6 +391,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
 
   List<Map<String, dynamic>> _similar = const [];
   bool _similarLoading = false;
+  final _detailRequests = CancelToken();
+  late final DelayedDetailRefresh _extra;
   CancelToken? _similarLookup;
 
   @override
@@ -281,13 +400,17 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     super.initState();
     _samplesScroll = ScrollController();
     _titleCtrl = TextEditingController(text: widget.video.title);
-    _loadPlot();
-    _loadSimilar();
+    // Metadata below the fold must not fight the cover and the page transition.
+    _extra = DelayedDetailRefresh(() => mounted && widget.isCurrentVideo(), () {
+      unawaited(_loadPlot());
+      unawaited(_loadSimilar());
+    })..schedule();
   }
 
   @override
   void didUpdateWidget(covariant _VideoDetailBody oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _extra.schedule();
     if (!_editingTitle && widget.video.title != oldWidget.video.title) {
       _titleCtrl.text = widget.video.title;
     }
@@ -295,6 +418,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
 
   @override
   void dispose() {
+    _extra.dispose();
+    _detailRequests.cancel();
     _similarLookup?.cancel();
     _samplesScroll.dispose();
     _plotCtrl.dispose();
@@ -312,6 +437,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     try {
       final resp = await api.getJson(
         '/api/showcase/video/plot',
+        cancelToken: _detailRequests,
         queryParameters: {'file_path': widget.video.path},
       );
       if (!mounted || request != _plotRequest) return;
@@ -330,7 +456,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         });
       }
     } catch (e) {
-      debugPrint('loadPlot error: $e');
+      if (_detailRequests.isCancelled) return;
+      debugPrint('loadPlot error: ${e.runtimeType}');
       if (!mounted || request != _plotRequest) return;
       setState(() {
         _plotError = e.toString();
@@ -347,6 +474,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       final resp = await api.getJson(
         '/api/similar-covers/by-number/${Uri.encodeComponent(widget.video.number)}',
         queryParameters: {'limit': 12},
+        cancelToken: _detailRequests,
       );
       if (!mounted) return;
       final list = (resp['results'] as List?) ?? const [];
@@ -358,7 +486,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         _similarLoading = false;
       });
     } catch (e) {
-      debugPrint('loadSimilar error: $e');
+      if (_detailRequests.isCancelled) return;
+      debugPrint('loadSimilar error: ${e.runtimeType}');
       if (!mounted) return;
       setState(() => _similarLoading = false);
     }
@@ -385,6 +514,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       final resp = await api.dio.get<Map<String, dynamic>>(
         '/api/showcase/video/lookup',
         queryParameters: {
+          'mobile_view': true,
           if (path.isNotEmpty) 'path': path,
           if (number.isNotEmpty) 'number': number,
           if (title.isNotEmpty) 'title': title,
@@ -463,7 +593,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       if (item?['reason'] == 'not_found' && readLatest() != null) {
         final response = await api.dio.get<Map<String, dynamic>>(
           '/api/showcase/video',
-          queryParameters: {'path': path},
+          queryParameters: {'path': path, 'mobile_view': true},
         );
         final latest = readLatest();
         if (latest == null) return;
@@ -676,7 +806,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       if (resp['success'] == true) {
         final fresh = await api.getJson(
           '/api/showcase/video',
-          queryParameters: {'path': widget.video.path},
+          queryParameters: {'path': widget.video.path, 'mobile_view': true},
         );
         if (!mounted || ref.read(apiClientProvider) != api) return;
         if (fresh['success'] == true && fresh['video'] is Map && fresh['video']['path'] == widget.video.path) {
@@ -725,7 +855,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       if (resp['success'] == true) {
         final fresh = await api.getJson(
           '/api/showcase/video',
-          queryParameters: {'path': widget.video.path},
+          queryParameters: {'path': widget.video.path, 'mobile_view': true},
         );
         if (!mounted || ref.read(apiClientProvider) != api) return;
         if (fresh['success'] == true && fresh['video'] is Map && fresh['video']['path'] == widget.video.path) {
@@ -947,7 +1077,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   }) async {
     final response = await api.getJson(
       '/api/showcase/video',
-      queryParameters: {'path': video.path},
+      queryParameters: {'path': video.path, 'mobile_view': true},
     );
     final row = response['video'];
     if (response['success'] != true || row is! Map<String, dynamic> || row['path'] != video.path) {
@@ -972,14 +1102,29 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
     final path = widget.video.path;
+    final playlist = [...widget.video.playbackPaths];
+    final filenames = playlist.map((p) {
+      final segments = Uri.tryParse(p)?.pathSegments;
+      return segments == null || segments.isEmpty ? p.split('/').last : segments.last;
+    }).join('\n');
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(strings.removeFromDb),
-        content: Text(strings.removeFromDbConfirm),
+        scrollable: true,
+        content: Text(widget.video.otherVersions.isEmpty && !widget.video.isMultipart
+            ? strings.removeFromDbConfirm
+            : '${strings.removeEdition}\n\n$filenames'),
         actions: [
           TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(strings.cancel)),
-          FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text(strings.confirmRemove)),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(ctx).colorScheme.error,
+              foregroundColor: Theme.of(ctx).colorScheme.onError,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(strings.confirmRemove),
+          ),
         ],
       ),
     );
@@ -990,8 +1135,16 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final notifyDeleted = widget.onDeleted;
     final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      final resp = await api.deleteJson('/api/showcase/video', queryParameters: {'path': path});
-      final isOk = resp['success'] == true || (resp['success'] != false && resp['deleted'] is num);
+      final resp = await api.deleteJson('/api/showcase/video', queryParameters: {
+        'path': path, 'expected': jsonEncode(playlist),
+      });
+      if (resp['error'] == 'edition_changed') {
+        if (mounted && ref.read(apiClientProvider) == api) _showToast(strings.editionChanged);
+        refresh();
+        return;
+      }
+      final isOk = resp['success'] == true ||
+          (resp['success'] != false && resp['deleted'] is num && resp['deleted'] > 0);
       if (isOk) {
         if (mounted ? ref.read(apiClientProvider) == api : refresh()) notifyDeleted(path);
       } else if (mounted && ref.read(apiClientProvider) == api) {
@@ -1053,6 +1206,31 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         ? _originalPlot!
         : (_plotText ?? '');
 
+    Widget tool(String label, IconData icon, VoidCallback? action,
+        {bool busy = false, bool destructive = false}) {
+      final tint = action == null ? palette.textMuted
+          : destructive ? palette.danger : palette.accent;
+      return ActionChip(
+        onPressed: action,
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+        labelPadding: EdgeInsets.zero,
+        label: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (busy)
+              const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
+            else
+              Icon(icon, size: 18, color: tint),
+            const SizedBox(width: 7),
+            Flexible(child: Text(label, textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500,
+                color: action == null ? palette.textMuted : palette.textPrimary),
+            )),
+          ],
+        ),
+      );
+    }
+
     final mediaPane = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1079,19 +1257,20 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  OpenAverNetworkImage(
+                  DetailCover(
                     api: api,
                     url: v.coverFullUrl.isNotEmpty ? v.coverFullUrl : v.coverUrl,
                     alignment: v.focalAlignment,
-                    errorIcon: Icons.movie_outlined,
+                    decodeWidth: detailCoverWidth(context, splitOnWide: true),
+                    previews: libraryCoverPreviews(context, v.coverUrl),
                   ),
                   Positioned(
                     right: 10,
                     top: 10,
                     child: IconButton.filled(
                       style: IconButton.styleFrom(
-                        backgroundColor: Colors.black54,
-                        foregroundColor: v.isFavorite ? palette.favoritePink : Colors.white,
+                        backgroundColor: Colors.black87,
+                        foregroundColor: palette.overVideo,
                       ),
                       icon: Icon(v.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded),
                       onPressed: canEdit && !_savingFavorite ? _toggleFavorite : null,
@@ -1102,23 +1281,24 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             ),
           ),
         ),
+        if (v.otherVersions.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          EditionPicker(item: v, strings: strings, onSelected:
+              canEdit && !_rescraping && !_savingFavorite && !_savingUserTags && !_editingTitle
+              ? widget.onEdition : null),
+        ],
         const SizedBox(height: 12),
-        Row(
+        DetailActions(
           children: [
-            Expanded(
-              child: FilledButton.icon(
-                onPressed: () => _openBuiltInPlayer(api),
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: Text(strings.builtinPlayer),
-              ),
+            FilledButton.icon(
+              onPressed: () => _openBuiltInPlayer(api),
+              icon: const Icon(Icons.play_arrow_rounded, size: 21),
+              label: Text(strings.builtinPlayer, textAlign: TextAlign.center),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: OutlinedButton.icon(
-                onPressed: _openExternalPlayer,
-                icon: const Icon(Icons.open_in_new_rounded, size: 18),
-                label: Text(strings.externalPlayer),
-              ),
+            OutlinedButton.icon(
+              onPressed: _openExternalPlayer,
+              icon: const Icon(Icons.open_in_new_rounded, size: 18),
+              label: Text(strings.externalPlayer, textAlign: TextAlign.center),
             ),
           ],
         ),
@@ -1192,110 +1372,74 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                   style: TextStyle(fontSize: 12, color: palette.textMuted),
                 ),
               ],
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  ActionChip(
-                    avatar: const Icon(Icons.edit_outlined, size: 16),
-                    label: Text(strings.edit),
-                    onPressed: () {
-                      _titleCtrl.text = v.title;
-                      setState(() => _editingTitle = true);
-                    },
-                  ),
-                  if (v.canTranslate)
-                    ActionChip(
-                      avatar: _translatingTitle
-                          ? const SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.translate_rounded, size: 16),
-                      label: Text(strings.translateAi),
-                      onPressed: _translatingTitle ? null : _translateTitle,
-                    ),
-                ],
-              ),
             ],
           ),
         const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
+        if (!_editingTitle) ...[
+          DetailActions(
+            children: [
+              tool(strings.edit, Icons.edit_outlined, () {
+                _titleCtrl.text = v.title;
+                setState(() => _editingTitle = true);
+              }),
+              if (v.canTranslate)
+                tool(strings.translateAi, Icons.translate_rounded,
+                    _translatingTitle ? null : _translateTitle, busy: _translatingTitle),
+            ],
+          ),
+          const SizedBox(height: 4),
+        ],
+        DetailActions(
           children: [
-            ActionChip(
-              avatar: Icon(_rescraping ? Icons.hourglass_top : Icons.auto_fix_high_rounded, size: 16),
-              label: Text(strings.rescrape),
-              onPressed: _rescraping ? null : _openRescrapeDialog,
-            ),
-            ActionChip(
-              avatar: const Icon(Icons.crop_rounded, size: 16),
-              label: Text(strings.detectFocal),
-              onPressed: _openFocalEditor,
-            ),
-            ActionChip(
-              avatar: _autoTagging
-                  ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.auto_awesome_outlined, size: 16),
-              label: Text(strings.aiAutoTag),
-              onPressed: _autoTagging ? null : _autoTagVideo,
-            ),
-            ActionChip(
-              avatar: const Icon(Icons.delete_outline_rounded, size: 16),
-              label: Text(strings.removeFromDb),
-              onPressed: canEdit ? _confirmDelete : null,
-            ),
+            tool(strings.rescrape, Icons.auto_fix_high_rounded,
+                _rescraping ? null : _openRescrapeDialog, busy: _rescraping),
+            tool(strings.detectFocal, Icons.crop_rounded, _openFocalEditor),
+            tool(strings.aiAutoTag, Icons.auto_awesome_outlined,
+                _autoTagging ? null : _autoTagVideo, busy: _autoTagging),
+            tool(strings.removeFromDb, Icons.delete_outline_rounded,
+                canEdit ? _confirmDelete : null, destructive: true),
           ],
         ),
         if (_rescrapeStatus != null)
           Semantics(liveRegion: true, child: Text(_rescrapeStatus!)),
         const SizedBox(height: 14),
 
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: palette.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: palette.stroke),
-          ),
-          child: Wrap(
-            spacing: 14,
-            runSpacing: 6,
-            children: [
-              if (v.number.isNotEmpty) _MetaPill(label: strings.numberLabel, value: v.number),
-              if (v.releaseDate.isNotEmpty) _MetaPill(label: strings.releaseLabel, value: v.releaseDate),
-              if (v.duration != null) _MetaPill(label: strings.durationLabel, value: '${v.duration} min'),
-              if (v.maker.isNotEmpty)
-                _MetaPill(
-                  label: strings.makerLabel,
-                  value: v.maker,
-                  onTap: () => widget.onSelectFilterText(v.maker),
-                ),
-              if (v.director.isNotEmpty)
-                _MetaPill(
-                  label: strings.directorLabel,
-                  value: v.director,
-                  onTap: () => widget.onSelectFilterText(v.director),
-                ),
-              if (v.series.isNotEmpty)
-                _MetaPill(
-                  label: strings.seriesLabel,
-                  value: v.series,
-                  onTap: () => widget.onSelectFilterText(v.series),
-                ),
-              if (v.label.isNotEmpty)
-                _MetaPill(
-                  label: strings.labelLabel,
-                  value: v.label,
-                  onTap: () => widget.onSelectFilterText(v.label),
-                ),
-              if (v.formattedSize.isNotEmpty) _MetaPill(label: strings.sizeLabel, value: v.formattedSize),
-              if (v.partTokens.isNotEmpty) _MetaPill(label: strings.partsLabel, value: v.partTokens.join(', ')),
-            ],
-          ),
+        DetailMetadata(
+          entries: [
+            if (v.number.isNotEmpty) DetailEntry(strings.numberLabel, v.number),
+            if (v.media.known) DetailEntry(strings.mediaInfo, v.media.description),
+            if (v.media.firstAudio.isNotEmpty)
+              DetailEntry(strings.audioLabel(v.media.audioTracks), v.media.firstAudio),
+            if (v.media.clock.isNotEmpty) DetailEntry(strings.actualLength, v.media.clock),
+            if (v.releaseDate.isNotEmpty) DetailEntry(strings.releaseLabel, v.releaseDate),
+            if (v.duration != null) DetailEntry(strings.durationLabel, '${v.duration} min'),
+            if (v.maker.isNotEmpty)
+              DetailEntry(
+                strings.makerLabel,
+                v.maker,
+                onTap: () => widget.onSelectFilterText(v.maker),
+              ),
+            if (v.director.isNotEmpty)
+              DetailEntry(
+                strings.directorLabel,
+                v.director,
+                onTap: () => widget.onSelectFilterText(v.director),
+              ),
+            if (v.series.isNotEmpty)
+              DetailEntry(
+                strings.seriesLabel,
+                v.series,
+                onTap: () => widget.onSelectFilterText(v.series),
+              ),
+            if (v.label.isNotEmpty)
+              DetailEntry(
+                strings.labelLabel,
+                v.label,
+                onTap: () => widget.onSelectFilterText(v.label),
+              ),
+            if (v.formattedSize.isNotEmpty) DetailEntry(strings.sizeLabel, v.formattedSize),
+            if (v.partTokens.isNotEmpty) DetailEntry(strings.partsLabel, v.partTokens.join(', ')),
+          ],
         ),
 
         if (v.actresses.isNotEmpty) ...[
@@ -1309,8 +1453,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                 .map(
                   (name) => ActionChip(
                     avatar: CircleAvatar(
-                      backgroundColor: palette.favoritePink.withValues(alpha: 0.2),
-                      child: Icon(Icons.person_rounded, size: 14, color: palette.favoritePink),
+                      backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+                      child: Icon(Icons.person_rounded, size: 14, color: Theme.of(context).colorScheme.onPrimaryContainer),
                     ),
                     label: Text(name),
                     onPressed: () => widget.onSelectActress(name),
@@ -1321,10 +1465,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         ],
 
         const SizedBox(height: 14),
-        Row(
-          children: [
-            Text(strings.tagsLabel, style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary)),
-            const Spacer(),
+        DetailHeader(
+          title: strings.tagsLabel,
+          actions: [
             TextButton.icon(
               onPressed: canEdit && !_savingUserTags ? _addUserTag : null,
               icon: const Icon(Icons.add_rounded, size: 16),
@@ -1339,7 +1482,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             ...v.userTags.map(
               (ut) => InputChip(
                 label: Text(ut),
-                backgroundColor: palette.accent.withValues(alpha: 0.16),
+                backgroundColor: Theme.of(context).colorScheme.primaryContainer,
+                labelStyle: TextStyle(color: Theme.of(context).colorScheme.onPrimaryContainer),
+                deleteIconColor: Theme.of(context).colorScheme.onPrimaryContainer,
                 onPressed: () => widget.onSelectTag(ut),
                 onDeleted: canEdit && !_savingUserTags ? () => _changeUserTags(remove: [ut]) : null,
               ),
@@ -1364,10 +1509,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Text(strings.plot, style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary)),
-                  const Spacer(),
+              DetailHeader(
+                title: strings.plot,
+                actions: [
                   if ((_originalPlot ?? '').isNotEmpty)
                     TextButton(
                       onPressed: () => setState(() => _showOriginalPlot = !_showOriginalPlot),
@@ -1469,15 +1613,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         ),
 
         const SizedBox(height: 16),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 8,
-          children: [
-            Text(
-              '${strings.sampleImages} (${v.sampleImages.length})',
-              style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary),
-            ),
+        DetailHeader(
+          title: '${strings.sampleImages} (${v.sampleImages.length})',
+          actions: [
             TextButton.icon(
               onPressed: _fetchingSamples ? null : _fetchSamples,
               icon: _fetchingSamples
@@ -1619,51 +1757,6 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           ],
         );
       },
-    );
-  }
-}
-
-class _MetaPill extends StatelessWidget {
-  const _MetaPill({
-    required this.label,
-    required this.value,
-    this.onTap,
-  });
-
-  final String label;
-  final String value;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final palette = OpenAverPalette.of(context);
-    final child = RichText(
-      text: TextSpan(
-        style: TextStyle(fontSize: 12, color: palette.textSecondary),
-        children: [
-          TextSpan(
-            text: '$label: ',
-            style: TextStyle(color: palette.textMuted),
-          ),
-          TextSpan(
-            text: value,
-            style: TextStyle(
-              color: onTap != null ? palette.accent : palette.textPrimary,
-              fontWeight: FontWeight.w500,
-              decoration: onTap != null ? TextDecoration.underline : null,
-            ),
-          ),
-        ],
-      ),
-    );
-    if (onTap == null) return child;
-    return InkWell(
-      borderRadius: BorderRadius.circular(4),
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 1, horizontal: 2),
-        child: child,
-      ),
     );
   }
 }

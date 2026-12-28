@@ -47,7 +47,7 @@ def test_fc2_official_fixture_baseline():
     assert video is not None
     assert video.number == "FC2-1234567"
     assert video.title == "Fixture FC2 Title"
-    assert [actress.name for actress in video.actresses] == ["Fixture FC2 Seller"]
+    assert video.actresses == []  # The only named party in this fixture is the seller.
     assert video.date == "2024-05-01"
     assert video.maker == "Fixture FC2 Seller"
     assert video.cover_url == "https://cdn.example.test/fc2-cover.jpg"
@@ -101,7 +101,7 @@ def test_heyzo_fixture_baseline():
 
     class FakeSession:
         def get(self, url: str, timeout: int):
-            assert url == "https://en.heyzo.com/moviepages/0783/index.html"
+            assert url == "https://www.heyzo.com/movie/0783"
             return _Response(_fixture("heyzo_en.html"))
 
     scraper._session = FakeSession()

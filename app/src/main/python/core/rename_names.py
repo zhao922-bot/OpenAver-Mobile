@@ -10,9 +10,10 @@ from core.multipart_tokens import detect_multipart_token, strip_part_token
 from core.scrapers.utils import extract_number, normalize_number_impl
 
 
+SUBTITLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".vtt"})
 SIDECAR_EXTENSIONS = frozenset({
     ".nfo", ".jpg", ".jpeg", ".png", ".webp",
-    ".srt", ".ass", ".ssa", ".vtt", ".strm",
+    ".strm", *SUBTITLE_EXTENSIONS,
 })
 SIDECAR_SEPARATORS = frozenset(" .-_[(【")
 LEADING_SEPARATORS = " \t\u3000-_＿－"
@@ -150,19 +151,29 @@ def source_title_body(stem: str, number: str | None) -> str:
     return canonical.lstrip(LEADING_SEPARATORS).strip(" .-_")
 
 
-def _sidecar_matches(old_stem: str, name: str) -> bool:
-    if not name.startswith(old_stem):
+def _sidecar_matches(old_stem: str, name: str, *, video_stems: set[str] | None = None) -> bool:
+    """A subtitle belongs to the longest matching video stem in this directory."""
+    end = len(old_stem)
+    if len(name) <= end or name[end] not in SIDECAR_SEPARATORS:
         return False
-    if name == old_stem:
+    if os.path.splitext(name)[1].lower() not in SUBTITLE_EXTENSIONS:
+        return name.startswith(old_stem)
+    if name[:end].casefold() != old_stem.casefold():
         return False
-    return name[len(old_stem)] in SIDECAR_SEPARATORS
+    # Use the directory snapshot, not just the videos selected for rename.
+    # If X.2.mp4 also exists, X.2.cht.srt must not move with X.mp4.
+    return not video_stems or not any(
+        name[:i].casefold() in video_stems
+        for i in range(end + 1, len(name))
+        if name[i] in SIDECAR_SEPARATORS
+    )
 
 
 def _operation_kind(name: str, video_extensions: set[str]) -> str:
     suffix = Path(name).suffix.lower()
     if suffix == ".nfo":
         return "nfo"
-    if suffix == ".srt" or suffix == ".ass" or suffix == ".ssa" or suffix == ".vtt":
+    if suffix in SUBTITLE_EXTENSIONS:
         return "subtitle"
     if suffix in IMAGE_EXTENSIONS:
         lower = name.lower()

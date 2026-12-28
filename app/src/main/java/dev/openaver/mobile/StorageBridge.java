@@ -8,9 +8,12 @@ import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.util.Log;
@@ -39,11 +42,12 @@ import java.util.regex.Pattern;
 import java.util.function.BiPredicate;
 
 /**
- * Writes files below a user-granted Storage Access Framework tree.
+ * Lists mounted storage for browsing and supports writes below a user-granted
+ * Storage Access Framework tree.
  *
  * Android 10 grants legacy reads from a removable SD card but still rejects
- * arbitrary writes outside a SAF tree. Python uses this bridge only after a
- * direct filesystem write fails.
+ * arbitrary writes outside a SAF tree. Listing volumes does not request
+ * write access or create app directories on external storage.
  */
 public final class StorageBridge {
     private static final String PREFS = "openaver_storage";
@@ -59,6 +63,41 @@ public final class StorageBridge {
 
     public static void initialize(Context source) {
         context = source.getApplicationContext();
+    }
+
+    /** Android 10 cannot list /storage/emulated, even when both volumes are readable. */
+    public static String[][] browseRoots() {
+        Context app = context;
+        StorageManager manager = app == null ? null : app.getSystemService(StorageManager.class);
+        if (manager == null) return new String[0][];
+        List<String[]> roots = new ArrayList<>();
+        for (StorageVolume volume : manager.getStorageVolumes()) {
+            try {
+                String state = volume.getState();
+                if (!Environment.MEDIA_MOUNTED.equals(state)
+                        && !Environment.MEDIA_MOUNTED_READ_ONLY.equals(state)) continue;
+                File root;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    root = volume.getDirectory();
+                } else if (volume.isPrimary()) {
+                    root = Environment.getExternalStorageDirectory();
+                } else {
+                    root = legacyVolumeRoot(volume.getUuid());
+                }
+                if (root == null || !root.isDirectory() || !root.canRead()) continue;
+                String path = root.getAbsolutePath();
+                String name = volume.getDescription(app);
+                roots.add(new String[]{name == null || name.isEmpty() ? path : name, path});
+            } catch (SecurityException | IllegalStateException ignored) {
+                // A removable volume may disappear during enumeration.
+            }
+        }
+        return roots.toArray(new String[0][]);
+    }
+
+    static File legacyVolumeRoot(String uuid) {
+        if (uuid == null || !uuid.matches("[a-fA-F0-9]+(?:-[a-fA-F0-9]+)*")) return null;
+        return new File("/storage", uuid);
     }
 
     public static boolean hasTreeAccess() {
@@ -306,6 +345,25 @@ public final class StorageBridge {
             return findDocument(tree, path);
         } catch (Exception ignored) {
             return null;
+        }
+    }
+
+    // The caller owns the returned descriptor. No second copy in internal
+    // storage, even for a multi-gigabyte download on a removable SD card.
+    public static int openDownloadPart(String path, boolean resume) throws IOException {
+        synchronized (LOCK) {
+            Uri tree = treeUri();
+            String relative = relativePath(tree, path);
+            if (relative == null || !hasPersistedWriteAccess(tree)) {
+                throw new IOException("storage_tree_not_authorized");
+            }
+            SafDocuments documents = new SafDocuments(tree);
+            String id = documents.downloadPart(relative, resume);
+            try (ParcelFileDescriptor pfd =
+                         resolver().openFileDescriptor(documents.uri(id), "rw")) {
+                if (pfd == null) throw new IOException("document_open_failed");
+                return pfd.detachFd();
+            }
         }
     }
 
@@ -905,6 +963,24 @@ public final class StorageBridge {
             } catch (Exception error) {
                 throw cleanup(parent, id, directory, error);
             }
+        }
+
+        String downloadPart(String relative, boolean resume) throws IOException {
+            String name = leaf(relative);
+            if (!name.matches("\\.openaver_[0-9a-f]{32}\\.part")) {
+                throw new IOException("invalid_part");
+            }
+            Metadata found = lookup(relative, false);
+            if (resume) {
+                if (found == null || found.directory || !name.equals(found.name)) {
+                    throw new IOException("missing_part");
+                }
+                return found.id;
+            }
+            if (found != null) throw new IOException("target_exists");
+            String parentId = directory(parent(relative), false);
+            if (parentId == null) throw new IOException("directory_not_found");
+            return createVerified(parentId, name, false);
         }
 
         String directory(String relative, boolean create) throws IOException {

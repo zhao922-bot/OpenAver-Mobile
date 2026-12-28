@@ -157,7 +157,7 @@ void main() {
     final library = _Library()..lookup = () => result.future;
     await _pump(tester, library, _Playback());
     expect(library.queries, [
-      {'path': _disc2},
+      {'path': _disc2, 'mobile_view': true},
     ]);
     expect(find.text(_heading), findsNothing);
     expect(find.text(_title), findsNothing);
@@ -197,7 +197,7 @@ void main() {
     expect(player.partTokens, ['CD1', 'CD3', 'CD2']);
     expect(player.initialPartIndex, 2);
     expect(library.queries.length, greaterThanOrEqualTo(2));
-    expect(library.queries, everyElement({'path': _disc2}));
+    expect(library.queries, everyElement({'path': _disc2, 'mobile_view': true}));
   });
 
   testWidgets('only the sole eligible part can resume playback', (tester) async {
@@ -241,8 +241,8 @@ void main() {
       await tester.tap(find.text(_heading));
       await tester.pumpAndSettle();
       expect(library.queries, [
-        {'path': _disc2},
-        {'path': _disc2},
+        {'path': _disc2, 'mobile_view': true},
+        {'path': _disc2, 'mobile_view': true},
       ]);
       expect(routes.pushed, isEmpty);
       expect(find.text(_heading), findsNothing);

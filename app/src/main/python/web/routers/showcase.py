@@ -6,6 +6,7 @@ Showcase API 路由 - 影片展示資料端點
 - GET /api/showcase/video?path=   — 取得單筆影片資料（供 T3 enrich 後刷新卡片）
 """
 
+import json
 import os
 import random
 import threading
@@ -43,7 +44,7 @@ from core.organizer import generate_nfo
 from core.title_writeback import apply_title_writeback
 from core.focal import device_state, format_focal, parse_focal
 from core.focal.subprocess_runner import run_detection
-from core import thumbnail_cache
+from core import thumbnail_cache, mobile_media, mobile_works
 from core.multipart_group import VideoGroup, group_rows, part_token, resolve_group
 from core.i18n import get_config_locale, t as i18n_t
 
@@ -231,7 +232,7 @@ def _visible_group(group, extensions: set[str], min_size_bytes: int) -> Optional
 
 
 def _playable_indices(group):
-    return group.playable_indices if isinstance(group, _BrowseGroup) else range(len(group.members))
+    return getattr(group, 'playable_indices', range(len(group.members)))
 
 
 def _serialize_group(
@@ -331,6 +332,38 @@ def _sort_groups(groups, sort: str, order: str, *,
 _etag_matches = etag_matches
 
 
+def _mobile_card(work, facts, mappings, thumbs, locale):
+    def version(group):
+        data = _serialize_group(group, mappings, thumbs, locale)
+        data['media'] = mobile_works.media_for(group, facts)
+        return data
+
+    card = version(work.lead)
+    card['other_versions'] = [version(v) for v in work.others]
+    return card
+
+
+class MediaPulse(BaseModel):
+    active: bool = True
+    retry: bool = False
+
+
+@router.post("/media-status")
+def media_status(body: MediaPulse):
+    """No paths from the caller. Only the gallery view registers files."""
+    index = mobile_media.library_index(get_db_path())
+    return index.pulse(active=body.active, retry=body.retry)
+
+
+class EditionChoice(BaseModel):
+    path: str
+
+
+@router.post("/media-version")
+def remember_version(body: EditionChoice):
+    return {"success": mobile_media.library_index(get_db_path()).choose(body.path)}
+
+
 def _load_showcase_groups(
     db_path: Path,
     configured_dir_uris: set[str],
@@ -398,6 +431,10 @@ def get_videos(
     tag: Optional[str] = None,
     favorites_only: bool = False,
     random_seed: Optional[int] = None,
+    missing_thumbnails: bool = False,
+    mobile_view: bool = False,
+    quality: str = '',
+    anchor_path: str = '',
 ):
     """取得所有影片資料（用於 Showcase 頁面客戶端渲染）。
 
@@ -420,6 +457,8 @@ def get_videos(
 
         # 空庫情境：資料庫檔案不存在
         if not db_path.exists():
+            if missing_thumbnails:
+                return JSONResponse({"success": True, "thumbnails": [], "total_pages": 0})
             return JSONResponse({
                 "success": True,
                 "videos": [],
@@ -477,7 +516,8 @@ def get_videos(
         revision = get_showcase_revision()
         db_fingerprint = compute_db_fingerprint(db_path)
         etag = None
-        if requested_sort != 'random':
+        # Cache-file existence changes independently of the DB revision.
+        if not mobile_view and not missing_thumbnails and requested_sort != 'random':
             etag = compute_etag(
                 revision,
                 db_fingerprint,
@@ -501,25 +541,65 @@ def get_videos(
             db_fingerprint=db_fingerprint,
         )
 
-        if has_browse_filters:
+        if mobile_view:
+            index = mobile_media.library_index(db_path)
+            index.register((v for group in groups for v in mobile_works.playable(group)),
+                           config, partial=bool(actress_names),
+                           snapshot_key=(revision, db_fingerprint, tuple(sorted(video_extensions)), min_size_bytes))
+            facts = index.snapshot()
+            groups = mobile_works.group_works(
+                groups, facts, index.choices(), quality=quality,
+                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, favorites_only))
+                if has_browse_filters else None,
+            )
+        elif has_browse_filters:
             groups = [
                 group for group in groups
                 if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only)
             ]
         total = len(groups)
         total_pages = 1
+        anchor_index = -1
         if use_pagination:
             groups = _sort_groups(
                 groups, requested_sort, requested_order,
                 random_seed=random_seed, filtered=has_browse_filters,
             )
+            if mobile_view and anchor_path:
+                anchor_index = next((i for i, w in enumerate(groups)
+                                     if any(v.path == anchor_path for g in (w.lead, *w.others)
+                                            for v in g.members)), -1)
             total_pages = max(1, (total + per_page - 1) // per_page)
             page = min(page, total_pages)
             start = (page - 1) * per_page
             groups = groups[start:start + per_page]
 
+        if missing_thumbnails:
+            # Only return in-scope, visible representatives. No source image reads
+            # or generation in the listing. The normal thumb route revalidates
+            # paths when work is actually admitted.
+            if not use_pagination or not thumb_enabled:
+                return JSONResponse({"success": True, "thumbnails": [], "total_pages": 0})
+            pending, preview = [], []
+            for index, group in enumerate(groups):
+                video = group.members[0]
+                if not video.cover_path:
+                    continue
+                local_url = f"/api/gallery/thumb?path={quote(video.path, safe='')}"
+                # Include the next screen in library order. Flutter budgets how
+                # many to decode using the actual grid width and free image cache.
+                if page == 1 and index < 24:
+                    preview.append(local_url)
+                if not thumbnail_cache.thumb_file_for(video.path).is_file():
+                    pending.append(local_url)
+            return JSONResponse({
+                "success": True, "page": page, "total_pages": total_pages,
+                "thumbnails": pending, "preview": preview,
+            }, headers={"Cache-Control": "no-store"})
+
         videos_json = [
-            _serialize_group(g, path_mappings, thumb_enabled, locale)
+            _mobile_card(g, facts, path_mappings, thumb_enabled, locale) if mobile_view
+            else _serialize_group(g, path_mappings, thumb_enabled, locale)
             for g in groups
         ]
 
@@ -532,6 +612,7 @@ def get_videos(
             "total_pages": total_pages if use_pagination else 1,
             "paged": use_pagination,
             "actress_filter": actress_name,
+            **({"media_status": index.status(), "anchor_index": anchor_index} if mobile_view else {}),
         })
         if etag:
             resp.headers["ETag"] = etag
@@ -576,6 +657,7 @@ def lookup_video(
     path: Optional[str] = None,
     number: Optional[str] = None,
     title: Optional[str] = None,
+    mobile_view: bool = False,
 ):
     """Find one logical Showcase video by path, exact number, or exact title."""
     locale = None
@@ -594,6 +676,11 @@ def lookup_video(
             for video in _find_showcase_videos(
                 repo, in_scope, path, (number or '').strip(), (title or '').strip(),
             ):
+                if mobile_view:
+                    card = _mobile_for_path(db_path, video.path, config, locale)
+                    if card is not None:
+                        return JSONResponse({"success": True, "video": card})
+                    continue
                 group = _resolve_browse_group(repo, video, in_scope, path_mappings, config)
                 if group is None:
                     continue
@@ -616,7 +703,7 @@ def lookup_video(
 
 
 @router.get("/video")
-def get_video(path: str = Query(..., description="file:/// URI")):
+def get_video(path: str = Query(..., description="file:/// URI"), mobile_view: bool = False):
     """取得單筆影片資料（用於 T3 refreshVideoData enrich 後刷新卡片）"""
     locale = _showcase_locale()
     try:
@@ -640,6 +727,12 @@ def get_video(path: str = Query(..., description="file:/// URI")):
         def in_scope(candidate):
             return any(is_path_under_dir(candidate, uri) for uri in configured_dir_uris)
 
+        if mobile_view:
+            card = _mobile_for_path(db_path, path, config, locale) if in_scope(path) else None
+            if card is not None:
+                return JSONResponse({"success": True, "video": card})
+            return JSONResponse({"success": False, "error": _showcase_text("video_not_found", locale)},
+                                status_code=404)
         v = repo.get_by_path(path) if in_scope(path) else None
         group = _resolve_browse_group(repo, v, in_scope, path_mappings, config) if v is not None else None
         if group is None:
@@ -669,8 +762,49 @@ def get_video(path: str = Query(..., description="file:/// URI")):
         )
 
 
+def _mobile_for_path(db_path, path, config, locale):
+    """Use the mobile edition and exact segment in every navigation path."""
+    roots, mappings = get_configured_gallery_dirs(config)
+    extensions = get_video_extensions(config)
+    minimum = config.get('gallery', {}).get('min_size_mb', 0) * 1024 * 1024
+    revision, fingerprint = get_showcase_revision(), compute_db_fingerprint(db_path)
+    groups = _load_showcase_groups(
+        db_path, roots, mappings, None, video_extensions=extensions,
+        min_size_bytes=minimum, revision=revision, db_fingerprint=fingerprint,
+    )
+    index = mobile_media.library_index(db_path)
+    index.register((r for g in groups for r in mobile_works.playable(g)), config,
+                   snapshot_key=(revision, fingerprint, tuple(sorted(extensions)), minimum))
+    facts = index.snapshot()
+    folder = path.rpartition('/')[0]
+    nearby = [g for g in groups if g.members[0].path.rpartition('/')[0] == folder]
+    for work in mobile_works.group_works(nearby, facts, {}):
+        editions = (work.lead, *work.others)
+        for edition in editions:
+            if any(member.path == path for member in edition.members):
+                chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
+                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale)
+    return None
+
+
+def _confirmed_edition(db_path, path, expected):
+    """Never expand a stale playlist or trust client paths."""
+    try:
+        playlist = json.loads(expected)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(playlist, list) or not playlist or not all(isinstance(p, str) for p in playlist):
+        return None
+    config = load_config()
+    card = _mobile_for_path(db_path, path, config, _showcase_locale(config))
+    if not card or card['path'] != path:
+        return None
+    confirmed = card['part_paths'] or [path]
+    return confirmed if confirmed == playlist else None
+
+
 @router.delete("/video")
-def delete_video(path: str = Query(..., description="file:/// URI")):
+def delete_video(path: str = Query(..., description="file:/// URI"), expected: Optional[str] = None):
     """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
 
     只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
@@ -696,6 +830,15 @@ def delete_video(path: str = Query(..., description="file:/// URI")):
 
     init_db(db_path)
     repo = VideoRepository(db_path)
+
+    if expected is not None:
+        confirmed = _confirmed_edition(db_path, path, expected)
+        if not confirmed:
+            return JSONResponse({"deleted": 0, "error": "edition_changed"}, status_code=409)
+        n = repo.delete_by_paths(confirmed)
+        for member in confirmed:
+            thumbnail_cache.invalidate(member)
+        return JSONResponse({"deleted": n})
 
     group = None
     try:

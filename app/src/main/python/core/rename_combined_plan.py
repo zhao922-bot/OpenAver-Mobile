@@ -13,9 +13,10 @@ from typing import Any, Callable
 from core.atomic_write import atomic_write
 from core.media_io import delete_file
 from core.multipart_group import group_rows
+from core.multipart_tokens import detect_multipart_token
 from core.nfo_utils import find_sidecar_nfos
 from core.path_utils import to_file_uri, uri_to_fs_path
-from core.rename_file_plan import build_rename_plan
+from core.rename_file_plan import _DirectoryCache, build_rename_plan
 from core.rename_names import (
     _fit_filename_stem,
     _path_key,
@@ -349,14 +350,14 @@ def _combined_plan_id(items: list[dict[str, Any]], source_id: str) -> str:
 
 
 def _multipart_item_key(file_item: dict[str, Any]) -> tuple[str, int] | None:
-    stem = Path(file_item["old_video_path"]).stem
-    token = multipart_token(stem)
-    if not token:
+    path = Path(file_item["old_video_path"])
+    part = detect_multipart_token(path.name)
+    if not part:
         return None
-    base = re.sub(r"\s+", "", _strip_multipart_token(stem)).casefold()
+    base = re.sub(r"\s+", "", _strip_multipart_token(path.stem)).casefold()
     if not base:
         return None
-    return base, int(token[-1])
+    return base, part[1]
 
 
 def _group_file_plan_items(
@@ -448,6 +449,7 @@ def _build_combined_item(
     stem_overrides: dict[str, str],
     path_mappings: dict | None,
     nfo_title_format: str,
+    folder_names: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build one folder-level item from its source files."""
     folder = Path(file_items[0]["old_video_path"]).parent
@@ -474,6 +476,10 @@ def _build_combined_item(
         if multipart_group
         else primary_override
     )
+    # A names-only check may correct just the file or just the directory.
+    # Supplying folder_names never implies permission to rewrite metadata.
+    if folder_names is not None:
+        folder_stem_override = folder_names.get(primary["db_old_uri"], "")
     fitted_folder_stem = _fit_filename_stem(folder_stem_override, 0)
     root_level = _is_source_root(folder, roots)
     if root_level and fitted_folder_stem:
@@ -528,6 +534,8 @@ def _build_combined_item(
         else:
             title_new = source_title_new
             original_title_new = ""
+        if folder_names is not None:
+            title_new, original_title_new = title_old, original_title_old
         nfo_path_old = ""
         nfo_path_new = ""
         for associated in file_item.get("associated_files", []):
@@ -539,7 +547,7 @@ def _build_combined_item(
                 new_folder / Path(associated["new_path"]).name
             )
             break
-        nfo_create = bool(title_new and not nfo_path_old)
+        nfo_create = bool(folder_names is None and title_new and not nfo_path_old)
         if nfo_create:
             nfo_path_new = str(final_video.with_suffix(".nfo"))
         title_update = bool(
@@ -879,6 +887,8 @@ def build_combined_rename_plan(
     path_mappings: dict | None = None,
     config: dict | None = None,
     failed_items: list[dict[str, Any]] | None = None,
+    folder_names: dict[str, str] | None = None,
+    directory_cache: _DirectoryCache | None = None,
 ) -> dict[str, Any]:
     """Combine source-titled file and direct-child folder normalization."""
     rows_by_uri = {
@@ -890,6 +900,7 @@ def build_combined_rename_plan(
         path_mappings=path_mappings,
         config=config,
         stem_overrides=stem_overrides,
+        directory_cache=directory_cache,
     )
     roots = [Path(uri_to_fs_path(str(root))) for root in source_roots if root]
     groups = _group_file_plan_items(file_plan, roots)
@@ -902,6 +913,7 @@ def build_combined_rename_plan(
             stem_overrides,
             path_mappings,
             title_format,
+            folder_names,
         )
         for file_items in groups
     ]
@@ -917,6 +929,26 @@ def build_combined_rename_plan(
         "failed_items": failed_items,
         "items": items,
     }
+
+
+def _finalize_manifest(manifest: Path, plan: dict[str, Any], status: str, **details: Any) -> bool:
+    """Preserve the initial record if the final log cannot be replaced.
+
+    The rename transaction has already committed or rolled back. An I/O error
+    in this auxiliary log must not undo just the download journal.
+    """
+    try:
+        with atomic_write(manifest, mode="w", encoding="utf-8", fsync=True) as fh:
+            json.dump({
+                **plan,
+                "rename_kind": "combined",
+                "execution_status": status,
+                **details,
+            }, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        return True
+    except OSError:
+        return False
 
 
 def execute_combined_rename_plan(
@@ -1210,34 +1242,22 @@ def execute_combined_rename_plan(
                 file_rename_fn(target, source)
             except Exception as rollback_exc:
                 rollback_errors.append(f"file:{target}:{rollback_exc}")
-        manifest.write_text(
-            json.dumps({
-                **plan,
-                "rename_kind": "combined",
-                "execution_status": "rolled_back",
-                "error": str(exc),
-                "rollback_errors": rollback_errors,
-            }, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
+        finalized = _finalize_manifest(
+            manifest, plan, "rolled_back", error=str(exc), rollback_errors=rollback_errors,
         )
         return {
             "success": False,
+            "manifest_finalized": finalized,
             "error": str(exc),
             "rollback_ok": not rollback_errors,
             "rollback_errors": rollback_errors,
             "manifest_path": str(manifest),
         }
 
-    manifest.write_text(
-        json.dumps({
-            **plan,
-            "rename_kind": "combined",
-            "execution_status": "completed",
-        }, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    finalized = _finalize_manifest(manifest, plan, "completed")
     return {
         "success": True,
+        "manifest_finalized": finalized,
         "renamed_files": len(completed_files),
         "renamed_folders": len(completed_folders) + len(completed_creates),
         "created_folders": len(completed_creates),

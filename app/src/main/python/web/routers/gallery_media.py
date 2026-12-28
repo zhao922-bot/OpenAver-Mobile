@@ -4,6 +4,8 @@ Gallery media 路由 - 圖片／影片代理服務（TASK-150a-T1 自 web/router
 端點：
 - GET  /api/gallery/image                 — 代理圖片請求（解決 file:// 限制）
 - GET  /api/gallery/video                 — 代理影片請求，支援 Range 請求（影片 seek）
+- GET  /api/gallery/subtitles             — 列出該分段的同名 SRT
+- GET  /api/gallery/subtitle              — 讀取指定尾綴的同名 SRT，轉成 WebVTT
 - GET  /api/gallery/player                — 影片播放頁面（HTML5 player）
 """
 
@@ -15,7 +17,7 @@ from typing import List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
-from fastapi.responses import Response, FileResponse, HTMLResponse
+from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
 
 from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, uri_to_local_fs_path
 from core.config import (
@@ -28,6 +30,7 @@ from core.database import get_db_path, VideoRepository
 from core.gallery_scanner import video_matches_scan_filters
 from core.i18n import SUPPORTED_LOCALES
 from core.multipart_group import resolve_group
+from core.mobile_subtitles import list_sidecars, read_webvtt
 from core.video_extensions import get_proxy_extensions, get_video_extensions
 from core.readonly_paths import resolve_output_root
 from core import thumbnail_cache
@@ -251,7 +254,79 @@ def get_video(request: Request, path: str = Query(..., description="影片路徑
     }
     media_type = video_mime.get(ext, 'application/octet-stream')
 
-    return FileResponse(local_path, media_type=media_type, headers={"Content-Disposition": "inline"})
+    from core.mobile_media import pause_playback
+    pause_playback()
+    response = FileResponse(local_path, media_type=media_type, headers={"Content-Disposition": "inline"})
+    if os.environ.get("OPENAVER_MOBILE") == "1":
+        # Fewer Python/ASGI handoffs for local sequential video reads.
+        # FileResponse still owns Range, HEAD and partial final reads.
+        response.chunk_size = 512 * 1024
+    return response
+
+
+def _subtitle_entries(path: str):
+    """Require an actual playable video under a current source, excluding output roots."""
+    config = _read_config()
+    gallery = config.get("gallery", {})
+    mappings = gallery.get("path_mappings", {})
+    extensions = get_proxy_extensions(config)
+    try:
+        video = Path(uri_to_local_fs_path(path, mappings))
+        if (not video.is_absolute() or ".." in video.parts or video.drive.startswith("\\\\")
+                or video.suffix.lower() not in extensions):
+            return Response(status_code=403)
+        # Check scope before reporting existence. An absent outside file must
+        # have exactly the same response as an existing outside file.
+        video = video.resolve()
+        roots = (
+            Path(uri_to_local_fs_path(raw, mappings))
+            for raw in get_gallery_source_paths(gallery) if raw.strip()
+        )
+        if video.suffix.lower() not in extensions or not any(
+            root.is_absolute() and video.is_relative_to(root.resolve()) for root in roots
+        ):
+            return Response(status_code=403)
+        if not video.is_file() or video.resolve(strict=True) != video:
+            return Response(status_code=404)
+        return list_sidecars(video)
+    except (OSError, ValueError, RuntimeError):
+        return Response(status_code=404)
+
+
+@router.get("/subtitles")
+def video_subtitles(path: str = Query(...)):
+    entries = _subtitle_entries(path)
+    if isinstance(entries, Response):
+        return entries
+    tracks = [
+        {
+            "name": track.tail,
+            "label": ".srt" if track.tail.lower() == ".srt" else track.tail[:-4],
+            "url": f"/api/gallery/subtitle?path={quote(path, safe='')}&name={quote(track.tail, safe='')}",
+            "default": index == 0,
+        }
+        for index, track in enumerate(entries)
+    ]
+    return JSONResponse({"success": True, "subtitles": tracks}, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/subtitle")
+def video_subtitle(path: str = Query(...), name: str = Query(...)):
+    entries = _subtitle_entries(path)
+    if isinstance(entries, Response):
+        return entries
+    track = next((entry for entry in entries if entry.tail == name), None)
+    try:
+        text = read_webvtt(track) if track else None
+    except (OSError, ValueError):
+        text = None
+    if not text:
+        return Response(status_code=404)
+    return Response(
+        content=text,
+        media_type="text/vtt",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 def _render_player_html(
@@ -444,6 +519,31 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
     P2-A（TASK-71c）：不呼叫 unquote(path)。FastAPI 已自動 decode query string 一次；
     再 unquote 造成 double-decode → 檔名含字面 % 的影片 key 失配 → 404。
     """
+    # The diagnostic client sends a per-load sequence number, never an asset
+    # identifier. Ordinary requests do not emit logs or probe storage twice.
+    token = request.headers.get("x-oa-perf", "")
+    if not (0 < len(token) <= 10 and token.isascii() and token.isdecimal()):
+        return _get_thumb(request, path)
+    start = time.perf_counter_ns()
+    status = 500
+    receipt = {}
+    try:
+        response = _get_thumb(request, path, receipt)
+        status = response.status_code
+        return response
+    finally:
+        try:
+            print("OA_PERF " + json.dumps({
+                "event": "thumb", "id": int(token), "status": status,
+                "source": receipt.get("source", "fallback") if status < 400 else "error",
+                "us": (time.perf_counter_ns() - start) // 1000,
+                **{k: receipt[k] for k in ("slot_us", "decode_us", "encode_us") if k in receipt},
+            }, separators=(",", ":")), flush=True)
+        except (OSError, ValueError):
+            pass  # Logging must not change an HTTP response.
+
+
+def _get_thumb(request: Request, path: str, receipt: Optional[dict] = None):
     tf = thumbnail_cache.thumb_file_for(path)
 
     # hit：零 DB、零 NAS（只一次本地 stat）— 驗收 4.A 核心
@@ -453,7 +553,10 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
     # 拋出時降級 fall through 到下方 miss 重生路徑（DB 有 cover → 重生；無 → 404），不 500。
     if tf.exists():
         try:
-            return _serve_thumb_file(tf, request)
+            response = _serve_thumb_file(tf, request)
+            if receipt is not None:
+                receipt["source"] = "hit"
+            return response
         except OSError as e:
             logger.warning("thumb hit 後並發失效，降級重生: path=%s err=%s", path, e)
 
@@ -500,7 +603,7 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
     if not config.get("thumbnail_cache_enabled", False):
         # disabled：跳過 generate，fall through 到 fallback 原圖
         pass
-    elif thumbnail_cache.generate(cover_fs, tf):
+    elif thumbnail_cache.generate(cover_fs, tf, metrics=receipt):
         # Codex P1（round-1 + round-2）：generate 用的 cover_fs 是 miss 進來時的 DB 值。
         # 生成期間若 enrich/rescrape 並發換封面，剛寫的 thumb 可能是 stale。re-read DB 一次
         # （miss 路徑本就碰本地 DB，不違反 D4「serve hit 不碰 NAS」）：
@@ -533,10 +636,16 @@ def get_thumb(request: Request, path: str = Query(..., description="影片路徑
             # generate 後 thumb 被並發刪（DB row 刪除 + invalidate）→ OSError，fall through
             # 到 fallback（round-2 P2：此 serve 過去在 try 外，會冒成 500）。
             try:
-                return _serve_thumb_file(tf, request)
+                response = _serve_thumb_file(tf, request)
+                if receipt is not None:
+                    receipt["source"] = "generated"
+                return response
             except OSError as e:
                 logger.warning("thumb miss→generate 後並發失效，降級 fallback: path=%s err=%s", path, e)
 
+    # Background maintenance should never pull a full-resolution original.
+    if request.headers.get("x-oa-preload") == "1":
+        return Response(status_code=404)
     # generate 失敗 → fallback 原圖（D6 不破圖；非 404）
     # Codex P2(a)：fallback 前先確認 cover 原圖存在；不存在（並發刪/搬移）→ 回 404，
     # 讓前端破圖三態接手，而非讓 FileResponse 在 send 階段 stat 失敗冒成 500。

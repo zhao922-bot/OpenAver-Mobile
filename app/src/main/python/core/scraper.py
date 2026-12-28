@@ -12,7 +12,7 @@ from core.config import load_config
 
 logger = get_logger(__name__)
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional, List, Dict, Any, Callable
+from typing import Optional, List, Dict, Any, Callable, Iterable, NamedTuple
 
 # 引入新版爬蟲模組
 from core.scrapers import (
@@ -261,6 +261,16 @@ def _source_display_name(source: str) -> str:
 VALID_JAVBUS_LANGS = {'zh-tw', 'ja', 'en'}
 
 
+def _nfo_original(video: Video, number: str) -> str:
+    """Only transfer an explicit original from the same unmerged catalogue hit."""
+    if not (getattr(video, 'title_is_original', False) or video.source == 'dmm'):
+        return ''
+    from core.mobile_name_check import remote_title
+    return remote_title({
+        'number': getattr(video, 'number', ''), 'original_title': getattr(video, 'title', ''),
+    }, number)
+
+
 def build_card(video: Video, number: str) -> Dict[str, Any]:
     """單一來源的 Video → 結果卡 dict（legacy 形狀）。search_jav 尾段原樣抽出，JavBus 實體清單的 enrich 共用。
 
@@ -273,6 +283,8 @@ def build_card(video: Video, number: str) -> Dict[str, Any]:
             video = video.model_copy(update={'maker': maker})
 
     result = video.to_legacy_dict()
+    if original := _nfo_original(video, number):
+        result['original_title'] = original
     result['_source'] = video.source  # 保留內部欄位
     result.update(internal_nfo_carriers(video))  # _summary / _rating（NFO 用，to_legacy_dict 省略）
     logger.info(f"[Search] {number} 完成，來源: {video.source}")
@@ -282,7 +294,7 @@ def build_card(video: Video, number: str) -> Dict[str, Any]:
 def search_jav(
     number: str, source: str = 'auto', javbus_lang: Optional[str] = None,
     surface_access_errors: bool = False, *, skip_format_check: bool = False,
-    first_hit: bool = False,
+    first_hit: bool = False, title_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     搜尋 JAV 資訊（向後相容函數）
@@ -365,7 +377,8 @@ def search_jav(
             return None
 
     # 決定要跑哪些爬蟲（auto vs. explicit）
-    logger.info(f"[Search] {number} 使用來源: {source}")
+    if not title_only:
+        logger.info(f"[Search] {number} 使用來源: {source}")
     if source == 'auto':
         # auto fan-out（CD-63c-4）：
         # - builtin：循序執行（維持既有行為）
@@ -422,10 +435,25 @@ def search_jav(
 
         for scraper in scrapers:
             try:
+                from core.scrapers import source_health
+                source_health.require(source)
                 scraper_name = scraper.__class__.__name__
                 logger.debug(f"[Search] 嘗試 {scraper_name}...")
-                video = scraper.search(number)
+                if title_only and source in ('javbus', 'javdb'):
+                    video = scraper.search(number, title_only=True)
+                else:
+                    video = scraper.search(number)
+                if not video:
+                    # A legacy parser may turn a transport exception into None.
+                    source_health.require(source)
                 if video:
+                    if title_only:
+                        # This path needs no card, artwork or metadata enrichment.
+                        original = video.title_is_original or source == 'dmm'
+                        return {
+                            'number': video.number, 'source': video.source,
+                            'original_title' if original else 'title': video.title,
+                        }
                     all_data[video.source] = video
                     logger.debug(f"[Search] {scraper_name} 找到結果")
             except Exception as e:
@@ -434,6 +462,10 @@ def search_jav(
                     raise          # bubble 給 router，不 continue
                 if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable)):
                     raise
+                if title_only:
+                    if isinstance(e, ValueError):
+                        continue  # Unsupported catalogue format for this source.
+                    raise
                 # [CF-DIAG] DEBUG→INFO + 例外型別：explicit 分支是 JL 的唯一路徑
                 # （manual_only）。型別讓 40 分鐘重現能分辨 WebViewException（死窗）
                 # vs TimeoutError（靜默死亡）vs 其他——之前藏在 DEBUG 看不到。
@@ -441,7 +473,8 @@ def search_jav(
                 continue
 
     if not all_data:
-        logger.info(f"[Search] {number} 無結果")
+        if not title_only:
+            logger.info(f"[Search] {number} 無結果")
         return None
 
     # 合併邏輯（TASK-61a-6 / CD-61-9）：
@@ -458,6 +491,14 @@ def search_jav(
 
     card = build_card(main_video, number)
     if card:
+        if len(all_data) > 1:
+            # The merged title may be a translation or a fallback from a
+            # different provider. Evaluate the original on its own source.
+            card.pop('original_title', None)
+            for candidate in all_data.values():
+                if original := _nfo_original(candidate, number):
+                    card['original_title'] = original
+                    break
         from core.source_activity import record_detail
         for sid in all_data:
             if source == 'auto' or sid == source:
@@ -687,6 +728,40 @@ def _search_maker_intent(query, maker_key, limit, offset, status_callback, resul
 _FH_SKIP = object()
 
 
+class DmmPrefetch(NamedTuple):
+    keys: Dict[str, str]
+    outcomes: Dict[str, object]
+
+
+def dmm_prefetch_key(number: str) -> str:
+    return normalize_number(resolve_route_target(number.strip()))
+
+
+def prefetch_dmm(numbers: Iterable[str], *, cancel_event=None) -> DmmPrefetch:
+    """Batch only exact queries for which smart_search would start with DMM."""
+    from core.scrapers import source_health
+
+    empty = DmmPrefetch({}, {})
+    try:
+        if source_health.paused('dmm') or is_uncensored_mode_effective(load_config()):
+            return empty
+        sources = get_enabled_source_ids(availability_map=metatube_state.routing_availability_map())
+        if not sources or sources[0] != 'dmm':
+            return empty
+        keys = {}
+        for raw in numbers:
+            target = resolve_route_target(raw.strip())
+            if is_number_format(target) and not is_uncensored_route(target):
+                keys[raw] = normalize_number(target)
+        if not keys:
+            return empty
+        results = DMMScraper().search_many(keys.values(), cancel_event=cancel_event)
+        return DmmPrefetch({raw: key for raw, key in keys.items() if key in results}, results)
+    except Exception as exc:
+        logger.warning('[DMM] Prefetch unavailable (%s)', type(exc).__name__)
+        return empty
+
+
 def _try_first_hit(number: str):
     """Return a usable first search card, ``None`` when not found, or ``_FH_SKIP``."""
     uncensored_mode = is_uncensored_mode_effective(load_config())
@@ -699,7 +774,19 @@ def _try_first_hit(number: str):
     mode = card.pop("_mode", None)
     if mode not in ("exact", "uncensored"):
         return _FH_SKIP
-    card.setdefault("original_title", card.get("title", ""))
+    # A display title alone (including a translation with an actor suffix)
+    # is not evidence of the original. DMM supplies its Japanese product name.
+    from core.mobile_name_check import remote_title
+    original = remote_title({
+        'number': card.get('number'),
+        'original_title': card.get('original_title') or (
+            card.get('title') if card.get('source') == 'dmm' else ''
+        ),
+    }, number)
+    if original:
+        card['original_title'] = original
+    else:
+        card.pop('original_title', None)
     return card
 
 

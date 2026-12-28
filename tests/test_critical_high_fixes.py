@@ -338,6 +338,7 @@ def test_h13_dmm_fetch_by_id_tolerates_explicit_null_fields(monkeypatch):
         ),
     )
     monkeypatch.setattr(scraper, "_probe_genres", lambda _cid: ([], ""))
+    monkeypatch.setattr(scraper._session, "get", lambda *_a, **_kw: SimpleNamespace(status_code=404))
     monkeypatch.setattr(scraper, "_probe_sample_images", lambda _cid: [])
     monkeypatch.setattr(scraper, "_probe_review", lambda _cid: None)
     video = scraper._fetch_by_id("abc001")

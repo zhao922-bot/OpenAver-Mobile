@@ -2,7 +2,5 @@
 <resources>
     <style name="Theme.OpenAverMobile" parent="Theme.OpenAverMobile.Base">
         <item name="android:windowSplashScreenBackground">@color/bg</item>
-        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash</item>
-        <item name="android:windowSplashScreenAnimationDuration">250</item>
     </style>
 </resources>

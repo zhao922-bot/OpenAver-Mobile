@@ -10,6 +10,7 @@ core/config.py — 設定載入 / 儲存 / 遷移邏輯
 
 import copy
 import json
+import re
 import shutil
 import threading
 from pathlib import Path
@@ -274,6 +275,7 @@ _CLOSE_ACTIONS = ("ask", "tray", "exit")
 class GeneralConfig(BaseModel):
     default_page: str = "search"  # 預設開啟頁面: search, gallery, showcase
     theme: str = "light"  # 主題模式: light, dark
+    accent_color: str = ""  # Empty preserves the mode-specific default.
     sidebar_collapsed: bool = False  # 側邊欄預設收合 (僅影響 Desktop)
     tutorial_completed: bool = False  # 新手引導是否已完成
     font_size: str = "md"  # 全站字體大小: xs, sm, md, lg, xl
@@ -282,6 +284,13 @@ class GeneralConfig(BaseModel):
     close_action: Literal["ask", "tray", "exit"] = "ask"  # 視窗關閉行為（feature/82）
     auto_check_update: bool = True  # 啟動時檢查更新（feature/107）
     last_notified_update_version: str = ""
+
+    @field_validator("accent_color", mode="before")
+    @classmethod
+    def _normalize_accent(cls, value):
+        if isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+            return value.upper()
+        return ""
 
     @field_validator("close_action", mode="before")
     @classmethod

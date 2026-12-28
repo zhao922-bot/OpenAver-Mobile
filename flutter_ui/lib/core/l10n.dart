@@ -11,6 +11,10 @@ class AppStrings {
     'ko',
   ];
 
+  // Display language names in their own language regardless of the current locale.
+  String get languageShortName => tr(zhCn: '简体', zhTw: '繁體', ja: '日本語', en: 'EN', ko: '한국어');
+  String get languageName => tr(zhCn: '简体中文', zhTw: '繁體中文', ja: '日本語', en: 'English', ko: '한국어');
+
   bool get _isZhTw => locale == 'zh-TW';
   bool get _isJa => locale == 'ja';
   bool get _isEn => locale == 'en';
@@ -451,6 +455,12 @@ class AppStrings {
   String get secAiServices => tr(zhCn: 'AI 服务与人脸识别', zhTw: 'AI 服務與人臉識別', ja: 'AI サービスと顔認識', en: 'AI Services & Face Focus', ko: 'AI 서비스 및 얼굴 인식');
   String get secBackupAbout => tr(zhCn: '备份、重置与关于', zhTw: '備份、重置與關於', ja: 'バックアップと情報', en: 'Backup, Reset & About', ko: '백업, 초기화 및 정보');
 
+  String get accentTitle => tr(zhCn: '主题色', zhTw: '主題色', ja: 'アクセントカラー', en: 'Accent color', ko: '테마 색상');
+  String get accentCustom => tr(zhCn: '自定义颜色', zhTw: '自訂顏色', ja: '色を選択', en: 'Custom color', ko: '사용자 색상');
+  String get accentDefault => tr(zhCn: '默认橙色', zhTw: '預設橙色', ja: '既定のオレンジ', en: 'Default orange', ko: '기본 주황색');
+  String get accentHue => tr(zhCn: '色相', zhTw: '色相', ja: '色相', en: 'Hue', ko: '색상');
+  String get accentTone => tr(zhCn: '饱和度与明度', zhTw: '飽和度與明度', ja: '彩度と明度', en: 'Saturation and brightness', ko: '채도와 명도');
+  String get accentInvalid => tr(zhCn: '请输入 6 位十六进制色值', zhTw: '請輸入 6 位十六進位色碼', ja: '6 桁のカラーコードを入力', en: 'Enter a six-digit hex color', ko: '6자리 16진수 색상을 입력하세요');
   String get themeTitle => tr(zhCn: '界面主题', zhTw: '介面主題', ja: 'テーマ', en: 'Theme', ko: '테마');
   String get themeDim => tr(zhCn: '影院灰', zhTw: '影院灰', ja: 'ディム', en: 'Dim', ko: '딤');
   String get themeDark => tr(zhCn: '纯黑', zhTw: '純黑', ja: 'ダーク', en: 'Dark', ko: '다크');

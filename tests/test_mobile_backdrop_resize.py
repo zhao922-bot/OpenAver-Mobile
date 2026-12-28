@@ -18,13 +18,22 @@ def test_backdrop_discards_both_glows_and_rebuilds_after_empty_layout(tmp_path):
     java = Path(javac).with_name("java.exe" if os.name == "nt" else "java")
     sources = {
         "android.content.Context": "public class Context {}",
+        "dev.openaver.mobile.NativeUiTheme": """
+            final class NativeUiTheme {
+                static int accent(android.content.Context context, boolean light) {
+                    return 0xff47caaf;
+                }
+            }
+        """,
         "android.util.AttributeSet": "public interface AttributeSet {}",
         "android.view.View": """
             import android.content.Context;
             import android.util.AttributeSet;
             import android.graphics.Canvas;
             public class View {
-                public View(Context context, AttributeSet attrs) {}
+                private final Context context;
+                public View(Context context, AttributeSet attrs) { this.context = context; }
+                public Context getContext() { return context; }
                 public void setWillNotDraw(boolean value) {}
                 protected void onSizeChanged(int w, int h, int oldW, int oldH) {}
                 protected void onDraw(Canvas c) {}
@@ -42,8 +51,10 @@ def test_backdrop_discards_both_glows_and_rebuilds_after_empty_layout(tmp_path):
         "android.graphics.Shader": "public class Shader { public enum TileMode { CLAMP } }",
         "android.graphics.RadialGradient": """
             public class RadialGradient extends Shader {
+                public static int accentGlows;
                 public RadialGradient(float x, float y, float radius, int[] colors,
                                       float[] stops, TileMode tileMode) {
+                    if ((colors[0] & 0xffffff) == 0x47caaf) accentGlows++;
                     if (radius <= 0) throw new IllegalArgumentException("nonpositive radius");
                 }
             }
@@ -62,12 +73,15 @@ def test_backdrop_discards_both_glows_and_rebuilds_after_empty_layout(tmp_path):
                     BackdropView view = new BackdropView(null);
                     int[][] sizes = {{20, 10, 2}, {0, 10, 0}, {10, 20, 2}, {10, 0, 0},
                                      {0, 0, 0}, {1, 1, 2}};
-                    int oldW = 0, oldH = 0;
+                    int oldW = 0, oldH = 0, expectedAccents = 0;
                     for (int[] size : sizes) {
                         view.onSizeChanged(size[0], size[1], oldW, oldH);
                         Canvas canvas = new Canvas();
                         view.onDraw(canvas);
                         if (canvas.rectangles != size[2]) throw new AssertionError("stale/missing gradients");
+                        if (size[2] > 0) expectedAccents++;
+                        if (android.graphics.RadialGradient.accentGlows != expectedAccents)
+                            throw new AssertionError("custom accent not used exactly once per layout");
                         oldW = size[0];
                         oldH = size[1];
                     }

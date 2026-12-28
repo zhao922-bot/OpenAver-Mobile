@@ -8,8 +8,9 @@ import re
 import sqlite3
 from threading import RLock
 import time
+from typing import NamedTuple
 
-from core import cf_handoff, enricher, thumbnail_cache
+from core import cf_handoff, dmm_prefetched, enricher, thumbnail_cache
 from core.android_storage import AndroidStoragePermissionError
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 from core.config import get_configured_gallery_dirs
@@ -30,7 +31,9 @@ from core.plot_backfill import PlotBackfillCandidate, PlotTranslationBatch, cand
 from core.plot_writeback import fill_empty_nfo_plot
 from core.readonly_paths import _build_old_base, _resolve_movie_dir, _format_data, resolve_owning_output_root
 from core.video_extensions import get_video_extensions
-from core.scraper import search_jav_single_source, source_display_name
+from core.scraper import normalize_number, search_jav_single_source, source_display_name
+from core.scrapers.dmm import DMMScraper, _MAX_DETAILS
+from core.scrapers.models import Video
 from core.source_activity import record_detail, record_image
 from core.title_language import plot_needs_translation
 from core.title_writeback import strip_illegal_xml_chars
@@ -57,6 +60,15 @@ class _NeedCard(Exception):
 
 class _FieldError(Exception):
     """A localization key suitable for showing in a field result."""
+
+
+class _SampleState(NamedTuple):
+    folder: Path
+    images: dict
+    previous: list
+    slots: dict
+    missing: set
+    ready: bool
 
 
 def _strings(values):
@@ -246,13 +258,18 @@ class _Movie:
         if row.nfo_mtime != mtime and not self.repo.update_nfo_mtime(row.path, mtime):
             raise _FieldError('plots.error_db_write_failed')
 
-    def fill_text(self, element, row, nfo, card):
+    @staticmethod
+    def _read_text(nfo):
         root = None
         existing = _existing_nfo(nfo)
         if existing.is_file():
             _, root = parse_nfo(str(existing))
             if root is None:
                 raise _FieldError('plots.error_nfo_unreadable')
+        return existing, root
+
+    def fill_text(self, element, row, nfo, card):
+        existing, root = self._read_text(nfo)
         if element == 'plot':
             if root is not None and (root.findtext('plot') or '').strip():
                 if str(nfo) in self.plot_targets:
@@ -297,7 +314,13 @@ class _Movie:
         return any(p.suffix.lower() in extensions and p not in members and p.is_file()
                    for p in folder.iterdir())
 
-    def fill_cover(self, row, nfo, readonly, card):
+    def _has_indexed_cover(self, row):
+        if not row.cover_path:
+            return False
+        cover = Path(uri_to_local_fs_path(row.cover_path, self.mappings))
+        return cover.is_file() and bool(cover.stat().st_size)
+
+    def _local_cover(self, nfo, readonly):
         thumb = None
         if nfo.is_file():
             _, root = parse_nfo(str(nfo))
@@ -309,8 +332,12 @@ class _Movie:
                 nfo.stem.casefold(), (nfo.stem + '-poster').casefold(), (nfo.stem + '-fanart').casefold(),
             }:
                 cover = self.scanner._resolve_thumb_path(thumb, nfo.parent) if thumb else ''
+        return cover if cover and Path(cover).is_file() and Path(cover).stat().st_size else None
+
+    def fill_cover(self, row, nfo, readonly, card):
+        cover = self._local_cover(nfo, readonly)
         downloaded = False
-        if not cover or not Path(cover).is_file() or not Path(cover).stat().st_size:
+        if not cover:
             url = _card_value(card, 'cover', 'api.cover_not_found')
             cover = resolve_cover_target(str(nfo.with_suffix('')), self.manager)
             if (Path(cover).is_symlink() or not enricher._write_cover(str(nfo), url, True, False,
@@ -435,7 +462,7 @@ class _Movie:
                     slots.setdefault(slot, path)
         return slots, expected
 
-    def fill_samples(self, row, nfo, readonly, card):
+    def _sample_state(self, row, nfo, readonly):
         if not readonly and self.has_other_movies(nfo.parent):
             raise _FieldError('samples.error_multi_video_folder')
         if readonly and managed_output_peers(self.repo, row, nfo.parent.resolve(), self.mappings):
@@ -450,7 +477,12 @@ class _Movie:
         missing = expected.difference(slots)
         complete = previous and not missing and all(i in slots for i in range(1, len(previous) + 1))
         user_gallery = images and not expected and not previous and len(images) >= len(_strings(row.sample_images))
-        if folder in self.sample_attempts or complete or user_gallery:
+        ready = folder in self.sample_attempts or complete or user_gallery
+        return _SampleState(folder, images, previous, slots, missing, bool(ready))
+
+    def fill_samples(self, row, nfo, readonly, card):
+        folder, images, previous, slots, missing, ready = self._sample_state(row, nfo, readonly)
+        if ready:
             return self._sync_samples(row, images)
         changed = self._sync_samples(row, images, recovering=True) if card is None else False
         pairs = _order_samples(_card_value(card, *_FIELD_VALUES['samples']), previous, slots)
@@ -488,6 +520,30 @@ class _Movie:
             changed |= self._sync_samples(row, images)
         return changed
 
+    def needs_dmm_card(self, element, path):
+        """Read-only preflight. apply() will recheck the live state before any write."""
+        with _WRITE_LOCK:
+            row = self.repo.get_by_path(path)
+            if not row or (element == 'tags' and _tags(row.tags)):
+                return False
+            if element == 'cover' and self._has_indexed_cover(row):
+                return False
+            try:
+                nfo, readonly = self.paths(row, element, None, defer_output=True)
+            except _NeedCard:
+                return True
+            if element == 'cover':
+                return not self._local_cover(nfo, readonly)
+            if element == 'samples':
+                self.sample_source = 'dmm'
+                return not self._sample_state(row, nfo, readonly).ready
+            _, root = self._read_text(nfo)
+            if root is None:
+                return True
+            if element == 'plot':
+                return not (root.findtext('plot') or '').strip()
+            return not _tags(nfo_merged_tags(root))
+
     def apply(self, element, path, card):
         with _WRITE_LOCK:
             if self.cancel.is_set():
@@ -495,10 +551,8 @@ class _Movie:
             row = self.repo.get_by_path(path)
             if row is None:
                 raise _FieldError('samples.error_file_not_found')
-            if element == 'cover' and row.cover_path:
-                cover = Path(uri_to_local_fs_path(row.cover_path, self.mappings))
-                if cover.is_file() and cover.stat().st_size:
-                    return False
+            if element == 'cover' and self._has_indexed_cover(row):
+                return False
             nfo, readonly = self.paths(row, element, card)
             if readonly and not row.output_dir:
                 # The allocator selected an unused directory. Publish its first
@@ -588,6 +642,38 @@ def _wait_for_cf(source, index, total, identity, cancel, locale):
     return False, t('runtime.' + key, locale, source=name)
 
 
+def _prefetch_dmm_fields(movies, elements, cancel):
+    """Send only IDs which need a user-selected DMM field, never a directory or title."""
+    required = {}
+    for movie in movies:
+        if not movie.number:
+            continue
+        for element in elements:
+            for row in movie.group.members:
+                if cancel.is_set():
+                    return {}
+                try:
+                    if movie.needs_dmm_card(element, row.path):
+                        required.setdefault(normalize_number(movie.number), set()).add(element)
+                        break
+                except (OSError, sqlite3.Error, _FieldError, ValueError):
+                    continue  # Normal processing owns the per-field diagnostic.
+    if len(required) < 2:
+        return {}
+    try:
+        outcomes = DMMScraper().search_many(required, required_fields=required, cancel_event=cancel)
+    except Exception as exc:
+        logger.warning('DMM field prefetch unavailable (%s)', type(exc).__name__)
+        return {}
+    # A schema downgrade may have removed a selected field. Keep the regular
+    # per-title lookup in that case, including its HTML tag fallback.
+    attrs = {'cover': 'cover_url', 'samples': 'sample_images', 'plot': 'summary', 'tags': 'tags'}
+    return {
+        key: video for key, video in outcomes.items()
+        if not isinstance(video, Video) or all(getattr(video, attrs[f]) for f in required[key])
+    }
+
+
 def backfill_events(db_path, config, sources, cancel, *, file_path=None):
     locale = get_config_locale(config)
     summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
@@ -615,14 +701,26 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
     folders = Counter(group.members[0].path.rsplit('/', 1)[0] for group in groups)
     total = len(groups)
     failed_cf_sources = {}
+    dmm_fields = [field for field, sid in sources.items() if sid == 'dmm'] if file_path is None else []
+    outcomes = {}
+
+    def make_movie(group):
+        folder = group.members[0].path.rsplit('/', 1)[0]
+        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner)
+
     for index, group in enumerate(groups, 1):
         if cancel.is_set():
             break
         path = group.members[0].path
-        movie = movie_type(repo, config, group, folders[path.rsplit('/', 1)[0]] > 1, cancel, scanner)
+        movie = make_movie(group)
         identity = {'number': movie.number, 'file_path': path}
         label = movie.number or path.rsplit('/', 1)[-1]
         yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': label}
+        if dmm_fields and total > 1 and (index - 1) % _MAX_DETAILS == 0:
+            window = groups[index - 1:index - 1 + _MAX_DETAILS]
+            outcomes = _prefetch_dmm_fields(map(make_movie, window), dmm_fields, cancel)
+            if cancel.is_set():
+                break
         for element, source in sources.items():
             changed = False
             failures = []
@@ -632,8 +730,9 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                 retried_after_cf = False
                 while True:
                     try:
-                        changed |= movie.fill_member(element, source, row.path,
-                                                     allow_lookup=source not in failed_cf_sources)
+                        with dmm_prefetched.bound(outcomes if source == 'dmm' else {}):
+                            changed |= movie.fill_member(element, source, row.path,
+                                                         allow_lookup=source not in failed_cf_sources)
                         break
                     except _NeedCard:
                         failures.append(failed_cf_sources[source])

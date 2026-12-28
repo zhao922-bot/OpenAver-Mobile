@@ -27,6 +27,40 @@ public class StorageBridgeSafetyTest {
 
     @Rule public final TemporaryFolder temp = new TemporaryFolder();
 
+    @Test public void androidTenVolumePathUsesOnlyTheMountedVolumeId() {
+        assertEquals(new File("/storage/1234-ABCD"), StorageBridge.legacyVolumeRoot("1234-ABCD"));
+        assertEquals(new File("/storage/ab12-34ef"), StorageBridge.legacyVolumeRoot("ab12-34ef"));
+        for (String id : new String[]{null, "", ".", "..", "../other", "abc/cache", "/data", "A-B-"}) {
+            assertNull(StorageBridge.legacyVolumeRoot(id));
+        }
+    }
+
+    @Test public void downloadPartsAreExclusiveAndResumableOnlyUnderTheExistingParent() throws Exception {
+        Provider p = new Provider();
+        String part = "Sample/.openaver_0123456789abcdef0123456789abcdef.part";
+        assertThrows(IOException.class, () -> p.downloadPart(part, false));
+        p.put("Sample", MIME_TYPE_DIR);
+        assertThrows(IOException.class, () -> p.downloadPart(part, true));
+        String id = p.downloadPart(part, false);
+        assertEquals(ROOT + "/" + part, id);
+        assertThrows(IOException.class, () -> p.downloadPart(part, false));
+        assertEquals(id, p.downloadPart(part, true));
+        assertThrows(IOException.class, () -> p.downloadPart("Sample/Movie.mp4", false));
+        assertThrows(IOException.class, () -> p.downloadPart("Sample/untrusted.part", true));
+        assertEquals(1, p.creates);
+    }
+
+    @Test public void downloadPartProviderSubstitutionsDoNotReplaceOtherFiles() throws Exception {
+        Provider p = new Provider();
+        p.put("Clip.mp4", FILE);
+        p.createSuffix = ".bin";
+        String part = ".openaver_0123456789abcdef0123456789abcdef.part";
+        assertThrows(IOException.class, () -> p.downloadPart(part, false));
+        assertArrayEquals(ORIGINAL, p.data.get(ROOT + "/Clip.mp4"));
+        assertFalse(p.entries.containsKey(ROOT + "/" + part));
+        assertEquals(1, p.deletes);
+    }
+
     private File source() throws IOException {
         File file = temp.newFile();
         Files.write(file.toPath(), NEW);

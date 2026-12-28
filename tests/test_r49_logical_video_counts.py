@@ -97,7 +97,7 @@ def test_scanner_stats_counts_complete_parts_as_one(tmp_path, monkeypatch):
         def __init__(self, _db_path):
             pass
 
-        def get_all(self):
+        def get_count_rows(self):
             return [cd1, cd2]
 
     monkeypatch.setattr(scanner_router, "get_db_path", lambda: db_path)

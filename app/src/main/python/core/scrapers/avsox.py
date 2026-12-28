@@ -2,19 +2,21 @@
 import re
 import json
 import requests
+from urllib.parse import urlsplit
 from typing import Optional
 
 from core.logger import get_logger
 
 logger = get_logger(__name__)
 from .base import BaseScraper
+from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress, ScraperConfig
 from .utils import rate_limit
 from core.source_probe import ProbePlan, ProbeTarget
 
 
 class CsrfExpired(Exception):
-    """API 回 403 或 code != 200 指示 token 失效 → search() 清 cache 重抓 token 重試一次。"""
+    """Only an explicit expired session (419) is eligible for one refresh."""
 
 
 class AVSOXScraper(BaseScraper):
@@ -33,11 +35,7 @@ class AVSOXScraper(BaseScraper):
     """
 
     # 已知可用網域，可能需要更新
-    BASE_DOMAINS = [
-        "https://avsox.click",
-        "https://avsox.monster",
-        "https://avsox.website",
-    ]
+    BASE_DOMAINS = ["https://avsox.shop"]
 
     def __init__(self, config: Optional[ScraperConfig] = None):
         super().__init__(config)
@@ -58,8 +56,9 @@ class AVSOXScraper(BaseScraper):
         targets = []
         for domain in self.BASE_DOMAINS:
             def send(domain=domain):
-                return self._session.get(f"{domain}/cn", timeout=timeout, stream=True)
-            targets.append(ProbeTarget(domain.split('//', 1)[1], send))
+                return self._session.get(f"{domain}/cn", timeout=timeout, stream=True, allow_redirects=False)
+            targets.append(ProbeTarget(domain.split('//', 1)[1], send, read='full_capped',
+                                       check=lambda pr: pr.status == 200 and b'csrf-token' in pr.head))
         return ProbePlan(targets, mode='any')
 
     def _ensure_session(self) -> tuple[Optional[str], Optional[str]]:
@@ -76,8 +75,11 @@ class AVSOXScraper(BaseScraper):
 
         for domain in self.BASE_DOMAINS:
             try:
-                resp = self._session.get(f"{domain}/cn", timeout=self.config.timeout)
-                if resp.status_code != 200:
+                resp = self._session.get(f"{domain}/cn", timeout=self.config.timeout, allow_redirects=False)
+                if resp.status_code in (403, 429, 503):
+                    raise SourceBlocked('avsox: access denied')
+                if (resp.status_code != 200 or urlsplit(resp.url).scheme != 'https'
+                        or urlsplit(resp.url).netloc != urlsplit(domain).netloc):
                     continue
                 match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', resp.text)
                 if not match:
@@ -87,6 +89,8 @@ class AVSOXScraper(BaseScraper):
                 self._working_domain = domain
                 self._csrf_token = token
                 return domain, token
+            except (SourceBlocked, SourceUnreachable):
+                raise
             except Exception as e:
                 logger.debug(f"AVSOX domain {domain} unavailable: {e}")
                 continue
@@ -97,8 +101,7 @@ class AVSOXScraper(BaseScraper):
         """
         POST {base}{path}，帶 x-csrf-token / x-requested-with / content-type。
         回 parsed JSON dict。
-        HTTP 403 或 json["code"] != 200 → raise CsrfExpired。
-        其餘非 200 HTTP → raise Exception。
+        對方拒絕存取或版本不符即停止，僅 419 重新整理工作階段。
         """
         base = self._working_domain
         url = f"{base}{path}"
@@ -108,14 +111,20 @@ class AVSOXScraper(BaseScraper):
             "content-type": "application/json",
         }
         resp = self._session.post(url, data=json.dumps(body), headers=headers,
-                                  timeout=self.config.timeout)
-        if resp.status_code == 403:
-            raise CsrfExpired(f"HTTP 403 from {url}")
+                                  timeout=self.config.timeout, allow_redirects=False)
+        if resp.status_code in (403, 429, 503):
+            raise SourceBlocked('avsox: access denied')
+        if resp.status_code == 419:
+            raise CsrfExpired('token expired')
         if resp.status_code != 200:
-            raise Exception(f"AVSOX API {url} returned HTTP {resp.status_code}")
+            raise SourceUnreachable(f"avsox: HTTP {resp.status_code}")
         parsed = resp.json()
+        if parsed.get('code') == 419:
+            raise CsrfExpired('token expired')
+        if parsed.get('code') in (403, 429, 503):
+            raise SourceBlocked('avsox: request rejected')
         if parsed.get("code") != 200:
-            raise CsrfExpired(f"API code={parsed.get('code')} from {url}")
+            raise SourceUnreachable('avsox: unexpected response')
         return parsed
 
     def _search_movie_id(self, number: str) -> Optional[str]:
@@ -158,6 +167,7 @@ class AVSOXScraper(BaseScraper):
         return Video(
             number=number,
             title=data.get("title_ja") or "",
+            title_is_original=bool(data.get("title_ja")),
             actresses=actresses,
             date=data.get("releaseDate") or "",
             maker=maker,
@@ -185,7 +195,9 @@ class AVSOXScraper(BaseScraper):
         if not movie_id:
             return None  # 查無此番號（個別下架/未收；None 或空字串皆視為未命中）
         data = self._get_movie(movie_id)
-        if not data or not data.get("movieId"):
+        if not data or str(data.get("movieId")) != str(movie_id):
+            return None
+        if data.get('movieFanHao') and not self._number_match(data['movieFanHao'], number):
             return None
         return self._build_video(number, base, data)
 
@@ -206,7 +218,7 @@ class AVSOXScraper(BaseScraper):
         try:
             base, _ = self._ensure_session()
             if not base:
-                return None  # 全域名連不上（韌性 #4；canary probe False → skip）
+                raise SourceUnreachable('avsox: no valid origin')
             try:
                 return self._lookup(number, base)
             except CsrfExpired:  # 韌性 #2：token 失效 → 清 cache 重抓一次重試
@@ -214,10 +226,12 @@ class AVSOXScraper(BaseScraper):
                 self._csrf_token = None
                 base, _ = self._ensure_session()
                 if not base:
-                    return None
-                return self._lookup(number, base)  # 只重試一次；再 CsrfExpired → 冒到下方 except → None
-        except requests.Timeout as e:
-            raise TimeoutError(f"AVSOX request timeout for {number}") from e  # 沿用舊行為（canary → skip）
+                    raise SourceUnreachable('avsox: session unavailable')
+                return self._lookup(number, base)
+        except (SourceBlocked, SourceUnreachable):
+            raise
+        except (requests.RequestException, CsrfExpired, ValueError) as exc:
+            raise SourceUnreachable('avsox: metadata request failed') from exc
         except Exception as e:
             logger.debug(f"AVSOX search failed for {number}: {e}")
             return None  # 韌性 #4：任何解析/網路爆掉 → None，不崩

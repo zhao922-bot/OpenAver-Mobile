@@ -18,7 +18,7 @@ from typing import Optional, Dict
 
 from core.logger import get_logger
 
-ProfileResult = namedtuple("ProfileResult", ["data", "timed_out"])
+ProfileResult = namedtuple("ProfileResult", ["data", "timed_out", "source_issues"], defaults=[None])
 
 logger = get_logger(__name__)
 
@@ -92,6 +92,7 @@ class _FetchedSources(dict):
     def __init__(self, *args, timed_out=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.timed_out = timed_out
+        self.issues = {}
 
 
 def _has_meaningful_text(result: Optional[Dict]) -> bool:
@@ -150,7 +151,7 @@ def get_cached_profile(name: str) -> Optional[dict]:
 
 def _fetch_all_sources(name: str, makers: list = None) -> dict:
     """Fetch five raw sources in parallel within a shared five-second budget."""
-    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+    from concurrent.futures import ThreadPoolExecutor
     from core.scrapers.actress.xcity import scrape_xcity
     from core.scrapers.actress.wiki_ja import scrape_wiki_ja
     from core.scrapers.actress.graphis import scrape_graphis_photo
@@ -158,75 +159,33 @@ def _fetch_all_sources(name: str, makers: list = None) -> dict:
     from core.scrapers.actress.avbase import scrape_avbase
 
     # 並行抓取（5 routes，嚴格 5s 上限，shutdown 不等待背景執行緒）
-    executor = ThreadPoolExecutor(max_workers=5)
-    xcity_future    = executor.submit(scrape_xcity, name)
-    wiki_future     = executor.submit(scrape_wiki_ja, name)
-    graphis_future  = executor.submit(scrape_graphis_photo, name)
-    gfriends_future = executor.submit(lookup_gfriends, name, makers)
-    avbase_future   = executor.submit(scrape_avbase, name)
+    from concurrent.futures import wait
+    from core.scrapers.actress.diagnostics import observe
 
-    start = time.time()
-    any_timed_out = False
-
+    jobs = {
+        "xcity": (scrape_xcity, name), "wiki": (scrape_wiki_ja, name),
+        "graphis": (scrape_graphis_photo, name), "gfriends": (lookup_gfriends, name, makers),
+        "avbase": (scrape_avbase, name),
+    }
+    executor = ThreadPoolExecutor(max_workers=len(jobs))
     try:
-        xcity_result = xcity_future.result(timeout=_FETCH_BUDGET_S)
-    except FuturesTimeoutError:
-        xcity_result = None
-        any_timed_out = True
-    except Exception:
-        xcity_result = None
-
-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
-    try:
-        wiki_result = wiki_future.result(timeout=remaining)
-    except FuturesTimeoutError:
-        wiki_result = None
-        any_timed_out = True
-    except Exception:
-        wiki_result = None
-
-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
-    try:
-        graphis_result = graphis_future.result(timeout=remaining)
-    except FuturesTimeoutError:
-        graphis_result = None
-        any_timed_out = True
-    except Exception:
-        graphis_result = None
-
-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
-    try:
-        gfriends_url = gfriends_future.result(timeout=remaining)
-    except FuturesTimeoutError:
-        gfriends_url = None
-        any_timed_out = True
-    except Exception:
-        gfriends_url = None
-
-    remaining = max(0, _FETCH_BUDGET_S - (time.time() - start))
-    try:
-        avbase_result = avbase_future.result(timeout=remaining)
-    except FuturesTimeoutError:
-        avbase_result = None
-        any_timed_out = True
-    except Exception as exc:
-        logger.warning("[avbase] fetch failed for %s: %s", name, type(exc).__name__)
-        avbase_result = None
-
-    executor.shutdown(wait=False)
-
-    return _FetchedSources({
-        "xcity": xcity_result or None,
-        "wiki": wiki_result or None,
-        "graphis": graphis_result or None,
-        "gfriends": gfriends_url or None,
-        "avbase": avbase_result or None,
-    }, timed_out=any_timed_out)
+        futures = {k: executor.submit(observe, *job) for k, job in jobs.items()}
+        done, _ = wait(futures.values(), timeout=_FETCH_BUDGET_S)
+        results = _FetchedSources()
+        for key, future in futures.items():
+            value, issue = future.result() if future in done else (None, "timeout")
+            results[key] = value
+            if issue:
+                results.issues[key] = issue
+        results.timed_out = "timeout" in results.issues.values()
+        return results
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 def get_actress_profile_preview(name: str, makers: list = None) -> dict:
     sources = _fetch_all_sources(name, makers)
-    return {"name": name, "sources": sources}
+    return {"name": name, "sources": sources, "source_issues": sources.issues}
 
 
 def _sources_to_photo_candidates(sources: dict) -> list:
@@ -247,7 +206,7 @@ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
     """Return a merged actress profile and preserve the legacy return shape."""
     cached = get_cached_profile(name)
     if cached is not None:
-        return ProfileResult(data=cached, timed_out=False)
+        return ProfileResult(data=cached, timed_out=False, source_issues=cached.get("source_issues", {}))
 
     sources = _fetch_all_sources(name, makers)
     xcity_result = sources["xcity"]
@@ -257,7 +216,7 @@ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
 
     # Edge case: all routes returned nothing
     if not any(sources.values()):
-        return ProfileResult(data=None, timed_out=sources.timed_out)
+        return ProfileResult(data=None, timed_out=sources.timed_out, source_issues=sources.issues)
 
     # C1 — each field takes the first non-empty value in source priority order.
     merged = _merge_text_fields(sources, name)
@@ -300,6 +259,7 @@ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
         "photo_source": photo_source,                  # "graphis"|"gfriends"|"wiki"|"xcity"|None
         "backdrop_url": backdrop_url,                  # Graphis-only, or None
         "current_age": current_age,                    # int or None (TD-1 fix)
+        "source_issues": sources.issues,
         "all_sources": dict(sources),                  # five unmerged dict/dict/dict/str/dict values
 
         # === LEGACY flat shortcuts (derived) ===
@@ -320,8 +280,8 @@ def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
         "hobby":    (text or {}).get("hobby"),
     }
 
-    if not sources.timed_out:
+    if not sources.timed_out and not {"unreachable", "restricted", "layout"}.intersection(sources.issues.values()):
         with _cache_lock:
             _cache[_normalize_name(name)] = {'data': result, 'timestamp': time.monotonic()}
 
-    return ProfileResult(data=result, timed_out=sources.timed_out)
+    return ProfileResult(data=result, timed_out=sources.timed_out, source_issues=sources.issues)

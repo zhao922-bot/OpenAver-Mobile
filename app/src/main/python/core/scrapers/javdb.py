@@ -1,4 +1,5 @@
 """JavDB 爬蟲"""
+import json
 import locale
 import re
 import sys
@@ -8,14 +9,14 @@ import requests
 from core.logger import get_logger
 
 logger = get_logger(__name__)
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib.request import getproxies, proxy_bypass
 from bs4 import BeautifulSoup
 from .base import BaseScraper
 from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress
 from .utils import rate_limit, strip_number_prefix
-from . import javdb_api
+from . import javdb_api, source_health
 from core.source_probe import ProbePlan, ProbeTarget
 
 # 嘗試載入 curl_cffi
@@ -65,6 +66,36 @@ def _parse_rating_votes(text: str) -> tuple[Optional[float], Optional[int]]:
     return rating, votes
 
 
+_LABELS = {
+    '品番': '番號', '番号': '番號', 'id': '番號', 'dvd id': '番號',
+    '発売日': '日期', '配信日': '日期', 'released date': '日期', 'release date': '日期',
+    'メーカー': '片商', '制作': '片商', 'maker': '片商', 'studio': '片商',
+    'レーベル': '發行', '发行': '發行', 'publisher': '發行', 'label': '發行',
+    '収録時間': '時長', '再生時間': '時長', '時間': '時長', '时长': '時長', 'duration': '時長',
+    '監督': '導演', '导演': '導演', 'director': '導演', 'シリーズ': '系列', 'series': '系列',
+    '出演者': '演員', '出演': '演員', '演员': '演員', 'actor(s)': '演員', 'actors': '演員', 'cast': '演員',
+    'ジャンル': '類別', '类别': '類別', 'tags': '類別', 'genre(s)': '類別', 'genres': '類別',
+    '評価': '評分', '评分': '評分', 'rating': '評分',
+}
+
+
+def _label(node):
+    value = node.get_text(strip=True).rstrip(':：').strip().lower()
+    return _LABELS.get(value, value)
+
+
+def _check_web_page(text):
+    # A challenge can include large inline scripts. A Cloudflare analytics script
+    # in a normal film page, on the other hand, is not evidence of a challenge.
+    head = text[:64000].lower()
+    if ('cf-browser-verification' in head or 'window._cf_chl_opt' in head
+            or re.search(r'<title[^>]*>\s*just a moment', head)
+            or ('challenge-platform' in head and len(text) < 20000 and 'video-title' not in head
+                and 'video-detail' not in head)):
+        raise SourceBlocked('javdb: verification required')
+    return text
+
+
 def _parse_panel_blocks(soup: BeautifulSoup) -> dict:
     """解析詳情頁 `.panel-block`，回傳 date/maker/label/director/series/duration/actresses/tags/rating/votes。"""
     date = ''
@@ -85,7 +116,7 @@ def _parse_panel_blocks(soup: BeautifulSoup) -> dict:
         if not label_elem:
             continue
 
-        label_text = label_elem.text.strip()
+        label_text = _label(label_elem)
 
         # 日期
         if '日期' in label_text and value:
@@ -117,9 +148,13 @@ def _parse_panel_blocks(soup: BeautifulSoup) -> dict:
 
         # 演員（只抓女優）
         if '演員' in label_text:
-            for a in panel.select('a'):
+            # The new layout marks credited actresses on the link itself.
+            # Older pages have a separate symbol following each actor link.
+            cast = panel.select('a.actor-female') or panel.select('a')
+            for a in cast:
                 name = a.text.strip()
-                if not name:
+                if (not name or 'actor-male' in a.get('class', [])
+                        or any(actor.name == name for actor in actresses)):
                     continue
 
                 # 檢查性別標記
@@ -127,7 +162,7 @@ def _parse_panel_blocks(soup: BeautifulSoup) -> dict:
 
                 # 跳過男優
                 classes: list[str] = []
-                if next_elem and hasattr(next_elem, 'get'):
+                if next_elem and next_elem.name != 'a' and hasattr(next_elem, 'get'):
                     cls_val = next_elem.get('class')
                     if isinstance(cls_val, list):
                         classes = [str(c) for c in cls_val]
@@ -228,22 +263,37 @@ class JavDBScraper(BaseScraper):
     def _get_source_name(self) -> str:
         return "javdb"
 
-    def _api_sender(self, host, path, timeout):
-        def send():
-            return javdb_api._signed_get(host, path, javdb_api.probe_query(self.SAMPLE_NUMBER), timeout=timeout, stream=True, **self._proxy_kwargs())
-        return send
-
     def probe_plan(self, timeout):
-        """測試連線：只測 App 資料通道（兩個鏡像 host，任一通即可）；不測網頁備援。"""
-        path = javdb_api._SEARCH_PATH
-        targets = [
-            ProbeTarget(host.split('//', 1)[1], self._api_sender(host, path, timeout), check=javdb_api.envelope_ok, read='full_capped')
-            for host in javdb_api._API_HOSTS
-        ]
-        return ProbePlan(targets, mode='any')
+        """Probe one route. Never probe two API mirrors concurrently."""
+        if source_health.paused(javdb_api.CHANNEL):
+            def web():
+                with self._new_session() as session:
+                    return session.get('https://javdb.com/', timeout=timeout, stream=True)
+            return ProbePlan([ProbeTarget('javdb.com', web)])
+
+        host = javdb_api._API_HOSTS[0]
+
+        def send():
+            source_health.require(javdb_api.CHANNEL)
+            response = javdb_api._signed_get(
+                host, javdb_api._SEARCH_PATH, javdb_api.probe_query(self.SAMPLE_NUMBER),
+                timeout=timeout, stream=True, **self._proxy_kwargs())
+            return source_health.observe_response(javdb_api.CHANNEL, response, stream=True)
+
+        def check(pr):
+            if javdb_api.envelope_ok(pr):
+                return True
+            try:
+                source_health.observe(javdb_api.CHANNEL, pr.status, json.loads(pr.head))
+            except (ValueError, RecursionError, source_health.VersionRejected):
+                pass
+            return False
+
+        return ProbePlan([ProbeTarget(host.split('//', 1)[1], send, check=check, read='full_capped')])
 
     def _get_html(self, url: str) -> Optional[str]:
-        """使用 curl_cffi 發送請求（偽造 Chrome TLS 指紋）"""
+        """Read the public web route, independent of the API cooldown."""
+        source_health.require(self.source_name)
         if not CURL_CFFI_AVAILABLE:
             global _warned
             if not _warned:
@@ -277,18 +327,9 @@ class JavDBScraper(BaseScraper):
                 **({"proxies": _proxies} if _proxies else {}),
             )
 
+            source_health.observe(self.source_name, response.status_code)
             if response.status_code == 200:
-                text = str(response.text)
-                if len(text) < 20000:
-                    text_lower = text.lower()
-                    if (
-                        "cf-browser-verification" in text_lower
-                        or "just a moment" in text_lower
-                        or "challenge-platform" in text_lower
-                    ):
-                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
-                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
-                return text
+                return _check_web_page(str(response.text))
 
             if response.status_code in (403, 429, 503):
                 logger.warning("JavDB blocked (%s) for %s", response.status_code, url)
@@ -296,7 +337,8 @@ class JavDBScraper(BaseScraper):
                     f"javdb: HTTP {response.status_code} for {url}"
                 )
 
-            logger.warning("JavDB non-200 for %s: %s", url, response.status_code)
+            if response.status_code != 404:
+                raise SourceUnreachable(f'javdb: HTTP {response.status_code}')
         except (SourceUnreachable, SourceBlocked):
             raise
         except Exception as e:
@@ -324,22 +366,13 @@ class JavDBScraper(BaseScraper):
                 allow_redirects=True,
                 **({"proxies": proxies} if proxies else {}),
             )
-            text = resp.text
             if resp.status_code == 200:
-                if len(text) < 20000:
-                    lower = text.lower()
-                    if (
-                        "cf-browser-verification" in lower
-                        or "just a moment" in lower
-                        or "challenge-platform" in lower
-                    ):
-                        logger.warning("JavDB blocked (Cloudflare challenge) for %s", url)
-                        raise SourceBlocked(f"javdb: Cloudflare challenge detected for {url}")
-                return text
+                return _check_web_page(resp.text)
             if resp.status_code in (403, 429, 503):
                 logger.warning("JavDB blocked (%s) for %s", resp.status_code, url)
                 raise SourceBlocked(f"javdb: HTTP {resp.status_code} for {url}")
-            logger.warning("JavDB non-200 for %s: %s", url, resp.status_code)
+            if resp.status_code != 404:
+                raise SourceUnreachable(f'javdb: HTTP {resp.status_code}')
             return None
         except (SourceUnreachable, SourceBlocked):
             raise
@@ -350,15 +383,17 @@ class JavDBScraper(BaseScraper):
         finally:
             session.close()
 
-    def search_via_api(self, number: str) -> Optional[Video]:
+    def search_via_api(self, number: str, *, title_only: bool = False) -> Optional[Video]:
         """走 App 資料介面。呼叫端必須傳入已正規化的番號。
 
         查無回 None；傳輸失敗照 B6 拋 SourceUnreachable / SourceBlocked
         （由 search() 攔下並降級，見 CD-132b-5）。
         """
+        if title_only:
+            return javdb_api.fetch_video(number, title_only=True, **self._proxy_kwargs())
         return javdb_api.fetch_video(number, **self._proxy_kwargs())
 
-    def search_via_html(self, number: str) -> Optional[Video]:
+    def search_via_html(self, number: str, *, title_only: bool = False) -> Optional[Video]:
         """走網頁解析。呼叫端必須傳入已正規化的番號。
 
         查無回 None；傳輸失敗照 132a 契約拋 SourceUnreachable / SourceBlocked。
@@ -399,6 +434,12 @@ class JavDBScraper(BaseScraper):
                 return None
 
             soup = BeautifulSoup(detail_html, 'html.parser')
+            for key in soup.select('.panel-block > strong:first-child'):
+                if _label(key) != '番號':
+                    continue
+                value = key.find_next_sibling(class_='value')
+                if value and re.sub(r'[-_ ]', '', value.get_text(strip=True).upper()) != re.sub(r'[-_ ]', '', number.upper()):
+                    return None
 
             # 標題：日文原標題節點 → strong.current-title → 整段文字（避免混入按鈕與隱藏原文）
             title_elem = soup.select_one('.video-detail h2, .title.is-4')
@@ -413,14 +454,21 @@ class JavDBScraper(BaseScraper):
                 else:
                     title = title_elem.get_text(separator=' ', strip=True)
             title = strip_number_prefix(title, number)
+            if title_only:
+                return Video(
+                    number=number, title=title, source=self.source_name,
+                    title_is_original=bool(title_elem and origin and origin.get_text(strip=True)),
+                )
 
             # 封面
             cover_elem = soup.select_one('.video-cover img, .column-video-cover img')
-            cover_url = str(cover_elem.get('src', '')) if cover_elem else ''
+            cover_url = str(cover_elem.get('data-src') or cover_elem.get('src') or '') if cover_elem else ''
+            if cover_url:
+                cover_url = urljoin(detail_url, cover_url)
 
             # 劇照：必須限定 .preview-images，否則會混進「相關影片」封面
             sample_images = [
-                str(a['href'])
+                urljoin(detail_url, str(a['href']))
                 for a in soup.select('.preview-images a.tile-item')
                 if a.get('href')
             ]
@@ -452,6 +500,7 @@ class JavDBScraper(BaseScraper):
                 sample_images=sample_images,
                 source=self.source_name,
                 detail_url=detail_url,
+                title_is_original=bool(title_elem and origin and origin.get_text(strip=True)),
             )
 
             return video
@@ -462,7 +511,7 @@ class JavDBScraper(BaseScraper):
             logger.warning(f"JavDB search failed for {number}: {e}")
             return None
 
-    def search(self, number: str) -> Optional[Video]:
+    def search(self, number: str, *, title_only: bool = False) -> Optional[Video]:
         """
         搜尋影片資訊。精準番號搜尋優先走資料介面，失敗或查無時自動退回網頁解析。
 
@@ -472,9 +521,9 @@ class JavDBScraper(BaseScraper):
         Returns:
             Video 物件或 None
         """
-        return self._search_number(number)
+        return self._search_number(number, title_only=True) if title_only else self._search_number(number)
 
-    def _search_number(self, number: str) -> Optional[Video]:
+    def _search_number(self, number: str, *, title_only: bool = False) -> Optional[Video]:
         """`search()` 的番號查詢本體。
 
         正規化與格式檢查留在這裡（CD-132b-13）：兩條路徑之前只做一次，
@@ -487,8 +536,14 @@ class JavDBScraper(BaseScraper):
         if self.skip_format_check and not _is_sane_free_text(number):
             raise ValueError(f"Invalid number format: {number}")
 
+        if source_health.paused(javdb_api.CHANNEL):
+            return self._search_number_html(number, title_only)
         try:
-            video = self.search_via_api(number)
+            video = self.search_via_api(number, title_only=True) if title_only else self.search_via_api(number)
+        except SourceBlocked:
+            raise
+        except source_health.VersionRejected:
+            logger.warning("javdb: API version rejected, using the web source")
         except Exception as api_err:
             # 刻意攔 Exception 而不是只攔那兩個 typed exception：資料介面回了沒見過的
             # 形狀時 Video(...) 會拋 pydantic ValidationError，只攔兩個就等於
@@ -500,7 +555,10 @@ class JavDBScraper(BaseScraper):
                 return video
             logger.info("javdb: API 查無 %s，改試 HTML", number)
 
-        video = self.search_via_html(number)
+        return self._search_number_html(number, title_only)
+
+    def _search_number_html(self, number: str, title_only: bool) -> Optional[Video]:
+        video = self.search_via_html(number, title_only=True) if title_only else self.search_via_html(number)
         if video is not None:
             rate_limit(self.config.delay)
         return video

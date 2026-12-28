@@ -8,6 +8,8 @@ from core.logger import get_logger
 
 logger = get_logger(__name__)
 from .base import BaseScraper
+from .errors import SourceBlocked, SourceUnreachable
+from .source_health import VersionRejected
 from .models import Video, Actress, ScraperConfig
 from .utils import rate_limit
 from core.source_probe import ProbePlan, ProbeTarget
@@ -130,16 +132,18 @@ class D2PassScraper(BaseScraper):
         url = self.SITES[site].format(id=movie_id)
         try:
             resp = self._session.get(url, timeout=self.config.timeout)
+            if resp.status_code in (403, 429, 503):
+                raise SourceBlocked('d2pass: access denied')
             if resp.status_code == 404:
                 logger.debug(f"D2Pass {site}: 404 for {movie_id}")
                 return None
             if resp.status_code != 200:
-                logger.debug(f"D2Pass {site}: HTTP {resp.status_code} for {movie_id}")
-                return None
+                raise SourceUnreachable(f'd2pass: HTTP {resp.status_code}')
             return resp.json()
-        except requests.Timeout:
-            logger.debug(f"D2Pass {site}: timeout for {movie_id}")
-            return None
+        except (SourceBlocked, SourceUnreachable):
+            raise
+        except (requests.RequestException, ValueError) as exc:
+            raise SourceUnreachable('d2pass: request failed') from exc
         except Exception as e:
             logger.debug(f"D2Pass {site}: error for {movie_id}: {e}")
             return None
@@ -157,6 +161,8 @@ class D2PassScraper(BaseScraper):
             Video 物件，解析失敗返回 None
         """
         if not data or not data.get('Status', False):
+            return None
+        if data.get('MovieID') and str(data['MovieID']).replace('_','-') != movie_id.replace('_','-'):
             return None
 
         title = data.get('Title') or data.get('TitleEn') or ''
@@ -222,6 +228,7 @@ class D2PassScraper(BaseScraper):
         return Video(
             number=movie_id,
             title=title,
+            title_is_original=bool(data.get('Title')),
             actresses=actresses,
             date=data.get('Release') or '',
             maker='',  # D2Pass JSON 無片商欄位
@@ -273,6 +280,8 @@ class D2PassScraper(BaseScraper):
         html_url = self.SITE_DETAIL_URL['caribbeancom'].format(id=movie_id)
         try:
             resp = self._session.get(html_url, timeout=self.config.timeout)
+            if resp.status_code in (403, 429, 503):
+                raise SourceBlocked('d2pass: page access denied')
             if resp.status_code != 200:
                 logger.debug(f"D2Pass caribbeancom HTML fallback: HTTP {resp.status_code} for {movie_id}")
                 return None
@@ -364,6 +373,10 @@ class D2PassScraper(BaseScraper):
                 sample_images=sample_images,
                 summary=summary,
             )
+        except (SourceBlocked, SourceUnreachable):
+            raise
+        except requests.RequestException as exc:
+            raise SourceUnreachable('d2pass: page unavailable') from exc
         except Exception as e:
             logger.debug(f"D2Pass caribbeancom HTML fallback failed: {e}")
             return None
@@ -383,6 +396,7 @@ class D2PassScraper(BaseScraper):
             logger.debug("D2Pass: skipping non-date number %s", movie_id)
             return None
         site_order = self._detect_site_order(movie_id)
+        error = None
 
         for site in site_order:
             try:
@@ -406,12 +420,19 @@ class D2PassScraper(BaseScraper):
                     rate_limit(self.config.delay)
                     return video
 
+            except (SourceBlocked, VersionRejected):
+                raise
+            except SourceUnreachable as exc:
+                error = exc
+                continue
             except requests.Timeout as e:
                 raise TimeoutError(f"D2Pass request timeout for {number}") from e
             except Exception as e:
                 logger.warning(f"D2Pass search failed for {number} on {site}: {e}")
                 continue
 
+        if error is not None:
+            raise error
         return None
 
     def search_by_keyword(self, keyword: str, limit: int = 20) -> list[Video]:

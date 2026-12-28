@@ -21,6 +21,7 @@ from fastapi import HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from core import android_storage
 from core.config import iter_gallery_sources, load_config, validate_gallery_output_filename
 from core.data_root import resolve_gallery_output_path
 from core.database import VideoRepository, get_db_path
@@ -456,7 +457,18 @@ def browse_dir(path: Optional[str] = Query(None), expand: Optional[str] = Query(
     parent_fn = _scanner_attr("_compute_parent", _compute_parent)
 
     config = load_cfg()
-    if path is None or (path == "" and not is_win()):
+    # Mirror the existing drive picker. Android can deny access to the
+    # parent of shared storage while allowing access to each mounted volume.
+    volumes = android_storage.browse_roots()
+    if volumes and (path in ("", "/storage", "/storage/emulated")
+                    or (path is None and len(volumes) > 1)):
+        result = {"current_path": "", "parent_path": None, "entries": volumes}
+        if expand == "videos":
+            result["files"] = []
+        return result
+    if volumes and path is None:
+        current_path = volumes[0]["path"]
+    elif path is None or (path == "" and not is_win()):
         current_path = start_dir_fn(config)
     else:
         current_path = path
@@ -505,7 +517,10 @@ def browse_dir(path: Optional[str] = Query(None), expand: Optional[str] = Query(
     if expand == "videos":
         video_files.sort(key=lambda p: (os.path.basename(p).casefold(), p))
 
-    parent_path = parent_fn(resolved_path)
+    if any(volume["path"] == resolved_path for volume in volumes):
+        parent_path = "" if len(volumes) > 1 else None
+    else:
+        parent_path = parent_fn(resolved_path)
     result = {
         "current_path": resolved_path,
         "parent_path": parent_path,

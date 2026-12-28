@@ -251,7 +251,9 @@ def _merge_meta(base: dict, supplement: dict) -> tuple:
     """合併 base + supplement，回傳 (merged, fields_filled)"""
     merged = dict(base)
     filled = []
-    for key in _FILL_MISSING_REQUIRED:
+    # Carry an exact original when the selected source already supplied
+    # one. A missing original by itself never initiates a background lookup.
+    for key in (*_FILL_MISSING_REQUIRED, 'original_title'):
         if not merged.get(key) and supplement.get(key):
             merged[key] = supplement[key]
             filled.append(key)

@@ -37,6 +37,17 @@ class SearchResultItem {
   final String url;
   final Map<String, dynamic> raw;
 
+  // DMM's resize parameter is only supported on this CDN path. Leave
+  // signed URLs, relay previews and the original metadata untouched.
+  String get listCover {
+    const prefix = 'https://awsimgsrc.dmm.co.jp/pics_dig/';
+    if (!cover.startsWith(prefix) || cover.length == prefix.length ||
+        cover.contains('?') || cover.contains('#')) {
+      return cover;
+    }
+    return '$cover?w=800';
+  }
+
   factory SearchResultItem.fromJson(Map<String, dynamic> json) {
     List<String> parseList(dynamic v) {
       if (v is List) return v.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList();

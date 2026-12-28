@@ -14,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -189,7 +190,6 @@ public final class MainActivity extends Activity {
         configureSystemBars();
         configureSetupUi();
         configureErrorUi();
-        configureWebView();
         updatePermissionUi();
 
         if (MobileRuntimeSession.isReady()) {
@@ -214,8 +214,6 @@ public final class MainActivity extends Activity {
                     startCfMobile();
                 });
             }
-        } else if (hasStorageAccess()) {
-            mainHandler.postDelayed(this::startEmbeddedRuntime, 250L);
         }
     }
 
@@ -232,16 +230,31 @@ public final class MainActivity extends Activity {
         storagePathText = findViewById(R.id.storagePathText);
         permissionButton = findViewById(R.id.permissionButton);
         webContainer = findViewById(R.id.webContainer);
-        webView = findViewById(R.id.webView);
         pageProgress = findViewById(R.id.pageProgress);
+        android.content.res.ColorStateList accent = android.content.res.ColorStateList.valueOf(
+                NativeUiTheme.accent(this, false));
+        pageProgress.setProgressTintList(accent);
         webError = findViewById(R.id.webError);
         webErrorTitle = findViewById(R.id.webErrorTitle);
         webErrorBody = findViewById(R.id.webErrorBody);
         webErrorRetryButton = findViewById(R.id.errorRetryButton);
         webErrorSecondaryButton = findViewById(R.id.errorServerButton);
+        int tint = accent.getDefaultColor();
+        NativeUiTheme.tintPrimary(permissionButton, tint);
+        NativeUiTheme.tintPrimary(webErrorRetryButton, tint);
+        ((TextView) findViewById(R.id.instanceBadge)).setTextColor(tint);
+        int line = Math.max(1, Math.round(getResources().getDisplayMetrics().density));
+        for (int id : new int[]{R.id.setupStep1, R.id.setupStep2, R.id.setupStep3}) {
+            TextView number = findViewById(id);
+            number.setTextColor(tint);
+            GradientDrawable badge = (GradientDrawable) number.getBackground().mutate();
+            badge.setColor((tint & 0x00FFFFFF) | 0x1E000000);
+            badge.setStroke(line, (tint & 0x00FFFFFF) | 0x4D000000);
+        }
         loadingOverlay = findViewById(R.id.loadingOverlay);
         loadingText = findViewById(R.id.loadingText);
         fullscreenContainer = findViewById(R.id.fullscreenContainer);
+        NativeUiTheme.styleLaunch(this);
     }
 
     private void configureSystemBars() {
@@ -345,7 +358,7 @@ public final class MainActivity extends Activity {
                 : (legacyStorage
                     ? R.string.permission_required_legacy
                     : R.string.permission_required));
-        permissionStatus.setTextColor(getColor(granted ? R.color.accent_mint : R.color.warm));
+        permissionStatus.setTextColor(granted ? NativeUiTheme.accent(this, false) : getColor(R.color.warm));
         permissionStatus.setVisibility(View.VISIBLE);
     }
 
@@ -454,10 +467,8 @@ public final class MainActivity extends Activity {
 
         runtimeStarting = true;
         runtimeFailed = false;
+        setupScroll.setVisibility(View.GONE);
         showLoading(getString(R.string.starting_local));
-        if (shouldLaunchFlutterUi()) {
-            FlutterEngineManager.prewarm(getApplicationContext());
-        }
         runtimeExecutor.execute(() -> {
             String stage = getString(R.string.starting_python);
             try {
@@ -564,6 +575,11 @@ public final class MainActivity extends Activity {
                 });
             }
         });
+        // The worker posts its result back to this thread. Start it first so
+        // Python imports can overlap the main-thread Flutter engine setup.
+        if (shouldLaunchFlutterUi()) {
+            FlutterEngineManager.prewarm(getApplicationContext());
+        }
     }
 
     private boolean waitForHealth(long timeoutMs, PyObject boot, int port)
@@ -800,6 +816,9 @@ public final class MainActivity extends Activity {
     }
 
     private void applyLocalAuthCookie(Runnable afterCookieSet) {
+        // The callback checks ownership. Create the classic view before
+        // capturing its identity, including on a Flutter-to-web switch.
+        ensureWebView();
         String cookie = localAuthCookieName + "=" + localAuthToken
                 + "; Path=/; HttpOnly; SameSite=Strict";
         WebView owner = webView;
@@ -1163,7 +1182,7 @@ public final class MainActivity extends Activity {
         int textPrimary = getColor(light ? R.color.text_primary_light : R.color.text_primary);
         int textMuted = getColor(light ? R.color.text_muted_light : R.color.text_muted);
         int textSecondary = getColor(light ? R.color.text_secondary_light : R.color.text_secondary);
-        int accent = getColor(light ? R.color.accent_light : R.color.accent);
+        int accent = NativeUiTheme.accent(this, light);
         int danger = getColor(light ? R.color.danger_light : R.color.danger);
         int dividerColor = light ? 0x18181B20 : 0x14FFFFFF;
         int itemBg = light ? R.drawable.bg_sheet_item_light : R.drawable.bg_sheet_item;
@@ -1242,7 +1261,7 @@ public final class MainActivity extends Activity {
             String desc = StorageBridge.treeDescription();
             if (desc != null && !desc.isEmpty()) {
                 treeDetail.setText(desc);
-                treeDetail.setTextColor(light ? 0xFF059669 : getColor(R.color.accent_mint));
+                treeDetail.setTextColor(accent);
                 treeDetail.setVisibility(View.VISIBLE);
             }
         }
@@ -1525,6 +1544,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showLoading(String text) {
+        NativeUiTheme.launchBars(this);
         loadingText.setText(text);
         loadingOverlay.setVisibility(View.VISIBLE);
         loadingOverlay.bringToFront();
@@ -1628,7 +1648,10 @@ public final class MainActivity extends Activity {
         if (webView != null && !TaskKeepAliveService.isRunning()) {
             webView.onPause();
         }
-        CookieManager.getInstance().flush();
+        // CookieManager itself initializes the system WebView provider.
+        if (webView != null || (cfTransport != null && cfTransport.hasWebViews())) {
+            CookieManager.getInstance().flush();
+        }
         super.onPause();
     }
 
@@ -1643,7 +1666,7 @@ public final class MainActivity extends Activity {
         }
         updatePermissionUi();
         if (hasStorageAccess() && !runtimeReady && !runtimeStarting) {
-            mainHandler.postDelayed(this::startEmbeddedRuntime, 250L);
+            startEmbeddedRuntime();
         }
     }
 

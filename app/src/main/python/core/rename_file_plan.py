@@ -13,6 +13,7 @@ from typing import Any
 from core.path_utils import to_file_uri, uri_to_fs_path
 from core.rename_names import (
     SIDECAR_EXTENSIONS,
+    SUBTITLE_EXTENSIONS,
     _find_repair_video,
     _fit_filename_stem,
     _operation_kind,
@@ -23,7 +24,7 @@ from core.rename_names import (
     canonicalize_stem,
 )
 from core.scrapers.utils import extract_number, normalize_number_impl
-from core.video_extensions import get_video_extensions
+from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, get_video_extensions
 
 
 def _stat_signature(path: Path) -> dict[str, Any]:
@@ -46,7 +47,7 @@ def _filesystem_key(path: str | Path) -> str:
 class _DirectorySnapshot:
     """One directory listing shared by every video in that directory."""
 
-    def __init__(self, parent: Path):
+    def __init__(self, parent: Path, children: list[Path] | None = None):
         self.parent = parent
         self.children: list[Path] = []
         self.file_paths: list[Path] = []
@@ -60,7 +61,7 @@ class _DirectorySnapshot:
 
         try:
             self.children = sorted(
-                parent.iterdir(),
+                parent.iterdir() if children is None else children,
                 key=lambda path: path.name.casefold(),
             )
         except OSError as exc:
@@ -91,7 +92,7 @@ class _DirectorySnapshot:
                     exists = child.exists()
                 except OSError:
                     exists = False
-                if exists:
+                if exists or (child.suffix.lower() in SUBTITLE_EXTENSIONS and child.is_symlink()):
                     self.existing_names.add(_name_key(child.name))
 
     def has_name(self, name: str) -> bool:
@@ -133,6 +134,12 @@ class _DirectoryCache:
 
     def __init__(self):
         self._directories: dict[str, _DirectorySnapshot] = {}
+
+    def remember_listing(self, parent: Path, children: list[Path]) -> None:
+        """Reuse a listing from this preview only. Never share it with execution."""
+        key = _filesystem_key(parent)
+        if key not in self._directories:
+            self._directories[key] = _DirectorySnapshot(parent, children)
 
     def _snapshot(self, parent: Path) -> _DirectorySnapshot:
         key = _filesystem_key(parent)
@@ -324,6 +331,10 @@ def _plan_rename_item(
         item["conflicts"].append(str(exc))
         return item
 
+    # Even an unindexed video, or a format disabled for this scan, owns its
+    # subtitles. The cached prefix listing includes these longer file names.
+    known_extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
+    video_stems = {p.stem.casefold() for p in children if p.suffix.lower() in known_extensions}
     selected: list[tuple[Path, str]] = []
     for child in children:
         if not directory_cache.is_file(child):
@@ -335,12 +346,20 @@ def _plan_rename_item(
                 continue
             if extension not in SIDECAR_EXTENSIONS:
                 continue
-            matches_source = _sidecar_matches(source_stem, child.name)
-            matches_repair = (
-                repaired_source
-                and number
-                and extract_number(child.name) == number
-            )
+            matches_source = _sidecar_matches(source_stem, child.name, video_stems=video_stems)
+            if extension in SUBTITLE_EXTENSIONS:
+                if child.is_symlink():
+                    continue
+                # Recovery by number alone can capture another edition's subtitles.
+                matches_repair = repaired_source and _sidecar_matches(
+                    expected_path.stem, child.name, video_stems=video_stems,
+                )
+            else:
+                matches_repair = (
+                    repaired_source
+                    and number
+                    and extract_number(child.name) == number
+                )
             if not matches_source and not matches_repair:
                 continue
         suffix = (
@@ -501,10 +520,11 @@ def build_rename_plan(
     path_mappings: dict | None = None,
     config: dict | None = None,
     stem_overrides: dict[str, str] | None = None,
+    directory_cache: _DirectoryCache | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic preview without modifying files or the database."""
     video_extensions = get_video_extensions(config or {})
-    directory_cache = _DirectoryCache()
+    directory_cache = directory_cache or _DirectoryCache()
     items: list[dict[str, Any]] = []
 
     for video in videos:

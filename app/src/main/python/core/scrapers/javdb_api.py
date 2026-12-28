@@ -15,8 +15,10 @@ from core.logger import get_logger
 from core.scrapers.errors import SourceBlocked, SourceUnreachable
 from core.scrapers.models import Actress, Video
 from core.scrapers.utils import strip_number_prefix
+from . import source_health
 
 logger = get_logger(__name__)
+CHANNEL = 'javdb:api'
 
 # JavDB App 資料介面的請求簽名參數。這組值失效時（例如站方輪替簽章），
 # API 路徑會整條失敗 → search() 自動降級回 HTML，使用者無感，
@@ -118,6 +120,7 @@ def envelope_ok(pr) -> bool:
     return envelope.get('success') in (True, '1', 'true', 'True')
 
 
+@source_health.guarded(CHANNEL)
 def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = None) -> dict:
     """對 javdb App API 發 GET，回傳信封裡的 data（dict）；失敗一律 raise。"""
     query = dict(_PUBLIC_PARAMS)
@@ -128,6 +131,7 @@ def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = 
     last_error: Optional[BaseException] = None
 
     for host in _API_HOSTS:
+        source_health.require(CHANNEL)
         url = host + path
         try:
             # 未被 proxy policy 選中時不傳 proxies kwarg；選中才帶。
@@ -140,10 +144,11 @@ def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = 
             continue
 
         status = resp.status_code
+        if status != 200:
+            source_health.observe_response(CHANNEL, resp)
         if status in (403, 429, 503):
             logger.warning("JavDB API blocked (%s) for %s", status, url)
-            last_error = SourceBlocked(f"blocked {status} for {url}")
-            continue
+            raise SourceBlocked(f"blocked {status} for {url}")
 
         if status != 200:
             logger.warning("JavDB API non-200 for %s: %s", url, status)
@@ -156,6 +161,7 @@ def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = 
             last_error = SourceUnreachable(f"non-json for {url}")
             continue
 
+        source_health.observe(CHANNEL, status, envelope)
         if not isinstance(envelope, dict) or not _success_truthy(envelope.get("success")):
             action = envelope.get("action") if isinstance(envelope, dict) else None
             logger.warning("JavDB API rejected (%s) for %s", action, url)
@@ -307,6 +313,7 @@ def to_video(detail: dict, number: str) -> Video:
         # 與 HTML 那條走同一支正規化（javdb.py:210）：兩條路的標題處理必須逐字相同，
         # 否則站方哪天在 title 前加上番號，只有其中一條會清掉（F4 破口，review P3）。
         title=strip_number_prefix(_s(detail.get("origin_title")) or _s(detail.get("title")), number),
+        title_is_original=bool(_s(detail.get("origin_title"))),
         actresses=actresses,
         date=_s(detail.get("release_date")),
         maker=_s(detail.get("maker_name")),
@@ -358,7 +365,7 @@ def _assert_image_urls_proxyable(video: Video, *, resolve_dns: bool = True) -> N
             )
 
 
-def fetch_video(number: str, proxies: Optional[dict] = None) -> Optional[Video]:
+def fetch_video(number: str, proxies: Optional[dict] = None, *, title_only: bool = False) -> Optional[Video]:
     """依番號查詢影片並映射成 Video 物件；查無或無效回傳 None。"""
     # 未選中時上游不多帶 proxies kwarg（保住既有呼叫簽名）
     _pk = {"proxies": proxies} if proxies else {}
@@ -373,6 +380,15 @@ def fetch_video(number: str, proxies: Optional[dict] = None) -> Optional[Video]:
         return None
 
     detail = api_movie_detail(str(movie["id"]), **_pk)
+    if not isinstance(detail, dict) or (detail.get('number') and not _match_movie(detail, number)):
+        return None
+    if title_only:
+        # Do not resolve artwork hosts, or discard the origin_title provenance.
+        original = _s(detail.get("origin_title")).strip()
+        return Video(
+            number=number, source="javdb", title_is_original=bool(original),
+            title=strip_number_prefix(original or _s(detail.get("title")), number),
+        )
     video = to_video(detail, number)
     if video.title or video.cover_url:
         _assert_image_urls_proxyable(video, resolve_dns=not bool(proxies))

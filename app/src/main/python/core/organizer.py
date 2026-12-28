@@ -18,6 +18,7 @@ from typing import Optional, Dict, Any, List, Tuple
 from urllib.parse import urlparse
 
 from core import android_storage
+from core import mobile_organize_parts
 from core.android_storage import AndroidStorageError, AndroidStoragePermissionError, AndroidStorageWriteError
 from core.atomic_write import atomic_move, atomic_write
 from core.config import STEM_IMAGE_MODES
@@ -33,6 +34,7 @@ from core.media_io import (
 from core.multipart_tokens import (
     detect_multipart_token as _detect_multipart_token,
     is_multipart_keyword as _is_multipart_kw,
+    release_tail as _release_tail,
     strip_part_token as _strip_part_token,
 )
 from core.path_utils import normalize_path, is_fs_path_under_dir
@@ -42,6 +44,8 @@ from core.focal.subprocess_runner import run_detection
 from core.logger import get_logger
 from core.platform_info import is_synology, DSM_PERMISSION_HINT
 from core.proxy_policy import proxy_kwargs
+from core.rename_names import _sidecar_matches
+from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS
 
 logger = get_logger(__name__)
 
@@ -1053,22 +1057,31 @@ def find_subtitle_files(video_path: str) -> List[str]:
         符合規則的字幕路徑列表（影片不存在時回傳空列表）
     """
     p = Path(video_path)
-    if not p.parent.exists():
+    if not p.is_file():
         return []
 
     stem = p.stem
-    # escape glob 特殊字元（如 [ ] ? *），防止檔名被誤解讀
-    from glob import escape as glob_escape
-    stem_esc = glob_escape(stem)
-    results = []
-    for ext in ('srt', 'ass', 'ssa'):
-        # 完全同名：aaa.srt
-        for match in p.parent.glob(f"{stem_esc}.{ext}"):
-            results.append(str(match))
-        # 帶語言後綴：aaa.*.srt（.cht.srt, .chs.srt 等）
-        for match in p.parent.glob(f"{stem_esc}.*.{ext}"):
-            results.append(str(match))
-    return results
+    prefix = stem.casefold() + '.'
+    video_stems = set()
+    subtitles = []
+    try:
+        with os.scandir(p.parent) as directory:
+            for entry in directory:
+                if not entry.name.casefold().startswith(prefix):
+                    continue
+                other_stem, ext = os.path.splitext(entry.name)
+                if ext.lower() in DEFAULT_VIDEO_EXTENSIONS:
+                    video_stems.add(other_stem.casefold())
+                elif ext.lower() in ('.srt', '.ass', '.ssa') and entry.is_file(follow_symlinks=False):
+                    subtitles.append(entry.name)
+    except OSError:
+        # Without all sibling names a prefix match is unsafe.
+        return []
+    return [
+        str(p.parent / name)
+        for name in sorted(subtitles, key=str.casefold)
+        if _sidecar_matches(stem, name, video_stems=video_stems)
+    ]
 
 
 def _permission_error_message() -> str:
@@ -1171,7 +1184,7 @@ def _build_organize_format_data(
     }
 
     suffix_keywords = config.get('suffix_keywords', [])
-    if external_manager != 'off':
+    if external_manager != 'off' or _detect_multipart_token(original_filename):
         detect_keywords = [
             keyword
             for keyword in suffix_keywords
@@ -1463,9 +1476,11 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
     vr_cluster = _detect_vr_cluster(original_filename)
     vr_tail = f'_{vr_cluster}' if vr_cluster else ''
 
-    # 多段（multipart）token 早偵測（CD-72b-T5）；off 模式恆不啟用（part_tail=''）
-    part_match = _detect_multipart_token(original_filename) if ext_mode != 'off' else None
-    part_tail = f'-{part_match[0]}' if part_match else ''   # e.g. '-cd1'；off 模式恆 ''
+    # Segment identity belongs to the local file, also when no external
+    # manager is in use. Only explicit, matching peers can share a title.
+    part_match = _detect_multipart_token(original_filename)
+    part_tail = f'-{part_match[0]}' if part_match else ''
+    anchor, peers = mobile_organize_parts.plan(file_path, number, config)
 
     # 準備格式化資料
     actors = metadata.get('actors', [])
@@ -1479,6 +1494,8 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
         config,
         vr_cluster,
     )
+    if anchor:
+        title = anchor.title
     result['title_source'] = title_source
     if extracted_title:
         result['extracted_title'] = extracted_title
@@ -1495,6 +1512,14 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
 
     # 記錄哪些欄位實際用了 fallback（僅資料夾層級會觸發 fallback）
     used_fallbacks = _collect_folder_fallbacks(config, format_data)
+    stem = os.path.splitext(original_filename)[0]
+    release = _release_tail(_strip_part_token(stem) if part_match else stem)
+    if release and not title.casefold().endswith(release.casefold()):
+        if '{suffix}' in config.get('filename_format', '{num} {title}'):
+            if not format_data['suffix'] or release.casefold().endswith(format_data['suffix'].casefold()):
+                format_data['suffix'] = release
+        else:
+            part_tail = release + part_tail
 
     # 字幕偵測：先看 metadata，再補檔案系統級偵測
     has_subtitle = metadata.get('has_subtitle')
@@ -1519,6 +1544,9 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
         vr_tail,
         part_tail,
     )
+    if anchor and config.get('create_folder', True):
+        target_dir = str(anchor.path.parent)
+        target_path = os.path.join(target_dir, filename_base + original_ext)
 
     try:
         # 建立資料夾
@@ -1631,6 +1659,7 @@ def organize_file(  # noqa: C901 — 整理主流程；Phase 2（110b）會在�
 
         result['used_fallbacks'] = used_fallbacks
         result['success'] = True
+        mobile_organize_parts.remember(peers, target_path, title, number, config)
 
     except Exception:
         logger.exception("organize_file 失敗: %s → %s", file_path, target_dir)

@@ -36,6 +36,7 @@ from fastapi.responses import StreamingResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from core.gallery_scanner import (
+    ScanDirectoryIndex,
     VideoInfo,
     VideoScanner,
     fast_scan_directory,
@@ -129,7 +130,7 @@ from core.title_language import (
 )
 from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
 from core.source_config import get_manual_only_sources, validate_source_id
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from core.logger import get_logger
 from core.i18n import get_config_locale, t as i18n_t
 from core.platform_info import DSM_PERMISSION_HINT, is_synology
@@ -465,6 +466,7 @@ def _collect_scan_refresh_sets(
     all_files: list[dict[str, Any]],
     db_index: dict,
     path_mappings: dict,
+    scan_index: Optional[ScanDirectoryIndex] = None,
 ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
     """Classify scanned files without mutating the database."""
     needs_scan = []
@@ -476,7 +478,10 @@ def _collect_scan_refresh_sets(
         current_paths.add(file_uri)
 
         db_entry = db_index.get(file_uri)
-        if scan_entry_needs_refresh(db_entry, file_info, path_mappings):
+        refresh = scan_entry_needs_refresh(db_entry, file_info, path_mappings)
+        if not refresh and scan_index is not None and len(db_entry) >= 5:
+            refresh = scan_index.cover_selection_changed(path, db_entry[3], path_mappings)
+        if refresh:
             # 新檔案、mtime/NFO/劇照變更，或 DB 仍缺基本資料／可服務封面。
             needs_scan.append(file_info)
             if (
@@ -526,6 +531,17 @@ def _scan_changed_files(
                     video.preserve_existing_metadata(existing)
                 else:
                     video.preserve_missing_metadata(existing)
+                if not video_info.img and existing.cover_path:
+                    # Preserve unavailable/managed paths, but do not advertise a
+                    # deleted sidecar in a local folder we just scanned.
+                    old = Path(uri_to_local_fs_path(existing.cover_path, scanner.path_mappings))
+                    if old.parent == Path(file_info['path']).parent:
+                        try:
+                            old.stat()
+                        except FileNotFoundError:
+                            video.cover_path = ""
+                        except OSError:
+                            pass
             video.mtime = file_info['mtime']
             video.nfo_mtime = file_info.get('nfo_mtime', 0)
             videos_to_upsert.append(video)
@@ -659,6 +675,7 @@ def _scan_regular_source(
             all_files,
             db_index,
             path_mappings,
+            getattr(scanner, "scan_index", None),
         )
 
         # 清理已刪除的檔案（限定在此目錄下）。partial scan 只做 insert/update，
@@ -716,6 +733,13 @@ def _scan_regular_source(
 
         if videos_to_upsert:
             inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
+            for video in videos_to_upsert:
+                old = existing_by_uri.get(video.path)
+                if old is not None and old.cover_path != video.cover_path:
+                    try:
+                        thumbnail_cache.invalidate(video.path)
+                    except OSError:
+                        logger.warning("Unable to invalidate replaced thumbnail", exc_info=True)
             stats["inserted"] = inserted
             stats["updated"] = updated
 
@@ -743,7 +767,7 @@ def _scan_regular_source(
         stats["scan_errors"] = scan_errors
         stats["session_added_paths"] = session_added_paths
         try:
-            current_rows = repo.get_all()
+            current_rows = repo.get_count_rows()
             current_logical_count = len(
                 _logical_groups_for_paths(
                     current_rows,
@@ -892,12 +916,17 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                 "scanner",
                 "db_count",
                 locale,
-                count=logical_video_count(repo.get_all(), path_mappings),
+                count=logical_video_count(repo.get_count_rows(), path_mappings),
             ),
         })
 
         # 初始化掃描器
-        scanner = VideoScanner(path_mappings=path_mappings, nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'))
+        scan_index = ScanDirectoryIndex()
+        scanner = VideoScanner(
+            path_mappings=path_mappings,
+            nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'),
+            scan_index=scan_index,
+        )
 
         total_dirs = len(directories)
         total_inserted = 0
@@ -1015,6 +1044,8 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
             and video_matches_scan_filters(v, video_extensions, min_size_bytes)
         ]
 
+        thumbnail_cache.refresh_cached_covers(all_db_videos, path_mappings)
+
         # The generated page can render without an NFO, but title writeback and
         # later metadata maintenance need one. Surface this before the user
         # discovers it while translating a title.
@@ -1025,7 +1056,7 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
             1
             for group in all_db_groups
             if any(
-                not _video_has_nfo(video, path_mappings)
+                not _video_has_nfo(video, path_mappings, scan_index=scan_index)
                 for video in group.members
             )
         )
@@ -1066,8 +1097,9 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
         if session_added_paths:
             # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
             session_cache = {}
+            added_rows = repo.get_by_paths(session_added_paths)
             for path in session_added_paths:
-                video = repo.get_by_path(path)
+                video = added_rows.get(path)
                 if video:
                     session_cache[path] = {
                         'nfo_mtime': video.nfo_mtime,
@@ -1134,7 +1166,7 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                 "scanner",
                 "db_total",
                 locale,
-                count=logical_video_count(repo.get_all(), path_mappings),
+                count=logical_video_count(repo.get_count_rows(), path_mappings),
             ),
         })
 
@@ -1587,7 +1619,7 @@ def get_stats():
         video_extensions = get_video_extensions(config)
         min_size_bytes = gallery_config.get("min_size_mb", 0) * 1024 * 1024
         total = logical_video_count(
-            [v for v in repo.get_all() if video_matches_scan_filters(v, video_extensions, min_size_bytes)],
+            [v for v in repo.get_count_rows() if video_matches_scan_filters(v, video_extensions, min_size_bytes)],
             path_mappings,
         )
 
@@ -2605,7 +2637,8 @@ def check_update():
         }
 
 
-def _video_has_nfo(video: Video, path_mappings: dict) -> bool:
+def _video_has_nfo(video: Video, path_mappings: dict, *,
+                   scan_index: Optional[ScanDirectoryIndex] = None) -> bool:
     """Return whether a row has a usable NFO.
 
     Check the two real locations (source sidecar and output folder) whenever
@@ -2627,6 +2660,8 @@ def _video_has_nfo(video: Video, path_mappings: dict) -> bool:
                 ):
                     return True
         if video_path_accessible:
+            if scan_index is not None:
+                return bool(scan_index.nfos(Path(video_path)))
             return bool(get_nfo_path_from_video(video.path, path_mappings))
     except (OSError, ValueError, TypeError):
         pass
@@ -2764,6 +2799,7 @@ def check_missing():
             for candidate in missing_plot_candidates
         ]
 
+        scan_index = ScanDirectoryIndex()
         for group in groups:
             members = group.members
             untranslated_members = [
@@ -2808,7 +2844,7 @@ def check_missing():
             nfo_missing_members = []
             cover_missing_members = []
             for video in members:
-                if not _video_has_nfo(video, path_mappings):
+                if not _video_has_nfo(video, path_mappings, scan_index=scan_index):
                     nfo_missing_members.append(video)
                 has_cover = False
                 if video.cover_path:
@@ -4639,6 +4675,174 @@ def generate_source_rename_preview(
             mark_generate_done(cancel_event)
 
 
+class NameCheckRequest(BaseModel):
+    plan_id: str = ""
+    selection: list[str] = Field(default_factory=list)
+    title: Optional[str] = None
+    source: str = "auto"
+    job_id: str = ""
+    confirmed: StrictBool = False
+    force_refresh: StrictBool = False
+
+
+@router.post("/name-check/{action}")
+def name_check(action: str, body: NameCheckRequest):
+    """Keep local scans offline and bind online checks to a reviewed catalogue."""
+    from core import mobile_name_check as names
+    from core import mobile_name_online as online
+    try:
+        missing_only = action == "online-missing"
+        start = action in ("online-start", "online-retry", "online-missing")
+        poll = action in ("online-status", "online-cancel", "online-result")
+        if not start and not poll and action not in ("preview", "lookup", "apply", "repair-nfo"):
+            return {"success": False, "error": "selection"}
+        if start and (not body.confirmed or body.selection or body.title is not None):
+            return {"success": False, "error": "selection"}
+        if action == "repair-nfo" and (not body.confirmed or not body.selection or body.title is not None):
+            return {"success": False, "error": "selection"}
+        config = load_config()
+        db = get_db_path()
+        owner = (db, names.gallery_scope(config))
+        snapshot = None
+        if not poll and action != "preview":
+            with _rename_plan_cache_lock:
+                cached = _rename_plan_cache.get(body.plan_id)
+            if (not cached or "records" not in cached[1]
+                    or cached[1].get("owner") != owner
+                    or time.monotonic() - cached[0] > _RENAME_PLAN_TTL_SECONDS):
+                return {"success": False, "error": "plan_expired"}
+            snapshot = cached[1]
+        if action == "apply":
+            return _apply_name_check(snapshot, body.selection)
+        if action == "repair-nfo":
+            return _repair_name_nfos(snapshot, body.selection)
+        report = None
+        if poll:
+            report = online.jobs.get(owner, body.job_id, action)
+            if action != "online-result":
+                return {"success": True, **report}
+        videos = VideoRepository(db).get_all() if db.exists() else []
+        local = action == "preview" or missing_only
+        providers = online.providers() if not start or local else ()
+        if action == "lookup":
+            resolver = None
+            if body.title is None:
+                resolver = online.Resolver(
+                    search_jav, online.select(body.source, snapshot["providers"]),
+                    cache=online.TitleCache(db), force_refresh=body.force_refresh,
+                )
+            updated = names.lookup(snapshot, videos, config, body.selection, resolver, body.title)
+        else:
+            updated = names.preview(
+                videos, config, snapshot["suggestions"] if missing_only else None,
+                verified=names.confirmations(db) if local else None,
+                online=report, catalog_only=start and not missing_only,
+                cached_title=online.TitleCache(db).reader(providers) if local else None,
+            )
+        if start:
+            status = online.jobs.start(
+                owner, snapshot, updated, body.source, search_jav, retry=action == "online-retry",
+                force_refresh=body.force_refresh,
+                missing_only=missing_only,
+            )
+            return {"success": True, **status}
+        updated["providers"] = providers
+        updated["owner"] = owner
+        _remember_rename_plan(updated)
+        result = names.public(updated)
+        result["sources"] = online.options(updated["providers"])
+        if action == "preview":
+            result["online_job"] = online.jobs.latest(owner)
+        return result
+    except names.CheckError as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        logger.warning("Name check failed: %s", type(exc).__name__)
+        return {"success": False, "error": "rename_failed"}
+
+
+def _repair_name_nfos(snapshot, selection):
+    from core import mobile_name_check as names, mobile_name_online, mobile_nfo_repair
+    from core.user_tags_write import hold_nfo_write
+
+    if not _rename_execute_lock.acquire(blocking=False):
+        return {"success": False, "error": "busy"}
+    token = object()
+    try:
+        if not try_mark_generate_active(token):
+            return {"success": False, "error": "busy"}
+        try:
+            with hold_nfo_write():
+                db, config = get_db_path(), load_config()
+                if (db, names.gallery_scope(config)) != snapshot["owner"]:
+                    raise names.CheckError("changed")
+                videos = VideoRepository(db).get_all()
+                current = names.preview(
+                    videos, config, snapshot["suggestions"], verified=names.confirmations(db),
+                    online=snapshot["online"],
+                    cached_title=mobile_name_online.TitleCache(db).reader(mobile_name_online.providers()),
+                )
+                with _rename_plan_cache_lock:
+                    if snapshot["plan_id"] not in _rename_plan_cache:
+                        raise names.CheckError("plan_expired")
+                updated = mobile_nfo_repair.execute(db, snapshot, current, videos, selection)
+                with _rename_plan_cache_lock:
+                    _rename_plan_cache.pop(snapshot["plan_id"], None)
+                return {"success": True, "updated": updated}
+        finally:
+            mark_generate_done(token)
+    finally:
+        _rename_execute_lock.release()
+
+
+def _apply_name_check(snapshot, selection):
+    from core.mobile_download import with_renamed_downloads
+    from core import mobile_name_check as names
+    if not _rename_execute_lock.acquire(blocking=False):
+        return {"success": False, "error": "busy"}
+    token = object()
+    try:
+        if not try_mark_generate_active(token):
+            return {"success": False, "error": "busy"}
+        try:
+            db = get_db_path()
+            repo = VideoRepository(db)
+            plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
+            with _rename_plan_cache_lock:
+                if _rename_plan_cache.pop(snapshot["plan_id"], None) is None:
+                    return {"success": False, "error": "plan_expired"}
+            result = with_renamed_downloads(
+                plan, lambda: execute_combined_rename_plan(
+                    plan, repo, manifest_dir=db.parent / "rename-manifests",
+                )
+            )
+            if result.get("error") == "busy":
+                return result
+            if not result.get("success"):
+                return {"success": False, "error": (
+                    "rename_failed" if result.get("rollback_ok") else "rollback_failed"
+                )}
+            try:
+                names.remember_applied(db, snapshot, selection)
+            except OSError as exc:
+                # The rename already committed. Only the next offline check
+                # might request confirmation again.
+                logger.warning("Name verification record failed: %s", type(exc).__name__)
+                result["manifest_finalized"] = False
+            for group in plan["items"]:
+                for video in group["videos"]:
+                    try:
+                        thumbnail_cache.invalidate(video["db_old_uri"])
+                    except Exception as exc:
+                        logger.warning("Thumbnail refresh failed: %s", type(exc).__name__)
+            return {"success": True, "updated": len(plan["items"]),
+                    "log_saved": result.get("manifest_finalized", True)}
+        finally:
+            mark_generate_done(token)
+    finally:
+        _rename_execute_lock.release()
+
+
 @router.get("/rename-preview")
 def rename_preview(scope: str = Query("files")):
     """Preview filename or direct-child folder normalization without writes."""
@@ -4689,7 +4893,7 @@ def _execute_previewed_rename(request: RenameExecuteRequest):
     if request.scope == "combined":
         with _rename_plan_cache_lock:
             cached = _rename_plan_cache.pop(request.plan_id, None)
-        if cached is None:
+        if cached is None or "records" in cached[1]:
             return {
                 "success": False,
                 "error": "plan_expired",
@@ -5492,3 +5696,19 @@ def generate_from_ids(body: GenerateFromIdsRequest):
 def browse_dir(path: Optional[str] = Query(None), expand: Optional[str] = Query(None)):
     """列舉資料夾目錄與影片檔案清單（委派 scanner_extras）。"""
     return _browse_dir_impl(path=path, expand=expand)
+
+
+@router.post("/rating-audit", dependencies=[Depends(require_local_browser)])
+async def rating_audit(request: Request):
+    """唯讀檢查本機片庫的歷史 NFO 站點評分，僅接受設定中的目錄。"""
+    from core.mobile_rating_audit import audit_ratings
+
+    def stream(cancel_event):
+        try:
+            for event in audit_ratings(load_config(), should_cancel=cancel_event.is_set):
+                yield _sse_event(event)
+        except Exception:
+            # Filesystem errors may contain private paths.
+            yield _sse_event({"type": "error", "code": "rating_audit_failed"})
+
+    return await _cancelable_sse_response(request, stream)

@@ -2,6 +2,18 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import '../../core/api_client.dart';
 import '../../core/app_theme.dart';
+import '../../core/performance_metrics.dart';
+import 'diagnostic_image.dart';
+
+int defaultGridColumns(double width) => width >= 1000 ? 5 : width >= 720 ? 4 : 3;
+
+/// Match the grid's two 10 dp outer gutters and 8 dp inter-column spacing.
+/// The exact pixel width is also part of Flutter's decoded image cache key.
+int libraryThumbnailWidth(double width, double pixelRatio, {int? columns}) {
+  final count = columns ?? defaultGridColumns(width);
+  final cellWidth = (width - 20 - 8 * (count - 1)) / count;
+  return (cellWidth * pixelRatio).ceil().clamp(200, 900);
+}
 
 /// Cached network image widget with local auth header support and optional
 /// sized decoding (`memCacheWidth`) for grid/list thumbnails.
@@ -17,6 +29,8 @@ class OpenAverNetworkImage extends StatelessWidget {
     this.fullResolution = false,
     this.targetDecodeWidth,
     this.errorIcon = Icons.broken_image_outlined,
+    this.placeholder,
+    this.fallback,
   });
 
   final ApiClient api;
@@ -28,14 +42,39 @@ class OpenAverNetworkImage extends StatelessWidget {
   final bool fullResolution;
   final int? targetDecodeWidth;
   final IconData errorIcon;
+  final Widget? placeholder;
+  final Widget? fallback;
 
   static final _cacheKeys = Expando<Map<String, String>>();
+  static final _galleryRevision = Expando<int>();
+
+  /// A successful scan can replace a file without changing its local URL.
+  /// Keep cached images for unrelated online searches and profile photos.
+  static int refreshGallery(ApiClient api) {
+    final previous = _galleryRevision[api] ?? 0;
+    final now = DateTime.now().microsecondsSinceEpoch;
+    return _galleryRevision[api] = now > previous ? now : previous + 1;
+  }
+
+  /// Restore before the first request, never overwrite a newer live scan.
+  static void restoreGalleryRevision(ApiClient api, int revision) {
+    if (revision > 0) _galleryRevision[api] ??= revision;
+  }
+
+  static String? cacheKeyFor(ApiClient api, String resolved) {
+    final key = _cacheKeys[api]?[resolved];
+    final revision = _galleryRevision[api];
+    if (revision == null || !resolved.startsWith('${api.baseUrl}/api/gallery/')) {
+      return key;
+    }
+    return '${key ?? resolved}#scan-$revision';
+  }
 
   static Future<void> evictUrl(ApiClient api, String pathOrUrl) async {
     final resolved = api.resolveUrl(pathOrUrl);
     if (resolved.isEmpty) return;
     final keys = _cacheKeys[api] ??= {};
-    final previous = keys[resolved] ?? resolved;
+    final previous = cacheKeyFor(api, resolved) ?? resolved;
     // A new provider key refreshes all thumbnail decode sizes at the same URL.
     keys[resolved] = '$resolved#${DateTime.now().microsecondsSinceEpoch}';
     try {
@@ -55,7 +94,7 @@ class OpenAverNetworkImage extends StatelessWidget {
         width: width,
         height: height,
         color: palette.surfaceHigh,
-        child: Icon(errorIcon, color: palette.textMuted),
+        child: Icon(errorIcon, color: palette.accent),
       );
     }
 
@@ -74,8 +113,8 @@ class OpenAverNetworkImage extends StatelessWidget {
       }
     }
 
-    final cacheKey = _cacheKeys[api]?[resolved];
-    return CachedNetworkImage(
+    final cacheKey = cacheKeyFor(api, resolved);
+    final image = CachedNetworkImage(
       key: ValueKey(cacheKey ?? resolved),
       cacheKey: cacheKey,
       imageUrl: resolved,
@@ -86,17 +125,35 @@ class OpenAverNetworkImage extends StatelessWidget {
       height: height,
       memCacheWidth: memCacheWidth,
       fadeInDuration: const Duration(milliseconds: 140),
-      placeholder: (_, _) => Container(
+      fadeOutDuration: placeholder == null
+          ? const Duration(seconds: 1)
+          : const Duration(milliseconds: 140),
+      placeholder: (_, _) => placeholder ?? Container(
         width: width,
         height: height,
         color: palette.surfaceHigh,
       ),
-      errorWidget: (_, _, _) => Container(
+      errorWidget: (_, _, _) => fallback ?? Container(
         width: width,
         height: height,
         color: palette.surfaceHigh,
-        child: Icon(errorIcon, color: palette.textMuted),
+        child: Icon(errorIcon, color: palette.accent),
       ),
     );
+    if (resolved.startsWith('${api.baseUrl}/')) {
+      final kind = switch (Uri.tryParse(resolved)?.path) {
+        '/api/gallery/thumb' => CoverKind.thumb,
+        '/api/gallery/image' => CoverKind.image,
+        '/api/proxy-image' => CoverKind.remote,
+        _ => null,
+      };
+      if (kind != null && (performanceEnabled || kind == CoverKind.thumb)) {
+        return DiagnosticImage(
+          key: ValueKey((cacheKey ?? resolved, memCacheWidth)),
+          kind: kind, image: image,
+        );
+      }
+    }
+    return image;
   }
 }

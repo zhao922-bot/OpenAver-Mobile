@@ -22,6 +22,8 @@ from core.logger import get_logger
 from core.proxy_policy import proxy_kwargs
 
 
+from core.scrapers.actress import diagnostics
+
 logger = get_logger(__name__)
 
 _BASE_URL = "https://www.avbase.net/talents/"
@@ -146,9 +148,12 @@ def _handle_response(resp, name: str) -> Optional[dict]:
         logger.debug("[avbase] %s: 404 (not found)", name)
         return None
     if resp.status_code != 200:
+        diagnostics.http(resp.status_code)
         logger.warning("[avbase] %s: HTTP %s", name, resp.status_code)
         return None
     talent = _extract_talent(resp.text)
+    if talent is None:
+        diagnostics.page(resp.text)
     return _build_result(talent, name) if talent is not None else None
 
 
@@ -232,6 +237,7 @@ def _scrape_avbase_plain(name: str) -> Optional[dict]:
         )
         return _handle_response(resp, name)
     except Exception as exc:
+        diagnostics.network(exc)
         logger.warning(
             "[avbase] requests fallback failed for %s: %s",
             name,

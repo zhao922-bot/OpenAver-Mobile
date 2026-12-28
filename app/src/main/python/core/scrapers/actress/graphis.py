@@ -12,6 +12,8 @@ from bs4 import BeautifulSoup
 
 from core.logger import get_logger
 from core.proxy_policy import proxy_kwargs
+from core.scrapers.actress import diagnostics
+
 logger = get_logger(__name__)
 
 
@@ -136,15 +138,18 @@ def scrape_graphis_photo(name: str) -> Optional[Dict]:
 
         # Check if actress name is in results
         if name not in jp_names:
+            diagnostics.page(response.text, 'not_found' if jp_names else 'layout')
             return None
 
         # Get the index and corresponding image
         idx = jp_names.index(name)
         if idx >= len(model_boxes):
+            diagnostics.note('layout')
             return None
 
         img_src = model_boxes[idx].get('src', '')
         if not img_src:
+            diagnostics.note('no_photo')
             return None
 
         # prof.jpg is the profile photo, model.jpg is the backdrop
@@ -180,11 +185,12 @@ def scrape_graphis_photo(name: str) -> Optional[Dict]:
         }
 
     except requests.exceptions.Timeout:
-        logger.warning(f"[graphis] Timeout for {name}")
+        diagnostics.note('timeout')
         return None
     except requests.exceptions.RequestException as e:
-        logger.warning(f"[graphis] Request error for {name}: {e}")
+        diagnostics.network(e)
         return None
     except Exception as e:
-        logger.error(f"[graphis] Unexpected error for {name}: {e}")
+        diagnostics.note('layout')
+        logger.warning("[graphis] Unexpected error (%s)", type(e).__name__)
         return None

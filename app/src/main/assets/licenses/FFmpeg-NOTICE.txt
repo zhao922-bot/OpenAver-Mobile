@@ -1,0 +1,21 @@
+OpenAver HLS file export
+
+This application includes a separately loadable build of FFmpeg 9.1
+(libavformat, libavcodec and libavutil), copyright the FFmpeg developers.
+It is provided under the GNU Lesser General Public License, version 2.1 or
+later. See FFmpeg-LGPL-2.1.txt in the same directory.
+
+The application calls libopenaver_remux.so at runtime. It only receives
+local file descriptors. Network protocols and encoders are disabled.
+The upstream sources are unmodified. The distribution's companion source
+archive contains the exact sources, build script and interface source.
+These are also available as follows.
+
+Upstream source    https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+Upstream signature https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz.asc
+Build instructions app/remux/README.md
+Build script       app/remux/build.sh
+Local interface    app/remux/remux.c
+
+You may replace or relink this library and debug such modifications.
+The native library is provided without warranty under its license.

@@ -30,7 +30,7 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
     // title match or play paths solely because they were saved locally.
     final result = await widget.api.getJson(
       '/api/showcase/video/lookup',
-      queryParameters: {'path': entry.path},
+      queryParameters: {'path': entry.path, 'mobile_view': true},
     );
     final raw = result['video'];
     if (result['success'] != true || raw is! Map<String, dynamic>) return null;
@@ -134,30 +134,58 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
         final time = minutes < 60
             ? '$minutes:$seconds'
             : '${position.inHours}:${(minutes % 60).toString().padLeft(2, '0')}:$seconds';
-        return ListTile(
-          leading: const Icon(Icons.play_circle_outline_rounded),
-          title: Text(strings.continueWatching),
-          subtitle: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                _title(target),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+        final scheme = Theme.of(context).colorScheme;
+        return Card(
+          margin: const EdgeInsets.fromLTRB(10, 2, 10, 5),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            dense: true,
+            minLeadingWidth: 40,
+            horizontalTitleGap: 12,
+            contentPadding: const EdgeInsets.only(left: 12, right: 4),
+            leading: Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                color: scheme.primaryContainer,
+                borderRadius: BorderRadius.circular(12),
               ),
-              Text(
-                '$part · $time',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+              child: Icon(
+                Icons.play_arrow_rounded,
+                color: scheme.onPrimaryContainer,
+                size: 26,
               ),
-            ],
+            ),
+            title: Text(
+              strings.continueWatching,
+              style: TextStyle(
+                color: scheme.secondary,
+                fontWeight: FontWeight.w600,
+                fontSize: 13,
+              ),
+            ),
+            subtitle: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _title(target),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  '$part · $time',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
+            trailing: IconButton(
+              tooltip: strings.removeContinueWatching,
+              icon: const Icon(Icons.close_rounded),
+              onPressed: _busy ? null : () => _remove(target.entry),
+            ),
+            onTap: _busy ? null : () => _open(target),
           ),
-          trailing: IconButton(
-            tooltip: strings.removeContinueWatching,
-            icon: const Icon(Icons.close_rounded),
-            onPressed: _busy ? null : () => _remove(target.entry),
-          ),
-          onTap: _busy ? null : () => _open(target),
         );
       },
     );

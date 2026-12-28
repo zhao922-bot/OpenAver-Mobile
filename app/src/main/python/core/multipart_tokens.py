@@ -12,13 +12,26 @@ import re
 from typing import Optional, Tuple
 
 
-MULTIPART_TOKENS = frozenset({"cd", "dvd", "part", "pt", "disc"})
+MULTIPART_TOKENS = frozenset({"cd", "dvd", "part", "pt", "disc", "disk", "r"})
+# Labels worth conserving during a title rewrite, not proof of a playlist.
+TECH_LABEL = r'[-_. ](?:[248]k|(?:480|720|1080|1440|2160|4320)p|[hx]\.?26[45]|hevc|av1|uc|chs|cht|zh|c)'
+_TECH_TAIL = re.compile(rf'(?:{TECH_LABEL})+$', re.I)
+_WEAK_TAIL = re.compile(rf'[-_.](?:0?[1-9]|[ab])(?:{TECH_LABEL})*$', re.I)
 
-# Tokens accept one digit from 1-9. The leading and trailing guards prevent
-# accidental matches inside ordinary words such as "apartment1".
+
+def release_tail(stem: str) -> str:
+    """Retain weak markers literally. Don't treat a number itself as a suffix."""
+    match = _WEAK_TAIL.search(stem) or _TECH_TAIL.search(stem)
+    if not match or not re.search(r'\d{2}', stem[:match.start()]):
+        return ''
+    return match.group()
+
+
+# Keep padded and lettered tokens intact when organizing. Bare A/B or _1
+# need sibling and media evidence and are never unconditional rename markers.
 MULTIPART_RE = re.compile(
-    r"(?<![A-Za-z0-9])(cd|dvd|part|pt|disc)([1-9])(?![0-9])"
-    r"(?=[-_.\s\[\]()]|$)",
+    r"(?<![A-Za-z0-9])(?:(?:cd|dvd|part|pt|disc|disk|r)0?[1-9]|part[a-i])"
+    r"(?=[-_.\s\[\]()【】（）]|$)",
     re.IGNORECASE,
 )
 
@@ -32,8 +45,9 @@ def detect_multipart_token(filename: str) -> Optional[Tuple[str, int]]:
     if not matches:
         return None
     match = matches[-1]
-    token = f"{match.group(1).lower()}{match.group(2)}"
-    return token, int(match.group(2))
+    token = match.group().lower()
+    last = token[-1]
+    return token, int(last) if last.isdigit() else ord(last) - ord('a') + 1
 
 
 def strip_part_token(stem: str) -> str:
@@ -57,8 +71,4 @@ def is_multipart_keyword(keyword: str) -> bool:
     stripped = keyword.lstrip("-_. ")
     if not stripped:
         return False
-    return re.fullmatch(
-        r"(cd|dvd|part|pt|disc)([1-9])",
-        stripped,
-        re.IGNORECASE,
-    ) is not None
+    return MULTIPART_RE.fullmatch(stripped) is not None

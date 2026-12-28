@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,7 +7,67 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
+import '../../core/app_theme.dart';
+import '../shared/thumbnail_warmup.dart';
 import '../../core/native_bridge.dart';
+import '../../core/performance_metrics.dart';
+import 'player_diagnostics.dart';
+import 'player_subtitles.dart';
+import 'subtitle_button.dart';
+
+@visibleForTesting
+Media localPlaybackMedia(
+  String url,
+  Map<String, String> headers,
+  Duration bookmark,
+) => Media(
+  url,
+  httpHeaders: headers,
+  start: bookmark > Duration.zero ? bookmark : null,
+);
+
+@visibleForTesting
+bool reachedBookmark(Duration position, Duration bookmark) =>
+    position > Duration.zero &&
+    position >= bookmark - const Duration(milliseconds: 750) &&
+    position <= bookmark + const Duration(seconds: 2);
+
+/// media_kit_video 1.3.x seeks to zero when binding the initial Android
+/// surface. Use that one seek for the bookmark instead of decoding twice.
+/// When switching parts on an existing surface, start natively at the bookmark.
+class SurfaceStart {
+  Duration? _next;
+  bool get pending => _next != null;
+  bool applied = false;
+
+  Duration begin(Duration bookmark, {required bool awaitingSurface}) {
+    applied = false;
+    _next = awaitingSurface && bookmark > Duration.zero ? bookmark : null;
+    return pending ? Duration.zero : bookmark;
+  }
+
+  Duration target(Duration requested, Duration length) {
+    final saved = _next;
+    cancel();
+    if (saved == null ||
+        requested != Duration.zero ||
+        (length > Duration.zero && saved >= length)) {
+      return requested;
+    }
+    applied = true;
+    return saved;
+  }
+
+  void cancel() => _next = null;
+}
+
+class _LocalPlayer extends Player {
+  final surfaceStart = SurfaceStart();
+
+  @override
+  Future<void> seek(Duration duration) =>
+      super.seek(surfaceStart.target(duration, state.duration));
+}
 
 class BuiltInPlayerPage extends ConsumerStatefulWidget {
   const BuiltInPlayerPage({
@@ -29,8 +90,12 @@ class BuiltInPlayerPage extends ConsumerStatefulWidget {
 }
 
 class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
-  late final Player _player;
+  late final _LocalPlayer _player;
+  late final PlayerSubtitles _subtitles;
+  late final Future<void> _playbackSetup;
+  late final VoidCallback _releaseWarmup;
   late final VideoController _controller;
+  PlayerDiagnostics? _diagnostics;
   late final StreamSubscription<bool> _completedSub;
   late final StreamSubscription<String> _errorSub;
   late final AppLifecycleListener _lifecycleListener;
@@ -55,13 +120,30 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       0,
       widget.partPaths.isEmpty ? 0 : widget.partPaths.length - 1,
     );
-    _player = Player();
+    _releaseWarmup = ref.read(thumbnailWarmupProvider).pause();
+    _player = _LocalPlayer();
+    _subtitles = PlayerSubtitles(widget.api, _player);
     _controller = VideoController(_player);
+    _playbackSetup = _configureAndroidPlayer();
+    if (performanceEnabled) {
+      _diagnostics = PlayerDiagnostics(
+        _player,
+        // A load is committed only after its saved start has been checked.
+        outputReady: () =>
+            !_disposed &&
+            _loadedPath != null &&
+            (defaultTargetPlatform != TargetPlatform.android ||
+                (_controller.id.value != null &&
+                    _controller.rect.value?.isEmpty == false)),
+      );
+    }
     _completedSub = _player.stream.completed.listen(_onCompleted);
     _errorSub = _player.stream.error.listen((err) {
       if (isPlaybackOpenFailure(err, _player.state, _activeStreamUrl)) {
         debugPrint('BuiltInPlayer: could not open the current video');
         _showPlaybackFailure();
+      } else {
+        _diagnostics?.error('player_signal');
       }
     });
     _lifecycleListener = AppLifecycleListener(onHide: _onAppHide);
@@ -71,9 +153,35 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     unawaited(_loadPart(_currentPart));
   }
 
+  Future<void> _configureAndroidPlayer() async {
+    final native = _player.platform;
+    if (defaultTargetPlatform != TargetPlatform.android ||
+        native is! NativePlayer) {
+      return;
+    }
+    // These are authenticated local range requests. Keep the read-ahead
+    // window in memory; avoid a second stream of writes on the same phone.
+    for (final entry in const {
+      'ao': 'audiotrack,opensles',
+      'cache-on-disk': 'no',
+      'cache-secs': '12',
+      'hr-seek-framedrop': 'yes',
+    }.entries) {
+      if (_disposed) return;
+      try {
+        await native.setProperty(entry.key, entry.value);
+      } catch (_) {
+        // Some builds lack an option. The player's own defaults still work.
+        if (!_disposed) _diagnostics?.error('player_option');
+      }
+    }
+  }
+
   Future<void> _loadPart(int index) async {
     _savePosition();
     final generation = ++_loadGeneration;
+    _player.surfaceStart.cancel();
+    _subtitles.clearPart();
     _loadedPath = null;
     _activeStreamUrl = null;
     setState(() {
@@ -81,31 +189,53 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       _playbackFailed = widget.partPaths.isEmpty;
     });
     if (widget.partPaths.isEmpty) return;
+    _diagnostics?.start();
 
     final path = widget.partPaths[index];
-    final savedPosition = await NativeBridge.instance.readPlaybackPosition(
-      path,
-    );
-    if (!mounted || generation != _loadGeneration) return;
+    var savedPosition = await NativeBridge.instance.readPlaybackPosition(path);
+    await _playbackSetup;
+    if (!_ownsLoad(generation)) return;
 
     final streamUrl = widget.api.resolveUrl(
       '/api/gallery/video?path=${Uri.encodeQueryComponent(path)}',
     );
     try {
-      final media = Media(streamUrl, httpHeaders: widget.api.authHeaders);
+      final start = _player.surfaceStart.begin(
+        savedPosition,
+        awaitingSurface:
+            defaultTargetPlatform == TargetPlatform.android &&
+            (_controller.rect.value?.isEmpty ?? true),
+      );
+      final media = localPlaybackMedia(
+        streamUrl,
+        widget.api.authHeaders,
+        start,
+      );
       _activeStreamUrl = media.uri;
       await _player.open(media);
       if (!_ownsLoad(generation)) return;
+      _diagnostics?.opened();
 
-      final restored =
-          savedPosition == Duration.zero ||
+      var restored =
+          savedPosition <= Duration.zero ||
           await _restorePosition(generation, savedPosition);
       if (!_ownsLoad(generation)) return;
-      if (!restored) {
-        debugPrint(
-          'Could not restore bookmark at ${savedPosition.inMilliseconds}ms. '
-          'Player is at ${_player.state.position.inMilliseconds}ms.',
+      _player.surfaceStart.cancel();
+      // A replaced file may be shorter than its saved position. Open it
+      // once from the beginning, with auto-advance still disarmed.
+      if (_player.state.duration > Duration.zero &&
+          savedPosition >= _player.state.duration) {
+        savedPosition = Duration.zero;
+        await _player.open(
+          localPlaybackMedia(streamUrl, widget.api.authHeaders, savedPosition),
         );
+        restored = true;
+        _diagnostics?.resume('expired');
+      }
+      if (!_ownsLoad(generation)) return;
+      if (!restored) {
+        _diagnostics?.error('bookmark');
+        debugPrint('Could not restore playback position.');
       }
       _loadedPath = path;
       _lastSavedPosition = savedPosition;
@@ -114,6 +244,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         _onCompleted(true);
         return;
       }
+      unawaited(_subtitles.openPart(path));
       if (_rate != 1.0) await _player.setRate(_rate);
     } catch (_) {
       if (generation == _loadGeneration) _showPlaybackFailure();
@@ -128,21 +259,46 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       generation,
       const Duration(seconds: 6),
       (state) =>
-          state.duration > Duration.zero && state.position > Duration.zero,
+          state.duration > Duration.zero &&
+          (state.position > Duration.zero || state.completed),
     );
     if (!ready) return false;
     // A previously saved position can outlast a shortened or replaced file.
-    if (bookmark >= _player.state.duration) return true;
+    if (bookmark >= _player.state.duration) return false;
+    if (_player.surfaceStart.pending) {
+      // Wait for the controller's surface event. If a different backend
+      // doesn't issue a reset, fall through to the checked seek below.
+      await _waitForPlayerState(
+        generation,
+        const Duration(milliseconds: 750),
+        (state) => !_player.surfaceStart.pending,
+      );
+      if (!_ownsLoad(generation)) return false;
+      _player.surfaceStart.cancel();
+    }
+    if (_player.surfaceStart.applied) {
+      await _waitForPlayerState(
+        generation,
+        const Duration(milliseconds: 1200),
+        (state) =>
+            !state.buffering && reachedBookmark(state.position, bookmark),
+      );
+      if (!_ownsLoad(generation)) return false;
+    }
+    if (reachedBookmark(_player.state.position, bookmark)) {
+      _diagnostics?.resume(_player.surfaceStart.applied ? 'surface' : 'native');
+      return true;
+    }
 
     // media_kit can accept a seek before the decoder can apply it.
-    final earliest = bookmark - const Duration(milliseconds: 750);
     for (var attempt = 0; attempt < 2 && _ownsLoad(generation); attempt++) {
       await _player.seek(bookmark);
       if (await _waitForPlayerState(
         generation,
         const Duration(milliseconds: 1500),
-        (state) => state.position >= earliest && state.position > Duration.zero,
+        (state) => reachedBookmark(state.position, bookmark),
       )) {
+        _diagnostics?.resume('seek');
         return true;
       }
     }
@@ -172,23 +328,30 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _resumeFloor = Duration.zero;
     if (position == _lastSavedPosition) return;
     _lastSavedPosition = position;
-    unawaited(NativeBridge.instance.savePlaybackPosition(
-      path,
-      position,
-      title: widget.title,
-      partIndex: _currentPart,
-      partLabel: _currentPart < widget.partTokens.length
-          ? widget.partTokens[_currentPart]
-          : '',
-    ));
+    unawaited(
+      NativeBridge.instance.savePlaybackPosition(
+        path,
+        position,
+        title: widget.title,
+        partIndex: _currentPart,
+        partLabel: _currentPart < widget.partTokens.length
+            ? widget.partTokens[_currentPart]
+            : '',
+      ),
+    );
   }
 
   void _onCompleted(bool completed) {
     final path = _loadedPath;
-    if (!mounted || !completed || !_player.state.completed || path == null || _playbackFailed) {
+    if (!mounted ||
+        !completed ||
+        !_player.state.completed ||
+        path == null ||
+        _playbackFailed) {
       return;
     }
     _lastSavedPosition = Duration.zero;
+    _diagnostics?.finish('completed');
     unawaited(NativeBridge.instance.savePlaybackPosition(path, Duration.zero));
     if (_currentPart + 1 < widget.partPaths.length) {
       unawaited(_loadPart(_currentPart + 1));
@@ -204,6 +367,9 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
 
   void _showPlaybackFailure() {
     if (!mounted || _playbackFailed) return;
+    _diagnostics?.error('open');
+    _diagnostics?.finish('failed');
+    _subtitles.clearPart();
     _savePosition();
     unawaited(_player.pause());
     setState(() => _playbackFailed = true);
@@ -293,14 +459,19 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   }
 
   void _finishPlayback() {
+    _diagnostics?.finish('closed');
     // A popped route stays mounted during its exit transition. Flush before
     // Showcase reads the bookmark and prevent a late load from saving again.
     if (_loadedPath != null && _player.state.completed) {
-      unawaited(NativeBridge.instance.savePlaybackPosition(_loadedPath!, Duration.zero));
+      unawaited(
+        NativeBridge.instance.savePlaybackPosition(_loadedPath!, Duration.zero),
+      );
     } else {
       _savePosition();
     }
     _loadGeneration++;
+    _subtitles.clearPart();
+    _player.surfaceStart.cancel();
     _loadedPath = null;
     _activeStreamUrl = null;
   }
@@ -311,9 +482,12 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _orientationEpoch++;
     _finishPlayback();
     _saveTimer.cancel();
+    _releaseWarmup();
     _lifecycleListener.dispose();
     unawaited(_completedSub.cancel());
     unawaited(_errorSub.cancel());
+    _subtitles.dispose();
+    _diagnostics?.dispose();
     SystemChrome.setPreferredOrientations(const []);
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _player.dispose();
@@ -324,7 +498,36 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   Widget build(BuildContext context) {
     final strings = ref.watch(stringsProvider);
     final isMultipart = widget.partPaths.length > 1;
+    final palette = OpenAverPalette.of(context);
+    final accent = palette.overVideo;
+    final videoSurface = Color.alphaBlend(
+      accent.withValues(alpha: .10),
+      Colors.black,
+    );
+    final selectedSurface = Color.alphaBlend(
+      accent.withValues(alpha: .22),
+      Colors.black,
+    );
+    final activeText = readableAccent(accent, selectedSurface);
     final controlsTheme = MaterialVideoControlsThemeData(
+      seekBarPositionColor: accent,
+      seekBarThumbColor: accent,
+      seekBarBufferColor: accent.withValues(alpha: .4),
+      buttonBarButtonColor: accent,
+      shiftSubtitlesOnControlsVisibilityChange: true,
+      bottomButtonBar: [
+        const Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: MaterialPositionIndicator(),
+            ),
+          ),
+        ),
+        SubtitleButton(subtitles: _subtitles, strings: strings, color: accent),
+        const MaterialFullscreenButton(),
+      ],
       displaySeekBar: true,
       volumeGesture: true,
       brightnessGesture: true,
@@ -352,19 +555,21 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
           : AppBar(
               backgroundColor: Colors.black,
               foregroundColor: Colors.white,
+              iconTheme: IconThemeData(color: accent),
+              actionsIconTheme: IconThemeData(color: accent),
               title: Text(
                 widget.title.isEmpty ? 'OpenAver Player' : widget.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 15),
+                style: const TextStyle(fontSize: 15, color: Colors.white),
               ),
               actions: [
                 PopupMenuButton<double>(
                   initialValue: _rate,
                   icon: Text(
                     '${_rate}x',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: accent,
                       fontWeight: FontWeight.w600,
                       fontSize: 13,
                     ),
@@ -382,10 +587,12 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                   ],
                 ),
                 IconButton(
+                  color: accent,
                   icon: const Icon(Icons.screen_rotation_rounded),
                   onPressed: _toggleLandscape,
                 ),
                 IconButton(
+                  color: accent,
                   tooltip: strings.externalPlayer,
                   icon: const Icon(Icons.open_in_new_rounded),
                   onPressed: _externalHandoffPending
@@ -406,13 +613,28 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                     child: MaterialVideoControlsTheme(
                       normal: controlsTheme,
                       fullscreen: controlsTheme,
-                      child: Video(controller: _controller),
+                      child: Video(
+                        controller: _controller,
+                        subtitleViewConfiguration:
+                            const SubtitleViewConfiguration(
+                              textScaler: TextScaler.noScaling,
+                              style: TextStyle(
+                                fontSize: 18,
+                                height: 1.3,
+                                color: Colors.white,
+                                backgroundColor: Colors.black54,
+                                shadows: [
+                                  Shadow(blurRadius: 3, color: Colors.black),
+                                ],
+                              ),
+                            ),
+                      ),
                     ),
                   ),
                   if (_playbackFailed)
                     Center(
                       child: Card(
-                        color: Colors.grey.shade900,
+                        color: videoSurface,
                         margin: const EdgeInsets.all(24),
                         child: Padding(
                           padding: const EdgeInsets.all(16),
@@ -443,8 +665,8 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                       right: 12,
                       child: IconButton.filled(
                         style: IconButton.styleFrom(
-                          backgroundColor: Colors.black54,
-                          foregroundColor: Colors.white,
+                          backgroundColor: Colors.black87,
+                          foregroundColor: accent,
                         ),
                         icon: const Icon(Icons.fullscreen_exit_rounded),
                         onPressed: _toggleLandscape,
@@ -473,6 +695,18 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                         : 'Part ${index + 1}';
                     return ChoiceChip(
                       label: Text(label),
+                      backgroundColor: videoSurface,
+                      selectedColor: selectedSurface,
+                      side: BorderSide(
+                        color: active
+                            ? accent.withValues(alpha: .6)
+                            : Colors.white24,
+                      ),
+                      checkmarkColor: activeText,
+                      labelStyle: TextStyle(
+                        color: active ? activeText : Colors.white70,
+                        fontSize: 13,
+                      ),
                       selected: active,
                       onSelected: (selected) {
                         if (selected) unawaited(_loadPart(index));
