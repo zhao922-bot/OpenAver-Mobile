@@ -73,10 +73,24 @@ def _matching_sidecars(candidates: list[Path], stem: str) -> list[Path]:
     return exact or [path for path in candidates if path.stem.casefold() == stem.casefold()]
 
 
-def writable_nfo(media: Path, root: Path, video_extensions: set[str]) -> tuple[Path | None, str | None]:
+def writable_nfo(
+    media: Path, root: Path, video_extensions: set[str], *,
+    directory_index: dict[Path, dict[str, list[Path]]] | None = None,
+) -> tuple[Path | None, str | None]:
     """Return the existing sidecar, or the checked path at which one can be created."""
     try:
-        candidates = _matching_sidecars(_list_nfos(media.parent), media.stem)
+        if directory_index is None:
+            files = _list_nfos(media.parent)
+        else:
+            # Scoped to one read-only scan. Index names, never authorization
+            # decisions: exact-case preference and path checks still run below.
+            if media.parent not in directory_index:
+                by_stem = {}
+                for path in _list_nfos(media.parent):
+                    by_stem.setdefault(path.stem.casefold(), []).append(path)
+                directory_index[media.parent] = by_stem
+            files = directory_index[media.parent].get(media.stem.casefold(), [])
+        candidates = _matching_sidecars(files, media.stem)
         if len(candidates) > 1:
             return None, "nfo_ambiguous"
         if candidates and candidates[0].stem != media.stem:
@@ -227,7 +241,7 @@ def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None
     return (str(path) if path is not None else None), error
 
 
-def locate_nfo_for_video(video, config: dict, path_mappings: dict, *, repo=None):
+def locate_nfo_for_video(video, config: dict, path_mappings: dict, *, repo=None, directory_index=None):
     """Return ``(nfo_path, error_code)`` for one database video row."""
     owning = resolve_owning_output_root(video.path, config)
     if owning is not None:
@@ -240,7 +254,9 @@ def locate_nfo_for_video(video, config: dict, path_mappings: dict, *, repo=None)
         )
         if source is not None and source.readonly:
             return None, "invalid_path"
-        path, error = writable_nfo(media, root, get_video_extensions(config))
+        path, error = writable_nfo(
+            media, root, get_video_extensions(config), directory_index=directory_index,
+        )
     except (ValueError, OSError, RuntimeError):
         return None, "invalid_path"
     return (str(path), None) if error is None else (None, error)

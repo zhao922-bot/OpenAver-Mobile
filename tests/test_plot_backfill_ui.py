@@ -91,6 +91,30 @@ vm._runBackfillStream = async options => {
     await vm.checkMissing();
     assert.equal(vm.pendingPlotTranslation?.batch_id, 'server-b2');
     assert.equal(vm.pendingPlotTranslation?.count, 4);
+
+    // Explicit library confirmation is independent of whichever old batch is selected.
+    const plan = {scope_id: 'c'.repeat(64), untranslated_plots: 5};
+    global.fetch = async url => {
+        assert.equal(url, '/api/gallery/plot-translation-preview');
+        return {ok: true, json: async () => ({success: true, data: plan})};
+    };
+    await vm.previewLibraryPlots();
+    assert.equal(vm.plotTranslationConfirmOpen, true);
+    assert.equal(calls.length, 3);
+    vm.keepOriginalPlots();
+    assert.equal(vm.libraryPlotPreview, null);
+    assert.equal(calls.length, 3);
+    await vm.previewLibraryPlots();
+    await vm.runPlotTranslation();
+    assert.equal(calls[3].url, '/api/gallery/translate-library-plots');
+    assert.deepEqual(calls[3].body, {scope_id: plan.scope_id});
+    assert.equal(calls[3].total, 5);
+    assert.equal(vm.pendingPlotTranslation.batch_id, 'server-b2');
+    assert.equal(vm.libraryPlotPreview, null);
+    plan.untranslated_plots = 0;
+    await vm.previewLibraryPlots();
+    assert.equal(vm.plotTranslationConfirmOpen, false);
+    assert.equal(calls.length, 4);
 })().catch(error => {console.error(error); process.exitCode = 1});
 '''
     result = subprocess.run(

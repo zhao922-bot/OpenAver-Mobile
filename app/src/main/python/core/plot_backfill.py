@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
-import re
 import json
-import uuid
+import re
 import threading
+import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
-from dataclasses import dataclass
-from core.atomic_write import atomic_write
 
+from core.atomic_write import atomic_write
 from core.nfo_locator import locate_nfo_for_video
 from core.plot_writeback import read_nfo_plots
-from core.title_language import plot_needs_translation
 from core.scrapers.utils import extract_number
+from core.title_language import is_untranslated_japanese_plot, plot_needs_translation
 
 
 class PlotBackfillError(Exception):
@@ -34,6 +35,8 @@ class PlotBackfillCandidate:
     member_paths: tuple[str, ...]
     nfo_targets: tuple[tuple[str, tuple[str, ...]], ...]
     actors: tuple[str, ...] = ()
+    source_plot: str = ""
+    expected_plots: dict[str, tuple[str, str]] = field(default_factory=dict, hash=False)
 
     @property
     def nfo_paths(self) -> tuple[str, ...]:
@@ -72,14 +75,20 @@ class PlotTranslationBatch:
             with atomic_write(self.path, mode='w', encoding='utf-8', suffix='.json.tmp') as handle:
                 json.dump(self.items, handle, ensure_ascii=False)
 
-    def pending(self):
+    def pending(self, *, known_plots=None):
         result = []
         sources = {}
         for item in self.items:
             targets = []
             for path, owners in item['nfo_targets']:
                 try:
-                    plot, original = read_nfo_plots(path)
+                    if known_plots is None:
+                        plot, original = read_nfo_plots(path)
+                    else:
+                        pair = known_plots.get(path)
+                        if pair is None:
+                            continue
+                        plot, original = pair
                     if plot != item['source_plot'] or original != item['source_plot']:
                         continue
                 except Exception:
@@ -95,7 +104,7 @@ class PlotTranslationBatch:
         return result, sources
 
 
-def pending_plot_translation_batches(db_path, locale: str) -> list[dict]:
+def pending_plot_translation_batches(db_path, locale: str, *, known_plots=None) -> list[dict]:
     """Recover saved scopes after a cancelled stream or a page/app restart."""
     directory = Path(db_path).parent / 'plot_translation_batches'
     found = []
@@ -109,7 +118,7 @@ def pending_plot_translation_batches(db_path, locale: str) -> list[dict]:
     for _, path in sorted(dated_paths, reverse=True):
         try:
             batch = PlotTranslationBatch(db_path, path.stem)
-            candidates, sources = batch.pending()
+            candidates, sources = batch.pending(known_plots=known_plots)
             numbers = []
             for candidate in candidates:
                 if not plot_needs_translation(sources[candidate.file_path], locale, proper_terms=candidate.actors):
@@ -146,6 +155,54 @@ def candidate_number(video) -> str:
     return extract_number(filename) or extract_number(video.title or "") or ""
 
 
+def _group_plot_files(groups, config, path_mappings, repo, *, scan=None, cancel_event=None):
+    """Resolve each video with the same library/managed-output rules as the detail page."""
+    directory_index = {}
+    for group in groups:
+        cache = scan.plots if scan is not None else {}
+        targets: dict[str, list[str]] = {}
+        for member in group.members:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                path, _error = locate_nfo_for_video(
+                    member, config, path_mappings, repo=repo, directory_index=directory_index,
+                )
+            except Exception:
+                path = None
+            if not path:
+                if scan is not None:
+                    scan.unavailable_nfos += 1
+                continue
+            if path not in cache:
+                try:
+                    cache[path] = read_nfo_plots(path)
+                except Exception:
+                    # A broken sidecar must not hide other titles or be rewritten.
+                    cache[path] = None
+                    if scan is not None:
+                        scan.unavailable_nfos += 1
+            if cache[path] is not None:
+                owners = targets.setdefault(path, [])
+                if member.path not in owners:
+                    owners.append(member.path)
+        if targets:
+            yield group, targets, cache
+
+
+def _candidate(members, targets, **kwargs):
+    representative = next((member for member in members if candidate_number(member)), members[0])
+    return PlotBackfillCandidate(
+        file_path=representative.path,
+        number=candidate_number(representative),
+        title=representative.title or "",
+        member_paths=tuple(member.path for member in members),
+        nfo_targets=tuple((path, tuple(owners)) for path, owners in targets.items()),
+        actors=tuple(representative.actresses or ()),
+        **kwargs,
+    )
+
+
 def find_missing_plot_candidates(
     groups,
     config: dict,
@@ -153,63 +210,72 @@ def find_missing_plot_candidates(
     *,
     repo=None,
 ) -> list[PlotBackfillCandidate]:
-    """Return one item per logical video that has an empty existing NFO plot.
-
-    No-NFO rows are deliberately excluded: they belong to the existing
-    missing-NFO repair queue, which creates the sidecar with full metadata.
-    """
-    plot_cache: dict[str, bool] = {}
-    candidates: list[PlotBackfillCandidate] = []
-
-    for group in groups:
-        missing_targets: dict[str, list[str]] = {}
-        for member in group.members:
-            try:
-                nfo_path, _error = locate_nfo_for_video(
-                    member,
-                    config,
-                    path_mappings,
-                    repo=repo,
-                )
-            except Exception:
-                continue
-            if not nfo_path:
-                continue
-            has_plot = plot_cache.get(nfo_path)
-            if has_plot is None:
-                try:
-                    plot, _original = read_nfo_plots(nfo_path)
-                except Exception:
-                    # Unreadable/ambiguous sidecars must not produce a queue that
-                    # can never succeed. The normal NFO maintenance surfaces them.
-                    plot_cache[nfo_path] = True
-                    continue
-                has_plot = bool(plot.strip())
-                plot_cache[nfo_path] = has_plot
-            if not has_plot:
-                owners = missing_targets.setdefault(nfo_path, [])
-                if member.path not in owners:
-                    owners.append(member.path)
-
-        if not missing_targets:
-            continue
-
-        representative = next(
-            (member for member in group.members if candidate_number(member)),
-            group.members[0],
-        )
-        candidates.append(
-            PlotBackfillCandidate(
-                file_path=representative.path,
-                number=candidate_number(representative),
-                title=representative.title or "",
-                member_paths=tuple(member.path for member in group.members),
-                nfo_targets=tuple(
-                    (nfo_path, tuple(owners))
-                    for nfo_path, owners in missing_targets.items()
-                ),
-                actors=tuple(representative.actresses or ()),
-            )
-        )
-
+    """Only existing, readable NFOs with an empty display plot need backfill."""
+    candidates = []
+    for group, targets, cache in _group_plot_files(groups, config, path_mappings, repo):
+        missing = {path: owners for path, owners in targets.items() if not cache[path][0]}
+        if missing:
+            candidates.append(_candidate(group.members, missing))
     return candidates
+
+
+@dataclass
+class LibraryPlotScan:
+    """Ephemeral, server-side view of the current library. Never persist plot text."""
+    locale: str
+    candidates: list[PlotBackfillCandidate] = field(default_factory=list)
+    plots: dict[str, tuple[str, str] | None] = field(default_factory=dict)
+    empty_plots: int = 0
+    unavailable_nfos: int = 0
+    protected_plots: int = 0
+    other_plots: int = 0
+
+    @property
+    def scope_id(self) -> str:
+        # A stateless preview. Do not silently submit new/edited plots to a model
+        # or switch the destination language after the user has seen the count.
+        digest = hashlib.sha256(self.locale.encode("utf-8"))
+        for item in sorted(self.candidates, key=lambda c: (c.file_path, c.source_plot)):
+            data = [item.number, item.actors, item.expected_plots]
+            digest.update(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        return digest.hexdigest()
+
+
+def find_library_plot_translations(
+    groups, config: dict, path_mappings: dict, *, locale: str, repo=None, cancel_event=None,
+) -> LibraryPlotScan:
+    """Find untranslated Japanese synopses independent of import path or batch history."""
+    scan = LibraryPlotScan(locale)
+    seen = set()
+    for group, targets, plots in _group_plot_files(
+        groups, config, path_mappings, repo, scan=scan, cancel_event=cancel_event,
+    ):
+        # A work can have a shared NFO or several part-specific ones. Only
+        # share a model response within a work when the source text is the same.
+        by_source = {}
+        actors = tuple(dict.fromkeys(name for row in group.members for name in (row.actresses or ())))
+        for path, owners in targets.items():
+            if path in seen:
+                continue
+            seen.add(path)
+            plot, original = plots[path]
+            source = plot or original
+            if not source:
+                scan.empty_plots += 1
+                continue
+            if plot and original and "".join(plot.split()) != "".join(original.split()):
+                # This may be a translation or a manual edit, including in Japanese.
+                scan.protected_plots += 1
+                continue
+            if not is_untranslated_japanese_plot(source, locale, actors):
+                scan.other_plots += 1
+                continue
+            by_source.setdefault(source, {})[path] = owners
+        for source, files in by_source.items():
+            paths = {owner for owners in files.values() for owner in owners}
+            members = [member for member in group.members if member.path in paths]
+            scan.candidates.append(_candidate(
+                members, files, source_plot=source,
+                expected_plots={path: plots[path] for path in files},
+            ))
+    return scan

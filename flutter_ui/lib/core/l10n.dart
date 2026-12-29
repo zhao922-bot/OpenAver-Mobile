@@ -261,8 +261,8 @@ class AppStrings {
     ko: '번역 실패 내역 보기 ($count)',
   );
   String get chooseTranslationBatch => tr(
-    zhCn: '选择要翻译的简介批次', zhTw: '選擇要翻譯的簡介批次',
-    ja: '翻訳するあらすじのグループを選択', en: 'Choose a batch of synopses',
+    zhCn: '按补全批次翻译', zhTw: '按補全批次翻譯',
+    ja: '翻訳するあらすじのグループを選択', en: 'Translate a saved batch',
     ko: '번역할 줄거리 묶음 선택',
   );
   String get translateFailed => tr(zhCn: '翻译失败', zhTw: '翻譯失敗', ja: '翻訳失敗', en: 'Translation failed', ko: '번역 실패');
@@ -417,8 +417,46 @@ class AppStrings {
   String get skipField => tr(zhCn: '跳过', zhTw: '略過', ja: 'スキップ', en: 'Skip', ko: '건너뛰기');
   String get invalidSourceList => tr(zhCn: '来源列表无效', zhTw: '來源清單無效', ja: '取得元の一覧が無効です', en: 'Invalid source list', ko: '소스 목록이 올바르지 않습니다');
   String get noMetadataSources => tr(zhCn: '当前设置中没有可用来源', zhTw: '目前設定中沒有可用來源', ja: '現在の設定で利用できる取得元がありません', en: 'No sources are available with the current settings', ko: '현재 설정에서 사용할 수 있는 소스가 없습니다');
-  String get noPendingPlots => tr(zhCn: '没有待翻译的简介', zhTw: '沒有待翻譯的簡介', ja: '翻訳待ちのあらすじはありません', en: 'No plots are waiting for translation', ko: '번역할 줄거리가 없습니다');
-  String get translatePendingPlots => tr(zhCn: '翻译已补全简介', zhTw: '翻譯已補全簡介', ja: '取得済みあらすじを翻訳', en: 'Translate Pending Plots', ko: '가져온 줄거리 번역');
+  String get noPendingPlots => tr(
+    zhCn: '没有待翻译的日文简介', zhTw: '沒有待翻譯的日文簡介',
+    ja: '翻訳待ちの日本語のあらすじはありません', en: 'No Japanese synopses need translation',
+    ko: '번역할 일본어 줄거리가 없습니다',
+  );
+  String get translatePendingPlots => tr(
+    zhCn: '翻译日文简介', zhTw: '翻譯日文簡介', ja: '日本語のあらすじを翻訳',
+    en: 'Translate Japanese synopses', ko: '일본어 줄거리 번역',
+  );
+  String get libraryPlotsHint => tr(
+    zhCn: '查找整个片库中尚未翻译的日文简介', zhTw: '尋找整個片庫中尚未翻譯的日文簡介',
+    ja: 'ライブラリ全体から未翻訳の日本語のあらすじを検索します',
+    en: 'Find untranslated Japanese synopses across the library',
+    ko: '전체 라이브러리에서 번역하지 않은 일본어 줄거리 찾기',
+  );
+  String get libraryPlotsConfirm => tr(
+    zhCn: '用 AI 翻译为当前应用语言，原文保留在 NFO 中。已翻译或与原文不同的简介会跳过。',
+    zhTw: '用 AI 翻譯為目前的應用程式語言，原文保留在 NFO 中。已翻譯或與原文不同的簡介會略過。',
+    ja: 'AI でアプリの言語に翻訳し、原文は NFO に残します。翻訳済みのものや原文と異なるものはスキップします。',
+    en: 'AI translates into the app language and keeps the original in the NFO. Translations and edits are skipped.',
+    ko: 'AI가 앱 언어로 번역하고 원문은 NFO에 보관합니다. 이미 번역했거나 원문과 다른 줄거리는 건너뜁니다.',
+  );
+  String translateAllPlots(int count) => tr(
+    zhCn: '翻译全部（$count 篇）', zhTw: '翻譯全部（$count 篇）', ja: 'すべて翻訳（$count 件）',
+    en: 'Translate all ($count)', ko: '모두 번역 ($count개)',
+  );
+  String get libraryPlotsEmpty => tr(
+    zhCn: '只检查 NFO 里已有的简介。缺少简介时，可先使用「元数据补全」。',
+    zhTw: '只檢查 NFO 中已有的簡介。若缺少簡介，可先使用「中繼資料補全」。',
+    ja: 'NFO にあるあらすじだけを確認します。空のものは先にメタデータを補完できます。',
+    en: 'Only existing NFO synopses are checked. Use Metadata Backfill for missing ones.',
+    ko: 'NFO에 있는 줄거리만 확인합니다. 줄거리가 없으면 먼저 메타데이터를 채워 주세요.',
+  );
+  String plotScanSkipped(int protected, int other, int empty, int unavailable) => tr(
+    zhCn: '与原文不同 $protected · 其他语言或无法识别 $other\n无简介 $empty · 未找到或无法读取 NFO $unavailable',
+    zhTw: '與原文不同 $protected · 其他語言或無法辨識 $other\n無簡介 $empty · 找不到或無法讀取 NFO $unavailable',
+    ja: '原文と異なる $protected 件 · 他の言語または判定不能 $other 件\nあらすじなし $empty 件 · NFO 不明または読取不可 $unavailable 件',
+    en: '$protected differ from the original · $other other or uncertain languages\n$empty empty · $unavailable missing or unreadable NFOs',
+    ko: '원문과 다름 $protected개 · 다른 언어 또는 언어 미확인 $other개\n줄거리 없음 $empty개 · NFO 없거나 읽기 불가 $unavailable개',
+  );
   String get backfillTitles => tr(zhCn: '翻译标题', zhTw: '翻譯標題', ja: 'タイトル翻訳', en: 'Translate Titles', ko: '제목 번역');
   String get backfillJellyfin => tr(zhCn: '补齐 Jellyfin 封面', zhTw: '補齊 Jellyfin 封面', ja: 'Jellyfin 画像補完', en: 'Jellyfin Art', ko: 'Jellyfin 이미지');
   String get backfillJellyfinDesc => tr(zhCn: '生成 -poster / -fanart 媒体服务器图像', zhTw: '產生 -poster / -fanart 媒體伺服器圖像', ja: 'poster / fanart 画像を生成', en: 'Generate -poster / -fanart media art', ko: '미디어 서버용 poster/fanart 생성');

@@ -1547,10 +1547,14 @@
       "translate": "Translate these synopses",
       "pending": "Translate this batch ({n} videos)",
       "enable_translation": "Enable and configure translation in Settings first. The originals are saved; you can translate them later.",
-      "translating": "Translating synopses from this search…",
+      "translating": "Translating synopses…",
       "translated": "Synopsis translation finished: {success} succeeded",
       "translation_mixed": "Synopsis translation finished: {success} succeeded, {failed} failed; originals kept for failures",
-      "translation_error": "Translation did not finish. The saved originals are kept."
+      "translation_error": "Translation did not finish. The saved originals are kept.",
+      "library_title": "Translate Japanese synopses",
+      "library_confirm": "Use AI to translate all {n} untranslated Japanese synopses into the app language? Each NFO keeps the original.",
+      "library_none": "No Japanese synopses need translation",
+      "library_all": "Translate all"
     }
   },
   "scraper": {
@@ -3154,16 +3158,16 @@
       "batch_failed": "Batch translation failed"
     },
     "plot_translation": {
-      "none": "No synopses from this batch need translation",
-      "start": "Translating this batch: {total} videos",
-      "status": "Translating synopses from this search…",
+      "none": "No synopses need translation",
+      "start": "Translating {total} synopses",
+      "status": "Translating synopses…",
       "status_count": "Translating synopses ({current}/{total})…",
       "missing_number": "Could not detect the video number; skipped",
-      "already_filled": "The synopsis was filled by another task; skipped",
+      "already_filled": "Skipped a changed synopsis",
       "log": "[{current}/{total}] {number}: {preview}",
-      "cancelled": "Synopsis backfill cancelled",
+      "cancelled": "Synopsis translation cancelled",
       "done": "Synopsis translation finished: {success} succeeded, {failed} failed, {skipped} skipped",
-      "unexpected_error": "Synopsis backfill failed; check the log",
+      "unexpected_error": "Synopsis translation failed. Check the log.",
       "db_missing": "Database not found; generate the list first",
       "translate_disabled": "Translation is disabled",
       "config_invalid": "Translation settings are invalid; check Settings",
@@ -3180,7 +3184,8 @@
       "translation_invalid": "The model returned an invalid synopsis translation",
       "translation_empty": "The model returned an empty synopsis",
       "error_internal": "Synopsis processing failed; check the log",
-      "batch_missing": "This saved batch is no longer available. Check for missing synopses again; saved originals are unaffected."
+      "batch_missing": "This saved batch is no longer available. Check for missing synopses again; saved originals are unaffected.",
+      "scope_changed": "The synopses or app language changed. Review the selection again."
     }
   }
 }

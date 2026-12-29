@@ -1547,10 +1547,14 @@
       "translate": "このあらすじを翻訳",
       "pending": "今回のあらすじを翻訳（{n} 本）",
       "enable_translation": "先に設定で翻訳を有効にし、接続を設定してください。原文は保存済みで、後から翻訳できます。",
-      "translating": "今回取得したあらすじを翻訳中…",
+      "translating": "あらすじを翻訳中…",
       "translated": "あらすじの翻訳完了：成功 {success} 本",
       "translation_mixed": "あらすじの翻訳完了：成功 {success}、失敗 {failed}。失敗分の原文は保持されます。",
-      "translation_error": "翻訳が完了しませんでした。保存済みの原文は保持されます。"
+      "translation_error": "翻訳が完了しませんでした。保存済みの原文は保持されます。",
+      "library_title": "日本語のあらすじを翻訳",
+      "library_confirm": "未翻訳の日本語のあらすじ {n} 件をすべて AI でアプリの言語に翻訳しますか？原文は NFO に残ります。",
+      "library_none": "翻訳待ちの日本語のあらすじはありません",
+      "library_all": "すべて翻訳"
     }
   },
   "scraper": {
@@ -3154,16 +3158,16 @@
       "batch_failed": "バッチ翻訳に失敗しました"
     },
     "plot_translation": {
-      "none": "今回のあらすじに翻訳対象はありません",
-      "start": "今回のあらすじを翻訳開始：{total} 本",
-      "status": "今回取得したあらすじを翻訳中…",
+      "none": "翻訳待ちのあらすじはありません",
+      "start": "あらすじ {total} 件の翻訳を開始",
+      "status": "あらすじを翻訳中…",
       "status_count": "あらすじを翻訳中（{current}/{total}）…",
       "missing_number": "品番を判別できないためスキップしました",
-      "already_filled": "別の処理であらすじが入力済みのためスキップしました",
+      "already_filled": "あらすじが変更されたためスキップしました",
       "log": "[{current}/{total}] {number}：{preview}",
-      "cancelled": "あらすじの補完をキャンセルしました",
+      "cancelled": "あらすじの翻訳をキャンセルしました",
       "done": "あらすじ翻訳完了：成功 {success}、失敗 {failed}、スキップ {skipped}",
-      "unexpected_error": "あらすじの補完に失敗しました。ログを確認してください",
+      "unexpected_error": "あらすじの翻訳に失敗しました。ログを確認してください",
       "db_missing": "データベースがありません。先にリストを生成してください",
       "translate_disabled": "翻訳機能が有効になっていません",
       "config_invalid": "翻訳設定が無効です。設定を確認してください",
@@ -3180,7 +3184,8 @@
       "translation_invalid": "モデルから無効なあらすじ翻訳が返されました",
       "translation_empty": "モデルから空のあらすじが返されました",
       "error_internal": "あらすじの処理に失敗しました。ログを確認してください",
-      "batch_missing": "今回の取得記録が見つかりません。あらすじの欠落を再確認してください。保存済みの原文には影響しません。"
+      "batch_missing": "今回の取得記録が見つかりません。あらすじの欠落を再確認してください。保存済みの原文には影響しません。",
+      "scope_changed": "あらすじまたはアプリの言語が変わりました。翻訳対象をもう一度確認してください。"
     }
   }
 }

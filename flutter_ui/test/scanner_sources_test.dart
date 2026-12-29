@@ -90,6 +90,8 @@ Future<void> _mount(WidgetTester tester, _ScannerApi api) async {
 Future<void> _tap(WidgetTester tester, String label) async {
   final target = find.text(label).last;
   await tester.ensureVisible(target);
+  // A longer maintenance list may scroll the tile back into view on the next frame.
+  await tester.pumpAndSettle();
   await tester.tap(target);
   await tester.pumpAndSettle();
 }

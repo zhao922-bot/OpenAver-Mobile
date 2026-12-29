@@ -570,6 +570,9 @@ export function stateScan() {
                     this.missingPlotItems = [];
                     this.pendingPlotTranslation = null;
                     this.pendingPlotTranslations = [];
+                    this.libraryPlotPreview = null;
+                    this.lastPlotWasLibrary = false;
+                    this.plotTranslationConfirmOpen = false;
                     this.missingItems = [];
                     this.missingCoverItems = [];
                     this.pendingEnrichItems = [];
@@ -1105,7 +1108,8 @@ export function stateScan() {
                 return;
             }
             if (this.taskKind === 'plot-translate') {
-                this.runPlotTranslation();
+                if (this.lastPlotWasLibrary) this.previewLibraryPlots();
+                else this.runPlotTranslation();
                 return;
             }
         },

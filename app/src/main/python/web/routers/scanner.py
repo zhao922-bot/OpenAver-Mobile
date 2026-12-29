@@ -59,7 +59,7 @@ from core.nfo_updater import (
 )
 from core.plot_backfill import (
     PlotTranslationBatch, PlotBackfillError,
-    pending_plot_translation_batches,
+    pending_plot_translation_batches, find_library_plot_translations,
     clean_summary_text,
     find_missing_plot_candidates,
 )
@@ -3093,10 +3093,11 @@ def _sample_backfill_generator(
 
 
 def _plot_backfill_generator(
-    cancel_event: threading.Event, source: str = "auto", *, translation_batch: Optional[str] = None,
+    cancel_event: threading.Event, source: str = "auto", *,
+    translation_batch: Optional[str] = None, library_scope: Optional[str] = None,
 ) -> Generator[str, None, None]:
-    """Search and save originals, or translate only the supplied saved batch."""
-    translating = translation_batch is not None
+    """Fetch missing originals, translate one saved batch, or translate a library preview."""
+    translating = translation_batch is not None or library_scope is not None
     section = "plot_translation" if translating else "plots"
     locale = _active_locale()
     try:
@@ -3150,7 +3151,27 @@ def _plot_backfill_generator(
             yield _sse_event({"type": "error", "code": "batch_missing", "message": _runtime_text(section, "batch_missing", locale)})
             return
         source_plots = {}
-        if translating:
+        if library_scope is not None:
+            scan = find_library_plot_translations(
+                logical_video_groups(repo.get_all(), path_mappings), config, path_mappings,
+                locale=locale, repo=repo, cancel_event=cancel_event,
+            )
+            if cancel_event.is_set():
+                yield _sse_event({
+                    "type": "done", "cancelled": True,
+                    "message": _runtime_text(section, "cancelled", locale),
+                    "summary": {"success": 0, "failed": 0, "skipped": 0, "failed_items": []},
+                })
+                return
+            if scan.scope_id != library_scope:
+                yield _sse_event({
+                    "type": "error", "code": "scope_changed",
+                    "message": _runtime_text(section, "scope_changed", locale),
+                })
+                return
+            candidates = scan.candidates
+            del scan
+        elif translation_batch is not None:
             candidates, source_plots = batch.pending()
         else:
             groups = list(logical_video_groups(repo.get_all(), path_mappings))
@@ -3170,7 +3191,7 @@ def _plot_backfill_generator(
             })
             return
 
-        javbus_lang = get_javbus_lang()
+        javbus_lang = get_javbus_lang() if not translating else None
 
         def process_one(candidate) -> dict:
             if cancel_event.is_set():
@@ -3182,7 +3203,7 @@ def _plot_backfill_generator(
             number = candidate.number or _candidate_number(
                 Video(path=candidate.file_path, title=candidate.title)
             )
-            if not number:
+            if not number and not translating:
                 return {
                     "success": False,
                     "skipped": True,
@@ -3190,8 +3211,10 @@ def _plot_backfill_generator(
                 }
 
             if translating:
-                source_plot = source_plots[candidate.file_path]
-                if not plot_needs_translation(source_plot, locale, proper_terms=candidate.actors):
+                source_plot = candidate.source_plot or source_plots[candidate.file_path]
+                if library_scope is None and not plot_needs_translation(
+                    source_plot, locale, proper_terms=candidate.actors,
+                ):
                     return {"success": False, "skipped": True, "error_code": "already_filled"}
             else:
                 try:
@@ -3232,11 +3255,7 @@ def _plot_backfill_generator(
 
                 source_plot = strip_illegal_xml_chars(source_plot).strip()
             translated_plot = source_plot
-            if translating and plot_needs_translation(
-                source_plot,
-                locale,
-                proper_terms=candidate.actors,
-            ):
+            if translating:
                 try:
                     translated_plot = asyncio.run(
                         translate_service.translate_plot_or_raise(
@@ -3286,8 +3305,12 @@ def _plot_backfill_generator(
                 try:
                     with hold_nfo_write():
                         if translating:
-                            rewrite_nfo_plot(nfo_path, new_plot=translated_plot,
-                                new_original=source_plot, expected_source=source_plot)
+                            expected = candidate.expected_plots.get(nfo_path, (source_plot, source_plot))
+                            rewrite_nfo_plot(
+                                nfo_path, new_plot=translated_plot,
+                                new_original=None if expected[1] else source_plot,
+                                expected_plots=expected, allow_empty_existing=not expected[0],
+                            )
                             changed = True
                         else:
                             changed = fill_empty_nfo_plot(
@@ -3464,7 +3487,7 @@ def _plot_backfill_generator(
                                 locale,
                                 current=processed_count,
                                 total=total,
-                                number=number or candidate.file_path,
+                                number=number or candidate.file_path.rsplit("/", 1)[-1],
                                 preview=preview,
                             ),
                         })
@@ -3695,6 +3718,44 @@ async def backfill_plots(request: Request, source: str = Query("auto", min_lengt
     """SSE: search and save original synopses; translation requires a separate request."""
     return await _cancelable_sse_response(
         request, lambda cancel: _plot_backfill_generator(cancel, source=source),
+    )
+
+
+@router.get("/plot-translation-preview")
+def plot_translation_preview():
+    """Count eligible local plots without contacting any scraper or translation provider."""
+    config = load_config()
+    locale = _active_locale(config)
+    db_path = get_db_path()
+    if not db_path.exists():
+        return {"success": False, "error": _runtime_text("plot_translation", "db_missing", locale)}
+    repo = VideoRepository(db_path)
+    mappings = config.get("gallery", {}).get("path_mappings", {})
+    scan = find_library_plot_translations(
+        logical_video_groups(repo.get_all(), mappings), config, mappings, locale=locale, repo=repo,
+    )
+    return {"success": True, "data": {
+        "scope_id": scan.scope_id,
+        "untranslated_plots": len(scan.candidates),
+        "empty_plots": scan.empty_plots,
+        "unavailable_nfos": scan.unavailable_nfos,
+        "protected_plots": scan.protected_plots,
+        "other_plots": scan.other_plots,
+        "pending_plot_translations": pending_plot_translation_batches(
+            db_path, locale, known_plots=scan.plots,
+        ),
+    }}
+
+
+class LibraryPlotTranslationRequest(BaseModel):
+    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/translate-library-plots")
+async def translate_library_plots(request: Request, body: LibraryPlotTranslationRequest):
+    """Translate the confirmed selection, without accepting client-supplied paths or text."""
+    return await _cancelable_sse_response(
+        request, lambda cancel: _plot_backfill_generator(cancel, library_scope=body.scope_id),
     )
 
 

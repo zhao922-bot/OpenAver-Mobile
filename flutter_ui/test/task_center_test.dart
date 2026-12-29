@@ -28,6 +28,7 @@ class _FakeApi extends ApiClient {
   final reads = <String, int>{};
   final posts = <String>[];
   final titleSaves = <Object?>[];
+  int plotCount = 0;
   List<Map<String, dynamic>> pendingPlots = [];
   final streamRequests = <(String, Object?)>[];
   Map<String, dynamic> sourceCatalog = {
@@ -46,6 +47,13 @@ class _FakeApi extends ApiClient {
     CancelToken? cancelToken,
   }) async {
     reads.update(path, (value) => value + 1, ifAbsent: () => 1);
+    if (path == '/api/gallery/plot-translation-preview') {
+      return {'success': true, 'data': {
+        'untranslated_plots': plotCount, 'scope_id': 'preview-$plotCount',
+        'protected_plots': 2, 'empty_plots': 1, 'unavailable_nfos': 2, 'other_plots': 3,
+        'pending_plot_translations': pendingPlots,
+      }};
+    }
     if (path == '/api/gallery/missing-check') {
       return {'success': true, 'data': {'pending_plot_translations': pendingPlots}};
     }
@@ -495,7 +503,7 @@ void main() {
 
   for (final plot in [false, true]) {
     testWidgets('translation failures keep catalogue IDs for ${plot ? "plots" : "titles"} after log eviction', (tester) async {
-      final api = _FakeApi()..pendingPlots = [{'batch_id': 'abc'}];
+      final api = _FakeApi()..plotCount = 3;
       await tester.pumpWidget(ProviderScope(
         overrides: [
           apiClientProvider.overrideWithValue(api),
@@ -507,6 +515,12 @@ void main() {
       final tile = find.text(plot ? _strings.translatePendingPlots : _strings.backfillTitles);
       await tester.ensureVisible(tile);
       await tester.tap(tile);
+      if (plot) {
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('translate-library-plots')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 450));
+      }
       await tester.pump();
       final stream = api.streams.single.$3;
       stream.add(const SseEvent({
@@ -546,8 +560,60 @@ void main() {
     });
   }
 
+  for (final withBatch in [false, true]) {
+    testWidgets('library translation asks for confirmation (pending batch = $withBatch)', (tester) async {
+      final api = _FakeApi()
+        ..plotCount = 5
+        ..pendingPlots = withBatch ? [{'batch_id': 'saved', 'count': 1, 'numbers': 'SYN-001'}] : [];
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(api),
+          stringsProvider.overrideWithValue(_strings),
+        ],
+        child: const MaterialApp(home: ScannerPage()),
+      ));
+      await tester.pumpAndSettle();
+      final tile = find.byKey(const Key('open-library-plot-translation'));
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(api.reads['/api/gallery/plot-translation-preview'], 1);
+      expect(api.reads['/api/gallery/missing-check'], isNull);
+      expect(api.streams, isEmpty);
+      expect(find.textContaining('3 other or uncertain'), findsOneWidget);
+      await tester.tap(find.text(_strings.cancel).last);
+      await tester.pumpAndSettle();
+      expect(api.streams, isEmpty);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      final all = find.byKey(const Key('translate-library-plots'));
+      expect(find.descendant(of: all, matching: find.textContaining('5')), findsOneWidget);
+      await tester.tap(all);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
+      await tester.pump();
+      expect(api.streams.single.$1, '/api/gallery/translate-library-plots');
+      expect(api.streamRequests.single.$1, 'POST');
+      expect(api.streamRequests.single.$2, {'scope_id': 'preview-5'});
+      _finish(api.streams.single.$3, {'type': 'done', 'summary': {'success': 5}});
+      await tester.pumpAndSettle();
+
+      api.plotCount = 0;
+      api.pendingPlots.clear();
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.text(_strings.noPendingPlots), findsOneWidget);
+      expect(all, findsNothing);
+      expect(find.text(_strings.close), findsOneWidget);
+      expect(api.streams, hasLength(1));
+    });
+  }
+
   testWidgets('translation can choose an older pending synopsis batch', (tester) async {
-    final api = _FakeApi()..pendingPlots = [
+    final api = _FakeApi()
+      ..plotCount = 4
+      ..pendingPlots = [
       {'batch_id': 'new', 'count': 1, 'numbers': 'RECENT-101'},
       {'batch_id': 'previous', 'count': 2, 'numbers': 'OLD-102, OLD-103'},
     ];
@@ -565,6 +631,9 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 450));
     expect(api.streams, isEmpty);
+    await tester.tap(find.text(_strings.chooseTranslationBatch));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.textContaining('OLD-102'));
     await tester.tap(find.textContaining('OLD-102'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 450));

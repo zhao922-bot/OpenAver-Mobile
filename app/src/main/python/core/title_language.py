@@ -396,6 +396,32 @@ def translation_result_issue(
     return None
 
 
+_PLOT_KANA_RUN = re.compile(r"[ぁ-ゖァ-ヺㇰ-ㇿ][ぁ-ゖァ-ヺㇰ-ㇿー]*")
+_PLOT_CHINESE_CUES = re.compile(r"[这這她们們吗嗎让讓讲講说說還还]|[男女]主角|演[员員]")
+
+
+def is_untranslated_japanese_plot(
+    text: str, locale: str | None, proper_terms: Iterable[str] | None = None,
+) -> bool:
+    """Require Japanese text, not just a mismatch with the target language."""
+    if normalize_locale(locale) == "ja":
+        return False
+    sample = normalize("NFKC", _strip_proper_terms(normalize_translation_text(text), proper_terms))
+    # The middle dot and prolonged sound mark alone are not evidence of Japanese.
+    first = _PLOT_KANA_RUN.search(sample)
+    if not first or not _looks_japanese(sample):
+        return False
+    # Imported NFOs may have no actor list. A lone kana name in an otherwise
+    # Chinese, English or Korean description is weak evidence of Japanese.
+    if len(first[0]) <= 8 and not _PLOT_KANA_RUN.search(sample, first.end()):
+        surrounding = sample[:first.start()] + sample[first.end():]
+        if _has_hangul(surrounding) or _PLOT_CHINESE_CUES.search(surrounding):
+            return False
+        if sum(c.isascii() and c.isalpha() for c in surrounding) > max(8, len(first[0]) * 2):
+            return False
+    return True
+
+
 def plot_needs_translation(
     text: str,
     locale: str | None,
