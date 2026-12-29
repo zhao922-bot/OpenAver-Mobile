@@ -170,11 +170,11 @@ public final class EmulatorSmoke extends Instrumentation {
         AccessibilityNodeInfo section = awaitNode("settings sections", node -> node.isClickable()
                 && labelled(node, "Library & Display", "片库目录与展示"), UI_TIMEOUT_MS);
         if (labelled(section, "片库目录与展示")) {
-            // Match the displayed language name on the segmented control.
-            click("EN", "English");
+            // The segment can move while the first settings frame settles.
+            // Activate the Flutter semantics action instead of tapping stale bounds.
+            clickAccessible("English language", node -> labelled(node, "EN", "English"));
         }
-        tap(awaitNode("English library section", node -> node.isClickable()
-                && labelled(node, "Library & Display"), UI_TIMEOUT_MS));
+        clickAccessible("English library section", node -> labelled(node, "Library & Display"));
         scrollTo("Add Library Folder", "添加扫描目录");
         click("Add Library Folder", "添加扫描目录");
         openFolder(folder.getParentFile());
