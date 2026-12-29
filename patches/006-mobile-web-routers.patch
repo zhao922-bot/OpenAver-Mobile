@@ -155,7 +155,7 @@
          "name": "user_tags",
 --- a/web/routers/collection.py
 +++ b/web/routers/collection.py
-@@ -7,24 +7,28 @@
+@@ -7,24 +7,31 @@
  同時提供 user_tags_router（prefix=/api）實作 POST/GET /api/user-tags。
  """
  
@@ -179,6 +179,9 @@
 +from core.database import VideoRepository, get_connection, get_db_path
  from core.logger import get_logger
  from core.multipart_group import resolve_groups_bulk
++from core.database.video import FAVORITE_TIERS
++from core.mobile_works import work_identity
++from core.mobile_tags import hidden_tags, tag_key, visible
  from core.nfo_updater import update_nfo_user_tags
 -from core.path_utils import CURRENT_ENV, reverse_path_mapping, to_file_uri, uri_to_fs_path, uri_to_local_fs_path
 -from core.readonly_paths import resolve_owning_output_root
@@ -189,7 +192,7 @@
  
  logger = get_logger(__name__)
  
-@@ -32,6 +36,28 @@
+@@ -32,6 +39,28 @@
  
  # 允許的表名白名單
  ALLOWED_TABLES = {"videos", "actress_aliases"}
@@ -218,7 +221,7 @@
  
  # ── Analysis 常數 ─────────────────────────────────────────────────────────────
  
-@@ -99,8 +125,13 @@
+@@ -99,8 +128,13 @@
  
  # ── Request / Response Model ──────────────────────────────────────────────────
  
@@ -233,7 +236,7 @@
      limit: int = Field(default=500, ge=1, le=500)
  
  
-@@ -128,6 +159,81 @@
+@@ -128,6 +162,81 @@
      return re.sub(r"'(?:''|[^'])*'", "''", sql)
  
  
@@ -315,7 +318,7 @@
  def validate_sql(sql: str) -> Optional[str]:
      """
      驗證 SQL 字串是否符合安全規範（層 1–7）。
-@@ -136,69 +242,95 @@
+@@ -136,69 +245,95 @@
          None  — 通過所有檢查
          str   — 錯誤訊息（應回傳給 client）
      """
@@ -447,7 +450,7 @@
  
  @router.post("/sql")
  def collection_sql(request: SqlRequest) -> dict:
-@@ -209,7 +341,7 @@
+@@ -209,7 +344,7 @@
      - 層 1–7：字串層級 pre-check（validate_sql）
      - 層 8：read-only connection（mode=ro + PRAGMA query_only + busy_timeout）
      - 層 9：結果限制 min(limit, 500)
@@ -456,7 +459,7 @@
      - 層 11：columns 從 cursor.description 提取
      - 層 12：錯誤細節遮蔽（不暴露 sqlite 原始訊息）
      """
-@@ -237,9 +369,12 @@
+@@ -237,9 +372,12 @@
      conn = None
      try:
          # 層 8：read-only connection
@@ -472,7 +475,7 @@
  
          cursor = conn.cursor()
          cursor.execute(request.sql)
-@@ -247,8 +382,20 @@
+@@ -247,8 +385,20 @@
          # 層 11：columns 從 cursor.description 提取
          columns: List[str] = [desc[0] for desc in cursor.description]
  
@@ -495,7 +498,7 @@
  
          return {
              "success": True,
-@@ -258,11 +405,15 @@
+@@ -258,11 +408,15 @@
          }
  
      except sqlite3.OperationalError as e:
@@ -511,7 +514,7 @@
          logger.warning("[collection/sql] DB 錯誤: %s", e)
          return _err("SQL 執行失敗，請確認語法")
  
-@@ -735,114 +886,35 @@
+@@ -735,114 +889,44 @@
  
  @user_tags_router.post("/user-tags")
  def post_user_tags(request: UserTagsRequest) -> dict:
@@ -626,22 +629,31 @@
 -    readonly_no_output = is_readonly and not nfo_updated
 -    nfo_write_blocked = (not is_readonly) and nfo_exists and not nfo_updated
 -    return {"success": True, "user_tags": merged_tags, "nfo_updated": nfo_updated, "readonly_no_output": readonly_no_output, "nfo_write_blocked": nfo_write_blocked}
++    hidden = set()
++
++    def validate(tags):
++        hidden.update(hidden_tags(get_db_path()))
++        if hidden and any(tag_key(t) in hidden for t in tags):
++            return "tag_hidden"
++
 +    result = apply_user_tags(
 +        None, file_path, local_fs_path, config,
 +        add=request.add, remove=request.remove,
 +        nfo_writer=update_nfo_user_tags,
-+        create_stub=True,
++        create_stub=True, validate_add=validate,
 +        repo_factory=lambda: VideoRepository(get_db_path()),
 +        resolve_favorites=resolve_favorite_folder,
 +    )
 +    if not result.ok:
++        if result.error == "tag_hidden":
++            return {"success": False, "code": "tag_hidden", "error": "Tag is hidden"}
 +        error = {"success": False, "error": result.error}
 +        if result.invalid_path:
 +            return JSONResponse(status_code=403, content=error)
 +        return error
 +    return {
 +        "success": True,
-+        "user_tags": result.user_tags,
++        "user_tags": visible(result.user_tags, hidden),
 +        "nfo_updated": result.nfo_updated,
 +        "readonly_no_output": result.readonly_no_output,
 +        "nfo_write_blocked": result.nfo_write_blocked,
@@ -649,6 +661,66 @@
  
  
  @user_tags_router.get("/user-tags")
+@@ -875,6 +959,7 @@
+     paths: Optional[List[str]] = None
+     file_path: Optional[str] = None
+     picked: bool
++    tier: Optional[Literal["gold", "silver", "bronze", "none"]] = None
+ 
+ 
+ @user_rating_router.post("/user-rating")
+@@ -892,7 +977,10 @@
+       （`results` 與輸入 1:1），`changed` 只計代表段去重後的成功寫入數（§C）。
+     - **不寫 NFO**（spec §4.6，跟 `post_user_tags()` 不同，刻意不同步）。
+     """
+-    value = 1 if request.picked else 0
++    tier = request.tier or ("gold" if request.picked else "none")
++    value = FAVORITE_TIERS[tier]
++    if bool(value) != request.picked:
++        return JSONResponse(status_code=400, content={"success": False, "error": "Inconsistent favorite tier"})
+ 
+     # 1. XOR 驗證（函式體內，非 validator；跟隨本檔既有 400 慣例，見 :222-225）
+     has_paths = request.paths is not None
+@@ -927,10 +1015,18 @@
+         for raw in raw_paths:
+             canonical_of[raw] = _normalize_to_uri(raw, path_mappings)
+ 
++        # Reuse the folder reads for edition discovery. Never join by
++        # number alone; the mobile wall separates different directories.
++        versions = {}
++
++        def collect(group):
++            versions.setdefault(work_identity(group), set()).add(group.members[0].path)
++
+         groups = resolve_groups_bulk(
+             repo,
+             [c for c in canonical_of.values() if c],
+             path_mappings,
++            on_group=collect,
+         )
+ 
+         resolved: dict = {}  # raw_path -> representative_path or None
+@@ -940,7 +1036,10 @@
+             resolved[raw] = group.members[0].path if group is not None else None
+ 
+         # 4. 去重後批次寫入（只對成功解析的代表段）
+-        unique_targets = sorted({p for p in resolved.values() if p is not None})
++        unique_targets = sorted({
++            target for key in {work_identity(g) for g in groups.values() if g is not None}
++            for target in versions[key]
++        })
+         write_results = repo.set_user_rating_bulk(unique_targets, value) if unique_targets else {}
+ 
+         # 5. 組回應（逐 raw_path 回報，1:1 對應輸入；changed 只計代表段去重後的成功寫入數）
+@@ -961,7 +1060,7 @@
+                 counted.add(rep)
+                 changed += 1
+ 
+-        return {"success": True, "picked": request.picked, "results": results, "changed": changed}
++        return {"success": True, "picked": request.picked, "tier": tier, "results": results, "changed": changed}
+ 
+     except Exception as e:
+         logger.error("[user-rating] 內部錯誤: %s", e)
 --- a/web/routers/config.py
 +++ b/web/routers/config.py
 @@ -21,13 +21,17 @@
@@ -1730,7 +1802,7 @@
 +    )
 --- a/web/routers/gallery_media.py
 +++ b/web/routers/gallery_media.py
-@@ -4,6 +4,8 @@
+@@ -4,24 +4,36 @@
  端點：
  - GET  /api/gallery/image                 — 代理圖片請求（解決 file:// 限制）
  - GET  /api/gallery/video                 — 代理影片請求，支援 Range 請求（影片 seek）
@@ -1739,9 +1811,10 @@
  - GET  /api/gallery/player                — 影片播放頁面（HTML5 player）
  """
  
-@@ -11,17 +13,25 @@
+ import json
  import os
  import time
++import threading
  from pathlib import Path
 -from typing import List
 -from urllib.parse import quote, unquote
@@ -1750,6 +1823,7 @@
  
  from fastapi import APIRouter, Query, Request
 -from fastapi.responses import Response, FileResponse, HTMLResponse, StreamingResponse
++from pydantic import BaseModel, Field
 +from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
  
  from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, uri_to_local_fs_path
@@ -1770,7 +1844,7 @@
  from core.readonly_paths import resolve_output_root
  from core import thumbnail_cache
  from core.logger import get_logger
-@@ -29,6 +39,24 @@
+@@ -29,6 +41,24 @@
  logger = get_logger(__name__)
  
  router = APIRouter(prefix="/api/gallery", tags=["gallery"])
@@ -1795,7 +1869,7 @@
  
  # TASK-73: 白名單目錄 dual-form TTL 快取（key: (raw_dir, frozen_mappings), value: (forms, expire_monotonic)）
  _dir_forms_cache: dict = {}
-@@ -106,21 +134,10 @@
+@@ -106,21 +136,10 @@
      return dirs
  
  
@@ -1818,7 +1892,7 @@
      # 0. 字面式早退（PR#178 R2 缺陷C）：在任何 realpath 之前，用純字面（lexical）URI
      # 判斷來源是否已知斷線。safe_realpath 與 _dir_candidate_forms 都會對位在斷線來源上
      # 的路徑呼叫 os.path.realpath()（跑在 sync def 的 threadpool worker），滿頁封面請求
-@@ -128,9 +145,11 @@
+@@ -128,9 +147,11 @@
      # IO 之前，不呼叫 realpath / safe_realpath / _dir_candidate_forms / os.path.exists。
      # config/gallery_config/path_mappings 從原本「3. 目錄白名單」段落整段上移到這裡
      # （不多呼叫一次 load_config()，下方該段落改用這裡算好的變數）。
@@ -1831,7 +1905,7 @@
  
      from core.source_reachability import is_path_on_unreachable_source
      lexical_uri = to_file_uri(os.path.normpath(local_path), path_mappings)
-@@ -142,16 +161,7 @@
+@@ -142,16 +163,7 @@
  
      # 2. 副檔名白名單（只允許圖片格式）
      ext = os.path.splitext(local_path)[1].lower()
@@ -1849,7 +1923,7 @@
          logger.warning("get_image: 拒絕非圖片副檔名請求 ext=%s", ext)
          return Response(status_code=403, content="不允許的檔案類型")
  
-@@ -181,10 +191,10 @@
+@@ -181,10 +193,10 @@
      # 就已經先付過遠端成本，第二道也救不了牆），行為等同本 branch 之前。
  
      # 4. 檔案存在性
@@ -1862,7 +1936,7 @@
      return FileResponse(
          local_path,
          media_type=media_type,
-@@ -192,15 +202,13 @@
+@@ -192,15 +204,13 @@
      )
  
  
@@ -1880,7 +1954,7 @@
      gallery_config = config.get('gallery', {})
      path_mappings = gallery_config.get('path_mappings', {})
  
-@@ -232,7 +240,7 @@
+@@ -232,7 +242,7 @@
          return Response(status_code=403, content="路徑不在允許的資料夾範圍內")
  
      # 5. 檔案存在性
@@ -1889,7 +1963,7 @@
          return Response(status_code=404, content="檔案不存在")
  
      # 6. MIME 類型映射
-@@ -246,58 +254,78 @@
+@@ -246,58 +256,124 @@
      }
      media_type = video_mime.get(ext, 'application/octet-stream')
  
@@ -1955,7 +2029,7 @@
 +    return response
 +
 +
-+def _subtitle_entries(path: str):
++def _local_video(path: str):
 +    """Require an actual playable video under a current source, excluding output roots."""
 +    config = _read_config()
 +    gallery = config.get("gallery", {})
@@ -1979,9 +2053,55 @@
 +            return Response(status_code=403)
 +        if not video.is_file() or video.resolve(strict=True) != video:
 +            return Response(status_code=404)
++        return video
++    except (OSError, ValueError, RuntimeError):
++        return Response(status_code=404)
++
++
++def _subtitle_entries(path: str):
++    video = _local_video(path)
++    if isinstance(video, Response):
++        return video
++    try:
 +        return list_sidecars(video)
 +    except (OSError, ValueError, RuntimeError):
 +        return Response(status_code=404)
++
++
++_frame_slot = threading.BoundedSemaphore(1)
++
++
++class VideoFrameRequest(BaseModel):
++    path: str = Field(..., max_length=8192)
++    percent: int = Field(50, ge=1, le=99)
++    position_ms: Optional[int] = Field(None, ge=0, le=604800000)
++
++
++def _read_frame(path, position, percent):
++    from java import jclass
++    return bytes(jclass('dev.openaver.mobile.AndroidMediaProbe').frame(path, position, percent))
++
++
++@router.post("/video-frame")
++def preview_frame(request: VideoFrameRequest):
++    """Decode a single local still. No network fallback or disk cache."""
++    if '://' in request.path and not request.path.startswith('file:///'):
++        return Response(status_code=403)
++    video = _local_video(request.path)
++    if isinstance(video, Response):
++        return video
++    if not _frame_slot.acquire(blocking=False):
++        return Response(status_code=429)
++    try:
++        position = request.position_ms if request.position_ms is not None else -1
++        jpeg = _read_frame(str(video), position, request.percent)
++        if not jpeg.startswith(b'\xff\xd8\xff') or len(jpeg) > 2097152:
++            return Response(status_code=422)
++        return Response(jpeg, media_type='image/jpeg', headers={'Cache-Control': 'private, no-store'})
++    except Exception:
++        return Response(status_code=422)
++    finally:
++        _frame_slot.release()
 +
 +
 +@router.get("/subtitles")
@@ -2020,7 +2140,7 @@
      )
  
  
-@@ -344,7 +372,11 @@
+@@ -344,7 +420,11 @@
  
  
  @router.get("/player")
@@ -2033,7 +2153,7 @@
      """影片播放頁面 — 用 HTML5 <video> 標籤在新分頁播放"""
      from html import escape as html_escape
      from core.i18n import t as i18n_t
-@@ -360,11 +392,11 @@
+@@ -360,11 +440,11 @@
      # video_url 也做 HTML escape（防禦性，避免 src 屬性注入）
      video_url_safe = html_escape(video_url)
  
@@ -2048,7 +2168,7 @@
      html_lang_safe = html_escape(html_lang)
      hint_text_network = html_escape(i18n_t('showcase.video.player_unavailable', locale=html_lang))
      hint_text_format = html_escape(i18n_t('showcase.video.player_unavailable_format', locale=html_lang))
-@@ -372,39 +404,78 @@
+@@ -372,39 +452,78 @@
      gallery_config = config.get('gallery', {})
      path_mappings = gallery_config.get('path_mappings', {})
  
@@ -2139,7 +2259,7 @@
              extra_script='\n    <script type="module" src="/static/js/pages/player.js"></script>',
          ))
  
-@@ -415,17 +486,6 @@
+@@ -415,17 +534,6 @@
          hint_text_network=hint_text_network,
          hint_text_format=hint_text_format,
      ))
@@ -2157,7 +2277,7 @@
  
  
  def _serve_thumb_file(tf: Path, request: Request) -> Response:
-@@ -458,8 +518,32 @@
+@@ -458,8 +566,32 @@
  
      P2-A（TASK-71c）：不呼叫 unquote(path)。FastAPI 已自動 decode query string 一次；
      再 unquote 造成 double-decode → 檔名含字面 % 的影片 key 失配 → 404。
@@ -2191,7 +2311,7 @@
      tf = thumbnail_cache.thumb_file_for(path)
  
      # hit：零 DB、零 NAS（只一次本地 stat）— 驗收 4.A 核心
-@@ -469,7 +553,10 @@
+@@ -469,7 +601,10 @@
      # 拋出時降級 fall through 到下方 miss 重生路徑（DB 有 cover → 重生；無 → 404），不 500。
      if tf.exists():
          try:
@@ -2203,7 +2323,7 @@
          except OSError as e:
              logger.warning("thumb hit 後並發失效，降級重生: path=%s err=%s", path, e)
  
-@@ -484,21 +571,28 @@
+@@ -484,21 +619,28 @@
          return Response(status_code=404, content="無封面")
  
      # 路徑轉換一步（不疊 normalize_path）；DB 背書取代 realpath 安全鏈
@@ -2240,7 +2360,7 @@
      if is_path_on_unreachable_source(cover_uri, gallery_config):
          return Response(status_code=404, content="來源目前無法存取")
  
-@@ -506,10 +600,10 @@
+@@ -506,10 +648,10 @@
      # 用戶關閉快取 + clear 後，stale 分頁的 miss 請求不應重建剛清的目錄。
      # disabled → fall through 到下方 fallback 原圖（D6 不破圖）。
      # hit 路徑（tf.exists() → _serve_thumb_file）不 gate：已存在直接 serve 是 harmless。
@@ -2253,7 +2373,7 @@
          # Codex P1（round-1 + round-2）：generate 用的 cover_fs 是 miss 進來時的 DB 值。
          # 生成期間若 enrich/rescrape 並發換封面，剛寫的 thumb 可能是 stale。re-read DB 一次
          # （miss 路徑本就碰本地 DB，不違反 D4「serve hit 不碰 NAS」）：
-@@ -524,9 +618,17 @@
+@@ -524,9 +666,17 @@
              thumbnail_cache.invalidate(path)
              return Response(status_code=404, content="影片已不存在")
          # TASK-91-T2b #10：同函式同一個 path_mappings（上方 #9 已算好）
@@ -2272,7 +2392,7 @@
              cover_fs = fresh_fs
              # fall through 到 fallback：serve 當前封面（cover_fs 已重指）
          else:
-@@ -534,17 +636,23 @@
+@@ -534,17 +684,23 @@
              # generate 後 thumb 被並發刪（DB row 刪除 + invalidate）→ OSError，fall through
              # 到 fallback（round-2 P2：此 serve 過去在 try 外，會冒成 500）。
              try:
@@ -2407,16 +2527,17 @@
 +    return {"success": True, "source": "avscan", "clear_hit": clear_hit, "lead": lead, "candidates": candidates}
 --- a/web/routers/insights.py
 +++ b/web/routers/insights.py
-@@ -6,6 +6,8 @@
- """
+@@ -7,6 +7,9 @@
  
  from __future__ import annotations
-+
-+import threading
  
++import threading
++
++from core.mobile_tags import hidden_tags, visible
  from fastapi import APIRouter, Request
  from fastapi.responses import JSONResponse, Response
-@@ -18,9 +20,11 @@
+ 
+@@ -18,9 +21,11 @@
      get_db_path,
      init_db,
  )
@@ -2428,7 +2549,7 @@
      get_showcase_revision,
  )
  from core.library_titles import (
-@@ -41,11 +45,19 @@
+@@ -41,11 +46,19 @@
  
  router = APIRouter(prefix="/api/insights", tags=["insights"])
  
@@ -2453,7 +2574,7 @@
  
  
  def _build_alias_lookup(records) -> dict[str, tuple[str, list[str]]]:
-@@ -75,7 +87,7 @@
+@@ -75,7 +88,7 @@
  def _merge_badge_alias_manifest(
      tag_lookup: dict[str, tuple[str, list[str]]],
  ) -> dict[str, tuple[str, list[str]]]:
@@ -2462,7 +2583,24 @@
      user_tag_lookup = dict(tag_lookup)
      merged: dict[str, tuple[str, list[str]]] = dict(tag_lookup)
  
-@@ -167,6 +179,7 @@
+@@ -149,7 +162,7 @@
+     return result
+ 
+ 
+-def _serialize_record(v, actress_lookup, tag_lookup) -> dict:
++def _serialize_record(v, actress_lookup, tag_lookup, hidden=()) -> dict:
+     year, month, date = _release_parts(v.release_date)
+     return {
+         "year": year,
+@@ -160,13 +173,14 @@
+         "maker": (str(v.maker).strip() or None) if v.maker else None,
+         "director": (str(v.director).strip() or None) if v.director else None,
+         "series": (str(v.series).strip() or None) if v.series else None,
+-        "tags": _canonical_list(v.tags, tag_lookup),
++        "tags": _canonical_list(visible(v.tags or [], hidden), tag_lookup),
+     }
+ 
+ 
  @router.get("/snapshot")
  def get_insights_snapshot(request: Request):
      """取得片庫分析快照（聚合在瀏覽器；本端點只出匿名最小欄位，CD-156-1）。"""
@@ -2470,7 +2608,7 @@
      try:
          db_path = get_db_path()
  
-@@ -200,8 +213,35 @@
+@@ -200,16 +214,44 @@
                  headers={"ETag": etag, "Cache-Control": "no-cache"},
              )
  
@@ -2507,7 +2645,17 @@
          firsts = first_members(all_videos, path_mappings)
  
          actress_lookup = _build_alias_lookup(AliasRepository(db_path).get_all())
-@@ -221,14 +261,6 @@
+         tag_lookup = _build_alias_lookup(TagAliasRepository(db_path).get_all())
+         tag_lookup = _merge_badge_alias_manifest(tag_lookup)
+ 
++        hidden = hidden_tags(db_path)
+         records = [
+-            _serialize_record(v, actress_lookup, tag_lookup)
++            _serialize_record(v, actress_lookup, tag_lookup, hidden)
+             for v in firsts
+         ]
+         years = sorted({r["year"] for r in records if r["year"] is not None})
+@@ -221,14 +263,6 @@
                  primary = a.name
              if primary in favorites_by_primary:            # 同組已有更早（字母序更前）的收藏命中，跳過
                  continue
@@ -2522,7 +2670,7 @@
              favorites_by_primary[primary] = {
                  "birth": a.birth or None,
                  "photoName": a.name,
-@@ -237,14 +269,19 @@
+@@ -237,14 +271,19 @@
                  "crop_mode": a.crop_mode,
              }
  
@@ -11797,7 +11945,7 @@
 +    return {"success": True, "message": "probe already pending"}
 --- a/web/routers/showcase.py
 +++ b/web/routers/showcase.py
-@@ -6,23 +6,30 @@
+@@ -6,23 +6,32 @@
  - GET /api/showcase/video?path=   — 取得單筆影片資料（供 T3 enrich 後刷新卡片）
  """
  
@@ -11819,6 +11967,8 @@
 -from core.database import VideoRepository, get_db_path, init_db
 +from core.database import AliasRepository, VideoRepository, get_db_path, init_db
 +from core.database import version_tracker
++from core.mobile_tags import hidden_tags, visible
++from core.database.video import FAVORITE_TIERS, matches_rating, strongest_rating
  from core.database.version_tracker import (
      compute_db_fingerprint,
      compute_etag,
@@ -11829,7 +11979,7 @@
  from core.path_utils import (
      is_path_under_dir,
      uri_to_local_fs_path,
-@@ -30,21 +37,31 @@
+@@ -30,21 +39,31 @@
  from core.logger import get_logger
  from core.platform_info import DSM_PERMISSION_HINT, is_synology
  from core.config import load_config, get_gallery_source_paths, get_configured_gallery_dirs
@@ -11870,7 +12020,7 @@
  
  
  class DetectFocalRequest(BaseModel):
-@@ -70,12 +87,61 @@
+@@ -70,12 +89,61 @@
      original_title: Optional[str] = None
  
  
@@ -11938,7 +12088,7 @@
      """將 Video ORM 物件序列化為前端 JSON dict（列表端點與單筆端點共用）。
  
      feature/71 T4：thumbnail_cache_enabled 開關決定 cover_url 走 thumb / image 分支。
-@@ -97,6 +163,29 @@
+@@ -97,6 +165,29 @@
      for img_uri in (v.sample_images or []):
          local_path = uri_to_local_fs_path(img_uri, path_mappings)
          sample_urls.append(f"/api/gallery/image?path={quote(local_path, safe='')}")
@@ -11968,7 +12118,7 @@
  
      return {
          "path": v.path,                                          # file:/// URI（開啟影片用）
-@@ -119,47 +208,243 @@
+@@ -119,47 +210,256 @@
          "user_tags": v.user_tags or [],              # list[str]，空時回空 list
          "user_rating": v.user_rating or 0,            # 精選標記（spec-123）；無條件輸出，未精選為 0（FE-ALPINE-06）
          "has_cover": bool(v.cover_path),             # DB 初判（不做 IO）
@@ -12020,9 +12170,13 @@
 +    path_mappings: dict,
 +    enabled: bool = False,
 +    locale: str | None = None,
++    hidden=(),
 +) -> dict:
 +    """Keep the representative's identity and metadata, with an eligible playlist."""
 +    base = _serialize_video(group.members[0], path_mappings, enabled, locale)
++    if hidden:
++        base['tags'] = ','.join(visible(_browse_csv_values(group.members[0].tags), hidden))
++        base['user_tags'] = visible(base['user_tags'], hidden)
 +    indices = _playable_indices(group)
 +    # A multipart group can have just one playable part. Emit its path so
 +    # consumers select it even when it differs from the card's identity.
@@ -12075,13 +12229,13 @@
 +    return [value for part in ','.join(values or []).split(',') if (value := part.strip())]
 +
 +
-+def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool) -> bool:
++def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=()) -> bool:
 +    if favorites_only and (video.user_rating or 0) <= 0:
          return False
 -    return etag in [tag.strip().removeprefix("W/") for tag in if_none_match.split(",")]
 +    if not (tag or keyword):
 +        return True
-+    tags = (*_browse_csv_values(video.tags), *(video.user_tags or []))
++    tags = visible((*_browse_csv_values(video.tags), *(video.user_tags or [])), hidden)
 +    if tag and not any(_browse_lower(str(value)) == tag for value in tags):
 +        return False
 +    if not keyword:
@@ -12122,9 +12276,16 @@
 +_etag_matches = etag_matches
 +
 +
-+def _mobile_card(work, facts, mappings, thumbs, locale):
++def _work_rating(work):
++    return strongest_rating(getattr(g.members[0], 'user_rating', 0) for g in (work.lead, *work.others))
++
++
++def _mobile_card(work, facts, mappings, thumbs, locale, hidden=()):
++    rating = _work_rating(work)
++
 +    def version(group):
-+        data = _serialize_group(group, mappings, thumbs, locale)
++        data = _serialize_group(group, mappings, thumbs, locale, hidden)
++        data['user_rating'] = rating
 +        data['media'] = mobile_works.media_for(group, facts)
 +        return data
 +
@@ -12221,6 +12382,8 @@
 +    q: Optional[str] = None,
 +    tag: Optional[str] = None,
 +    favorites_only: bool = False,
++    favorite_tier: str = '',
++    favorite_op: str = 'eq',
 +    random_seed: Optional[int] = None,
 +    missing_thumbnails: bool = False,
 +    mobile_view: bool = False,
@@ -12239,7 +12402,7 @@
  
      帶 ETag（CD-145a-8/11/12）：涵蓋 DB 內部寫入 revision、DB/-wal 檔案指紋（涵蓋外部
      抽換或還原備份）、無機密設定投影（來源資料夾／path_mappings／縮圖開關）三項，
-@@ -172,6 +457,8 @@
+@@ -172,6 +472,8 @@
  
          # 空庫情境：資料庫檔案不存在
          if not db_path.exists():
@@ -12248,7 +12411,7 @@
              return JSONResponse({
                  "success": True,
                  "videos": [],
-@@ -182,93 +469,342 @@
+@@ -182,93 +484,351 @@
  
          # 只取「當前設定資料夾」底下的記錄（DB 保留全部當 cache）
          config = load_config()
@@ -12266,9 +12429,12 @@
 +        use_pagination = bool(
 +            paged and per_page > 0 and (requested_sort != 'random' or random_seed is not None)
 +        )
++        hidden = hidden_tags(db_path)
 +        keyword = _browse_lower((q or '').strip())
 +        browse_tag = _browse_lower(tag or '')
-+        has_browse_filters = bool(keyword or browse_tag or favorites_only)
++        if (favorite_tier and not FAVORITE_TIERS.get(favorite_tier)) or favorite_op not in ('eq', 'gte', 'lte'):
++            return JSONResponse({"success": False, "error": "Invalid favorite filter"}, status_code=400)
++        has_browse_filters = bool(keyword or browse_tag or favorites_only or favorite_tier)
 +
 +        # Direct Python callers (tests and internal callers) may omit the
 +        # FastAPI Query default entirely, in which case the default object is
@@ -12299,6 +12465,8 @@
 -        if _etag_matches(request.headers.get("if-none-match"), etag):
 +        if has_browse_filters:
 +            projection.update(q=keyword, tag=browse_tag, favorites_only=favorites_only)
++            if favorite_tier:
++                projection.update(favorite_tier=favorite_tier, favorite_op=favorite_op)
 +        revision = get_showcase_revision()
 +        db_fingerprint = compute_db_fingerprint(db_path)
 +        etag = None
@@ -12343,13 +12511,17 @@
 +            facts = index.snapshot()
 +            groups = mobile_works.group_works(
 +                groups, facts, index.choices(), quality=quality,
-+                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, favorites_only))
-+                if has_browse_filters else None,
++                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden))
++                if keyword or browse_tag else None,
 +            )
++            if favorites_only or favorite_tier:
++                groups = [work for work in groups if (rating := _work_rating(work))
++                          and matches_rating(rating, favorite_tier, favorite_op)]
 +        elif has_browse_filters:
 +            groups = [
 +                group for group in groups
-+                if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only)
++                if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only, hidden)
++                and matches_rating(group.members[0].user_rating, favorite_tier, favorite_op)
 +            ]
 +        total = len(groups)
 +        total_pages = 1
@@ -12392,8 +12564,8 @@
 +            }, headers={"Cache-Control": "no-store"})
 +
 +        videos_json = [
-+            _mobile_card(g, facts, path_mappings, thumb_enabled, locale) if mobile_view
-+            else _serialize_group(g, path_mappings, thumb_enabled, locale)
++            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden) if mobile_view
++            else _serialize_group(g, path_mappings, thumb_enabled, locale, hidden)
 +            for g in groups
 +        ]
  
@@ -12484,7 +12656,7 @@
 +                return JSONResponse({
 +                    "success": True,
 +                    "video": _serialize_group(
-+                        group, path_mappings, config.get('thumbnail_cache_enabled', False), locale,
++                        group, path_mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path),
 +                    ),
 +                })
 +    except Exception as exc:
@@ -12562,7 +12734,7 @@
 -
          return JSONResponse({"success": True,
 -                             "video": _serialize_group(group, path_mappings, thumb_enabled)})
-+                             "video": _serialize_group(group, path_mappings, thumb_enabled, locale)})
++                             "video": _serialize_group(group, path_mappings, thumb_enabled, locale, hidden_tags(db_path))})
  
      except Exception as e:
          logger.error("取得單筆影片失敗: %s", e)
@@ -12599,7 +12771,7 @@
 +        for edition in editions:
 +            if any(member.path == path for member in edition.members):
 +                chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
-+                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale)
++                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path))
 +    return None
 +
 +
@@ -12625,7 +12797,7 @@
      """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
  
      只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
-@@ -294,6 +830,15 @@
+@@ -294,6 +854,15 @@
  
      init_db(db_path)
      repo = VideoRepository(db_path)
@@ -12641,7 +12813,7 @@
  
      group = None
      try:
-@@ -319,6 +864,7 @@
+@@ -319,6 +888,7 @@
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  _MANUAL_DETECT_WALL_BUDGET_S = 5.0
  _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
@@ -12649,7 +12821,7 @@
  
  
  @router.post("/video/detect-focal")
-@@ -353,30 +899,58 @@
+@@ -353,30 +923,58 @@
      ⚠️ 停用狀態已於上方端點層短路，不會走到這裡，所以「關掉之後直接進手動」不受鎖排隊影響。
      **不進 capabilities（不揭露）。**
      """
@@ -12713,7 +12885,7 @@
  
          # 152d-T-D8：停用時在這裡就回，不要進 run_detection ——
          # pre_spawn_check 跑在全域 _slot_lock 裡面（subprocess_runner.py:298→309），
-@@ -405,17 +979,24 @@
+@@ -405,17 +1003,24 @@
          def _on_outcome(o):
              decision["just_disabled"] = device_state.record_manual_outcome(o)
  
@@ -12746,7 +12918,7 @@
          focal = outcome.focal if outcome.kind == "FOUND" else None
          auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
          reason = device_state.classify_manual_reason(
-@@ -429,8 +1010,14 @@
+@@ -429,8 +1034,14 @@
          })
  
      except Exception as e:
@@ -12763,7 +12935,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +1038,164 @@
+@@ -451,148 +1062,164 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -13033,7 +13205,7 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1205,29 @@
+@@ -602,25 +1229,29 @@
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """

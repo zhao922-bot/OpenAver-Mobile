@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ctypes
-import math
 import os
 import threading
 from functools import lru_cache
@@ -13,23 +12,6 @@ from core.mobile_transfer import DownloadError, Suspended
 _CONTAINERS = {'.ts': 1, '.mp4': 2, '.mkv': 3}
 _PROGRESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 _READY = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)
-
-
-class Remaining:
-    """Elapsed-time estimate. Hide stale numbers on a stalled volume."""
-    def __init__(self, start):
-        self.start = self.changed = start
-        self.last = 0
-
-    def estimate(self, percent, now):
-        if percent >= 100:
-            return 0
-        if percent > self.last:
-            self.last, self.changed = percent, now
-        elapsed = now-self.start
-        if percent <= 0 or elapsed < 1 or now-self.changed > 30:
-            return None
-        return max(1, math.ceil(elapsed * (100-percent) / percent))
 
 
 def preference(value):

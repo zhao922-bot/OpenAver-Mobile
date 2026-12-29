@@ -266,6 +266,8 @@ def resolve_groups_bulk(
     repo,
     target_uris: List[str],
     path_mappings: dict,
+    *,
+    on_group=None,
 ) -> dict:
     """批次版 `resolve_group()`：**同一個資料夾只查一次 DB、只分組一次**。
 
@@ -301,6 +303,8 @@ def resolve_groups_bulk(
             index = {}
             rows = repo.get_by_folder_uri_prefix(prefix)
             for group in group_rows(rows, lambda r: uri_to_local_fs_path(r.path, path_mappings)):
+                if on_group is not None:
+                    on_group(group)
                 for member in group.members:
                     index[member.path] = group
             folder_index_cache[prefix] = index

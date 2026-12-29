@@ -273,7 +273,9 @@ void main() {
       expect(api.reads.containsKey(catalogPath), isFalse);
       expect(api.reads.containsKey('/api/gallery/missing-check'), isFalse);
       Future<void> open() async {
-        await tester.tap(find.text(_strings.metadataBackfill));
+        final tile = find.widgetWithText(ListTile, _strings.metadataBackfill);
+        await tester.ensureVisible(tile);
+        await tester.tap(tile);
         await tester.pumpAndSettle();
       }
 
@@ -385,6 +387,7 @@ void main() {
           'success': 4,
           'failed': 1,
           'skipped': 1,
+          'tag_results': {'source': 'Jable', 'fetched': 1, 'kept': 1, 'failed': 1},
           'failed_items': [
             {
               'number': 'A-01',
@@ -396,7 +399,8 @@ void main() {
         },
       });
       await tester.pumpAndSettle();
-      expect(find.text(_strings.metadataSummary(4, 1, 1)), findsOneWidget);
+      expect(find.textContaining(_strings.metadataSummary(4, 1, 1)), findsOneWidget);
+      expect(find.textContaining('Tags · Jable 1 · Local 1 · Failed 1'), findsOneWidget);
       expect(find.text(_strings.taskCenterProgress(3, 3)), findsOneWidget);
       await tester.tap(find.text(_strings.taskCenterDetails));
       await tester.pumpAndSettle();
@@ -429,6 +433,24 @@ void main() {
         [true, false, true, false, true, false],
       );
       expect(api.reads.containsKey('/api/gallery/missing-check'), isFalse);
+
+      page.value = 0;
+      await tester.pumpAndSettle();
+      await open();
+      await select('plot', 'DMM');
+      await select('tags', 'Jable');
+      await select('tags', _strings.skipField);
+      await tester.ensureVisible(confirm);
+      await tester.tap(confirm);
+      await tester.pump();
+      expect(api.streamRequests.last.$2, {
+        'sources': {'plot': 'dmm'},
+      });
+      _finish(api.streams.last.$3, {
+        'type': 'done',
+        'summary': {'total': 1, 'success': 1, 'failed': 0, 'skipped': 0},
+      });
+      await tester.pumpAndSettle();
     },
   );
 

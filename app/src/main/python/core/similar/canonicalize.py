@@ -42,6 +42,7 @@ _STOPWORDS: frozenset[str] = frozenset({
 
 # module-level cache — None = not loaded yet
 _merged_alias_map: dict[str, str] | None = None
+_hidden = frozenset()
 
 
 def _load_merged_map() -> dict[str, str]:
@@ -51,7 +52,7 @@ def _load_merged_map() -> dict[str, str]:
     Falls back to hardcoded-only on any DB error.
     Result is cached in _merged_alias_map until _invalidate_cache() is called.
     """
-    global _merged_alias_map
+    global _merged_alias_map, _hidden
     if _merged_alias_map is not None:
         return _merged_alias_map
 
@@ -62,6 +63,8 @@ def _load_merged_map() -> dict[str, str]:
     try:
         repo = TagAliasRepository()
         records = repo.get_all()
+        from core.mobile_tags import hidden_tags
+        _hidden = hidden_tags(getattr(repo, 'db_path', None))
         # flatten: {primary_name: "X", aliases: ["Y", "Z"]} → {"Y": "X", "Z": "X"}
         db_flat: dict[str, str] = {}
         for record in records:
@@ -80,8 +83,9 @@ def _load_merged_map() -> dict[str, str]:
 
 def _invalidate_cache() -> None:
     """清 module-level alias map cache，下次 canonicalize() 重新從 DB 讀取。"""
-    global _merged_alias_map
+    global _merged_alias_map, _hidden
     _merged_alias_map = None
+    _hidden = frozenset()
 
 
 def canonicalize(tags: Iterable[str]) -> list[str]:
@@ -108,7 +112,9 @@ def canonical_video_tags(video) -> list[str]:
     """
     tags = [t for t in (video.tags or []) if isinstance(t, str)]
     user_tags = [t for t in (video.user_tags or []) if isinstance(t, str)]
-    return canonicalize([*tags, *user_tags])
+    _load_merged_map()
+    from core.mobile_tags import visible
+    return canonicalize(visible([*tags, *user_tags], _hidden))
 
 
 def alias_key(name: str) -> str:

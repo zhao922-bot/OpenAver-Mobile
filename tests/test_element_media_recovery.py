@@ -290,12 +290,16 @@ def test_unmanaged_samples_are_restored_locally(library, activity):
     assert library.calls == library.downloads == [] and activity == ([], [])
 
 
-def test_cached_tags_keep_first_spelling_on_sidecar_recovery(library, activity):
+def test_missing_sidecar_uses_selected_tags_instead_of_cached_tags(library, activity, monkeypatch):
     file, uri = library.add(tags=['One', 'one', 'Two'])
+    def selected(number, source, **kwargs):
+        return {'source': source, 'tags': ['New', 'new', 'Tag']}
+
+    monkeypatch.setattr(fill, 'search_jav_single_source', selected)
     assert library.run({'tags': 'dmm'})[-1]['summary']['success'] == 1
     root = ET.parse(file.with_suffix('.nfo')).getroot()
-    assert library.repo.get_by_path(uri).tags == [node.text for node in root.findall('genre')] == ['One', 'Two']
-    assert activity == ([], [])
+    assert library.repo.get_by_path(uri).tags == [node.text for node in root.findall('genre')] == ['New', 'Tag']
+    assert activity == (['dmm'], [])
 
 
 def test_short_source_cannot_hide_missing_legacy_index_entry(library, monkeypatch):

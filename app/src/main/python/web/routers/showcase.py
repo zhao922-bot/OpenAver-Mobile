@@ -23,6 +23,8 @@ from pydantic import BaseModel
 
 from core.database import AliasRepository, VideoRepository, get_db_path, init_db
 from core.database import version_tracker
+from core.mobile_tags import hidden_tags, visible
+from core.database.video import FAVORITE_TIERS, matches_rating, strongest_rating
 from core.database.version_tracker import (
     compute_db_fingerprint,
     compute_etag,
@@ -240,9 +242,13 @@ def _serialize_group(
     path_mappings: dict,
     enabled: bool = False,
     locale: str | None = None,
+    hidden=(),
 ) -> dict:
     """Keep the representative's identity and metadata, with an eligible playlist."""
     base = _serialize_video(group.members[0], path_mappings, enabled, locale)
+    if hidden:
+        base['tags'] = ','.join(visible(_browse_csv_values(group.members[0].tags), hidden))
+        base['user_tags'] = visible(base['user_tags'], hidden)
     indices = _playable_indices(group)
     # A multipart group can have just one playable part. Emit its path so
     # consumers select it even when it differs from the card's identity.
@@ -286,12 +292,12 @@ def _browse_csv_values(values):
     return [value for part in ','.join(values or []).split(',') if (value := part.strip())]
 
 
-def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool) -> bool:
+def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=()) -> bool:
     if favorites_only and (video.user_rating or 0) <= 0:
         return False
     if not (tag or keyword):
         return True
-    tags = (*_browse_csv_values(video.tags), *(video.user_tags or []))
+    tags = visible((*_browse_csv_values(video.tags), *(video.user_tags or [])), hidden)
     if tag and not any(_browse_lower(str(value)) == tag for value in tags):
         return False
     if not keyword:
@@ -332,9 +338,16 @@ def _sort_groups(groups, sort: str, order: str, *,
 _etag_matches = etag_matches
 
 
-def _mobile_card(work, facts, mappings, thumbs, locale):
+def _work_rating(work):
+    return strongest_rating(getattr(g.members[0], 'user_rating', 0) for g in (work.lead, *work.others))
+
+
+def _mobile_card(work, facts, mappings, thumbs, locale, hidden=()):
+    rating = _work_rating(work)
+
     def version(group):
-        data = _serialize_group(group, mappings, thumbs, locale)
+        data = _serialize_group(group, mappings, thumbs, locale, hidden)
+        data['user_rating'] = rating
         data['media'] = mobile_works.media_for(group, facts)
         return data
 
@@ -430,6 +443,8 @@ def get_videos(
     q: Optional[str] = None,
     tag: Optional[str] = None,
     favorites_only: bool = False,
+    favorite_tier: str = '',
+    favorite_op: str = 'eq',
     random_seed: Optional[int] = None,
     missing_thumbnails: bool = False,
     mobile_view: bool = False,
@@ -483,9 +498,12 @@ def get_videos(
         use_pagination = bool(
             paged and per_page > 0 and (requested_sort != 'random' or random_seed is not None)
         )
+        hidden = hidden_tags(db_path)
         keyword = _browse_lower((q or '').strip())
         browse_tag = _browse_lower(tag or '')
-        has_browse_filters = bool(keyword or browse_tag or favorites_only)
+        if (favorite_tier and not FAVORITE_TIERS.get(favorite_tier)) or favorite_op not in ('eq', 'gte', 'lte'):
+            return JSONResponse({"success": False, "error": "Invalid favorite filter"}, status_code=400)
+        has_browse_filters = bool(keyword or browse_tag or favorites_only or favorite_tier)
 
         # Direct Python callers (tests and internal callers) may omit the
         # FastAPI Query default entirely, in which case the default object is
@@ -513,6 +531,8 @@ def get_videos(
         }
         if has_browse_filters:
             projection.update(q=keyword, tag=browse_tag, favorites_only=favorites_only)
+            if favorite_tier:
+                projection.update(favorite_tier=favorite_tier, favorite_op=favorite_op)
         revision = get_showcase_revision()
         db_fingerprint = compute_db_fingerprint(db_path)
         etag = None
@@ -549,13 +569,17 @@ def get_videos(
             facts = index.snapshot()
             groups = mobile_works.group_works(
                 groups, facts, index.choices(), quality=quality,
-                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, favorites_only))
-                if has_browse_filters else None,
+                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden))
+                if keyword or browse_tag else None,
             )
+            if favorites_only or favorite_tier:
+                groups = [work for work in groups if (rating := _work_rating(work))
+                          and matches_rating(rating, favorite_tier, favorite_op)]
         elif has_browse_filters:
             groups = [
                 group for group in groups
-                if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only)
+                if _matches_browse_filters(group.members[0], keyword, browse_tag, favorites_only, hidden)
+                and matches_rating(group.members[0].user_rating, favorite_tier, favorite_op)
             ]
         total = len(groups)
         total_pages = 1
@@ -598,8 +622,8 @@ def get_videos(
             }, headers={"Cache-Control": "no-store"})
 
         videos_json = [
-            _mobile_card(g, facts, path_mappings, thumb_enabled, locale) if mobile_view
-            else _serialize_group(g, path_mappings, thumb_enabled, locale)
+            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden) if mobile_view
+            else _serialize_group(g, path_mappings, thumb_enabled, locale, hidden)
             for g in groups
         ]
 
@@ -687,7 +711,7 @@ def lookup_video(
                 return JSONResponse({
                     "success": True,
                     "video": _serialize_group(
-                        group, path_mappings, config.get('thumbnail_cache_enabled', False), locale,
+                        group, path_mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path),
                     ),
                 })
     except Exception as exc:
@@ -747,7 +771,7 @@ def get_video(path: str = Query(..., description="file:/// URI"), mobile_view: b
         thumb_enabled = config.get('thumbnail_cache_enabled', False)
 
         return JSONResponse({"success": True,
-                             "video": _serialize_group(group, path_mappings, thumb_enabled, locale)})
+                             "video": _serialize_group(group, path_mappings, thumb_enabled, locale, hidden_tags(db_path))})
 
     except Exception as e:
         logger.error("取得單筆影片失敗: %s", e)
@@ -783,7 +807,7 @@ def _mobile_for_path(db_path, path, config, locale):
         for edition in editions:
             if any(member.path == path for member in edition.members):
                 chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
-                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale)
+                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path))
     return None
 
 

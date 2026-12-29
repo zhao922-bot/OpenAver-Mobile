@@ -1,6 +1,7 @@
 """Bounded direct file transfers. No network clients or device paths are stored here."""
 from __future__ import annotations
 
+import math
 import os
 import threading
 import time
@@ -73,13 +74,42 @@ DEFAULTS = {'max_files': 1, 'threads': 4, 'limit_kib': 0}
 
 def settings(raw):
     result = {}
-    for key, (low, high) in (('max_files', (1, 4)), ('threads', (1, 8)),
+    for key, (low, high) in (('max_files', (1, 6)), ('threads', (1, 16)),
                              ('limit_kib', (0, 1024 * 1024))):
         value = raw.get(key)
         if type(value) is not int or not low <= value <= high:
             raise DownloadError('settings')
         result[key] = value
     return result
+
+
+class TransferEstimate:
+    """Recent progress on the current connection, in bytes or media segments.
+
+    Queue observers sample the actual transfer. No absolute clocks, estimates
+    or partial HLS writes go into the restart journal.
+    """
+    def __init__(self):
+        self.points = deque(maxlen=80)
+        self.epoch = None
+
+    def remaining(self, done, total, now, epoch):
+        if total <= 0 or done >= total:
+            self.points.clear()
+            return None
+        if self.epoch != epoch or (self.points and (
+                done < self.points[-1][1] or now - self.points[-1][0] > 18)):
+            self.points.clear()
+        self.epoch = epoch
+        if not self.points or (done > self.points[-1][1] and now - self.points[-1][0] >= .4):
+            self.points.append((now, done))
+        while len(self.points) > 2 and now - self.points[1][0] > 30:
+            self.points.popleft()
+        start, baseline = self.points[0]
+        elapsed = now - start
+        if done <= baseline or elapsed < 1.5:
+            return None
+        return max(1, math.ceil((total - done) * elapsed / (done - baseline)))
 
 
 class Bandwidth:

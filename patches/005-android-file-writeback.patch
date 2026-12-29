@@ -657,8 +657,388 @@
 +    if error:
 +        raise AndroidStorageWriteError(str(error))
 --- /dev/null
++++ b/core/mobile_actor_cards.py
+@@ -0,0 +1,377 @@
++"""Mobile actor cards: user changes, locked fields and reversible identity merges.
++
++An actress row denotes a favorite. Extra data for unstarred people is kept
++separately so edits cannot accidentally add favorites. Media files and actor
++images are never rewritten or removed by these operations.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++import sqlite3
++from contextlib import closing, contextmanager
++from datetime import date
++from types import SimpleNamespace
++from urllib.parse import urlsplit
++
++from core.database import connection
++from core.database.video import FAVORITE_TIERS, strongest_rating
++from core.multipart_group import group_rows
++from core.path_utils import uri_to_fs_path
++from core.mobile_works import work_identity
++
++FIELDS = ('name_en', 'nickname', 'birth', 'height', 'cup', 'bust', 'waist', 'hip',
++          'hometown', 'hobby', 'agency', 'debut_work', 'blog_url', 'official_url')
++_MEASURES = {'height': (100, 220), 'bust': (50, 150), 'waist': (40, 120), 'hip': (50, 150)}
++_CARD = 'person.card:'
++_UNDO = 'person.undo:'
++
++
++class CardError(ValueError):
++    def __init__(self, code, field='', status=400):
++        self.code, self.field, self.status = code, field, status
++        super().__init__(code)
++
++
++def _encode(value):
++    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
++
++
++def _revision(value):
++    return hashlib.sha256(_encode(value).encode()).hexdigest()
++
++
++def _check(actual, expected):
++    if actual != expected:
++        raise CardError('stale', status=409)
++
++
++def _name(value):
++    value = value.strip()
++    if not value or len(value) > 180 or re.search(r'[\x00-\x1f/\\]', value) or value in ('.', '..'):
++        raise CardError('invalid', 'name')
++    return value
++
++
++def _field(key, value):
++    if key not in FIELDS or not isinstance(value, str) or len(value) > 500 or '\x00' in value:
++        raise CardError('invalid', key)
++    value = value.strip()
++    if not value:
++        return None
++    try:
++        if key in _MEASURES:
++            number = value.lower().removesuffix('cm').strip()
++            low, high = _MEASURES[key]
++            if not re.fullmatch(r'\d{1,3}', number) or not low <= int(number) <= high:
++                raise ValueError
++            return f'{int(number)}cm' if key == 'height' else int(number)
++        if key == 'cup':
++            value = value.upper()
++            if not re.fullmatch('[A-Z]', value):
++                raise ValueError
++        if key == 'birth' and (date.fromisoformat(value).isoformat() != value
++                               or date.fromisoformat(value) > date.today()):
++            raise ValueError
++        if key.endswith('_url'):
++            url = urlsplit(value)
++            if url.scheme not in ('https', 'http') or not url.hostname or url.username:
++                raise ValueError
++    except ValueError:
++        raise CardError('invalid', key) from None
++    return value
++
++
++def _meta(conn, key):
++    row = conn.execute('SELECT value FROM app_meta WHERE key=?', (key,)).fetchone()
++    return json.loads(row[0]) if row else {}
++
++
++def _write_meta(conn, key, doc):
++    if doc:
++        conn.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)', (key, _encode(doc)))
++    else:
++        conn.execute('DELETE FROM app_meta WHERE key=?', (key,))
++
++
++def local_values(conn, name, *, creating=False):
++    """Applied by both legacy profile writers inside their write transaction."""
++    meta = _meta(conn, _CARD + name)
++    fields = meta.get('values', {})
++    keys = fields.keys() if creating else meta.get('locked', [])
++    return {k: fields.get(k) for k in keys if k in FIELDS}
++
++
++def extras(name):
++    db = connection.get_db_path()
++    if not db.is_file():
++        return {}
++    with closing(connection.get_connection(db)) as conn:
++        return _meta(conn, _CARD + name)
++
++
++@contextmanager
++def _session(write=False):
++    db = connection.get_db_path()
++    connection.init_db(db)
++    with closing(connection.get_connection(db)) as conn, conn:
++        conn.row_factory = sqlite3.Row
++        conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
++        yield conn
++
++
++def _group(conn, name):
++    row = conn.execute(
++        'SELECT * FROM actress_aliases WHERE primary_name=? OR EXISTS '
++        '(SELECT 1 FROM json_each(actress_aliases.aliases) WHERE value=?) '
++        'ORDER BY (primary_name=?) DESC LIMIT 1', (name, name, name)).fetchone()
++    return dict(row) if row else None
++
++
++def _names(group):
++    return [group['primary_name'], *json.loads(group['aliases'])] if group else []
++
++
++def _state(conn, name):
++    row = conn.execute('SELECT * FROM actresses WHERE name=?', (name,)).fetchone()
++    return dict(name=name, favorite=dict(row) if row else None, group=_group(conn, name),
++                local=_meta(conn, _CARD + name))
++
++
++def _aliases(state):
++    name = state['name']
++    group = state['group']
++    members = _names(group)
++    if not group and not state['local'].get('managed'):
++        members = json.loads((state['favorite'] or {}).get('aliases') or '[]')
++    return list(dict.fromkeys(n for n in members if isinstance(n, str) and n and n != name))
++
++
++def _card(state):
++    local, favorite = state['local'], state['favorite']
++    values = favorite or local.get('values', {})
++    return dict(name=state['name'], fields={k: values.get(k) for k in FIELDS},
++                favorite=bool(favorite), locked=local.get('locked', []),
++                aliases=_aliases(state), revision=_revision(state))
++
++
++def info(name):
++    with _session() as conn:
++        state = _state(conn, _name(name))
++        undo = _meta(conn, _UNDO + state['name'])
++        return dict(success=True, **_card(state), undo=undo.get('other', ''),
++                    undo_blocked=bool(undo and undo['after'] != _revision(state)))
++
++
++def _check_names(conn, names, allowed):
++    for n in names:
++        group = _group(conn, n)
++        if group and group['primary_name'] not in allowed:
++            raise CardError('alias_conflict', n, 409)
++        if n not in allowed and (conn.execute('SELECT 1 FROM actresses WHERE name=?', (n,)).fetchone()
++                                 or _meta(conn, _CARD + n)):
++            raise CardError('alias_conflict', n, 409)
++
++
++def _set_group(conn, primary, aliases, old):
++    for g in old:
++        if g:
++            conn.execute('DELETE FROM actress_aliases WHERE primary_name=?', (g['primary_name'],))
++    if aliases:
++        conn.execute('INSERT INTO actress_aliases(primary_name,aliases,source) VALUES (?,?,?)',
++                     (primary, _encode(aliases), 'manual'))
++
++
++def _store(conn, name, row):
++    # Rows are complete SQLite records, never dictionaries supplied by the caller.
++    conn.execute('DELETE FROM actresses WHERE name=?', (name,))
++    if row:
++        cols = [r[1] for r in conn.execute('PRAGMA table_info(actresses)') if r[1] in row]
++        conn.execute('INSERT INTO actresses (' + ','.join(cols) + ') VALUES ('
++                     + ','.join('?' for _ in cols) + ')', [row[c] for c in cols])
++
++
++def _save_card(conn, state, name, aliases, fields, locks, old_groups):
++    local, favorite = state['local'], state['favorite']
++    local['locked'] = sorted(locks)
++    local['managed'] = True
++    changes = local.setdefault('values', {})
++    changes.update(fields)
++    if favorite:
++        favorite.update(fields)
++        favorite.update(name=name, aliases=_encode(aliases))
++        for k in locks:
++            changes[k] = favorite.get(k)
++        _store(conn, name, favorite)
++    _set_group(conn, name, aliases, old_groups)
++    _write_meta(conn, _CARD + name, local)
++
++
++def edit(req):
++    name, primary = _name(req.name), _name(req.primary if req.primary is not None else req.name)
++    fields = {k: _field(k, v) for k, v in req.fields.items()}
++    with _session(True) as conn:
++        state = _state(conn, name)
++        _check(_revision(state), req.revision)
++        locks = set(req.locked if req.locked is not None else state['local'].get('locked', []))
++        if locks.difference(FIELDS):
++            raise CardError('invalid', 'locked')
++        aliases = _aliases(state) if req.aliases is None else [_name(n) for n in req.aliases]
++        aliases = list(dict.fromkeys(n for n in [*aliases, name] if n != primary))
++        if len(aliases) > 120:
++            raise CardError('invalid', 'aliases')
++        old = state['group']
++        allowed = {name, *_names(old)}
++        _check_names(conn, [primary, *aliases], allowed)
++        if primary != name:
++            if (conn.execute('SELECT 1 FROM actresses WHERE name=?', (primary,)).fetchone()
++                    or _meta(conn, _CARD + primary) or
++                    (primary not in allowed and conn.execute(
++                        'SELECT 1 FROM videos, json_each(videos.actresses) j WHERE j.value=? LIMIT 1',
++                        (primary,)).fetchone())):
++                raise CardError('alias_conflict', primary, 409)
++            if state['favorite']:
++                state['local'].setdefault('photo', name)
++                _store(conn, name, None)
++            _write_meta(conn, _CARD + name, None)
++        _save_card(conn, state, primary, aliases, fields, locks, [old])
++    return info(primary)
++
++
++def _works(conn, names):
++    markers = ','.join('?' for _ in names)
++    rows = conn.execute('SELECT DISTINCT v.path, v.number FROM videos v, json_each(v.actresses) j '
++                        f'WHERE j.value IN ({markers})', tuple(names))
++    videos = [SimpleNamespace(path=r[0], number=r[1]) for r in rows]
++    groups = group_rows(videos, lambda v: uri_to_fs_path(v.path))
++    return {work_identity(g) for g in groups}
++
++
++def list_extras():
++    """Read overrides in one query, even for a large wall of actors."""
++    with _session() as conn:
++        return {key[len(_CARD):]: json.loads(value)
++                for key, value in conn.execute("SELECT key,value FROM app_meta WHERE key GLOB ?", (_CARD + '*',))}
++
++
++def clear_grade(conn, name):
++    # Unstarring a person should not erase their manual profile or locks.
++    key = _CARD + name
++    local = _meta(conn, key)
++    if 'grade' in local:
++        del local['grade']
++        _write_meta(conn, key, local)
++
++
++def grade(name, tier):
++    name = _name(name)
++    value = FAVORITE_TIERS.get(tier)
++    if not value:
++        raise CardError('invalid', 'tier')
++    with _session(True) as conn:
++        state = _state(conn, name)
++        if not state['favorite']:
++            raise CardError('missing', status=404)
++        _write_meta(conn, _CARD + name, {**state['local'], 'grade': value})
++    return dict(success=True, grade=value)
++
++
++def choices():
++    with _session() as conn:
++        names = {row[0] for row in conn.execute('SELECT name FROM actresses')}
++        mapping = {}
++        for group in conn.execute('SELECT primary_name,aliases FROM actress_aliases'):
++            members = _names(group)
++            shown = next((n for n in members if n in names), members[0])
++            for n in members:
++                mapping[n] = shown
++        for (n,) in conn.execute('SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j '
++                                 "WHERE j.type='text' AND j.value != ''"):
++            names.add(mapping.get(n, n))
++        return dict(success=True, names=sorted(names))
++
++
++def _preview(conn, name, other):
++    if name == other:
++        raise CardError('same', status=409)
++    sides = [_state(conn, n) for n in (name, other)]
++    cards, works = [], []
++    for side in sides:
++        c = _card(side)
++        rows = _works(conn, [side['name'], *c['aliases']])
++        if not rows and not side['favorite'] and not side['local']:
++            raise CardError('missing', status=404)
++        cards.append(dict(c, count=len(rows)))
++        works.append(rows)
++    # The preview binds both identities and their affected works. Swapping
++    # which card wins does not invalidate an otherwise unchanged comparison.
++    revision = _revision({s['name']: [s, sorted(w)] for s, w in zip(sides, works)})
++    return sides, dict(success=True, keep=cards[0], other=cards[1],
++                       affected=len(works[0] | works[1]), revision=revision)
++
++
++def preview(name, other):
++    with _session() as conn:
++        return _preview(conn, _name(name), _name(other))[1]
++
++
++def merge(req):
++    name, other = _name(req.name), _name(req.other)
++    with _session(True) as conn:
++        (keep, drop), check = _preview(conn, name, other)
++        _check(check['revision'], req.revision)
++        before = _encode([keep, drop])
++        a, b = check['keep'], check['other']
++        aliases = list(dict.fromkeys(n for n in [*a['aliases'], other, *b['aliases']] if n != name))
++        groups = [keep['group'], drop['group']]
++        owners = {name, other, *[g['primary_name'] for g in groups if g]}
++        _check_names(conn, aliases, owners)
++        fields, locks = {}, set(a['locked'])
++        for key in FIELDS:
++            value = a['fields'][key]
++            if not value and key not in locks:
++                value = b['fields'][key]
++                if key in b['locked']:
++                    locks.add(key)
++            fields[key] = value
++        if keep['favorite'] or drop['favorite']:
++            keep['local']['grade'] = strongest_rating(
++                side['local'].get('grade', 1) for side in (keep, drop) if side['favorite'])
++        if drop['favorite'] and (not keep['favorite'] or not keep['favorite']['photo_source']):
++            keep['local'].setdefault('photo', drop['local'].get('photo', other))
++        if not keep['favorite']:
++            keep['favorite'] = drop['favorite']
++        _store(conn, other, None)
++        _write_meta(conn, _CARD + other, None)
++        _save_card(conn, keep, name, aliases, fields, locks, groups)
++        _write_meta(conn, _UNDO + name, dict(other=other, before=json.loads(before),
++                                              after=_revision(_state(conn, name))))
++    return info(name)
++
++
++def undo(req):
++    name = _name(req.name)
++    with _session(True) as conn:
++        saved = _meta(conn, _UNDO + name)
++        if not saved:
++            raise CardError('missing', status=404)
++        state = _state(conn, name)
++        _check(_revision(state), req.revision)
++        _check(saved['after'], req.revision)
++        keep, drop = saved['before']
++        other = _state(conn, drop['name'])
++        if other['favorite'] or other['local']:
++            raise CardError('stale', status=409)
++        conn.execute('DELETE FROM actress_aliases WHERE primary_name=?', (name,))
++        for original in (keep, drop):
++            n = original['name']
++            _store(conn, n, original['favorite'])
++            _write_meta(conn, _CARD + n, original['local'])
++            g = original['group']
++            if g:
++                conn.execute('INSERT OR REPLACE INTO actress_aliases'
++                             '(primary_name,aliases,source,created_at,updated_at) VALUES (?,?,?,?,?)',
++                             (g['primary_name'], g['aliases'], g['source'], g['created_at'], g['updated_at']))
++        _write_meta(conn, _UNDO + name, None)
++    return info(name)
+--- /dev/null
 +++ b/core/mobile_download.py
-@@ -0,0 +1,1276 @@
+@@ -0,0 +1,1330 @@
 +"""Phone-only direct video queue. Called by the native bridge, never by HTTP.
 +
 +Workers transfer into a non-scannable sibling or an app-private checkpoint
@@ -691,7 +1071,7 @@
 +from core.video_extensions import SAFE_PROXY_EXTENSIONS
 +from core.mobile_transfer import (
 +    DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
-+    resumed_ranges, settings, split_ranges,
++    TransferEstimate, resumed_ranges, settings, split_ranges,
 +)
 +
 +_CHUNK = 256 * 1024
@@ -902,6 +1282,25 @@
 +        android_storage.rename(str(part), str(target))
 +
 +
++def _download_meta(raw) -> dict:
++    """Keep only the fields approved for this download, including on resume."""
++    if not isinstance(raw, dict):
++        return {}
++    meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
++            'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
++    # Previous clients always sent genre, even if the user never chose tags.
++    # Only the explicit list can opt a download in to importing search tags.
++    selected = raw.get('import_tags')
++    if isinstance(selected, list):
++        tags = {}
++        for value in selected:
++            if isinstance(value, str) and (tag := value.strip()[:500]):
++                tags.setdefault(tag.lower(), tag)
++        if tags:
++            meta['import_tags'] = list(tags.values())
++    return meta
++
++
 +def _index(path: Path, meta: dict):
 +    """Insert just the finished file. Do not trigger a full scan or a scrape."""
 +    from core.database import Video, VideoRepository, get_db_path
@@ -918,11 +1317,18 @@
 +        row.num = meta['number']
 +    if meta.get('title') and row.title == path.stem:
 +        row.title = meta['title']
-+    for field in ('maker', 'actor', 'genre', 'director', 'date', 'label', 'series'):
++    for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
 +        if meta.get(field) and not getattr(row, field):
 +            setattr(row, field, meta[field])
 +    repo = VideoRepository(get_db_path())
 +    candidate = Video.from_video_info(row)
++    if meta.get('import_tags'):
++        from core.cover_attributes import effective_tags
++        from core.nfo_utils import find_sidecar_nfos
++        # Preserve local NFO tags. Filename attributes alone (4K, VR, etc.)
++        # should coexist with an explicitly requested set of search tags.
++        if not candidate.tags or not find_sidecar_nfos(path):
++            candidate.tags = effective_tags(path.name, meta['import_tags'])
 +    repo.insert_if_ignore(candidate)
 +    return row.path
 +
@@ -1011,6 +1417,9 @@
 +        self.server_port = server_port
 +        self.lock = threading.RLock()
 +        self.workers = {}
++        self.estimates = {}
++        # Progress for the screen only. Never persist a resume cursor before fsync.
++        self.live_segments = {}
 +        self.settings = DEFAULTS.copy()
 +        self.preferred_format = 'mp4'
 +        self.closed = False
@@ -1033,7 +1442,9 @@
 +                if item.get('mux_id') and not re.fullmatch('[0-9a-f]{32}', item['mux_id']):
 +                    continue
 +                item['hls_format'] = mobile_remux.preference(item.get('hls_format', 'auto'))
-+                item.update(mux_progress=None, mux_eta=None, inline_mux=False)
++                item['meta'] = _download_meta(item.get('meta'))
++                item.pop('mux_eta', None)
++                item.update(mux_progress=None, inline_mux=False)
 +                if item['state'] in _ACTIVE:
 +                    item['state'] = 'unindexed' if item['state'] == 'indexing' else 'paused'
 +                item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
@@ -1054,6 +1465,21 @@
 +            os.fsync(fp.fileno())
 +        os.replace(stage, self.journal)
 +
++    def _remaining(self, row, init, now, parts_done):
++        key = row['id']
++        if (row['state'] != 'running' or row.get('mux_progress') is not None
++                or row.get('publishing') or row.get('retry_until', 0) > now):
++            self.estimates.pop(key, None)
++            return None
++        if row.get('segments_total'):
++            done, total = parts_done, row['segments_total'] - init
++        else:
++            done, total = row['received'], row['total']
++        if key not in self.estimates:
++            self.estimates[key] = TransferEstimate()
++        return self.estimates[key].remaining(
++            done, total, now, (total, row.get('retries', 0), row.get('hls_id')))
++
 +    def _public(self):
 +        fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
 +                  'speed', 'ext', 'resumable')
@@ -1063,6 +1489,9 @@
 +            # The journal counts all writes, including fMP4 initialization.
 +            # Preview and queue count only media segments (EXTINF entries).
 +            init = int(total > 0 and (row.get('hls_ext') or row['ext']) == '.mp4')
++            saved = row.get('segments_done', 0)
++            live = self.live_segments.get(row['id'], saved) if row['state'] == 'running' else saved
++            parts_done = max(0, live - init)
 +            items.append(dict(
 +                {key: row[key] for key in fields}, path=row.get('path', ''),
 +                folder_name=row.get('folder_name',row['name']),
@@ -1071,14 +1500,15 @@
 +                retry_seconds=max(0, math.ceil(row.get('retry_until', 0)-time.monotonic())),
 +                thread_limit=row.get('thread_limit', 0),
 +                hls=_is_hls(row), hls_format=row.get('hls_format', 'auto'),
-+                mux_eta=row.get('mux_eta'), inline_mux=row.get('inline_mux', False),
++                download_eta=self._remaining(row, init, time.monotonic(), parts_done),
++                inline_mux=row.get('inline_mux', False),
 +                private_stage=bool(row.get('private_stage')),
 +                space_required=row.get('space_required', 0), space_free=row.get('space_free', 0),
 +                source_ext=row.get('hls_ext', ''), mux_progress=row.get('mux_progress'),
 +                local_ready=(row['state'] in ('failed', 'paused') and _complete_hls(row)
 +                             and row.get('error') != 'changed' and not row.get('publishing')),
 +                cipher=row.get('cipher', '') if row.get('error') == 'protected' else '',
-+                segments_done=max(0, row.get('segments_done', 0) - init),
++                segments_done=parts_done,
 +                segments_total=total - init,
 +            ))
 +        return items
@@ -1110,9 +1540,7 @@
 +            name = safe_stem(args['name'])
 +            folder = _folder(self.config(), root, name)
 +            _check_collision(folder)
-+            raw = args.get('meta', {})
-+            meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
-+                    'genre', 'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
++            meta = _download_meta(args.get('meta'))
 +        with self.lock:
 +            if op == 'list':
 +                return self._reply()
@@ -1209,7 +1637,7 @@
 +                continue
 +            item.update(state='running', connections=0, retries=0, retry_until=0,
 +                        thread_limit=self.settings['threads'], network_reason='',
-+                        inline_mux=False, mux_eta=None, space_required=0, space_free=0)
++                        inline_mux=False, space_required=0, space_free=0)
 +            worker = threading.Thread(target=self._run, args=(item, self.settings['threads']),
 +                                      name='oa-download', daemon=True)
 +            self.workers[item['id']] = worker
@@ -1269,7 +1697,8 @@
 +            code = 'io'
 +        with self.lock:
 +            self.workers.pop(item['id'], None)
-+            item.update(speed=0, connections=0, mux_progress=None, mux_eta=None, inline_mux=False,
++            self.estimates.pop(item['id'], None)
++            item.update(speed=0, connections=0, mux_progress=None, inline_mux=False,
 +                        retry_until=0, thread_limit=0)
 +            if item.get('hls_id') and item['state'] in ('running', 'pausing'):
 +                item['received'] = item['hls_size']
@@ -1347,13 +1776,10 @@
 +            raise DownloadError('space')
 +
 +    def _mux_progress(self, item):
-+        timer = mobile_remux.Remaining(time.monotonic())
 +        def progress(percent):
 +            self._check(item)
-+            now = time.monotonic()
 +            with self.lock:
-+                item.update(mux_progress=min(99, max(0, int(percent))),
-+                            mux_eta=timer.estimate(percent, now), inline_mux=False,
++                item.update(mux_progress=min(99, max(0, int(percent))), inline_mux=False,
 +                            speed=0, connections=0)
 +        return progress
 +
@@ -1681,9 +2107,13 @@
 +                started = last_report = time.monotonic()
 +                mobile_http_diagnostics.pipeline('start', item)
 +
++                completed_here = completed
 +                def commit(size):
-+                    nonlocal checked, last_report
++                    nonlocal checked, last_report, completed_here
 +                    now = time.monotonic()
++                    completed_here += 1
++                    with self.lock:
++                        self.live_segments[item['id']] = completed_here
 +                    if now - last_report >= 30:
 +                        mobile_http_diagnostics.pipeline('progress', item, started)
 +                        last_report = now
@@ -1694,7 +2124,11 @@
 +                        checked = size
 +                    if mux is not None:
 +                        mux.commit(size)
-+                mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
++                try:
++                    mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
++                finally:
++                    with self.lock:
++                        self.live_segments.pop(item['id'], None)
 +                mobile_http_diagnostics.pipeline('received', item, started)
 +
 +            if planned['private_stage'] and source == '.ts' and target == '.mp4':
@@ -1745,7 +2179,7 @@
 +                    dst.close()
 +                    _delete_part(dest)
 +                with self.lock:
-+                    item.update(inline_mux=False, mux_progress=None, mux_eta=None)
++                    item.update(inline_mux=False, mux_progress=None)
 +                    if not keep:
 +                        item.pop('mux_id', None)
 +
@@ -4781,12 +5215,11 @@
 +        yield {"type": "done", **counts, "items": pending}
 --- /dev/null
 +++ b/core/mobile_remux.py
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,141 @@
 +"""Lossless on-device HLS remuxing, confined to two borrowed file descriptors."""
 +from __future__ import annotations
 +
 +import ctypes
-+import math
 +import os
 +import threading
 +from functools import lru_cache
@@ -4797,23 +5230,6 @@
 +_CONTAINERS = {'.ts': 1, '.mp4': 2, '.mkv': 3}
 +_PROGRESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 +_READY = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)
-+
-+
-+class Remaining:
-+    """Elapsed-time estimate. Hide stale numbers on a stalled volume."""
-+    def __init__(self, start):
-+        self.start = self.changed = start
-+        self.last = 0
-+
-+    def estimate(self, percent, now):
-+        if percent >= 100:
-+            return 0
-+        if percent > self.last:
-+            self.last, self.changed = percent, now
-+        elapsed = now-self.start
-+        if percent <= 0 or elapsed < 1 or now-self.changed > 30:
-+            return None
-+        return max(1, math.ceil(elapsed * (100-percent) / percent))
 +
 +
 +def preference(value):
@@ -5105,11 +5521,98 @@
 +    data = _read(track)
 +    return _webvtt(_decode(data, track.tail)) if data else None
 --- /dev/null
++++ b/core/mobile_tags.py
+@@ -0,0 +1,83 @@
++"""Local presentation filter. Never project hidden lists back to storage."""
++import json
++import unicodedata
++from contextlib import closing
++from pathlib import Path
++
++from core.database import get_connection, init_db
++from core.database.version_tracker import bump_showcase_revision
++
++_KEY = 'mobile.hidden_tags'
++
++
++def tag_key(value):
++    return unicodedata.normalize('NFKC', value).strip().casefold()
++
++
++def _entries(conn):
++    row = conn.execute('SELECT value FROM app_meta WHERE key=?', (_KEY,)).fetchone()
++    return json.loads(row[0]) if row else []
++
++
++def _expand(conn, entries):
++    result = {tag_key(t) for t in entries}
++    if result:
++        groups = []
++        for name, aliases in conn.execute('SELECT primary_name,aliases FROM tag_aliases'):
++            try:
++                group = {tag_key(v) for v in [name, *json.loads(aliases)] if isinstance(v, str)}
++            except (TypeError, ValueError):
++                continue
++            groups.append(group)
++        # Unicode folding can connect two distinct alias groups.
++        while groups:
++            kept = [g for g in groups if g.isdisjoint(result)]
++            if len(kept) == len(groups):
++                break
++            for g in groups:
++                if not g.isdisjoint(result):
++                    result.update(g)
++            groups = kept
++    return result
++
++
++def hidden_tags(db_path):
++    if not db_path or not Path(db_path).is_file():
++        return frozenset()
++    with closing(get_connection(db_path)) as conn:
++        return _expand(conn, _entries(conn))
++
++
++def visible(values, hidden):
++    if not hidden:
++        return values
++    return [v for v in values if not isinstance(v, str) or tag_key(v) not in hidden]
++
++
++def tag_preferences(db_path, add=(), remove=()):
++    if (len(add) + len(remove) > 500 or
++            any(not t.strip() or len(t.strip()) > 120 or any(c in t for c in '\r\n\x00')
++                for t in (*add, *remove))):
++        raise ValueError('invalid_tag')
++    init_db(db_path)
++    with closing(get_connection(db_path)) as conn, conn:
++        if add or remove:
++            conn.execute('BEGIN IMMEDIATE')
++        before = _entries(conn)
++        entries = {tag_key(t): t for t in before}
++        for t in add:
++            entries.setdefault(tag_key(t), t.strip())
++        for t in remove:
++            entries.pop(tag_key(t), None)
++        after = list(entries.values())
++        if before != after:
++            conn.execute('INSERT OR REPLACE INTO app_meta(key,value) VALUES (?,?)',
++                         (_KEY, json.dumps(after, ensure_ascii=False)))
++        effective = sorted(_expand(conn, after))
++    if before != after:
++        from core.similar import canonicalize
++        from core.similar.ranker_cache import SimilarRankerCache
++        bump_showcase_revision()
++        canonicalize._invalidate_cache()
++        SimilarRankerCache.invalidate()
++    return dict(success=True, entries=after, effective=effective)
+--- /dev/null
 +++ b/core/mobile_transfer.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,245 @@
 +"""Bounded direct file transfers. No network clients or device paths are stored here."""
 +from __future__ import annotations
 +
++import math
 +import os
 +import threading
 +import time
@@ -5182,13 +5685,42 @@
 +
 +def settings(raw):
 +    result = {}
-+    for key, (low, high) in (('max_files', (1, 4)), ('threads', (1, 8)),
++    for key, (low, high) in (('max_files', (1, 6)), ('threads', (1, 16)),
 +                             ('limit_kib', (0, 1024 * 1024))):
 +        value = raw.get(key)
 +        if type(value) is not int or not low <= value <= high:
 +            raise DownloadError('settings')
 +        result[key] = value
 +    return result
++
++
++class TransferEstimate:
++    """Recent progress on the current connection, in bytes or media segments.
++
++    Queue observers sample the actual transfer. No absolute clocks, estimates
++    or partial HLS writes go into the restart journal.
++    """
++    def __init__(self):
++        self.points = deque(maxlen=80)
++        self.epoch = None
++
++    def remaining(self, done, total, now, epoch):
++        if total <= 0 or done >= total:
++            self.points.clear()
++            return None
++        if self.epoch != epoch or (self.points and (
++                done < self.points[-1][1] or now - self.points[-1][0] > 18)):
++            self.points.clear()
++        self.epoch = epoch
++        if not self.points or (done > self.points[-1][1] and now - self.points[-1][0] >= .4):
++            self.points.append((now, done))
++        while len(self.points) > 2 and now - self.points[1][0] > 30:
++            self.points.popleft()
++        start, baseline = self.points[0]
++        elapsed = now - start
++        if done <= baseline or elapsed < 1.5:
++            return None
++        return max(1, math.ceil((total - done) * elapsed / (done - baseline)))
 +
 +
 +class Bandwidth:
@@ -5364,7 +5896,7 @@
 +        return getattr(self.lead, 'playable_indices', range(len(self.members)))
 +
 +
-+def _identity(group):
++def work_identity(group):
 +    row = group.members[0]
 +    return _key(row.path, row.number or '')
 +
@@ -5475,7 +6007,7 @@
 +def group_works(groups, facts, choices, quality='', accept=None):
 +    by_number = {}
 +    for group in groups:
-+        variants = by_number.setdefault(_identity(group), [])
++        variants = by_number.setdefault(work_identity(group), [])
 +        if len(group.members) == 1:
 +            variants.append(group)
 +        else:
@@ -5933,7 +6465,30 @@
          return self._columns_cache
  
      def save(self, actress: Actress) -> None:
-@@ -264,7 +268,7 @@
+@@ -138,7 +142,11 @@
+         cursor = conn.cursor()
+ 
+         try:
++            from core.mobile_actor_cards import local_values
++            cursor.execute("BEGIN IMMEDIATE")
++            creating = not cursor.execute('SELECT 1 FROM actresses WHERE name=?', (actress.name,)).fetchone()
+             actress_dict = actress.to_dict()
++            actress_dict.update(local_values(conn, actress.name, creating=creating))
+             actress_dict.pop('created_at', None)
+             actress_dict.pop('updated_at', None)
+ 
+@@ -249,6 +257,10 @@
+         conn = self._get_connection()
+         cursor = conn.cursor()
+         try:
++            from core.mobile_actor_cards import local_values
++            cursor.execute("BEGIN IMMEDIATE")
++            locked = local_values(conn, name)
++            values = [locked.get(key, value) for key, value in zip(columns, values)]
+             cursor.execute(sql, values + [name])
+             conn.commit()
+             return cursor.rowcount > 0
+@@ -264,7 +276,7 @@
              cursor.execute("SELECT * FROM actresses WHERE name = ?", (name,))
              row = cursor.fetchone()
              if row:
@@ -5942,7 +6497,23 @@
              return None
          finally:
              conn.close()
-@@ -293,7 +297,8 @@
+@@ -279,9 +291,13 @@
+         cursor = conn.cursor()
+ 
+         try:
++            from core.mobile_actor_cards import clear_grade
+             cursor.execute("DELETE FROM actresses WHERE name = ?", (name,))
+-            conn.commit()
+-            return cursor.rowcount > 0
++            removed = cursor.rowcount > 0
++            if removed:
++                clear_grade(conn, name)
++            conn.commit()
++            return removed
+         finally:
+             conn.close()
+ 
+@@ -293,7 +309,8 @@
          try:
              cursor.execute("SELECT * FROM actresses ORDER BY name")
              rows = cursor.fetchall()
@@ -5952,7 +6523,7 @@
          finally:
              conn.close()
  
-@@ -334,6 +339,27 @@
+@@ -334,6 +351,27 @@
      def count_videos_for_actress(self, name: str) -> int:
          """Count videos featuring this actress (backward-compatible single-name wrapper)."""
          return self.count_videos_for_actress_names({name})
@@ -6490,8 +7061,12 @@
  
  
  @dataclass
-@@ -50,6 +88,7 @@
-     # set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入（CD-123-1/3/4）
+@@ -47,9 +85,10 @@
+     crop_mode: str = 'auto'
+     focal_attempted_at: Optional[str] = None  # NULL=從未偵測過；非 NULL=偵測跑過（Codex PR#105 P2）
+     user_rating: int = 0  # 精選標記（spec-123）；判準恆為 > 0，只由 set_user_rating()/
+-    # set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入（CD-123-1/3/4）
++    # set_user_rating_bulk() 與 repath() 分支 3 的最高等級合併寫入（CD-123-1/3/4）
      created_at: Optional[datetime] = None
      updated_at: Optional[datetime] = None
 +    nfo_user_tags_mtime: Optional[float] = None
@@ -6643,7 +7218,7 @@
  
  
  # preserve-on-conflict 欄位集合（CD-98a-6）：比照 path — 首次 INSERT 帶 dataclass 預設值，
-@@ -190,6 +276,90 @@
+@@ -190,6 +276,112 @@
  )
  
  
@@ -6731,10 +7306,32 @@
 +    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 +
 +
++# Keep the original on-disk favorite value (1) as gold. Lower positive
++# numbers are stronger. Zero is always outside the range, including "≤".
++FAVORITE_TIERS = {"none": 0, "gold": 1, "silver": 2, "bronze": 3}
++
++
++def strongest_rating(values):
++    return min((v for v in values if v and v > 0), default=0)
++
++
++def matches_rating(value, tier, op="eq"):
++    if not tier:
++        return True
++    if not value:
++        return False
++    target = FAVORITE_TIERS[tier]
++    if op == "gte":
++        return value <= target
++    if op == "lte":
++        return value >= target
++    return value == target
++
++
  class VideoRepository:
      """影片資料存取層"""
  
-@@ -201,16 +371,19 @@
+@@ -201,16 +393,19 @@
          """取得資料庫連線"""
          return connection.get_connection(self.db_path)
  
@@ -6758,7 +7355,7 @@
          return self._columns_cache
  
      def upsert(self, video: Video) -> int:
-@@ -364,270 +537,453 @@
+@@ -364,270 +559,453 @@
              self.upsert(video)
              return
  
@@ -6912,7 +7509,7 @@
 +
 +            old_ur = old_row.user_rating if old_row else 0
 +            new_ur = new_row.user_rating if new_row else 0
-+            merged_rating = max(old_ur, new_ur)
++            merged_rating = strongest_rating((old_ur, new_ur))
 +            merged_output_dir = (
 +                video.output_dir
 +                or (new_row.output_dir if new_row and new_row.output_dir else '')
@@ -7462,7 +8059,7 @@
  
          Returns:
              Tuple[int, int]: (inserted, updated)
-@@ -639,11 +995,17 @@
+@@ -639,11 +1017,17 @@
          cursor = conn.cursor()
  
          try:
@@ -7484,7 +8081,7 @@
  
              inserted = 0
              updated = 0
-@@ -655,8 +1017,11 @@
+@@ -655,8 +1039,11 @@
                  video_dict.pop('updated_at', None)
                  video_dict.pop('user_rating', None)  # CD-123-3：只由 set_user_rating() 寫入，排除在動態欄位外
  
@@ -7497,7 +8094,7 @@
                  update_parts = []
                  for col in columns:
                      if col == 'path':
-@@ -671,9 +1036,23 @@
+@@ -671,9 +1058,23 @@
                          elif col == 'focal_attempted_at':
                              update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
                      elif col == 'user_tags':
@@ -7523,7 +8120,7 @@
                          )
                      elif col == 'output_dir':
                          # output_dir = '' 時視同「不更新」，保留 DB 現有值（TASK-89a-T1，須與 upsert() 對稱）
-@@ -697,7 +1076,14 @@
+@@ -697,7 +1098,14 @@
                          updated_at = CURRENT_TIMESTAMP
                  """
  
@@ -7539,7 +8136,7 @@
  
                  if video.path in existing_paths:
                      updated += 1
-@@ -717,6 +1103,20 @@
+@@ -717,6 +1125,20 @@
          finally:
              conn.close()
  
@@ -7560,7 +8157,7 @@
      def get_by_path(self, path: str) -> Optional[Video]:
          """根據 path 查詢"""
          conn = self._get_connection()
-@@ -726,8 +1126,30 @@
+@@ -726,8 +1148,30 @@
              cursor.execute("SELECT * FROM videos WHERE path = ?", (path,))
              row = cursor.fetchone()
              if row:
@@ -7592,7 +8189,7 @@
          finally:
              conn.close()
  
-@@ -824,6 +1246,16 @@
+@@ -824,6 +1268,16 @@
          finally:
              conn.close()
  
@@ -7609,7 +8206,7 @@
      def get_all(self) -> List[Video]:
          """取得所有影片"""
          conn = self._get_connection()
-@@ -832,7 +1264,188 @@
+@@ -832,7 +1286,188 @@
          try:
              cursor.execute("SELECT * FROM videos ORDER BY id")
              rows = cursor.fetchall()
@@ -7799,7 +8396,7 @@
          finally:
              conn.close()
  
-@@ -850,8 +1463,8 @@
+@@ -850,8 +1485,8 @@
          finally:
              conn.close()
  
@@ -7810,7 +8407,7 @@
  
          sample_count（TASK-118b-T9）：合法 JSON list → 實際張數。空字串／NULL／
          損毀 JSON／非 list 的合法 JSON 這四種壞值一律回傳哨兵值
-@@ -859,15 +1472,45 @@
+@@ -859,15 +1494,45 @@
          裁決④：壞資料要 fail-safe 成「需要重掃」，不得讓單筆壞資料中止整個
          SELECT／整次掃描）。真實檔案系統算出來的張數恆為 >= 0，-1 必定與任何
          真實張數不相等，呼叫端的比對式因此自然觸發重掃，不需要額外的例外分支。
@@ -7863,7 +8460,7 @@
                  sample_count = _SAMPLE_COUNT_UNKNOWN
                  if sample_images_raw:
                      try:
-@@ -876,7 +1519,22 @@
+@@ -876,7 +1541,22 @@
                              sample_count = len(parsed)
                      except (json.JSONDecodeError, TypeError):
                          pass
@@ -7887,7 +8484,7 @@
              return result
          finally:
              conn.close()
-@@ -885,7 +1543,7 @@
+@@ -885,7 +1565,7 @@
          """取得 {path: scrape_attempted_at} 索引，供 T3 `_should_skip` 冷啟動判斷用（TASK-89b-T1）。
  
          Additive read-only method。回傳的是 {path: int}——**不是** get_mtime_index() 的
@@ -7896,7 +8493,7 @@
          含 scrape_attempted_at == 0 的 row（不過濾）——呼叫端用 `.get(path, 0) > 0`
          統一判斷「從未試過」（key 不存在或值為 0 皆視為未試過）。
          """
-@@ -912,9 +1570,15 @@
+@@ -912,9 +1592,15 @@
          cursor = conn.cursor()
  
          try:
@@ -7915,7 +8512,7 @@
              conn.commit()
  
              # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
-@@ -988,7 +1652,7 @@
+@@ -988,7 +1674,7 @@
              cursor.execute("SELECT * FROM videos WHERE id = ?", (video_id,))
              row = cursor.fetchone()
              if row:
@@ -7924,7 +8521,7 @@
              return None
          finally:
              conn.close()
-@@ -1008,7 +1672,7 @@
+@@ -1008,7 +1694,7 @@
              )
              row = cursor.fetchone()
              if row:
@@ -7933,7 +8530,7 @@
              return None
          finally:
              conn.close()
-@@ -1034,18 +1698,22 @@
+@@ -1034,18 +1720,22 @@
              upper_to_original = {n.upper(): n for n in numbers}
              upper_numbers = list(upper_to_original.keys())
  
@@ -7964,7 +8561,7 @@
                  if video.number:
                      # 找到原始輸入的 key
                      original_key = upper_to_original.get(video.number.upper())
-@@ -1109,7 +1777,8 @@
+@@ -1109,7 +1799,8 @@
                  (actress_name,)
              )
              rows = cursor.fetchall()
@@ -7974,7 +8571,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress json_each failed for %r (returning [])",
-@@ -1136,17 +1805,23 @@
+@@ -1136,17 +1827,23 @@
          if not names:
              return []
  
@@ -8009,7 +8606,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress_names json_each failed for %d names (returning [])",
-@@ -1156,25 +1831,151 @@
+@@ -1156,25 +1853,151 @@
          finally:
              conn.close()
  
@@ -8165,7 +8762,7 @@
          finally:
              conn.close()
  
-@@ -1193,6 +1994,20 @@
+@@ -1193,6 +2016,20 @@
              cursor.execute(
                  "UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, updated_at = CURRENT_TIMESTAMP WHERE path = ?",
                  (title, original_title, nfo_mtime, path)
@@ -8186,7 +8783,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1289,6 +2104,60 @@
+@@ -1289,6 +2126,60 @@
          finally:
              conn.close()
  
@@ -8247,7 +8844,7 @@
      def set_output_dir_if_empty(self, path: str, output_dir: str) -> bool:
          """安全設定 output_dir 欄位，僅在既有值為空時寫入（P2-B parity closeout）。
  
-@@ -1343,7 +2212,13 @@
+@@ -1343,7 +2234,13 @@
          finally:
              conn.close()
  
@@ -8262,7 +8859,7 @@
          """安全更新 auto_focal 欄位（不碰其他欄位，CD-98a-6 mutator，鏡射 update_user_tags）。
  
          同時蓋章 focal_attempted_at = CURRENT_TIMESTAMP（單條 UPDATE 原子寫，Codex PR#105
-@@ -1383,13 +2258,57 @@
+@@ -1383,13 +2280,57 @@
          cursor = conn.cursor()
          try:
              cursor.execute(
@@ -8322,7 +8919,7 @@
          finally:
              conn.close()
  
-@@ -1459,8 +2378,26 @@
+@@ -1459,8 +2400,26 @@
          try:
              cursor.execute(
                  "UPDATE videos SET cover_path = ?, updated_at = CURRENT_TIMESTAMP "
@@ -8350,7 +8947,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1533,16 +2470,18 @@
+@@ -1533,16 +2492,18 @@
          folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
          """
          assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
@@ -8373,7 +8970,7 @@
              ).fetchone()
              return row[0] if row else 0
          finally:
-@@ -1552,21 +2491,23 @@
+@@ -1552,21 +2513,23 @@
          """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
          分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
          例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
@@ -8462,7 +9059,7 @@
                  "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",
 --- /dev/null
 +++ b/core/element_backfill.py
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,830 @@
 +"""Fill explicitly selected library fields from a single source per field."""
 +from collections import Counter
 +from contextlib import closing
@@ -8479,6 +9076,7 @@
 +from core.android_storage import AndroidStoragePermissionError
 +from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 +from core.config import get_configured_gallery_dirs
++from core.cover_attributes import effective_tags
 +from core.cover_layout import resolve_cover_target
 +from core.database import VideoRepository, get_connection
 +from core.element_sources import ELEMENTS
@@ -8490,7 +9088,7 @@
 +from core.multipart_group import VideoGroup, logical_video_groups
 +from core.nfo_locator import locate_nfo_for_video, managed_output_peers
 +from core.nfo_read import nfo_merged_tags
-+from core.nfo_updater import parse_nfo, replace_nfo_tags
++from core.nfo_updater import parse_nfo
 +from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
 +from core.plot_backfill import PlotBackfillCandidate, PlotTranslationBatch, candidate_number, clean_summary_text
 +from core.plot_writeback import fill_empty_nfo_plot
@@ -8630,7 +9228,7 @@
 +
 +
 +class _Movie:
-+    def __init__(self, repo, config, group, shared_folder, cancel, scanner):
++    def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False):
 +        self.repo = repo
 +        self.config = config
 +        self.group = group
@@ -8639,6 +9237,7 @@
 +        self.manager = config.get('scraper', {}).get('external_manager', 'off')
 +        self.shared_folder = shared_folder
 +        self.scanner = scanner
++        self.backfill_tags = backfill_tags
 +        self.cancel = cancel
 +        self.cards = {}
 +        self.sample_source = ''
@@ -8652,11 +9251,18 @@
 +    def _uri(self, file):
 +        return to_file_uri(str(file), self.mappings)
 +
-+    def require_value(self, row, element, card):
-+        if element == 'tags' and _tags(row.tags):
-+            return
-+        key, error = _FIELD_VALUES[element]
-+        _card_value(card, key, error)
++    def _content_tags(self, row, values):
++        """Keep the whole list unless this file accounts for every tag by itself."""
++        tags = _tags(values)
++        if not tags:
++            return []
++        video = uri_to_local_fs_path(row.path, self.mappings)
++        inferred = {t.lower() for t in effective_tags(Path(video).name, [])}
++        other = {t.lower() for t in tags} - inferred
++        # Look for an external subtitle only if it could change the decision.
++        if other == {'中文字幕'} and enricher._resolve_subtitle_and_tags(video, {})[0]:
++            return []
++        return tags if other else []
 +
 +    def paths(self, row, element, card, *, defer_output=False):
 +        video = Path(uri_to_local_fs_path(row.path, self.mappings))
@@ -8671,7 +9277,7 @@
 +            if row.output_dir:
 +                folder = Path(uri_to_local_fs_path(row.output_dir, self.mappings))
 +            else:
-+                self.require_value(row, element, card)
++                _card_value(card, *_FIELD_VALUES[element])
 +                meta = dict(number=self.number, title=row.title, actors=row.actresses,
 +                            maker=row.maker, date=row.release_date)
 +                folder, _ = _resolve_movie_dir(
@@ -8681,7 +9287,7 @@
 +            if not folder.resolve().is_relative_to(Path(output_root).resolve()):
 +                raise _FieldError('samples.error_output_root_missing')
 +            if row.output_dir and not defer_output and not folder.is_dir():
-+                self.require_value(row, element, card)
++                _card_value(card, *_FIELD_VALUES[element])
 +                ensure_directory(folder)
 +        else:
 +            if not video.is_file():
@@ -8705,11 +9311,15 @@
 +        if existing != nfo:
 +            write_bytes(nfo, existing.read_bytes())
 +            return
-+        # A new sidecar must survive a rescan without erasing cached metadata.
-+        # Seed solely from this row; never serialize the whole scraper card.
++        # A synopsis can create the NFO before the requested tag lookup. Keep
++        # that field empty until its own source succeeds, including on retry.
++        # For skipped fields keep the existing library values as before.
++        meta = enricher._video_to_meta(row)
++        if self.backfill_tags:
++            meta['tags'] = []
 +        asset_path = asset_path or nfo
 +        created = enricher._write_nfo(
-+            str(nfo), self.number, enricher._video_to_meta(row), write_nfo=True,
++            str(nfo), self.number, meta, write_nfo=True,
 +            overwrite_existing=False, has_subtitle=False, user_tags=row.user_tags or [],
 +            external_manager=self.manager, has_poster=asset_path.with_name(asset_path.stem + '-poster.jpg').is_file(),
 +            has_fanart=asset_path.with_name(asset_path.stem + '-fanart.jpg').is_file(),
@@ -8754,21 +9364,24 @@
 +            self.sync_mtime(row, nfo)
 +            return changed
 +
-+        disk_tags = _tags(nfo_merged_tags(root)) if root is not None else []
-+        cached = _tags(row.tags)
-+        if disk_tags and cached:
-+            if nfo in self.updated_tag_nfos:
-+                self.sync_mtime(row, nfo)
-+            return False
-+        tags = disk_tags or cached or _card_value(card, 'tags', 'scanner.tag_source_no_tags')
++        disk_tags = self._content_tags(row, nfo_merged_tags(root)) if root is not None else []
 +        if not disk_tags:
-+            self.ensure_nfo(row, nfo)
-+            if not replace_nfo_tags(str(nfo), tags):
-+                raise _FieldError('scanner.tag_source_nfo_failed')
-+            self.updated_tag_nfos.add(nfo)
++            # A database-only tag may be left over from a search download.
++            # Publish the selected source and its index together, or neither.
++            from core.element_rescrape import publish_field
++            value = _card_value(card, *_FIELD_VALUES['tags'])
++            return publish_field(self, row, 'tags', value, card, nfo, None, backfill=True)
++        # When parts share a sidecar, the first part just published the
++        # selected source. Bring every other part's stale index up to date.
++        if nfo not in self.updated_tag_nfos and self._content_tags(row, row.tags):
++            return False
++        # Restore an incomplete index from an already tagged NFO without
++        # rewriting that NFO or attributing the local values to the provider.
++        video = uri_to_local_fs_path(row.path, self.mappings)
++        _, tags = enricher._resolve_subtitle_and_tags(video, {'tags': disk_tags})
 +        if row.tags != tags and not self.repo.update_tags_if_changed(row.path, tags):
 +            raise _FieldError('scanner.tag_source_db_failed')
-+        self.sync_mtime(row, existing if disk_tags else nfo)
++        self.sync_mtime(row, existing)
 +        return True
 +
 +    def has_other_movies(self, folder):
@@ -8989,7 +9602,7 @@
 +        """Read-only preflight. apply() will recheck the live state before any write."""
 +        with _WRITE_LOCK:
 +            row = self.repo.get_by_path(path)
-+            if not row or (element == 'tags' and _tags(row.tags)):
++            if not row:
 +                return False
 +            if element == 'cover' and self._has_indexed_cover(row):
 +                return False
@@ -9007,7 +9620,7 @@
 +                return True
 +            if element == 'plot':
 +                return not (root.findtext('plot') or '').strip()
-+            return not _tags(nfo_merged_tags(root))
++            return not self._content_tags(row, nfo_merged_tags(root))
 +
 +    def apply(self, element, path, card):
 +        with _WRITE_LOCK:
@@ -9023,10 +9636,7 @@
 +                # The allocator selected an unused directory. Publish its first
 +                # asset and the binding together, including partial sample sets.
 +                from core.element_rescrape import publish_field
-+                if element == 'tags' and _tags(row.tags):
-+                    value = _tags(row.tags)
-+                else:
-+                    value = _card_value(card, *_FIELD_VALUES[element])
++                value = _card_value(card, *_FIELD_VALUES[element])
 +                return publish_field(self, row, element, value, card, nfo,
 +                                     to_file_uri(str(nfo.parent), self.mappings), backfill=True)
 +            if element == 'cover':
@@ -9168,10 +9778,14 @@
 +    failed_cf_sources = {}
 +    dmm_fields = [field for field, sid in sources.items() if sid == 'dmm'] if file_path is None else []
 +    outcomes = {}
++    backfill_tags = file_path is None and 'tags' in sources
++    if backfill_tags:
++        summary['tag_results'] = dict(source=source_display_name(sources['tags']), fetched=0, kept=0, failed=0)
 +
 +    def make_movie(group):
 +        folder = group.members[0].path.rsplit('/', 1)[0]
-+        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner)
++        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner,
++                          backfill_tags=backfill_tags)
 +
 +    for index, group in enumerate(groups, 1):
 +        if cancel.is_set():
@@ -9252,6 +9866,10 @@
 +                break
 +            item = {**identity, 'element': element, 'source': source}
 +            error = ' / '.join(dict.fromkeys(failures))
++            if backfill_tags and element == 'tags':
++                result = 'failed' if error else 'fetched' if movie.updated_tag_nfos else 'kept'
++                item['tag_result'] = result
++                summary['tag_results'][result] += 1
 +            if changed:
 +                summary['success'] += int(not error)
 +                summary['fields_filled'][element] += 1
@@ -9263,6 +9881,11 @@
 +            yield {'type': 'result-item', **item, 'current': index, 'total': total,
 +                   'success': changed and not error, 'partial': bool(changed and error),
 +                   'skipped': skipped, 'error': error, 'message': error or label}
++    if backfill_tags:
++        counts = summary['tag_results']
++        logger.info('[Metadata] batch tags source=%s fetched=%s kept=%s failed=%s cancelled=%s',
++                    sources['tags'].split(':', 1)[0], counts['fetched'], counts['kept'],
++                    counts['failed'], cancel.is_set())
 +    summary.update(total=summary['success'] + summary['skipped'] + summary['failed'],
 +                   translation_batch=batch.id if batch.items else '', translation_count=len(batch.items))
 +    yield {'type': 'done', 'cancelled': cancel.is_set(), 'summary': summary,
@@ -12528,6 +13151,24 @@
  
  
  def resolve_group_for_path(
+@@ -197,6 +266,8 @@
+     repo,
+     target_uris: List[str],
+     path_mappings: dict,
++    *,
++    on_group=None,
+ ) -> dict:
+     """批次版 `resolve_group()`：**同一個資料夾只查一次 DB、只分組一次**。
+ 
+@@ -232,6 +303,8 @@
+             index = {}
+             rows = repo.get_by_folder_uri_prefix(prefix)
+             for group in group_rows(rows, lambda r: uri_to_local_fs_path(r.path, path_mappings)):
++                if on_group is not None:
++                    on_group(group)
+                 for member in group.members:
+                     index[member.path] = group
+             folder_index_cache[prefix] = index
 --- /dev/null
 +++ b/core/multipart_tokens.py
 @@ -0,0 +1,74 @@

@@ -510,8 +510,9 @@ def field_library(api, monkeypatch, tmp_path):
     return paths, run, repo, cancel
 
 
-def _two_missing(payload):
-    rows = {'abc00123': detail('abc00123', 'ABC-123', 'One'), 'abc00124': detail('abc00124', 'ABC-124', 'Two')}
+def _missing_details(payload):
+    rows = {'abc00123': detail('abc00123', 'ABC-123', 'One'), 'abc00124': detail('abc00124', 'ABC-124', 'Two'),
+            'abc00126': detail('abc00126', 'ABC-126', 'Cached only')}
     return {f'a{i}': rows[cid] for i, cid in enumerate(ids(payload['query']))}
 
 
@@ -525,14 +526,17 @@ def test_field_backfill_skips_local_and_unselected_fields_and_rechecks_on_write(
 
     def in_flight(payload):
         paths['ABC-124'].with_suffix('.nfo').write_text('<movie><genre>Changed</genre></movie>')
-        return _two_missing(payload)
+        return _missing_details(payload)
 
     replies.append(in_flight)
     result = run({'tags': 'dmm', 'plot': 'jav321'})
-    assert len(calls) == 1 and sorted(ids(calls[0])) == ['abc00123', 'abc00124']
+    # ABC-126 has only DB tags. ABC-124 acquired local tags during the lookup.
+    assert len(calls) == 1 and sorted(ids(calls[0])) == ['abc00123', 'abc00124', 'abc00126']
+    assert result[-1]['summary']['tag_results']['fetched'] == 2
+    assert result[-1]['summary']['tag_results']['kept'] == 2
     assert result[-1]['summary']['failed'] == 0
     assert [e['current'] for e in result if e['type'] == 'progress'] == [0, 1, 2, 3]
-    for number, expected in zip(paths, ['公園', 'Changed', 'Local', 'Cached']):
+    for number, expected in zip(paths, ['公園', 'Changed', 'Local', '公園']):
         row = repo.get_by_path(to_file_uri(str(paths[number])))
         assert row.tags == [expected] and row.title == 'Stored'
         assert ElementTree.parse(paths[number].with_suffix('.nfo')).findtext('plot') == 'Selected plot'
@@ -558,7 +562,7 @@ def test_field_preflight_checks_disk_before_query_and_never_writes_ahead(api, fi
     def check_disk(payload):
         row = repo.get_by_path(to_file_uri(str(paths['ABC-125'])))
         before.append((bool(row.cover_path), bool(row.sample_images)))
-        return _two_missing(payload)
+        return _missing_details(payload)
 
     replies.append(check_disk)
     summary = run({field: 'dmm'})[-1]['summary']
@@ -590,7 +594,7 @@ def test_each_alias_requests_only_fields_missing_from_that_record(api, field_lib
     paths['ABC-124'].with_suffix('.nfo').write_text('<movie><genre>Local</genre></movie>')
     for number in ('ABC-125', 'ABC-126'):
         paths[number].with_suffix('.nfo').write_text('<movie><plot>Local</plot><genre>Local</genre></movie>')
-    replies.append(_two_missing)
+    replies.append(_missing_details)
     result = run({'tags': 'dmm', 'plot': 'dmm'})
     assert not result[-1]['summary']['failed'] and len(calls) == 1
     query = calls[0]
@@ -616,8 +620,16 @@ def test_field_preflight_read_failure_leaves_diagnostic_to_regular_per_row_proce
         return lookup(repo, path)
 
     monkeypatch.setattr(VideoRepository, 'get_by_path', read)
-    replies.append(_two_missing)
+    # A temporary preflight failure excludes ABC-126 from the bulk request.
+    # The per-row retry must still fetch it rather than copying the DB cache.
+    def single(payload):
+        assert payload['variables']['id'] == 'abc00126'
+        return {'ppvContent': detail('abc00126', 'ABC-126')}
+
+    # The single-title path fetches details, genres, samples and rating.
+    replies.extend([_missing_details, single, single, single, {'reviewSummary': {'average': '4.0'}}])
     result = run({'tags': 'dmm'})
-    assert failures and len(calls) == 1 and sorted(ids(calls[0])) == ['abc00123', 'abc00124']
+    assert failures and len(calls) == 5 and sorted(ids(calls[0])) == ['abc00123', 'abc00124']
+    assert not replies and 'ProbeReview' in calls[-1]
     assert result[-1]['summary']['failed'] == 0
-    assert repo.get_by_path(failures[0]).tags == ['Cached']
+    assert repo.get_by_path(failures[0]).tags == ['公園']

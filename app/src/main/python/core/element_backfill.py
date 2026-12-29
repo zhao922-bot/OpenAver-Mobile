@@ -14,6 +14,7 @@ from core import cf_handoff, dmm_prefetched, enricher, thumbnail_cache
 from core.android_storage import AndroidStoragePermissionError
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 from core.config import get_configured_gallery_dirs
+from core.cover_attributes import effective_tags
 from core.cover_layout import resolve_cover_target
 from core.database import VideoRepository, get_connection
 from core.element_sources import ELEMENTS
@@ -25,7 +26,7 @@ from core.logger import get_logger
 from core.multipart_group import VideoGroup, logical_video_groups
 from core.nfo_locator import locate_nfo_for_video, managed_output_peers
 from core.nfo_read import nfo_merged_tags
-from core.nfo_updater import parse_nfo, replace_nfo_tags
+from core.nfo_updater import parse_nfo
 from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
 from core.plot_backfill import PlotBackfillCandidate, PlotTranslationBatch, candidate_number, clean_summary_text
 from core.plot_writeback import fill_empty_nfo_plot
@@ -165,7 +166,7 @@ def _order_samples(pairs, previous, occupied):
 
 
 class _Movie:
-    def __init__(self, repo, config, group, shared_folder, cancel, scanner):
+    def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False):
         self.repo = repo
         self.config = config
         self.group = group
@@ -174,6 +175,7 @@ class _Movie:
         self.manager = config.get('scraper', {}).get('external_manager', 'off')
         self.shared_folder = shared_folder
         self.scanner = scanner
+        self.backfill_tags = backfill_tags
         self.cancel = cancel
         self.cards = {}
         self.sample_source = ''
@@ -187,11 +189,18 @@ class _Movie:
     def _uri(self, file):
         return to_file_uri(str(file), self.mappings)
 
-    def require_value(self, row, element, card):
-        if element == 'tags' and _tags(row.tags):
-            return
-        key, error = _FIELD_VALUES[element]
-        _card_value(card, key, error)
+    def _content_tags(self, row, values):
+        """Keep the whole list unless this file accounts for every tag by itself."""
+        tags = _tags(values)
+        if not tags:
+            return []
+        video = uri_to_local_fs_path(row.path, self.mappings)
+        inferred = {t.lower() for t in effective_tags(Path(video).name, [])}
+        other = {t.lower() for t in tags} - inferred
+        # Look for an external subtitle only if it could change the decision.
+        if other == {'中文字幕'} and enricher._resolve_subtitle_and_tags(video, {})[0]:
+            return []
+        return tags if other else []
 
     def paths(self, row, element, card, *, defer_output=False):
         video = Path(uri_to_local_fs_path(row.path, self.mappings))
@@ -206,7 +215,7 @@ class _Movie:
             if row.output_dir:
                 folder = Path(uri_to_local_fs_path(row.output_dir, self.mappings))
             else:
-                self.require_value(row, element, card)
+                _card_value(card, *_FIELD_VALUES[element])
                 meta = dict(number=self.number, title=row.title, actors=row.actresses,
                             maker=row.maker, date=row.release_date)
                 folder, _ = _resolve_movie_dir(
@@ -216,7 +225,7 @@ class _Movie:
             if not folder.resolve().is_relative_to(Path(output_root).resolve()):
                 raise _FieldError('samples.error_output_root_missing')
             if row.output_dir and not defer_output and not folder.is_dir():
-                self.require_value(row, element, card)
+                _card_value(card, *_FIELD_VALUES[element])
                 ensure_directory(folder)
         else:
             if not video.is_file():
@@ -240,11 +249,15 @@ class _Movie:
         if existing != nfo:
             write_bytes(nfo, existing.read_bytes())
             return
-        # A new sidecar must survive a rescan without erasing cached metadata.
-        # Seed solely from this row; never serialize the whole scraper card.
+        # A synopsis can create the NFO before the requested tag lookup. Keep
+        # that field empty until its own source succeeds, including on retry.
+        # For skipped fields keep the existing library values as before.
+        meta = enricher._video_to_meta(row)
+        if self.backfill_tags:
+            meta['tags'] = []
         asset_path = asset_path or nfo
         created = enricher._write_nfo(
-            str(nfo), self.number, enricher._video_to_meta(row), write_nfo=True,
+            str(nfo), self.number, meta, write_nfo=True,
             overwrite_existing=False, has_subtitle=False, user_tags=row.user_tags or [],
             external_manager=self.manager, has_poster=asset_path.with_name(asset_path.stem + '-poster.jpg').is_file(),
             has_fanart=asset_path.with_name(asset_path.stem + '-fanart.jpg').is_file(),
@@ -289,21 +302,24 @@ class _Movie:
             self.sync_mtime(row, nfo)
             return changed
 
-        disk_tags = _tags(nfo_merged_tags(root)) if root is not None else []
-        cached = _tags(row.tags)
-        if disk_tags and cached:
-            if nfo in self.updated_tag_nfos:
-                self.sync_mtime(row, nfo)
-            return False
-        tags = disk_tags or cached or _card_value(card, 'tags', 'scanner.tag_source_no_tags')
+        disk_tags = self._content_tags(row, nfo_merged_tags(root)) if root is not None else []
         if not disk_tags:
-            self.ensure_nfo(row, nfo)
-            if not replace_nfo_tags(str(nfo), tags):
-                raise _FieldError('scanner.tag_source_nfo_failed')
-            self.updated_tag_nfos.add(nfo)
+            # A database-only tag may be left over from a search download.
+            # Publish the selected source and its index together, or neither.
+            from core.element_rescrape import publish_field
+            value = _card_value(card, *_FIELD_VALUES['tags'])
+            return publish_field(self, row, 'tags', value, card, nfo, None, backfill=True)
+        # When parts share a sidecar, the first part just published the
+        # selected source. Bring every other part's stale index up to date.
+        if nfo not in self.updated_tag_nfos and self._content_tags(row, row.tags):
+            return False
+        # Restore an incomplete index from an already tagged NFO without
+        # rewriting that NFO or attributing the local values to the provider.
+        video = uri_to_local_fs_path(row.path, self.mappings)
+        _, tags = enricher._resolve_subtitle_and_tags(video, {'tags': disk_tags})
         if row.tags != tags and not self.repo.update_tags_if_changed(row.path, tags):
             raise _FieldError('scanner.tag_source_db_failed')
-        self.sync_mtime(row, existing if disk_tags else nfo)
+        self.sync_mtime(row, existing)
         return True
 
     def has_other_movies(self, folder):
@@ -524,7 +540,7 @@ class _Movie:
         """Read-only preflight. apply() will recheck the live state before any write."""
         with _WRITE_LOCK:
             row = self.repo.get_by_path(path)
-            if not row or (element == 'tags' and _tags(row.tags)):
+            if not row:
                 return False
             if element == 'cover' and self._has_indexed_cover(row):
                 return False
@@ -542,7 +558,7 @@ class _Movie:
                 return True
             if element == 'plot':
                 return not (root.findtext('plot') or '').strip()
-            return not _tags(nfo_merged_tags(root))
+            return not self._content_tags(row, nfo_merged_tags(root))
 
     def apply(self, element, path, card):
         with _WRITE_LOCK:
@@ -558,10 +574,7 @@ class _Movie:
                 # The allocator selected an unused directory. Publish its first
                 # asset and the binding together, including partial sample sets.
                 from core.element_rescrape import publish_field
-                if element == 'tags' and _tags(row.tags):
-                    value = _tags(row.tags)
-                else:
-                    value = _card_value(card, *_FIELD_VALUES[element])
+                value = _card_value(card, *_FIELD_VALUES[element])
                 return publish_field(self, row, element, value, card, nfo,
                                      to_file_uri(str(nfo.parent), self.mappings), backfill=True)
             if element == 'cover':
@@ -703,10 +716,14 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
     failed_cf_sources = {}
     dmm_fields = [field for field, sid in sources.items() if sid == 'dmm'] if file_path is None else []
     outcomes = {}
+    backfill_tags = file_path is None and 'tags' in sources
+    if backfill_tags:
+        summary['tag_results'] = dict(source=source_display_name(sources['tags']), fetched=0, kept=0, failed=0)
 
     def make_movie(group):
         folder = group.members[0].path.rsplit('/', 1)[0]
-        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner)
+        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner,
+                          backfill_tags=backfill_tags)
 
     for index, group in enumerate(groups, 1):
         if cancel.is_set():
@@ -787,6 +804,10 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                 break
             item = {**identity, 'element': element, 'source': source}
             error = ' / '.join(dict.fromkeys(failures))
+            if backfill_tags and element == 'tags':
+                result = 'failed' if error else 'fetched' if movie.updated_tag_nfos else 'kept'
+                item['tag_result'] = result
+                summary['tag_results'][result] += 1
             if changed:
                 summary['success'] += int(not error)
                 summary['fields_filled'][element] += 1
@@ -798,6 +819,11 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
             yield {'type': 'result-item', **item, 'current': index, 'total': total,
                    'success': changed and not error, 'partial': bool(changed and error),
                    'skipped': skipped, 'error': error, 'message': error or label}
+    if backfill_tags:
+        counts = summary['tag_results']
+        logger.info('[Metadata] batch tags source=%s fetched=%s kept=%s failed=%s cancelled=%s',
+                    sources['tags'].split(':', 1)[0], counts['fetched'], counts['kept'],
+                    counts['failed'], cancel.is_set())
     summary.update(total=summary['success'] + summary['skipped'] + summary['failed'],
                    translation_batch=batch.id if batch.items else '', translation_count=len(batch.items))
     yield {'type': 'done', 'cancelled': cancel.is_set(), 'summary': summary,

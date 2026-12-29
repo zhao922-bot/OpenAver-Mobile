@@ -1,5 +1,6 @@
 package dev.openaver.mobile;
 
+import android.graphics.Bitmap;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
@@ -7,6 +8,7 @@ import android.os.Process;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.util.Locale;
@@ -51,6 +53,54 @@ public final class AndroidMediaProbe {
             default:
                 return mime.startsWith("video/") || mime.startsWith("audio/")
                         ? mime.substring(6).toUpperCase(Locale.ROOT) : "";
+        }
+    }
+
+    /** One explicitly requested frame. A descriptor cannot redirect the decoder to a URL. */
+    public static byte[] frame(String path, long atMs, int percent) {
+        final byte[] none = new byte[0];
+        if (path == null || !path.startsWith("/") || atMs < -1 || percent < 1 || percent > 99) {
+            return none;
+        }
+        File file = new File(path);
+        try {
+            if (!file.isFile() || !file.getCanonicalPath().equals(path)) return none;
+            try (FileInputStream input = new FileInputStream(file);
+                 MediaMetadataRetriever reader = new MediaMetadataRetriever()) {
+                reader.setDataSource(input.getFD());
+                long duration = field(reader, MediaMetadataRetriever.METADATA_KEY_DURATION);
+                long width = field(reader, MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                long height = field(reader, MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                if (duration <= 0 || duration > 604800000L || width <= 0 || height <= 0) return none;
+                long point = atMs < 0 ? duration * percent / 100 : Math.min(atMs, duration - 1);
+                double scale = Math.min(1.0, 1024.0 / Math.max(width, height));
+                int w = Math.max(1, (int) Math.round(width * scale));
+                int h = Math.max(1, (int) Math.round(height * scale));
+                // Seek to keyframes for cheap previews. Use the exact position for
+                // a paused player and short videos that can share a single keyframe.
+                int exact = MediaMetadataRetriever.OPTION_CLOSEST;
+                int key = MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
+                boolean fast = atMs < 0 && duration >= 60_000;
+                Bitmap bitmap;
+                try {
+                    bitmap = reader.getScaledFrameAtTime(point * 1000, fast ? key : exact, w, h);
+                } catch (RuntimeException unsupported) {
+                    bitmap = null;
+                }
+                if (bitmap == null) {
+                    bitmap = reader.getScaledFrameAtTime(point * 1000, fast ? exact : key, w, h);
+                }
+                if (bitmap == null) return none;
+                try {
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream(96 * 1024);
+                    return bitmap.compress(Bitmap.CompressFormat.JPEG, 91, bytes)
+                            ? bytes.toByteArray() : none;
+                } finally {
+                    bitmap.recycle();
+                }
+            }
+        } catch (Exception | LinkageError | OutOfMemoryError unavailable) {
+            return none;
         }
     }
 

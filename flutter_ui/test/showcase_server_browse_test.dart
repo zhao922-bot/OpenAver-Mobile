@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/core/api_client.dart';
 import 'package:flutter_ui/core/app_providers.dart';
+import 'package:flutter_ui/core/models/actress_models.dart';
+import 'package:flutter_ui/features/shared/hidden_tags.dart';
 import 'package:flutter_ui/features/showcase/showcase_page.dart';
 
 class _EnglishLocale extends LocaleNotifier {
@@ -27,8 +29,18 @@ class _ShowcaseAdapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     requests.add(options);
+    final result = reply(options);
+    if (result['bytes'] case final Uint8List bytes) {
+      return ResponseBody.fromBytes(
+        bytes,
+        200,
+        headers: {
+          'content-type': ['image/jpeg'],
+        },
+      );
+    }
     return ResponseBody.fromString(
-      jsonEncode(reply(options)),
+      jsonEncode(result),
       200,
       headers: {
         Headers.contentTypeHeader: [Headers.jsonContentType],
@@ -87,6 +99,388 @@ Finder _detailHeading(String number) =>
     find.descendant(of: find.byType(AppBar), matching: find.text(number));
 
 void main() {
+  test(
+    'manual actor profile honors explicit unfavorite over legacy photo key',
+    () {
+      final local = ActressProfile.fromJson({
+        'name': 'Ada',
+        'photo_source': null,
+        'is_favorite': false,
+        'grade': 0,
+      });
+      expect(local.isFavorite, isFalse);
+      expect(local.grade, 0);
+      expect(
+        ActressProfile.fromJson({
+          'name': 'Ada',
+          'photo_source': 'local',
+        }).isFavorite,
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'preview, switch and dismiss are local, only explicitly sent frame gets matched',
+    (tester) async {
+      final preview = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      );
+      final requests = <dynamic>[];
+      final sends = <FormData>[];
+      final adapter = _ShowcaseAdapter((o) {
+        if (o.path == '/api/showcase/videos') return _page(1, 1, 'DEMO-777');
+        if (o.path == '/api/gallery/video-frame') {
+          requests.add(o.data);
+          return {'bytes': preview};
+        }
+        if (o.path == '/api/image-search') {
+          sends.add(o.data as FormData);
+          return {
+            'success': true,
+            'candidates': [
+              {'number': 'SAMPLE-123', 'similarity': 97.5},
+            ],
+          };
+        }
+        return {'success': true};
+      });
+      await _pumpShowcase(tester, adapter);
+      await tester.tap(find.text('DEMO-777'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Find by video frame'));
+      await tester.pumpAndSettle();
+      expect(requests.single, {
+        'path': 'file:///library/DEMO-777.mp4',
+        'percent': 50,
+      });
+      expect(find.textContaining('avscan.cc'), findsOneWidget);
+      await tester.tap(find.text('75%'));
+      await tester.pumpAndSettle();
+      expect(requests.last['percent'], 75);
+      expect(sends, isEmpty);
+      await tester.tap(find.byKey(const Key('cancel-frame')));
+      await tester.pumpAndSettle();
+      expect(sends, isEmpty);
+      await tester.tap(find.byTooltip('Find by video frame'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('send-frame')));
+      await tester.pumpAndSettle();
+      expect(sends.single.fields, isEmpty);
+      expect(sends.single.files.single.value.filename, 'frame.jpg');
+      expect(sends.single.files.single.value.length, preview.length);
+      expect(find.text('SAMPLE-123'), findsOneWidget);
+      expect(
+        adapter.requests.where((o) => o.path == '/api/search/stream'),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets(
+    'compact actor comparison requires confirmation, can swap and undo',
+    (tester) async {
+      final ada = <String, dynamic>{
+        'success': true,
+        'name': 'Ada',
+        'fields': {'hobby': 'Reading'},
+        'aliases': ['An old alias with a very long name'],
+        'locked': ['hobby'],
+        'revision': 'v1',
+        'undo': '',
+        'count': 2,
+      };
+      final bea = {
+        ...ada,
+        'name': 'Bea',
+        'count': 1,
+        'fields': {
+          'hobby': 'Swimming',
+          'agency': 'A very long title for a film studio',
+        },
+      };
+      final adapter = _ShowcaseAdapter((o) {
+        if (o.path == '/api/actresses/library') {
+          return {
+            'actresses': [
+              {
+                'primary_name': 'Ada',
+                'names': ['Ada'],
+                'video_count': 2,
+                'is_favorite': false,
+              },
+            ],
+          };
+        }
+        if (o.path == '/api/actresses/cards/info') return ada;
+        if (o.path == '/api/actresses/cards/choices') {
+          return {
+            'success': true,
+            'names': ['Ada', 'Bea'],
+          };
+        }
+        if (o.path == '/api/actresses/cards/preview') {
+          return {
+            'success': true,
+            'keep': ada,
+            'other': bea,
+            'revision': 'pair',
+            'affected': 2,
+          };
+        }
+        if (o.path == '/api/actresses/cards/merge') {
+          return {...bea, 'revision': 'v2', 'undo': 'Ada'};
+        }
+        if (o.path == '/api/actresses/cards/undo') return bea;
+        if (o.path == '/api/showcase/videos') return _page(1, 1, 'X-120');
+        return {'success': true};
+      });
+      await _pumpShowcase(tester, adapter);
+      await tester.ensureVisible(find.text('Actresses'));
+      await tester.tap(find.text('Actresses'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Ada').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Edit profile'));
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(320, 600);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Merge duplicates'));
+      await tester.pumpAndSettle();
+      tester.view.viewInsets = const FakeViewPadding(bottom: 210);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bea'));
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+      expect(find.text('Compare profiles'), findsOneWidget);
+      expect(adapter.requests.where((o) => o.path.endsWith('/merge')), isEmpty);
+      await tester.tap(find.text('Bea'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('Confirm merge'));
+      await tester.pumpAndSettle();
+      expect(
+        adapter.requests.singleWhere((o) => o.path.endsWith('/merge')).data,
+        {'name': 'Bea', 'other': 'Ada', 'revision': 'pair'},
+      );
+      await tester.tap(find.text('Undo last merge'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(
+        adapter.requests.singleWhere((o) => o.path.endsWith('/undo')).data,
+        {'name': 'Bea', 'revision': 'v2'},
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('manual actor fields are saved with locks without favoriting', (
+    tester,
+  ) async {
+    final info = <String, dynamic>{
+      'success': true,
+      'name': 'Ada',
+      'fields': {'hobby': 'Reading'},
+      'aliases': ['A1'],
+      'locked': [],
+      'revision': 'v1',
+      'undo': '',
+    };
+    final adapter = _ShowcaseAdapter((o) {
+      if (o.path == '/api/actresses/library') {
+        return {
+          'actresses': [
+            {
+              'primary_name': 'Ada',
+              'names': ['Ada', 'A1'],
+              'video_count': 2,
+              'is_favorite': false,
+            },
+          ],
+        };
+      }
+      if (o.path == '/api/actresses/cards/info') return info;
+      if (o.path == '/api/actresses/cards/edit') {
+        return {
+          ...info,
+          'revision': 'v2',
+          'fields': {'hobby': 'Travel'},
+          'locked': ['hobby'],
+        };
+      }
+      if (o.path == '/api/showcase/videos') return _page(1, 1, 'X-120');
+      return {'success': true};
+    });
+    await _pumpShowcase(tester, adapter);
+    await tester.tap(find.text('Actresses'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Ada').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Edit profile'));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('actor-hobby'));
+    await tester.ensureVisible(field);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, 'Travel');
+    await tester.tap(find.byKey(const ValueKey('lock-hobby')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('actor-save')));
+    await tester.pumpAndSettle();
+    final write = adapter.requests.singleWhere((o) => o.method == 'POST');
+    expect(write.path, '/api/actresses/cards/edit');
+    expect(write.data['locked'], ['hobby']);
+    expect(write.data['fields'], {'hobby': 'Travel'});
+    expect(write.data['revision'], 'v1');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'blacklist suggests library tags, batch adds and restores without erasing raw tags',
+    (tester) async {
+      final hidden = <String>{};
+      final adapter = _ShowcaseAdapter((o) {
+        if (o.path == '/api/tags/top') {
+          expect(o.queryParameters['limit'], inInclusiveRange(1, 30));
+          return {
+            'success': true,
+            'items': [
+              for (final t in ['Popular', 'Bluray', 'Studio'])
+                if (!hidden.contains(t)) {'tag': t, 'count': 5},
+            ],
+          };
+        }
+        expect(o.path, '/api/tags/hidden');
+        if (o.method == 'POST') {
+          hidden.addAll((o.data['add'] ?? <String>[]) as List<String>);
+          hidden.removeAll((o.data['remove'] ?? <String>[]) as List<String>);
+        }
+        return {
+          'success': true,
+          'entries': hidden.toList(),
+          'effective': hidden.map((t) => t.toLowerCase()).toList(),
+        };
+      });
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            localeProvider.overrideWith(_EnglishLocale.new),
+            apiClientProvider.overrideWithValue(
+              ApiClient(port: 8765, token: 'test', httpClientAdapter: adapter),
+            ),
+          ],
+          child: const MaterialApp(home: HiddenTagsPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(ActionChip, 'Popular'));
+      await tester.pumpAndSettle();
+      expect(hidden, {'Popular'});
+      expect(find.widgetWithText(InputChip, 'Popular'), findsOneWidget);
+      expect(find.widgetWithText(ActionChip, 'Popular'), findsNothing);
+      await tester.enterText(find.byType(TextField), 'Bluray, Studio');
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+      expect(hidden, {'Popular', 'Bluray', 'Studio'});
+      await tester.tap(find.text('Clear'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
+      expect(hidden, isEmpty);
+      expect(find.widgetWithText(ActionChip, 'Popular'), findsOneWidget);
+    },
+  );
+
+  testWidgets('holding a tag hides it and its aliases with no NFO request', (
+    tester,
+  ) async {
+    var saved = false;
+    final adapter = _ShowcaseAdapter((options) {
+      if (options.path == '/api/showcase/videos') {
+        final page = _page(1, 1, 'TEST-102');
+        page['videos'][0]['tags'] = saved ? 'Other' : 'HD,Other';
+        page['videos'][0]['user_tags'] = saved ? ['Mine'] : ['UHD', 'Mine'];
+        return page;
+      }
+      if (options.path == '/api/tags/hidden' && options.method == 'POST') {
+        saved = true;
+        return {
+          'success': true,
+          'entries': ['HD'],
+          'effective': ['hd', 'uhd'],
+        };
+      }
+      return {'success': true};
+    });
+    await _pumpShowcase(tester, adapter);
+    await tester.tap(find.text('TEST-102'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('HD'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('HD'));
+    await tester.pumpAndSettle();
+    expect(find.text('Hide tag'), findsOneWidget);
+    await tester.tap(find.text('Hide tag'));
+    await tester.pumpAndSettle();
+    expect(find.text('HD'), findsNothing);
+    expect(find.text('UHD'), findsNothing);
+    expect(find.text('Other'), findsOneWidget);
+    expect(find.text('Mine'), findsOneWidget);
+    final write = adapter.requests.singleWhere((o) => o.method == 'POST');
+    expect(write.path, '/api/tags/hidden');
+    expect(write.data['add'], ['HD']);
+  });
+
+  testWidgets('holding a heart selects a grade and filtering is server paged', (
+    tester,
+  ) async {
+    final adapter = _ShowcaseAdapter((options) {
+      if (options.path == '/api/showcase/videos') {
+        return _page(1, 1, 'TEST-101');
+      }
+      if (options.path == '/api/user-rating') {
+        return {
+          'success': true,
+          'results': [
+            {'path': 'file:///library/TEST-101.mp4', 'ok': true},
+          ],
+        };
+      }
+      return {'success': true};
+    });
+    await _pumpShowcase(tester, adapter);
+    await tester.tap(find.text('TEST-101'));
+    await tester.pumpAndSettle();
+    await tester.longPress(find.byIcon(Icons.favorite_border_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Silver'), findsOneWidget);
+    await tester.tap(find.text('Silver'));
+    await tester.pumpAndSettle();
+    expect(
+      adapter.requests.singleWhere((o) => o.path == '/api/user-rating').data,
+      {
+        'file_path': 'file:///library/TEST-101.mp4',
+        'picked': true,
+        'tier': 'silver',
+      },
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Filter by grade'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('At least'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Silver'));
+    await tester.pumpAndSettle();
+    final q = adapter.requests
+        .lastWhere((r) => r.path == '/api/showcase/videos')
+        .queryParameters;
+    expect(q['favorite_tier'], 'silver');
+    expect(q['favorite_op'], 'gte');
+    expect(q['favorites_only'], isTrue);
+    expect(q['page'], 1);
+  });
+
   testWidgets('a real file tier filter requests the selected resolution', (
     tester,
   ) async {

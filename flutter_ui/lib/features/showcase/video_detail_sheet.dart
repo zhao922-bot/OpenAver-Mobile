@@ -15,10 +15,13 @@ import '../scanner/metadata_source_sheet.dart';
 import '../shared/detail_cover.dart';
 import '../shared/detail_layout.dart';
 import '../shared/openaver_image.dart';
+import '../shared/hidden_tags.dart';
+import '../shared/frame_search.dart';
 import '../shared/prompt_dialog.dart';
 import '../shared/thumbnail_warmup.dart';
 import 'sample_gallery_viewer.dart';
 import 'library_media.dart';
+import 'favorite_grade.dart';
 
 class DelayedDetailRefresh {
   DelayedDetailRefresh(this.isCurrent, this.refresh);
@@ -235,6 +238,12 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          IconButton(
+            tooltip: ref.watch(stringsProvider).frameTitle,
+            icon: const Icon(Icons.image_search_rounded),
+            onPressed: () => findByFrame(context, ref.read(apiClientProvider),
+                ref.read(stringsProvider), current.playbackPaths),
+          ),
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
@@ -554,7 +563,20 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     }
   }
 
-  Future<void> _toggleFavorite() async {
+  Future<void> _chooseFavorite() async {
+    final video = widget.readLatestVideo();
+    if (_savingFavorite || video == null) return;
+    final api = ref.read(apiClientProvider);
+    final next = await chooseGrade(context, ref.read(stringsProvider), current: video.userRating);
+    if (next == null || !mounted || api != ref.read(apiClientProvider) ||
+        !widget.isCurrentVideo() || widget.readLatestVideo()?.path != video.path ||
+        next.grade == video.userRating) {
+      return;
+    }
+    await _toggleFavorite(next.grade);
+  }
+
+  Future<void> _toggleFavorite([int? grade]) async {
     final readLatest = widget.readLatestVideo;
     final video = readLatest();
     if (_savingFavorite || video == null) return;
@@ -564,7 +586,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final notifyUpdated = widget.onUpdated;
     final notifyDeleted = widget.onDeleted;
     final path = video.path;
-    final nextPicked = !video.isFavorite;
+    final nextGrade = grade ?? (video.isFavorite ? 0 : 1);
+    final nextPicked = nextGrade > 0;
     setState(() => _savingFavorite = true);
     updateKeepAlive();
 
@@ -576,6 +599,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       final resp = await api.postJson('/api/user-rating', data: {
         'file_path': path,
         'picked': nextPicked,
+        if (grade != null) 'tier': gradeKeys[nextGrade],
       });
       final results = resp['results'];
       final item = resp['success'] == true && results is List
@@ -586,7 +610,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         if (latest == null) {
           refresh();
         } else {
-          notifyUpdated(latest.copyWith(userRating: nextPicked ? 1 : 0));
+          notifyUpdated(latest.copyWith(userRating: nextGrade,
+            otherVersions: [for (final edition in latest.otherVersions) edition.copyWith(userRating: nextGrade)]));
         }
         return;
       }
@@ -874,6 +899,28 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     }
   }
 
+  Future<void> _hideTag(String tag) async {
+    final s = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(tag, maxLines: 3, overflow: TextOverflow.ellipsis),
+        content: Text(s.tagMaskAbout),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: Text(s.cancel)),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(s.hideTag)),
+        ],
+      ),
+    );
+    if (confirm != true || !mounted || ref.read(apiClientProvider) != api) return;
+    try {
+      await ref.read(tagMaskProvider.notifier).update(api, add: [tag]);
+    } catch (_) {
+      if (mounted) _showToast(s.saveFailed);
+    }
+  }
+
   Future<void> _addUserTag() async {
     final strings = ref.read(stringsProvider);
     final path = widget.video.path;
@@ -928,7 +975,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           _showToast(strings.tagsSavedNfoWriteBlocked);
         }
       } else if (showFeedback) {
-        _showToast((resp['error'] ?? resp['detail'] ?? strings.saveFailed).toString());
+        _showToast(resp['code'] == 'tag_hidden' ? strings.tagAlreadyHidden :
+            (resp['error'] ?? resp['detail'] ?? strings.saveFailed).toString());
       }
     } catch (e) {
       if (mounted && ref.read(apiClientProvider) == api && widget.isCurrentVideo()) {
@@ -1198,6 +1246,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     super.build(context);
     final api = ref.watch(apiClientProvider);
     final strings = ref.watch(stringsProvider);
+    final mask = ref.watch(tagMaskProvider);
+    bool visible(String tag) => !mask.contains(tag.trim().toLowerCase());
     final palette = OpenAverPalette.of(context);
     final v = widget.video;
     final canEdit = widget.readLatestVideo() != null;
@@ -1272,8 +1322,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                         backgroundColor: Colors.black87,
                         foregroundColor: palette.overVideo,
                       ),
-                      icon: Icon(v.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded),
+                      icon: Icon(v.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                        color: v.isFavorite ? gradeColor(v.userRating) : null,
+                        semanticLabel: v.isFavorite ? gradeName(strings, v.userRating) : strings.gradeHint),
                       onPressed: canEdit && !_savingFavorite ? _toggleFavorite : null,
+                      onLongPress: canEdit && !_savingFavorite ? _chooseFavorite : null,
                     ),
                   ),
                 ],
@@ -1479,21 +1532,21 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           spacing: 6,
           runSpacing: 6,
           children: [
-            ...v.userTags.map(
-              (ut) => InputChip(
+            ...v.userTags.where(visible).map(
+              (ut) => GestureDetector(onLongPress: () => _hideTag(ut), child: InputChip(
                 label: Text(ut),
                 backgroundColor: Theme.of(context).colorScheme.primaryContainer,
                 labelStyle: TextStyle(color: Theme.of(context).colorScheme.onPrimaryContainer),
                 deleteIconColor: Theme.of(context).colorScheme.onPrimaryContainer,
                 onPressed: () => widget.onSelectTag(ut),
                 onDeleted: canEdit && !_savingUserTags ? () => _changeUserTags(remove: [ut]) : null,
-              ),
+              )),
             ),
-            ...v.tags.map(
-              (t) => ActionChip(
+            ...v.tags.where(visible).map(
+              (t) => GestureDetector(onLongPress: () => _hideTag(t), child: ActionChip(
                 label: Text(t),
                 onPressed: () => widget.onSelectTag(t),
-              ),
+              )),
             ),
           ],
         ),

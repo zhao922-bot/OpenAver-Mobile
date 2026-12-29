@@ -30,7 +30,7 @@ from core.config import iter_gallery_sources, load_config
 from core.video_extensions import SAFE_PROXY_EXTENSIONS
 from core.mobile_transfer import (
     DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
-    resumed_ranges, settings, split_ranges,
+    TransferEstimate, resumed_ranges, settings, split_ranges,
 )
 
 _CHUNK = 256 * 1024
@@ -241,6 +241,25 @@ def _publish(part: Path, target: Path):
         android_storage.rename(str(part), str(target))
 
 
+def _download_meta(raw) -> dict:
+    """Keep only the fields approved for this download, including on resume."""
+    if not isinstance(raw, dict):
+        return {}
+    meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
+            'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
+    # Previous clients always sent genre, even if the user never chose tags.
+    # Only the explicit list can opt a download in to importing search tags.
+    selected = raw.get('import_tags')
+    if isinstance(selected, list):
+        tags = {}
+        for value in selected:
+            if isinstance(value, str) and (tag := value.strip()[:500]):
+                tags.setdefault(tag.lower(), tag)
+        if tags:
+            meta['import_tags'] = list(tags.values())
+    return meta
+
+
 def _index(path: Path, meta: dict):
     """Insert just the finished file. Do not trigger a full scan or a scrape."""
     from core.database import Video, VideoRepository, get_db_path
@@ -257,11 +276,18 @@ def _index(path: Path, meta: dict):
         row.num = meta['number']
     if meta.get('title') and row.title == path.stem:
         row.title = meta['title']
-    for field in ('maker', 'actor', 'genre', 'director', 'date', 'label', 'series'):
+    for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
         if meta.get(field) and not getattr(row, field):
             setattr(row, field, meta[field])
     repo = VideoRepository(get_db_path())
     candidate = Video.from_video_info(row)
+    if meta.get('import_tags'):
+        from core.cover_attributes import effective_tags
+        from core.nfo_utils import find_sidecar_nfos
+        # Preserve local NFO tags. Filename attributes alone (4K, VR, etc.)
+        # should coexist with an explicitly requested set of search tags.
+        if not candidate.tags or not find_sidecar_nfos(path):
+            candidate.tags = effective_tags(path.name, meta['import_tags'])
     repo.insert_if_ignore(candidate)
     return row.path
 
@@ -350,6 +376,9 @@ class DownloadQueue:
         self.server_port = server_port
         self.lock = threading.RLock()
         self.workers = {}
+        self.estimates = {}
+        # Progress for the screen only. Never persist a resume cursor before fsync.
+        self.live_segments = {}
         self.settings = DEFAULTS.copy()
         self.preferred_format = 'mp4'
         self.closed = False
@@ -372,7 +401,9 @@ class DownloadQueue:
                 if item.get('mux_id') and not re.fullmatch('[0-9a-f]{32}', item['mux_id']):
                     continue
                 item['hls_format'] = mobile_remux.preference(item.get('hls_format', 'auto'))
-                item.update(mux_progress=None, mux_eta=None, inline_mux=False)
+                item['meta'] = _download_meta(item.get('meta'))
+                item.pop('mux_eta', None)
+                item.update(mux_progress=None, inline_mux=False)
                 if item['state'] in _ACTIVE:
                     item['state'] = 'unindexed' if item['state'] == 'indexing' else 'paused'
                 item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
@@ -393,6 +424,21 @@ class DownloadQueue:
             os.fsync(fp.fileno())
         os.replace(stage, self.journal)
 
+    def _remaining(self, row, init, now, parts_done):
+        key = row['id']
+        if (row['state'] != 'running' or row.get('mux_progress') is not None
+                or row.get('publishing') or row.get('retry_until', 0) > now):
+            self.estimates.pop(key, None)
+            return None
+        if row.get('segments_total'):
+            done, total = parts_done, row['segments_total'] - init
+        else:
+            done, total = row['received'], row['total']
+        if key not in self.estimates:
+            self.estimates[key] = TransferEstimate()
+        return self.estimates[key].remaining(
+            done, total, now, (total, row.get('retries', 0), row.get('hls_id')))
+
     def _public(self):
         fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
                   'speed', 'ext', 'resumable')
@@ -402,6 +448,9 @@ class DownloadQueue:
             # The journal counts all writes, including fMP4 initialization.
             # Preview and queue count only media segments (EXTINF entries).
             init = int(total > 0 and (row.get('hls_ext') or row['ext']) == '.mp4')
+            saved = row.get('segments_done', 0)
+            live = self.live_segments.get(row['id'], saved) if row['state'] == 'running' else saved
+            parts_done = max(0, live - init)
             items.append(dict(
                 {key: row[key] for key in fields}, path=row.get('path', ''),
                 folder_name=row.get('folder_name',row['name']),
@@ -410,14 +459,15 @@ class DownloadQueue:
                 retry_seconds=max(0, math.ceil(row.get('retry_until', 0)-time.monotonic())),
                 thread_limit=row.get('thread_limit', 0),
                 hls=_is_hls(row), hls_format=row.get('hls_format', 'auto'),
-                mux_eta=row.get('mux_eta'), inline_mux=row.get('inline_mux', False),
+                download_eta=self._remaining(row, init, time.monotonic(), parts_done),
+                inline_mux=row.get('inline_mux', False),
                 private_stage=bool(row.get('private_stage')),
                 space_required=row.get('space_required', 0), space_free=row.get('space_free', 0),
                 source_ext=row.get('hls_ext', ''), mux_progress=row.get('mux_progress'),
                 local_ready=(row['state'] in ('failed', 'paused') and _complete_hls(row)
                              and row.get('error') != 'changed' and not row.get('publishing')),
                 cipher=row.get('cipher', '') if row.get('error') == 'protected' else '',
-                segments_done=max(0, row.get('segments_done', 0) - init),
+                segments_done=parts_done,
                 segments_total=total - init,
             ))
         return items
@@ -449,9 +499,7 @@ class DownloadQueue:
             name = safe_stem(args['name'])
             folder = _folder(self.config(), root, name)
             _check_collision(folder)
-            raw = args.get('meta', {})
-            meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
-                    'genre', 'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
+            meta = _download_meta(args.get('meta'))
         with self.lock:
             if op == 'list':
                 return self._reply()
@@ -548,7 +596,7 @@ class DownloadQueue:
                 continue
             item.update(state='running', connections=0, retries=0, retry_until=0,
                         thread_limit=self.settings['threads'], network_reason='',
-                        inline_mux=False, mux_eta=None, space_required=0, space_free=0)
+                        inline_mux=False, space_required=0, space_free=0)
             worker = threading.Thread(target=self._run, args=(item, self.settings['threads']),
                                       name='oa-download', daemon=True)
             self.workers[item['id']] = worker
@@ -608,7 +656,8 @@ class DownloadQueue:
             code = 'io'
         with self.lock:
             self.workers.pop(item['id'], None)
-            item.update(speed=0, connections=0, mux_progress=None, mux_eta=None, inline_mux=False,
+            self.estimates.pop(item['id'], None)
+            item.update(speed=0, connections=0, mux_progress=None, inline_mux=False,
                         retry_until=0, thread_limit=0)
             if item.get('hls_id') and item['state'] in ('running', 'pausing'):
                 item['received'] = item['hls_size']
@@ -686,13 +735,10 @@ class DownloadQueue:
             raise DownloadError('space')
 
     def _mux_progress(self, item):
-        timer = mobile_remux.Remaining(time.monotonic())
         def progress(percent):
             self._check(item)
-            now = time.monotonic()
             with self.lock:
-                item.update(mux_progress=min(99, max(0, int(percent))),
-                            mux_eta=timer.estimate(percent, now), inline_mux=False,
+                item.update(mux_progress=min(99, max(0, int(percent))), inline_mux=False,
                             speed=0, connections=0)
         return progress
 
@@ -1020,9 +1066,13 @@ class DownloadQueue:
                 started = last_report = time.monotonic()
                 mobile_http_diagnostics.pipeline('start', item)
 
+                completed_here = completed
                 def commit(size):
-                    nonlocal checked, last_report
+                    nonlocal checked, last_report, completed_here
                     now = time.monotonic()
+                    completed_here += 1
+                    with self.lock:
+                        self.live_segments[item['id']] = completed_here
                     if now - last_report >= 30:
                         mobile_http_diagnostics.pipeline('progress', item, started)
                         last_report = now
@@ -1033,7 +1083,11 @@ class DownloadQueue:
                         checked = size
                     if mux is not None:
                         mux.commit(size)
-                mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
+                try:
+                    mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
+                finally:
+                    with self.lock:
+                        self.live_segments.pop(item['id'], None)
                 mobile_http_diagnostics.pipeline('received', item, started)
 
             if planned['private_stage'] and source == '.ts' and target == '.mp4':
@@ -1084,7 +1138,7 @@ class DownloadQueue:
                     dst.close()
                     _delete_part(dest)
                 with self.lock:
-                    item.update(inline_mux=False, mux_progress=None, mux_eta=None)
+                    item.update(inline_mux=False, mux_progress=None)
                     if not keep:
                         item.pop('mux_id', None)
 

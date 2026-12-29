@@ -9,6 +9,7 @@ import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../shared/thumbnail_warmup.dart';
+import '../shared/frame_search.dart';
 import '../../core/native_bridge.dart';
 import '../../core/performance_metrics.dart';
 import 'player_diagnostics.dart';
@@ -107,6 +108,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   String? _activeStreamUrl;
   bool _disposed = false;
   bool _externalHandoffPending = false;
+  bool _choosingFrame = false;
   int _loadGeneration = 0;
   int _orientationEpoch = 0;
   String? _loadedPath;
@@ -435,6 +437,40 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     }
   }
 
+  Future<void> _identifyFrame() async {
+    if (_choosingFrame || _disposed || _loadedPath == null) return;
+    final generation = _loadGeneration;
+    final resume = _player.state.playing;
+    _choosingFrame = true;
+    try {
+      if (resume) await _player.pause();
+      if (!mounted || !_ownsLoad(generation)) return;
+      _savePosition();
+      await findByFrame(context, widget.api, ref.read(stringsProvider), widget.partPaths,
+        initialPart: _currentPart, position: _player.state.position,
+        capture: () async {
+          if (!_ownsLoad(generation)) return null;
+          final video = _player.state;
+          // Prefer the decoder's current image. For 4K or larger use the
+          // platform's scaled timestamp path to avoid a large RGBA buffer.
+          if ((video.width ?? 0) * (video.height ?? 0) > 2560 * 1440) return null;
+          return _player.screenshot(format: 'image/jpeg', includeLibassSubtitles: false);
+        },
+      );
+      if (mounted && resume && _ownsLoad(generation) && !_playbackFailed &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        await _player.play();
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ref.read(stringsProvider).frameFail)));
+      }
+    } finally {
+      _choosingFrame = false;
+    }
+  }
+
   Future<void> _toggleLandscape() async {
     final epoch = ++_orientationEpoch;
     _landscape = !_landscape;
@@ -524,6 +560,11 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
               child: MaterialPositionIndicator(),
             ),
           ),
+        ),
+        IconButton(
+          tooltip: strings.frameTitle,
+          onPressed: _identifyFrame,
+          icon: Icon(Icons.image_search_rounded, color: accent),
         ),
         SubtitleButton(subtitles: _subtitles, strings: strings, color: accent),
         const MaterialFullscreenButton(),

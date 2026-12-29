@@ -33,8 +33,9 @@ def origin():
             if path.startswith('/hls/'):
                 key = path.split('/')[-1]
                 mime = 'application/vnd.apple.mpegurl'
-                if key in ('outage.m3u8', 'always.m3u8'):
-                    parts = ['p1.ts', key.split('.')[0]+'.ts'] + [f'p{i%7}.ts' for i in range(21)]
+                if key in ('outage.m3u8', 'always.m3u8', 'parallel.m3u8'):
+                    second = 'p0.ts' if key == 'parallel.m3u8' else key.split('.')[0] + '.ts'
+                    parts = ['p1.ts', second] + [f'p{i%7}.ts' for i in range(21)]
                     data = ('#EXTM3U\n'+''.join('#EXTINF:2,\n'+p+'\n' for p in parts)+'#EXT-X-ENDLIST\n').encode()
                     self.send_response(200)
                     self.send_header('Content-Length', str(len(data)))
@@ -299,6 +300,45 @@ def test_publish_once_and_keep_file_when_clearing(env, endpoint):
     assert expected.read_bytes() == MOVIE
 
 
+@pytest.mark.parametrize('fields, expected', [
+    ({'genre': 'Unrequested', 'tags': ['Unrequested']}, {}),
+    ({'import_tags': 'Unrequested'}, {}),
+    ({'import_tags': [' A ', 'B', 'a', '', None, 42]}, {'import_tags': ['A', 'B']}),
+])
+def test_download_keeps_only_explicit_search_tags(env, fields, expected):
+    _, _, _, queue, create, indexed = env
+    create(meta=dict(fields, number='TEST-002', actor='Actor'))
+    wait(queue, 'done')
+    assert indexed[0][1] == dict(expected, number='TEST-002', actor='Actor')
+
+
+@pytest.mark.parametrize('opt_in', [False, True])
+def test_recover_download_imports_only_requested_tags(env, origin, opt_in):
+    _, private, cfg, queue, create, indexed = env
+
+    def unavailable(path, meta):
+        raise RuntimeError('db busy')
+
+    queue.index = unavailable
+    expected = {'number': 'TEST-002'}
+    if opt_in:
+        expected['import_tags'] = ['Chosen']
+    create(meta=expected)
+    item = wait(queue, 'unindexed')
+    queue.stop()
+    saved = json.loads(queue.journal.read_text('utf-8'))
+    if not opt_in:
+        saved['items'][0]['meta']['genre'] = 'Previous automatic tags'
+        queue.journal.write_text(json.dumps(saved), encoding='utf-8')
+    restored = DownloadQueue(private, lambda: cfg, lambda path, meta: indexed.append(meta))
+    try:
+        restored.command('resume', item)
+        wait(restored, 'done')
+        assert indexed == [expected] and len(origin[1]) == 1
+    finally:
+        restored.stop()
+
+
 def test_scope_and_duplicates(env, origin):
     root, private, cfg, q, create, indexed = env
     cfg['gallery']['directories'].append({'path':str(root/'Child'),'readonly':True})
@@ -407,7 +447,7 @@ def tune(queue, files=1, threads=4, limit=0):
 def test_settings_validation_migration_and_restart(env):
     root, private, cfg, q, create, indexed = env
     assert q.command('list', {})['settings'] == {'max_files': 1, 'threads': 4, 'limit_kib': 0}
-    for values in ((0, 2, 0), (5, 4, 0), (1, 0, 0), (1, 9, 0),
+    for values in ((0, 2, 0), (7, 4, 0), (1, 0, 0), (1, 17, 0),
                    (1, 4, -1), (1, 4, True), (1, 4, 1048577), (1, 2.2, 64)):
         with pytest.raises(DownloadError):
             tune(q, *values)
@@ -914,15 +954,100 @@ def test_storage_estimate_and_enforcement_skip_network_media_on_full_volume(env,
         q.command('space',dict(req,root=str(private)))
 
 
-def test_estimated_remaining_time_uses_progress_and_clamps_stalled_values():
-    from core import mobile_remux
-    assert hasattr(mobile_remux,'Remaining')
-    timer=mobile_remux.Remaining(0)
-    assert timer.estimate(0,1) is None
-    assert timer.estimate(25,10)==30
-    assert timer.estimate(50,20)==20
-    assert timer.estimate(50,70) is None
-    assert timer.estimate(100,80)==0
+@pytest.mark.parametrize("hls", [True, False])
+def test_elapsed_estimate_only_during_active_transfer(tmp_path, monkeypatch, hls):
+    from types import SimpleNamespace
+    from core import mobile_download
+    now = [100]
+    monkeypatch.setattr(mobile_download, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    q = DownloadQueue(tmp_path)
+    row = dict(id="one", name="Movie", root="", state="running", speed=500,
+               total=0 if hls else 10000, received=5000, error="", ext=".mp4",
+               hls_ext=".mp4", hls_id="x" if hls else "", resumable=True,
+               segments_total=101 if hls else 0, segments_done=51 if hls else 0)
+    q.items["one"] = row
+
+    def eta(t, done, **kwargs):
+        now[0] = 100 + t
+        row.update(kwargs)
+        row['segments_done' if hls else 'received'] = done + 1 if hls else done * 100
+        return q._public()[0].get("download_eta")
+
+    assert eta(0, 50) is None
+    assert eta(5, 60) == 20
+    assert eta(10, 70, retry_until=112) is None
+    assert eta(13, 70) is None
+    assert eta(18, 75) == 25
+    assert eta(55, 75) is None
+    assert eta(56, 75, state='paused') is None
+    assert eta(57, 75, state='running') is None
+    assert eta(62, 80) == 20
+    assert eta(63, 80, mux_progress=40, mux_eta=23) is None
+    assert not q._public()[0].get("mux_eta")
+    assert eta(65, 100, mux_progress=None) is None
+    assert eta(70, 100, state='indexing') is None
+
+
+def test_six_files_run_and_seventh_queues_without_changing_defaults(env):
+    root, private, cfg, q, create, indexed = env
+    tune(q, files=6, threads=16, limit=512)
+    assert DownloadQueue(private).command('list', {})['settings'] == {
+        'max_files': 6, 'threads': 16, 'limit_kib': 512}
+    for n in range(7):
+        create(f'File{n}', f'/parts{n}')
+    wait(q, 'started', 'File5', timeout=12)
+    jobs = q.command('list', {})['items']
+    assert sum(j['state'] == 'running' for j in jobs) == 6
+    assert jobs[0]['state'] == 'queued'
+    tune(q, files=6, threads=16, limit=0)
+    for n in range(7):
+        wait(q, 'done', f'File{n}', timeout=18)
+        assert (root/f'File{n}'/f'File{n}.mp4').read_bytes() == MOVIE
+
+
+def test_sixteen_ranges_reassemble_a_complete_file(env, origin, monkeypatch):
+    import sys
+    monkeypatch.setattr(sys.modules[__name__], 'MOVIE', MOVIE * 6)
+    root, private, cfg, q, create, indexed = env
+    tune(q, threads=16)
+    create(endpoint='/parts')
+    wait(q, 'done', timeout=20)
+    assert len(origin[1]) == 16
+    assert (root/'Fixture'/'Fixture.mp4').read_bytes() == MOVIE
+
+
+def test_sixteen_hls_workers_show_completed_parts_before_disk_checkpoint(env, monkeypatch):
+    from core import mobile_hls
+
+    root, private, cfg, q, create, indexed = env
+    tune(q, threads=16)
+    gate = threading.Barrier(16, timeout=8)
+    attempt = mobile_hls._part_attempt
+    downloader = mobile_hls.download_segments
+    observations = []
+
+    def synchronized(index, *args):
+        if index < 16:
+            gate.wait()
+        return attempt(index, *args)
+
+    def record(writer, segments, fragmented, threads, get, on_segment):
+        def commit(size):
+            on_segment(size)
+            with q.lock:
+                live = q.command('list', {})['items'][0]
+                observations.append((live['segments_done'], writer.item['segments_done'],
+                                     live['download_eta']))
+        return downloader(writer, segments, fragmented, threads, get, commit)
+
+    monkeypatch.setattr(mobile_hls, '_part_attempt', synchronized)
+    monkeypatch.setattr(mobile_hls, 'download_segments', record)
+    create(endpoint='/hls/parallel.m3u8', hls_format='auto')
+    result = wait(q, 'done', timeout=18)
+    assert [p[0] for p in observations] == list(range(1, 24))
+    assert observations[0][1] == 0 and observations[-1][2] is None
+    assert result['segments_done'] == 23 and len(indexed) == 1
+    assert (root/'Fixture'/'Fixture.ts').read_bytes() == TS[1] + TS[0] + b''.join(TS) * 3
 
 
 def test_parallel_mux_consumes_only_complete_segments_from_private_source(env,monkeypatch,origin,capsys):

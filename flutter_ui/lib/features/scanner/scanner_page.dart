@@ -14,6 +14,7 @@ import '../../core/rating_audit_page.dart';
 import '../../core/rating_audit_strings.dart';
 import '../settings/ai_backfill_bar.dart';
 import '../shared/openaver_image.dart';
+import '../shared/hidden_tags.dart';
 import '../shared/thumbnail_warmup.dart';
 import '../shared/prompt_dialog.dart';
 import '../task_center/task_center.dart';
@@ -236,6 +237,15 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               doneLine = strings.rescrapeSummary(updated, failed ?? 0, skipped);
             } else if (success != null) {
               doneLine = strings.metadataSummary(success, failed ?? 0, skipped);
+            }
+            if (summary['tag_results'] case {
+              'source': final String source,
+              'fetched': final int fetched,
+              'kept': final int kept,
+              'failed': final int tagFailures,
+            }) {
+              final tags = strings.tagSourceSummary(source, fetched, kept, tagFailures);
+              doneLine = '$doneLine\n$tags';
             }
           } else if (!cancelled && isBatchTag && hasFailures) {
             // Older servers counted skipped items as successes.
@@ -817,6 +827,10 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         actressMode: actressMode,
       ),
     );
+    if (mounted && ref.read(apiClientProvider) == api) {
+      ref.invalidate(tagMaskProvider);
+      ref.read(libraryRevisionProvider.notifier).bump();
+    }
   }
 
   Future<void> _confirmClearCache() async {
@@ -1067,6 +1081,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                       title: strings.tagAliasesManage,
                       subtitle: strings.tagAliasesManage,
                       onTap: _runningTask ? null : () => _openAliasManager(actressMode: false),
+                    ),
+                    _BackfillTile(
+                      icon: Icons.visibility_off_outlined,
+                      title: strings.tagBlacklist,
+                      subtitle: strings.tagMaskAbout,
+                      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HiddenTagsPage())),
                     ),
                     _BackfillTile(
                       icon: Icons.delete_sweep_outlined,

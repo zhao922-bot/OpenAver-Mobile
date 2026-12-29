@@ -342,6 +342,125 @@ def detail(library, uri, sources, cancel=None):
     return list(fill.backfill_events(library.db, library.config, sources, cancel or threading.Event(), file_path=uri))
 
 
+@pytest.mark.parametrize('single', [False, True], ids=['batch', 'detail'])
+@pytest.mark.parametrize('meta, expected', [
+    ({'genre': 'Search A, Search B'}, []),  # Restored pre-opt-in download journal
+    ({}, []),
+    ({'import_tags': ['Search A', 'Search B']}, ['Search A', 'Search B']),
+], ids=['legacy', 'default', 'opt-in'])
+def test_search_download_then_skip_tags(library, monkeypatch, single, meta, expected):
+    from core import database, mobile_download
+    from core.gallery_scanner import VideoScanner
+    from core.nfo_read import nfo_merged_tags
+
+    monkeypatch.setattr(database, 'get_db_path', lambda: library.db)
+    monkeypatch.setattr(mobile_download, 'load_config', lambda: library.config)
+    movie = library.media / 'ABC-123' / 'ABC-123.mp4'
+    movie.parent.mkdir()
+    movie.write_bytes(b'video')
+    uri = mobile_download._index(movie, dict(meta, number='ABC-123', actor='Search actor'))
+    nfo = movie.with_suffix('.nfo')
+    before = library.repo.get_by_path(uri)
+    assert not nfo.exists() and before.actresses == ['Search actor']
+
+    # The plot source returns a full card including its own, unrelated tags.
+    sources = {'plot': 'jav321'}
+    events = detail(library, uri, sources) if single else library.run(sources)
+    assert events[-1]['summary']['success'] == 1
+    assert library.calls == [('ABC-123', 'jav321')] and library.downloads == []
+    root = ET.parse(nfo).getroot()
+    assert root.findtext('plot') == PLOT
+    rescanned = Video.from_video_info(VideoScanner().scan_file(str(movie)))
+    assert {
+        'at_download': before.tags, 'after_plot': library.repo.get_by_path(uri).tags,
+        'sidecar': nfo_merged_tags(root), 'rescan': rescanned.tags,
+    } == dict.fromkeys(('at_download', 'after_plot', 'sidecar', 'rescan'), expected)
+
+
+@pytest.mark.parametrize('single', [False, True], ids=['batch', 'detail'])
+def test_skipping_tags_keeps_local_and_personal_tags_for_all_other_fields(library, monkeypatch, single):
+    from core import database, mobile_download
+
+    monkeypatch.setattr(database, 'get_db_path', lambda: library.db)
+    monkeypatch.setattr(mobile_download, 'load_config', lambda: library.config)
+    file = library.media / 'ABC-123-4K.mp4'
+    file.write_bytes(b'video')
+    nfo = file.with_suffix('.nfo')
+    nfo.write_text('<movie><genre>Local genre</genre><tag>Local tag</tag>'
+                   '<user_tag>Personal</user_tag><custom>Kept</custom></movie>')
+    uri = mobile_download._index(file, {'number': 'ABC-123', 'import_tags': ['Search tag']})
+    selected = dict(plot='jav321', cover='jav321', samples='jav321')
+    events = detail(library, uri, selected) if single else library.run(selected)
+    assert events[-1]['summary']['success'] == 3
+    assert library.calls == [('ABC-123', 'jav321')]
+    root = ET.parse(nfo).getroot()
+    assert [root.findtext(key) for key in ('genre', 'tag', 'user_tag', 'custom')] == [
+        'Local genre', 'Local tag', 'Personal', 'Kept']
+    row = library.repo.get_by_path(uri)
+    assert row.tags == ['Local genre', 'Local tag', '4K'] and row.user_tags == ['Personal']
+
+
+@pytest.mark.parametrize('name, marker, subtitle', [
+    ('ABC-123-4K', '4K', False),
+    ('ABC-123-C', '中文字幕', False),
+    ('ABC-123', '中文字幕', True),
+])
+def test_batch_file_markers_do_not_block_requested_tags(library, name, marker, subtitle):
+    file, uri = library.add(name=name, tags=[marker])
+    if subtitle:
+        file.with_suffix('.zh.srt').touch()
+    # A first synopsis creates a sidecar with only the cached file attribute.
+    assert library.run({'plot': 'jav321'})[-1]['summary']['success'] == 1
+    assert library.repo.get_by_path(uri).tags == [marker]
+    assert library.run({'tags': 'fc2'})[-1]['summary']['success'] == 1
+    assert library.run({'tags': 'fc2'})[-1]['summary']['skipped'] == 1
+    assert library.calls == [('ABC-123', 'jav321'), ('ABC-123', 'fc2')]
+    expected = ['fc2-tag', marker]
+    assert library.repo.get_by_path(uri).tags == expected
+    root = ET.parse(file.with_suffix('.nfo')).getroot()
+    assert [t.text for t in root.findall('genre')] == [t.text for t in root.findall('tag')] == expected
+    assert root.findtext('user_tag') == 'Personal' and root.findtext('plot') == PLOT
+
+
+def test_batch_marker_check_uses_the_actual_filename_and_keeps_local_tags(library):
+    file, uri = library.add(tags=['4K'])
+    file.with_suffix('.nfo').write_text('<movie><genre>4K</genre></movie>')
+    assert library.run({'tags': 'fc2'})[-1]['summary']['skipped'] == 1
+    assert library.repo.get_by_path(uri).tags == ['4K'] and not library.calls
+
+
+@pytest.mark.parametrize('manager', ['off', 'jellyfin'])
+def test_dmm_tag_preflight_and_managed_output_agree_on_file_markers(library, tmp_path, monkeypatch, manager):
+    from core import readonly_paths
+
+    monkeypatch.setattr(readonly_paths, 'get_db_path', lambda: library.db)
+    output = tmp_path / 'output'
+    output.mkdir()
+    library.config['scraper'] = {'external_manager': manager}
+    library.config['gallery']['directories'] = [
+        {'path': str(library.media), 'readonly': True, 'output_path': str(output)}]
+    files = [library.add(name=number + '-4K', number=number, tags=['4K'])
+             for number in ('ABC-123', 'ABC-456')]
+    prefetches = []
+
+    def prefetch(self, numbers, required_fields, cancel_event):
+        prefetches.append(required_fields)
+        return {}
+
+    monkeypatch.setattr(fill.DMMScraper, 'search_many', prefetch)
+    assert library.run({'tags': 'dmm'})[-1]['summary']['success'] == 2
+    assert prefetches == [{'ABC-123': {'tags'}, 'ABC-456': {'tags'}}]
+    assert library.run({'tags': 'dmm'})[-1]['summary']['skipped'] == 2
+    assert len(library.calls) == 2 and len(prefetches) == 1
+    for file, uri in files:
+        row = library.repo.get_by_path(uri)
+        assert row.tags == ['dmm-tag', '4K'] and not file.with_suffix('.nfo').exists()
+        folder = Path(uri_to_local_fs_path(row.output_dir, {}))
+        assert folder.is_relative_to(tmp_path / 'lib' if manager == 'off' else output)
+        root = ET.parse(next(folder.glob('*.nfo'))).getroot()
+        assert [t.text for t in root.findall('tag')] == row.tags
+
+
 def test_detail_rescrapes_populated_fields_of_exact_video(library, monkeypatch):
     from core import thumbnail_cache
     evicted = []

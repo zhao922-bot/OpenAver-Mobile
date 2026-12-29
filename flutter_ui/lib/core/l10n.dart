@@ -381,7 +381,13 @@ class AppStrings {
   String get stopTask => tr(zhCn: '停止任务', zhTw: '停止任務', ja: 'タスク停止', en: 'Stop Task', ko: '작업 중지');
   String get metadataBackfill => tr(zhCn: '元数据补全', zhTw: '中繼資料補全', ja: 'メタデータ補完', en: 'Metadata Backfill', ko: '메타데이터 채우기');
   String get metadataFieldsDescription => tr(zhCn: '封面、简介、剧照和标签', zhTw: '封面、簡介、劇照和標籤', ja: 'カバー、あらすじ、サンプル画像、タグ', en: 'Cover, synopsis, samples and tags', ko: '커버, 줄거리, 샘플 이미지, 태그');
-  String get metadataBackfillHint => tr(zhCn: '选择每项缺失数据的来源，或跳过该项。', zhTw: '選擇每項缺失資料的來源，或略過該項。', ja: '不足している項目ごとに取得元を選ぶか、スキップしてください。', en: 'Choose a source for each missing field, or skip it.', ko: '비어 있는 항목마다 소스를 선택하거나 건너뛰세요.');
+  String get metadataBackfillHint => tr(
+        zhCn: '只补缺失项，“跳过”保留原值。NFO 缺少标签时，从所选片源获取，忽略入库缓存。已有 NFO 标签保留。',
+        zhTw: '只補缺漏項目，「略過」會保留原值。NFO 缺少標籤時從所選來源取得，忽略入庫快取。已有的 NFO 標籤會保留。',
+        ja: '空欄のみ補完します。スキップした項目は保持します。NFO にタグがない場合は登録時のキャッシュを使わず、選択した取得元から取得します。',
+        en: 'Only missing fields are filled. Skip keeps existing values. Missing NFO tags come from the selected source, even if the library has cached tags.',
+        ko: '빈 항목만 채우며 건너뛴 항목은 유지합니다. NFO에 태그가 없으면 등록 시 저장된 캐시 대신 선택한 소스에서 가져옵니다.',
+      );
   String get runMetadataBackfill => tr(zhCn: '一键补全', zhTw: '一鍵補全', ja: '一括補完', en: 'Fill Missing Fields', ko: '누락 항목 채우기');
   String get coverLabel => tr(zhCn: '封面', zhTw: '封面', ja: 'カバー', en: 'Cover', ko: '커버');
   String get skipField => tr(zhCn: '跳过', zhTw: '略過', ja: 'スキップ', en: 'Skip', ko: '건너뛰기');
@@ -750,6 +756,14 @@ class AppStrings {
         ko: '일괄 업데이트 시작',
       );
 
+  String tagSourceSummary(String source, int fetched, int kept, int failed) => tr(
+        zhCn: '标签 · $source 获取 $fetched 部 · 保留本地 $kept 部 · 失败 $failed 部',
+        zhTw: '標籤 · $source 取得 $fetched 部 · 保留本機 $kept 部 · 失敗 $failed 部',
+        ja: 'タグ · $source から取得 $fetched 件 · 既存 $kept 件 · 失敗 $failed 件',
+        en: 'Tags · $source $fetched · Local $kept · Failed $failed',
+        ko: '태그 · $source 가져옴 $fetched개 · 기존 유지 $kept개 · 실패 $failed개',
+      );
+
   String metadataSummary(int filled, int failed, int skipped) => tr(
         zhCn: '已补全 $filled 项，失败 $failed 项，跳过 $skipped 项',
         zhTw: '已補全 $filled 項，失敗 $failed 項，略過 $skipped 項',
@@ -939,4 +953,66 @@ class AppStrings {
             en: 'Reason: $reason', ko: '이유: $reason',
           ),
       };
+
+  String get gradeGold => tr(zhCn: '金级', zhTw: '金級', ja: 'ゴールド', en: 'Gold', ko: '골드');
+  String get gradeSilver => tr(zhCn: '银级', zhTw: '銀級', ja: 'シルバー', en: 'Silver', ko: '실버');
+  String get gradeBronze => tr(zhCn: '铜级', zhTw: '銅級', ja: 'ブロンズ', en: 'Bronze', ko: '브론즈');
+  String get gradeRemove => tr(zhCn: '取消精选', zhTw: '取消精選', ja: 'お気に入りを解除', en: 'Remove favorite', ko: '즐겨찾기 해제');
+  String get gradeChoose => tr(zhCn: '收藏分级', zhTw: '收藏分級', ja: 'お気に入りのランク', en: 'Favorite grade', ko: '즐겨찾기 등급');
+  String get gradeFilter => tr(zhCn: '按等级筛选', zhTw: '依等級篩選', ja: 'ランクで絞り込む', en: 'Filter by grade', ko: '등급별 필터');
+  String get gradeEvery => tr(zhCn: '全部精选', zhTw: '全部精選', ja: 'すべてのお気に入り', en: 'All favorites', ko: '모든 즐겨찾기');
+  String get gradeEq => tr(zhCn: '等于', zhTw: '等於', ja: '一致', en: 'Exactly', ko: '일치');
+  String get gradeGte => tr(zhCn: '至少', zhTw: '至少', ja: '以上', en: 'At least', ko: '이상');
+  String get gradeLte => tr(zhCn: '至多', zhTw: '至多', ja: '以下', en: 'At most', ko: '이하');
+  String get gradeHint => tr(zhCn: '长按爱心选择等级', zhTw: '長按愛心選擇等級', ja: 'ハートを長押ししてランクを選択', en: 'Hold the heart to choose a grade', ko: '하트를 길게 눌러 등급 선택');
+
+  String get tagBlacklist => tr(zhCn: '标签黑名单', zhTw: '標籤黑名單', ja: '非表示タグ', en: 'Hidden tags', ko: '숨긴 태그');
+  String get tagMaskAbout => tr(zhCn: '隐藏指定标签和同组别名，移出后恢复显示。保留原始资料和 NFO。', zhTw: '隱藏指定標籤和同組別名，移除後恢復顯示。保留原始資料和 NFO。', ja: 'タグと同じグループの別名を非表示にします。元のデータと NFO は保持されます。', en: 'Hide tags and their aliases. Remove them here to show them again. Original data and NFO files stay intact.', ko: '태그와 같은 그룹의 별칭을 숨깁니다. 원본 자료와 NFO는 유지됩니다.');
+  String get hideTag => tr(zhCn: '隐藏标签', zhTw: '隱藏標籤', ja: 'タグを隠す', en: 'Hide tag', ko: '태그 숨기기');
+  String get tagBatchHint => tr(zhCn: '多个标签用逗号或换行分隔', zhTw: '多個標籤以逗號或換行分隔', ja: 'カンマまたは改行で区切る', en: 'Separate tags with commas or new lines', ko: '쉼표 또는 줄바꿈으로 구분');
+  String get tagShowAll => tr(zhCn: '恢复显示全部标签', zhTw: '恢復顯示全部標籤', ja: 'すべて再表示', en: 'Show all tags again', ko: '모든 태그 다시 표시');
+  String get tagSuggestions => tr(zhCn: '常见标签', zhTw: '常見標籤', ja: 'よく使うタグ', en: 'Common tags', ko: '자주 쓰는 태그');
+  String get tagEmptyMask => tr(zhCn: '还没有隐藏的标签', zhTw: '還沒有隱藏的標籤', ja: '非表示のタグはありません', en: 'No tags hidden', ko: '숨긴 태그가 없습니다');
+  String get tagAlreadyHidden => tr(zhCn: '此标签已隐藏，请先在片库的标签黑名单中移除。', zhTw: '此標籤已隱藏，請先從標籤黑名單移除。', ja: '非表示タグの一覧から先に削除してください。', en: 'Remove this tag from Hidden tags first.', ko: '먼저 숨긴 태그 목록에서 삭제하세요.');
+  String get tagBatchError => tr(zhCn: '一次最多 500 个标签，每个不超过 120 个字符。', zhTw: '一次最多 500 個標籤，每個不超過 120 個字元。', ja: '一度に500件、各120文字まで。', en: 'Up to 500 tags at a time, 120 characters per tag.', ko: '한 번에 최대 500개, 각각 120자까지.');
+
+  String get profileEdit => tr(zhCn: '编辑资料', zhTw: '編輯資料', ja: 'プロフィールを編集', en: 'Edit profile', ko: '프로필 편집');
+  String get profileLock => tr(zhCn: '锁定字段', zhTw: '鎖定欄位', ja: '項目をロック', en: 'Lock field', ko: '필드 잠금');
+  String get profileUnlock => tr(zhCn: '解除锁定', zhTw: '解除鎖定', ja: 'ロックを解除', en: 'Unlock field', ko: '잠금 해제');
+  String get profileHint => tr(zhCn: '锁定可防止后续刮削覆盖。改主名时，旧名字会保留为别名。', zhTw: '鎖定可防止後續刮削覆蓋。改主名時，舊名字會保留為別名。', ja: 'ロックした項目は自動更新されません。旧名は別名として残ります。', en: 'Locked fields survive refreshes. The previous name is kept as an alias.', ko: '잠근 항목은 자동으로 바뀌지 않습니다. 이전 이름은 별칭으로 유지됩니다.');
+  String get profileMerge => tr(zhCn: '合并重复演员', zhTw: '合併重複演員', ja: '重複を統合', en: 'Merge duplicates', ko: '중복 배우 병합');
+  String get profileCompare => tr(zhCn: '比对资料', zhTw: '比對資料', ja: 'プロフィール比較', en: 'Compare profiles', ko: '프로필 비교');
+  String get profileKeep => tr(zhCn: '保留主名', zhTw: '保留主名', ja: '残す名前', en: 'Keep name', ko: '유지할 이름');
+  String get profileMergeHint => tr(zhCn: '保留所选资料，另一张卡只补未锁定的空项。别名合并，影片文件和 NFO 保持原样。', zhTw: '保留所選資料，另一張卡只補未鎖定的空項。別名合併，影片檔案和 NFO 保持原樣。', ja: '選択した情報を優先し、未ロックの空欄のみ補完します。別名を統合し、動画と NFO は保持します。', en: 'The selected card wins. Only unlocked blank fields are filled. Aliases are combined. Videos and NFO files stay intact.', ko: '선택한 정보를 유지하고 잠기지 않은 빈 항목만 채웁니다. 별칭을 병합하고 동영상과 NFO는 유지합니다.');
+  String get profileApply => tr(zhCn: '确认合并', zhTw: '確認合併', ja: '統合する', en: 'Confirm merge', ko: '병합 확인');
+  String get profileAffected => tr(zhCn: '关联影片', zhTw: '關聯影片', ja: '対象作品', en: 'Affected videos', ko: '관련 영상');
+  String get profileUndo => tr(zhCn: '撤销上次合并', zhTw: '撤銷上次合併', ja: '前回の統合を取り消す', en: 'Undo last merge', ko: '마지막 병합 취소');
+  String get profileUndoHint => tr(zhCn: '将恢复合并前的两张资料卡和别名。', zhTw: '將恢復合併前的兩張資料卡和別名。', ja: '統合前の両方のカードと別名を復元します。', en: 'Restore both profiles and their aliases as they were before the merge.', ko: '병합 전의 두 프로필과 별칭을 복원합니다.');
+  String get profileProtected => tr(zhCn: '合并后资料已更改，无法直接撤销，以免丢失新修改。', zhTw: '合併後資料已變更，無法直接撤銷，以免遺失新修改。', ja: '統合後に編集されたため、上書きを防ぐために取り消せません。', en: 'This card changed since the merge. Undo would overwrite newer edits.', ko: '병합 이후 정보가 변경되어 덮어쓰지 않도록 취소할 수 없습니다.');
+  String get profileStale => tr(zhCn: '资料已变化，请重新打开后再操作。', zhTw: '資料已變更，請重新開啟後再操作。', ja: '情報が変わりました。開き直してください。', en: 'The profile changed. Reopen it before editing.', ko: '변경된 정보가 있습니다. 다시 열어 주세요.');
+  String get profileConflict => tr(zhCn: '名字已被占用，请比对后合并。', zhTw: '名字已被占用，請比對後合併。', ja: 'この名前は登録済みです。比較して統合してください。', en: 'Name already in use. Compare the profiles to merge them.', ko: '이미 사용 중인 이름입니다. 비교 후 병합하세요.');
+  String get profileInvalid => tr(zhCn: '请检查填写内容', zhTw: '請檢查填寫內容', ja: '入力を確認してください', en: 'Check this value', ko: '입력 내용을 확인해 주세요');
+  String get profileDiscard => tr(zhCn: '放弃未保存的修改？', zhTw: '放棄未儲存的修改？', ja: '変更を破棄しますか？', en: 'Discard unsaved changes?', ko: '저장하지 않은 변경을 취소할까요?');
+  String get profileSaveFirst => tr(zhCn: '请先保存修改再合并或撤销。', zhTw: '請先儲存修改再合併或撤銷。', ja: '変更を保存してから操作してください。', en: 'Save your edits before merging or undoing.', ko: '변경 사항을 먼저 저장하세요.');
+  String get profileSaved => tr(zhCn: '资料已保存', zhTw: '資料已儲存', ja: '保存しました', en: 'Profile saved', ko: '정보를 저장했습니다');
+  String get profileLatin => tr(zhCn: '英文名', zhTw: '英文名', ja: '英語名', en: 'English name', ko: '영문 이름');
+  String get profileNick => tr(zhCn: '昵称', zhTw: '暱稱', ja: 'ニックネーム', en: 'Nickname', ko: '별명');
+  String get profileAgency => tr(zhCn: '事务所', zhTw: '事務所', ja: '所属事務所', en: 'Agency', ko: '소속사');
+  String get profileDebut => tr(zhCn: '出道作品', zhTw: '出道作品', ja: 'デビュー作', en: 'Debut work', ko: '데뷔작');
+  String get profileSocial => tr(zhCn: '社交主页', zhTw: '社群頁面', ja: 'SNS', en: 'Social profile', ko: '소셜 미디어');
+  String get profileWebsite => tr(zhCn: '官方网站', zhTw: '官方網站', ja: '公式サイト', en: 'Official website', ko: '공식 웹사이트');
+  String get profileBust => tr(zhCn: '胸围', zhTw: '胸圍', ja: 'バスト', en: 'Bust', ko: '가슴');
+  String get profileWaist => tr(zhCn: '腰围', zhTw: '腰圍', ja: 'ウエスト', en: 'Waist', ko: '허리');
+  String get profileHip => tr(zhCn: '臀围', zhTw: '臀圍', ja: 'ヒップ', en: 'Hips', ko: '엉덩이');
+
+  String get profileRemoveAliases => tr(zhCn: '移除这些别名？关联影片将按原名显示。', zhTw: '移除這些別名？關聯影片將按原名顯示。', ja: '別名を削除しますか？関連作品は元の名前に戻ります。', en: 'Remove these aliases? Linked videos will show their original names.', ko: '별칭을 삭제할까요? 관련 영상은 원래 이름으로 표시됩니다.');
+
+  String get frameTitle => tr(zhCn: '截图识别', zhTw: '截圖辨識', ja: '動画の画像検索', en: 'Find by video frame', ko: '영상 장면 검색');
+  String get frameSend => tr(zhCn: '发送此帧识别', zhTw: '送出此幀辨識', ja: 'この画像を送って検索', en: 'Send this frame', ko: '이 장면 전송');
+  String get frameNotice => tr(zhCn: '预览仅在手机上生成。确认后会将上面这一张画面发给 avscan.cc 查询番号。', zhTw: '預覽只在手機上產生。確認後會將上方這一張畫面傳給 avscan.cc 查詢番號。', ja: 'プレビューは端末内のみ。送信すると表示中の1枚を avscan.cc で検索します。', en: 'Previews stay on this device. Sending shares only the displayed frame with avscan.cc for identification.', ko: '미리보기는 기기에서만 처리합니다. 전송 시 표시된 장면 한 장만 avscan.cc에서 검색합니다.');
+  String get frameFail => tr(zhCn: '此处无法取帧，请换个位置或使用搜索页的以图搜番。', zhTw: '此處無法取幀，請換個位置或使用搜尋頁的以圖搜番。', ja: '他の位置を試すか、検索画面で画像を選択してください。', en: 'Try another position or choose a screenshot in Image Search.', ko: '다른 위치를 선택하거나 이미지 검색에서 스크린샷을 선택하세요.');
+  String get frameCurrent => tr(zhCn: '当前画面', zhTw: '目前畫面', ja: '再生位置', en: 'Current frame', ko: '현재 장면');
+  String get frameRetry => tr(zhCn: '无法识别，请稍后重试', zhTw: '無法辨識，請稍後重試', ja: '検索できませんでした。後でもう一度お試しください', en: 'Could not identify this frame. Try again later.', ko: '인식하지 못했습니다. 잠시 후 다시 시도하세요.');
+  String get frameLocal => tr(zhCn: '本地预览', zhTw: '本機預覽', ja: '端末内プレビュー', en: 'Local preview', ko: '로컬 미리보기');
+  String get framePart => tr(zhCn: '分段', zhTw: '分段', ja: 'パート', en: 'Part', ko: '파트');
 }

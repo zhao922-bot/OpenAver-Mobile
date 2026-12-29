@@ -15,7 +15,8 @@ import 'search_cover.dart';
 import 'search_result_detail_page.dart';
 
 class SearchPage extends ConsumerStatefulWidget {
-  const SearchPage({super.key});
+  const SearchPage({super.key, this.initialNumber});
+  final String? initialNumber;
 
   @override
   ConsumerState<SearchPage> createState() => SearchPageState();
@@ -52,6 +53,10 @@ class SearchPageState extends ConsumerState<SearchPage> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (widget.initialNumber != null) {
+        _startSearch(overrideQuery: widget.initialNumber);
+      }
       _loadMakerCapsules();
       _loadRecentActressesAvailability();
       _loadFavoriteFiles();

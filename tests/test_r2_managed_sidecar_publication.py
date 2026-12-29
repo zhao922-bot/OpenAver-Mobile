@@ -41,7 +41,7 @@ def library(tmp_path, monkeypatch):
     return media, output, repo, config, add, run, payload.getvalue()
 
 
-def test_shared_tag_sidecar_synchronizes_second_part_with_existing_tags(library):
+def test_shared_tag_sidecar_synchronizes_source_tags_to_both_cached_parts(library):
     media, output, repo, config, add, run, _ = library
     config['gallery']['directories'] = [{'path': str(media), 'readonly': True, 'output_path': str(output)}]
     shared = output / 'already-bound'
@@ -52,10 +52,11 @@ def test_shared_tag_sidecar_synchronizes_second_part_with_existing_tags(library)
                  tags=['local'], nfo_mtime=1) for i in (1, 2)]
     summary = run('tags')
     assert summary['success'] == 1 and summary['failed'] == 0
-    assert ET.parse(nfo).findtext('genre') == 'local'
+    assert ET.parse(nfo).findtext('genre') == 'source tag'
+    assert summary['tag_results']['fetched'] == 1
     for _, uri in parts:
         assert repo.get_by_path(uri).nfo_mtime == nfo.stat().st_mtime
-        assert repo.get_by_path(uri).tags == ['local']
+        assert repo.get_by_path(uri).tags == ['source tag']
 
 
 @pytest.mark.parametrize('failure', ['download', 'index'])

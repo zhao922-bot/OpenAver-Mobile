@@ -85,7 +85,7 @@ class Video:
     crop_mode: str = 'auto'
     focal_attempted_at: Optional[str] = None  # NULL=從未偵測過；非 NULL=偵測跑過（Codex PR#105 P2）
     user_rating: int = 0  # 精選標記（spec-123）；判準恆為 > 0，只由 set_user_rating()/
-    # set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入（CD-123-1/3/4）
+    # set_user_rating_bulk() 與 repath() 分支 3 的最高等級合併寫入（CD-123-1/3/4）
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     nfo_user_tags_mtime: Optional[float] = None
@@ -358,6 +358,28 @@ def _showcase_upper(value: Optional[str]) -> Optional[str]:
 def _escape_like_prefix(value: str) -> str:
     """Escape SQLite LIKE wildcards before appending a trailing '%'."""
     return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+# Keep the original on-disk favorite value (1) as gold. Lower positive
+# numbers are stronger. Zero is always outside the range, including "≤".
+FAVORITE_TIERS = {"none": 0, "gold": 1, "silver": 2, "bronze": 3}
+
+
+def strongest_rating(values):
+    return min((v for v in values if v and v > 0), default=0)
+
+
+def matches_rating(value, tier, op="eq"):
+    if not tier:
+        return True
+    if not value:
+        return False
+    target = FAVORITE_TIERS[tier]
+    if op == "gte":
+        return value <= target
+    if op == "lte":
+        return value >= target
+    return value == target
 
 
 class VideoRepository:
@@ -662,7 +684,7 @@ class VideoRepository:
 
             old_ur = old_row.user_rating if old_row else 0
             new_ur = new_row.user_rating if new_row else 0
-            merged_rating = max(old_ur, new_ur)
+            merged_rating = strongest_rating((old_ur, new_ur))
             merged_output_dir = (
                 video.output_dir
                 or (new_row.output_dir if new_row and new_row.output_dir else '')

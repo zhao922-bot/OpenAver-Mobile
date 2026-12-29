@@ -10,6 +10,8 @@ import '../../core/l10n.dart';
 import '../../core/models/actress_models.dart';
 import '../../core/native_bridge.dart';
 import '../shared/openaver_image.dart';
+import 'actor_editor.dart';
+import 'favorite_grade.dart';
 
 class ActressDetailPage extends ConsumerStatefulWidget {
   const ActressDetailPage({
@@ -33,6 +35,25 @@ class _ActressDetailPageState extends ConsumerState<ActressDetailPage> {
   late final PageController _pageController;
   late List<ActressProfile> _actresses;
   late int _currentIndex;
+  int _editRevision = 0;
+
+  Future<void> _edit(ActressProfile actor) async {
+    var changed = false;
+    var regrouped = false;
+    await Navigator.of(context).push<void>(MaterialPageRoute(builder: (_) => ActorEditor(
+      name: actor.name,
+      onChanged: (merge) {
+        changed = true;
+        regrouped = regrouped || merge;
+      },
+    )));
+    if (!mounted || !changed) return;
+    if (regrouped) {
+      Navigator.of(context).pop();
+    } else {
+      setState(() => _editRevision++);
+    }
+  }
 
   @override
   void initState() {
@@ -69,6 +90,8 @@ class _ActressDetailPageState extends ConsumerState<ActressDetailPage> {
       appBar: AppBar(
         title: Text(current.name, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(tooltip: strings.profileEdit, onPressed: () => _edit(current),
+              icon: const Icon(Icons.edit_outlined)),
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
@@ -87,7 +110,7 @@ class _ActressDetailPageState extends ConsumerState<ActressDetailPage> {
         itemBuilder: (_, idx) {
           final item = _actresses[idx];
           return _ActressDetailBody(
-            key: ValueKey(item.name),
+            key: ValueKey((item.name, _editRevision)),
             initialProfile: item,
             onUpdated: (updated) {
               setState(() => _actresses[idx] = updated);
@@ -143,7 +166,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
         final merged = ActressProfile.fromJson(
           Map<String, dynamic>.from(resp['actress'] as Map),
           fallbackVideoCount: _profile.videoCount,
-        ).copyWith(isFavorite: true);
+        ).copyWith(isFavorite: resp['is_favorite'] != false);
         setState(() {
           _profile = merged;
           _loadingDetail = false;
@@ -198,6 +221,33 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
       debugPrint('favorite actress error: $e');
       _toast(strings.requestFailed('$e'));
       return false;
+    } finally {
+      if (mounted) setState(() => _togglingFavorite = false);
+    }
+  }
+
+  Future<void> _chooseGrade() async {
+    if (_togglingFavorite || !_profile.isFavorite) return;
+    final api = ref.read(apiClientProvider);
+    final s = ref.read(stringsProvider);
+    final next = await chooseGrade(context, s, current: _profile.grade);
+    if (next == null || !mounted || api != ref.read(apiClientProvider) ||
+        _togglingFavorite || next.grade == _profile.grade) {
+      return;
+    }
+    if (next.grade == 0) return _toggleFavorite();
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+    setState(() => _togglingFavorite = true);
+    try {
+      final result = await api.postJson('/api/actresses/cards/grade',
+          data: {'name': _profile.name, 'tier': gradeKeys[next.grade]});
+      if (result['success'] != true) throw StateError('Grade not saved');
+      if (!refresh() || !mounted) return;
+      final value = _profile.copyWith(grade: next.grade);
+      setState(() => _profile = value);
+      widget.onUpdated(value);
+    } catch (_) {
+      if (mounted) _toast(s.saveFailed);
     } finally {
       if (mounted) setState(() => _togglingFavorite = false);
     }
@@ -288,8 +338,8 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
         await OpenAverNetworkImage.evictUrl(api, newCanonical);
       }
       if (!mounted || ref.read(apiClientProvider) != api || _profile.name != profile.name) return;
-      setState(() => _profile = result);
-      widget.onUpdated(result);
+      setState(() => _profile = result.copyWith(grade: _profile.grade));
+      widget.onUpdated(_profile);
     }
   }
 
@@ -336,8 +386,11 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
                         height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2, color: palette.overVideo),
                       )
-                    : Icon(_profile.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded),
+                    : Icon(_profile.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                        color: _profile.isFavorite ? gradeColor(_profile.grade) : null,
+                        semanticLabel: _profile.isFavorite ? gradeName(strings, _profile.grade) : strings.favoriteActress),
                 onPressed: _togglingFavorite ? null : _toggleFavorite,
+                onLongPress: _profile.isFavorite && !_togglingFavorite ? _chooseGrade : null,
               ),
             ),
             if (_profile.photoSource.isNotEmpty)
@@ -444,6 +497,8 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
                 spacing: 14,
                 runSpacing: 8,
                 children: [
+                  for (final info in _profile.additional.entries)
+                    _ActressInfoRow(label: profileLabels(strings)[info.key]!, value: info.value),
                   if (_profile.birth.isNotEmpty)
                     _ActressInfoRow(
                       label: strings.birthLabel,

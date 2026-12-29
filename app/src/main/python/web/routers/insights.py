@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 
+from core.mobile_tags import hidden_tags, visible
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -161,7 +162,7 @@ def _canonical_list(values, lookup: dict[str, tuple[str, list[str]]]) -> list[st
     return result
 
 
-def _serialize_record(v, actress_lookup, tag_lookup) -> dict:
+def _serialize_record(v, actress_lookup, tag_lookup, hidden=()) -> dict:
     year, month, date = _release_parts(v.release_date)
     return {
         "year": year,
@@ -172,7 +173,7 @@ def _serialize_record(v, actress_lookup, tag_lookup) -> dict:
         "maker": (str(v.maker).strip() or None) if v.maker else None,
         "director": (str(v.director).strip() or None) if v.director else None,
         "series": (str(v.series).strip() or None) if v.series else None,
-        "tags": _canonical_list(v.tags, tag_lookup),
+        "tags": _canonical_list(visible(v.tags or [], hidden), tag_lookup),
     }
 
 
@@ -248,8 +249,9 @@ def get_insights_snapshot(request: Request):
         tag_lookup = _build_alias_lookup(TagAliasRepository(db_path).get_all())
         tag_lookup = _merge_badge_alias_manifest(tag_lookup)
 
+        hidden = hidden_tags(db_path)
         records = [
-            _serialize_record(v, actress_lookup, tag_lookup)
+            _serialize_record(v, actress_lookup, tag_lookup, hidden)
             for v in firsts
         ]
         years = sorted({r["year"] for r in records if r["year"] is not None})

@@ -261,6 +261,24 @@ void main() {
     },
   );
 
+  testWidgets('changing tags back to Skip submits the plot alone', (
+    tester,
+  ) async {
+    final server = await _detail(tester);
+    await _open(tester);
+    await _select(tester, 'plot', 'DMM');
+    await _select(tester, 'tags', 'Jable');
+    await _select(tester, 'tags', 'Skip');
+    await _submit(tester);
+    expect(server.writes.single.data, {
+      'file_path': _path,
+      'sources': {'plot': 'dmm'},
+    });
+    server.finish(success: 1, failed: 0, filled: {'plot': 1});
+    await tester.pumpAndSettle();
+    expect(server.updated.single.tags, ['Existing tag']);
+  });
+
   for (final partial in [false, true]) {
     testWidgets(
       '${partial ? 'Partial' : 'Successful'} field replacement refreshes only the current video and its plot',

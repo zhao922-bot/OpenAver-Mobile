@@ -101,6 +101,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests, isEmpty);
       expect(find.text('/Movies/Sample/Lake/Lake.mp4'), findsOneWidget);
+      expect(find.byKey(const Key('download-import-tags')), findsNothing);
       expect(find.byKey(const Key('hls-format-auto')), findsOneWidget);
       final check = find.byKey(const Key('check-download-link'));
       await tester.tap(check);
@@ -248,12 +249,25 @@ void main() {
       expect(tester.widget<TextField>(speed).controller!.text, '1536');
       expect(find.text('2'), findsOneWidget);
       expect(find.text('3'), findsOneWidget);
+      for (final key in ['files-plus','threads-plus']) {
+        for (var i = 0; i < 14; i++) {
+          await tester.tap(find.byKey(Key(key)));
+          await tester.pump();
+        }
+      }
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(apply);
+      await tester.tap(apply);
+      await tester.pumpAndSettle();
+      expect(saved, {'limit_kib': 1536, 'max_files': 6, 'threads': 16});
+      await tester.tap(tune);
+      await tester.pumpAndSettle();
       await tester.enterText(speed, '1048577');
       await tester.pumpAndSettle();
       await tester.ensureVisible(apply);
       await tester.tap(apply);
       await tester.pumpAndSettle();
-      expect(saves, 1);
+      expect(saves, 2);
       expect(tester.takeException(), isNull);
     },
   );
@@ -370,7 +384,7 @@ void main() {
   );
 
   testWidgets(
-    'search result opens a blank URL, transfers only on explicit submit',
+    'search download starts with a blank URL and requires per-download tag opt-in',
     (tester) async {
       const channel = MethodChannel('dev.openaver.mobile/bridge');
       final messenger =
@@ -389,6 +403,8 @@ void main() {
       final movie = SearchResultItem.fromJson({
         'number': 'MV-021',
         'title': '北海岸',
+        'tags': ['海景', '旅行'],
+        'actors': ['Actor'],
         'url': 'https://example.org/page',
       });
       await tester.binding.setSurfaceSize(const Size(360, 780));
@@ -427,6 +443,33 @@ void main() {
       expect(sent.single.containsKey('hls_format'), isFalse);
       expect(sent.single['url'], 'https://example.org/video.mp4?token=a');
       expect(sent.single['meta']['number'], 'MV-021');
+      expect(sent.single['meta']['actor'], 'Actor');
+      expect(sent.single['meta'], isNot(contains('genre')));
+      expect(sent.single['meta'], isNot(contains('import_tags')));
+
+      final option = find.byKey(const Key('download-import-tags'));
+      for (final enable in [true, false]) {
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('add'));
+        await tester.pumpAndSettle();
+        await tester.enterText(link, 'https://example.org/video.m3u8');
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(option);
+        expect(tester.widget<SwitchListTile>(option).value, isFalse);
+        await tester.tap(option);
+        await tester.pumpAndSettle();
+        if (!enable) {
+          await tester.tap(option);
+          await tester.pumpAndSettle();
+        }
+        await tester.ensureVisible(button);
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(sent.last['meta']['import_tags'], enable ? movie.tags : null);
+        expect(sent.last['meta'], isNot(contains('genre')));
+      }
+      expect(sent, hasLength(3));
       expect(tester.takeException(), isNull);
     },
   );
@@ -498,6 +541,7 @@ void main() {
       'error': '',
       'mux_progress': 43,
       'mux_eta': 75,
+      'download_eta': 75,
       'local_ready': false,
     });
     expect(remuxing.progress, .43);
@@ -509,7 +553,17 @@ void main() {
       ),
     );
     expect(find.textContaining('正在封装 · MP4 · 43%'), findsOneWidget);
-    expect(find.textContaining('预计剩余 01:15'), findsOneWidget);
+    expect(find.textContaining('预计剩余'), findsNothing);
+    for (final hls in [false, true]) {
+      await tester.pumpWidget(ProviderScope(child: MaterialApp(home: Scaffold(
+        body: DownloadCard(item: Download({
+          ...data, 'state': 'running', 'speed': 125, 'error': '', 'local_ready': false,
+          'received': 625, 'total': hls ? 0 : 10000, 'hls': hls, 'download_eta': 75,
+          'segments_total': hls ? 12 : 0, 'segments_done': hls ? 3 : 0,
+        })),
+      ))));
+      expect(find.textContaining('预计剩余 01:15'), findsOneWidget);
+    }
     await tester.pumpWidget(
       ProviderScope(
         child: MaterialApp(

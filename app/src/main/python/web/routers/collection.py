@@ -25,6 +25,9 @@ from core.favorite_scan import resolve_favorite_folder
 from core.database import VideoRepository, get_connection, get_db_path
 from core.logger import get_logger
 from core.multipart_group import resolve_groups_bulk
+from core.database.video import FAVORITE_TIERS
+from core.mobile_works import work_identity
+from core.mobile_tags import hidden_tags, tag_key, visible
 from core.nfo_updater import update_nfo_user_tags
 from core.path_utils import CURRENT_ENV, reverse_path_mapping, to_file_uri, uri_to_fs_path
 from core.scraper import is_number_format
@@ -895,22 +898,31 @@ def post_user_tags(request: UserTagsRequest) -> dict:
     if not file_path:
         return {"success": False, "error": "file_path 格式無效"}
 
+    hidden = set()
+
+    def validate(tags):
+        hidden.update(hidden_tags(get_db_path()))
+        if hidden and any(tag_key(t) in hidden for t in tags):
+            return "tag_hidden"
+
     result = apply_user_tags(
         None, file_path, local_fs_path, config,
         add=request.add, remove=request.remove,
         nfo_writer=update_nfo_user_tags,
-        create_stub=True,
+        create_stub=True, validate_add=validate,
         repo_factory=lambda: VideoRepository(get_db_path()),
         resolve_favorites=resolve_favorite_folder,
     )
     if not result.ok:
+        if result.error == "tag_hidden":
+            return {"success": False, "code": "tag_hidden", "error": "Tag is hidden"}
         error = {"success": False, "error": result.error}
         if result.invalid_path:
             return JSONResponse(status_code=403, content=error)
         return error
     return {
         "success": True,
-        "user_tags": result.user_tags,
+        "user_tags": visible(result.user_tags, hidden),
         "nfo_updated": result.nfo_updated,
         "readonly_no_output": result.readonly_no_output,
         "nfo_write_blocked": result.nfo_write_blocked,
@@ -947,6 +959,7 @@ class UserRatingRequest(BaseModel):
     paths: Optional[List[str]] = None
     file_path: Optional[str] = None
     picked: bool
+    tier: Optional[Literal["gold", "silver", "bronze", "none"]] = None
 
 
 @user_rating_router.post("/user-rating")
@@ -964,7 +977,10 @@ def post_user_rating(request: UserRatingRequest) -> dict:
       （`results` 與輸入 1:1），`changed` 只計代表段去重後的成功寫入數（§C）。
     - **不寫 NFO**（spec §4.6，跟 `post_user_tags()` 不同，刻意不同步）。
     """
-    value = 1 if request.picked else 0
+    tier = request.tier or ("gold" if request.picked else "none")
+    value = FAVORITE_TIERS[tier]
+    if bool(value) != request.picked:
+        return JSONResponse(status_code=400, content={"success": False, "error": "Inconsistent favorite tier"})
 
     # 1. XOR 驗證（函式體內，非 validator；跟隨本檔既有 400 慣例，見 :222-225）
     has_paths = request.paths is not None
@@ -999,10 +1015,18 @@ def post_user_rating(request: UserRatingRequest) -> dict:
         for raw in raw_paths:
             canonical_of[raw] = _normalize_to_uri(raw, path_mappings)
 
+        # Reuse the folder reads for edition discovery. Never join by
+        # number alone; the mobile wall separates different directories.
+        versions = {}
+
+        def collect(group):
+            versions.setdefault(work_identity(group), set()).add(group.members[0].path)
+
         groups = resolve_groups_bulk(
             repo,
             [c for c in canonical_of.values() if c],
             path_mappings,
+            on_group=collect,
         )
 
         resolved: dict = {}  # raw_path -> representative_path or None
@@ -1012,7 +1036,10 @@ def post_user_rating(request: UserRatingRequest) -> dict:
             resolved[raw] = group.members[0].path if group is not None else None
 
         # 4. 去重後批次寫入（只對成功解析的代表段）
-        unique_targets = sorted({p for p in resolved.values() if p is not None})
+        unique_targets = sorted({
+            target for key in {work_identity(g) for g in groups.values() if g is not None}
+            for target in versions[key]
+        })
         write_results = repo.set_user_rating_bulk(unique_targets, value) if unique_targets else {}
 
         # 5. 組回應（逐 raw_path 回報，1:1 對應輸入；changed 只計代表段去重後的成功寫入數）
@@ -1033,7 +1060,7 @@ def post_user_rating(request: UserRatingRequest) -> dict:
                 counted.add(rep)
                 changed += 1
 
-        return {"success": True, "picked": request.picked, "results": results, "changed": changed}
+        return {"success": True, "picked": request.picked, "tier": tier, "results": results, "changed": changed}
 
     except Exception as e:
         logger.error("[user-rating] 內部錯誤: %s", e)

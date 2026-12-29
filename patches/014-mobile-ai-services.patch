@@ -5900,7 +5900,44 @@
  def resolve_secret(incoming: str, stored: str) -> str:
 --- a/core/similar/canonicalize.py
 +++ b/core/similar/canonicalize.py
-@@ -99,3 +99,18 @@
+@@ -42,6 +42,7 @@
+ 
+ # module-level cache — None = not loaded yet
+ _merged_alias_map: dict[str, str] | None = None
++_hidden = frozenset()
+ 
+ 
+ def _load_merged_map() -> dict[str, str]:
+@@ -51,7 +52,7 @@
+     Falls back to hardcoded-only on any DB error.
+     Result is cached in _merged_alias_map until _invalidate_cache() is called.
+     """
+-    global _merged_alias_map
++    global _merged_alias_map, _hidden
+     if _merged_alias_map is not None:
+         return _merged_alias_map
+ 
+@@ -62,6 +63,8 @@
+     try:
+         repo = TagAliasRepository()
+         records = repo.get_all()
++        from core.mobile_tags import hidden_tags
++        _hidden = hidden_tags(getattr(repo, 'db_path', None))
+         # flatten: {primary_name: "X", aliases: ["Y", "Z"]} → {"Y": "X", "Z": "X"}
+         db_flat: dict[str, str] = {}
+         for record in records:
+@@ -80,8 +83,9 @@
+ 
+ def _invalidate_cache() -> None:
+     """清 module-level alias map cache，下次 canonicalize() 重新從 DB 讀取。"""
+-    global _merged_alias_map
++    global _merged_alias_map, _hidden
+     _merged_alias_map = None
++    _hidden = frozenset()
+ 
+ 
+ def canonicalize(tags: Iterable[str]) -> list[str]:
+@@ -99,3 +103,20 @@
          seen.add(canonical)
          result.append(canonical)
      return result
@@ -5913,7 +5950,9 @@
 +    """
 +    tags = [t for t in (video.tags or []) if isinstance(t, str)]
 +    user_tags = [t for t in (video.user_tags or []) if isinstance(t, str)]
-+    return canonicalize([*tags, *user_tags])
++    _load_merged_map()
++    from core.mobile_tags import visible
++    return canonicalize(visible([*tags, *user_tags], _hidden))
 +
 +
 +def alias_key(name: str) -> str:
@@ -6179,7 +6218,7 @@
 +        return self._rank_fused(target, top_k, vectors)
 --- /dev/null
 +++ b/core/user_tags_write.py
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,193 @@
 +"""Shared manual and AI user-tag edits for the database and its NFO sidecar."""
 +
 +from __future__ import annotations
@@ -6273,6 +6312,7 @@
 +    nfo_writer=None,
 +    add_filter=None,
 +    create_stub=False,
++    validate_add=None,
 +    repo_factory=None,
 +    resolve_favorites=resolve_favorite_folder,
 +) -> ApplyResult:
@@ -6314,6 +6354,11 @@
 +                    )
 +                except (ValueError, OSError, RuntimeError):
 +                    return _invalid_path()
++
++        if validate_add is not None:
++            error = validate_add(add)
++            if error:
++                return ApplyResult(ok=False, error=error)
 +
 +        if video is None:
 +            if not create_stub:

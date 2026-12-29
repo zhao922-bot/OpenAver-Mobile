@@ -725,6 +725,14 @@ extension DownloadText on AppStrings {
     ko: '최대 $rate',
   );
 
+  String downloadImportTags(int n) => tr(
+    zhCn: '入库时导入搜索结果的标签（$n）',
+    zhTw: '入庫時匯入搜尋結果的標籤（$n）',
+    en: 'Import tags from search results ($n)',
+    ja: '登録時に検索結果のタグを取り込む（$n）',
+    ko: '추가할 때 검색 결과 태그 가져오기($n개)',
+  );
+
   String downloadSegments(int n) => tr(
     zhCn: '$n 段',
     zhTw: '$n 段',

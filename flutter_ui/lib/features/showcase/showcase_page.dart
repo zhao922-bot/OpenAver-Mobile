@@ -15,6 +15,7 @@ import '../shared/prompt_dialog.dart';
 import '../shared/thumbnail_warmup.dart';
 import 'actress_detail_page.dart';
 import 'library_media.dart';
+import 'favorite_grade.dart';
 import 'continue_watching_tile.dart';
 import 'video_detail_sheet.dart';
 
@@ -38,6 +39,19 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
   bool _actressMode = false;
   bool _favoritesOnly = false;
+  FavoriteFilter _tier = (grade: 0, op: 'eq');
+
+  Future<void> _chooseGradeFilter() async {
+    final choice = await chooseGrade(context, ref.read(stringsProvider),
+        current: _tier.grade, filterOp: _tier.op);
+    if (!mounted || choice == null) return;
+    setState(() {
+      _favoritesOnly = true;
+      _tier = choice;
+      _page = 1;
+    });
+    await _loadData();
+  }
   bool _listView = false;
   String _sort = 'date';
   String _order = 'desc';
@@ -210,6 +224,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
         if (actress != null && actress.isNotEmpty) 'actress': actress,
         if (tag != null && tag.isNotEmpty) 'tag': tag,
         if (_favoritesOnly) 'favorites_only': true,
+        if (_favoritesOnly && _tier.grade > 0) ...{
+          'favorite_tier': gradeKeys[_tier.grade],
+          'favorite_op': _tier.op,
+        },
         if (_sort == 'random') 'random_seed': _randomSeed,
       },
       cancelToken: cancel,
@@ -431,7 +449,12 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       final query = _searchCtrl.text.trim().toLowerCase();
       var filtered = merged;
       if (_favoritesOnly) {
-        filtered = filtered.where((a) => a.isFavorite).toList();
+        filtered = filtered.where((a) => a.isFavorite && (_tier.grade == 0 ||
+          switch (_tier.op) {
+            'gte' => a.grade <= _tier.grade,
+            'lte' => a.grade >= _tier.grade,
+            _ => a.grade == _tier.grade,
+          })).toList();
       }
       if (query.isNotEmpty) {
         filtered = filtered
@@ -616,7 +639,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             if ((_quality.isNotEmpty && previous?.path != updated.path) ||
                 _searchCtrl.text.trim().isNotEmpty ||
                 ref.read(showcaseTagFilterProvider) != null ||
-                (_favoritesOnly && previous?.isFavorite != updated.isFavorite) ||
+                (_favoritesOnly && previous?.userRating != updated.userRating) ||
                 (_sort == 'title' && previous?.title != updated.title)) {
               browseChanged = true;
             }
@@ -903,6 +926,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       setState(() {
                         _actressMode = false;
                         _favoritesOnly = false;
+                        _tier = (grade: 0, op: 'eq');
                         _quality = '';
                       });
                       ref.read(showcaseActressFilterProvider.notifier).setActress(null);
@@ -917,11 +941,15 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       _favoritesOnly ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                       size: 16,
                     ),
-                    label: Text(strings.favoritesOnly),
+                    label: Text(gradeLabel(strings, _tier)),
+                    deleteIcon: const Icon(Icons.expand_more_rounded, size: 18),
+                    deleteButtonTooltipMessage: strings.gradeFilter,
+                    onDeleted: _chooseGradeFilter,
                     selected: _favoritesOnly,
                     onSelected: (v) {
                       setState(() {
                         _favoritesOnly = v;
+                        _tier = (grade: 0, op: 'eq');
                         _page = 1;
                       });
                       _loadData();
@@ -1111,7 +1139,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                 style: TextStyle(fontSize: 11.5, color: palette.textMuted),
               ),
               trailing: v.isFavorite
-                  ? Icon(Icons.favorite_rounded, color: palette.accent, size: 18)
+                  ? Icon(Icons.favorite_rounded, color: gradeColor(v.userRating, light: Theme.of(context).brightness == Brightness.light), size: 18, semanticLabel: gradeName(strings, v.userRating))
                   : null,
               onTap: () => _openDetail(index),
             ),
@@ -1169,7 +1197,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                                         color: Colors.black87,
                                         shape: BoxShape.circle,
                                       ),
-                                      child: Icon(Icons.favorite_rounded, size: 13, color: palette.overVideo),
+                                      child: Icon(Icons.favorite_rounded, size: 15, color: gradeColor(v.userRating), semanticLabel: gradeName(strings, v.userRating)),
                                     ),
                                   ),
                                 if (v.media.known || v.otherVersions.isNotEmpty)
@@ -1335,7 +1363,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                             child: Icon(
                               a.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                               size: 15,
-                              color: palette.overVideo,
+                              color: a.isFavorite ? gradeColor(a.grade) : palette.overVideo,
                             ),
                           ),
                         ),

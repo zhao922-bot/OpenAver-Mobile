@@ -6,6 +6,9 @@ Tags API Router — /api/tags
 """
 
 from fastapi import APIRouter, Query
+from pydantic import BaseModel, Field, StrictStr
+
+from core.mobile_tags import hidden_tags, tag_key, tag_preferences
 from fastapi.responses import JSONResponse
 
 from core.database import get_connection, get_db_path, init_db
@@ -15,6 +18,24 @@ from core.logger import get_logger
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/tags", tags=["tags"])
+
+
+class HiddenTagChange(BaseModel):
+    add: list[StrictStr] = Field(default_factory=list)
+    remove: list[StrictStr] = Field(default_factory=list)
+
+
+@router.get("/hidden")
+def get_hidden():
+    return tag_preferences(get_db_path())
+
+
+@router.post("/hidden")
+def change_hidden(change: HiddenTagChange):
+    try:
+        return tag_preferences(get_db_path(), change.add, change.remove)
+    except ValueError:
+        return JSONResponse({'success': False, 'error': 'invalid_tag'}, status_code=400)
 
 
 @router.get("/top")
@@ -29,7 +50,10 @@ def get_top_tags(
         # 此時 DB 檔尚未建立 → sqlite3.connect 會新建空檔但 videos 表不存在 → OperationalError。
         # init_db() idempotent，已存在 schema 時為 no-op。
         init_db(db_path)
+        hidden = hidden_tags(db_path)
         with get_connection(db_path) as conn:
+            conn.create_function('show_tag', 1,
+                                 lambda t: int(not hidden or tag_key(str(t)) not in hidden))
             cur = conn.cursor()
 
             # top N tags（套 min_count + limit）
@@ -37,7 +61,7 @@ def get_top_tags(
                 """
                 SELECT je.value AS tag, COUNT(*) AS cnt
                 FROM videos, json_each(videos.tags) AS je
-                WHERE je.value IS NOT NULL AND je.value != ''
+                WHERE je.value IS NOT NULL AND je.value != '' AND show_tag(je.value)
                 GROUP BY je.value
                 HAVING cnt >= ?
                 ORDER BY cnt DESC, je.value ASC
@@ -52,7 +76,7 @@ def get_top_tags(
                 """
                 SELECT COUNT(DISTINCT je.value) AS total
                 FROM videos, json_each(videos.tags) AS je
-                WHERE je.value IS NOT NULL AND je.value != ''
+                WHERE je.value IS NOT NULL AND je.value != '' AND show_tag(je.value)
                 """
             )
             total = cur.fetchone()[0]

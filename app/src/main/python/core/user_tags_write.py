@@ -91,6 +91,7 @@ def apply_user_tags(
     nfo_writer=None,
     add_filter=None,
     create_stub=False,
+    validate_add=None,
     repo_factory=None,
     resolve_favorites=resolve_favorite_folder,
 ) -> ApplyResult:
@@ -132,6 +133,11 @@ def apply_user_tags(
                     )
                 except (ValueError, OSError, RuntimeError):
                     return _invalid_path()
+
+        if validate_add is not None:
+            error = validate_add(add)
+            if error:
+                return ApplyResult(ok=False, error=error)
 
         if video is None:
             if not create_stub:

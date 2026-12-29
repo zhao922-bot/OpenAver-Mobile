@@ -37,7 +37,7 @@ class Work:
         return getattr(self.lead, 'playable_indices', range(len(self.members)))
 
 
-def _identity(group):
+def work_identity(group):
     row = group.members[0]
     return _key(row.path, row.number or '')
 
@@ -148,7 +148,7 @@ def media_for(group, facts):
 def group_works(groups, facts, choices, quality='', accept=None):
     by_number = {}
     for group in groups:
-        variants = by_number.setdefault(_identity(group), [])
+        variants = by_number.setdefault(work_identity(group), [])
         if len(group.members) == 1:
             variants.append(group)
         else:

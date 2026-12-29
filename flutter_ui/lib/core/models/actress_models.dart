@@ -2,6 +2,8 @@ import 'package:flutter/painting.dart';
 
 class ActressProfile {
   const ActressProfile({
+    this.grade = 1,
+    this.additional = const {},
     required this.name,
     required this.aliases,
     required this.birth,
@@ -21,6 +23,8 @@ class ActressProfile {
     required this.videoCount,
   });
 
+  final int grade;
+  final Map<String, String> additional;
   final String name;
   final List<String> aliases;
   final String birth;
@@ -64,6 +68,7 @@ class ActressProfile {
   }
 
   ActressProfile copyWith({
+    int? grade,
     String? name,
     List<String>? aliases,
     String? birth,
@@ -83,6 +88,8 @@ class ActressProfile {
     int? videoCount,
   }) {
     return ActressProfile(
+      grade: grade ?? this.grade,
+      additional: additional,
       name: name ?? this.name,
       aliases: aliases ?? this.aliases,
       birth: birth ?? this.birth,
@@ -108,6 +115,11 @@ class ActressProfile {
     final rawName = ((json['name'] ?? json['primary_name']) as String?) ?? '';
     final rawVideoCount = (json['video_count'] as num?)?.toInt();
     return ActressProfile(
+      grade: (json['grade'] as num?)?.toInt() ?? 1,
+      additional: {
+        for (final key in ['name_en','nickname','agency','debut_work','blog_url','official_url'])
+          if ((json[key]?.toString() ?? '').isNotEmpty) key: json[key].toString(),
+      },
       name: rawName,
       aliases: rawAliases.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList(),
       birth: (json['birth'] as String?) ?? '',
@@ -123,7 +135,9 @@ class ActressProfile {
       photoSource: (json['photo_source'] as String?) ?? '',
       autoFocal: (json['auto_focal'] as String?) ?? '',
       cropMode: (json['crop_mode'] as String?) ?? 'auto',
-      isFavorite: json['is_favorite'] == true || json.containsKey('photo_source'),
+      isFavorite: json.containsKey('is_favorite')
+          ? json['is_favorite'] == true
+          : json.containsKey('photo_source'),
       videoCount: (rawVideoCount != null && rawVideoCount > 0)
           ? rawVideoCount
           : fallbackVideoCount,

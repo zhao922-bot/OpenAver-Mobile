@@ -99,7 +99,7 @@ class Download {
       sourceExt = raw['source_ext'] as String?,
       localReady = raw['local_ready'] == true,
       muxProgress = raw['mux_progress'] as int?,
-      muxEta = raw['mux_eta'] as int?,
+      downloadEta = raw['download_eta'] as int?,
       inlineMux = raw['inline_mux'] == true,
       retries = raw['retries'] as int? ?? 0,
       retrySeconds = raw['retry_seconds'] as int? ?? 0,
@@ -113,7 +113,11 @@ class Download {
   final bool resumable, hls, localReady;
   final String format;
   final String? sourceExt;
-  final int? muxProgress, muxEta;
+  final int? muxProgress, downloadEta;
+  bool get showEta =>
+      state == 'running' && !remuxing && !localReady && retrySeconds == 0 &&
+      (downloadEta ?? 0) > 0 &&
+      (segmentsTotal > 0 ? segmentsDone < segmentsTotal : total > received);
   final bool inlineMux;
   final int retries, retrySeconds, requiredSpace, availableSpace;
   final String networkReason;
@@ -294,6 +298,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
   List<String> _roots = [];
   Map<String, String> _access = {};
   bool _busy = false, _loading = true;
+  bool _importTags = false;
   String? _failure, _root, _extension, _format;
   bool _probedHls = false;
   int _size = 0;
@@ -413,7 +418,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
           'series': movie.series,
           'label': movie.label,
           'actor': movie.actors.join(', '),
-          'genre': movie.tags.join(', '),
+          if (_importTags && movie.tags.isNotEmpty) 'import_tags': movie.tags,
           'date': movie.date,
         },
     });
@@ -433,6 +438,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
     final s = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
     final stem = cleanName(_name.text);
+    final tags = widget.movie?.tags ?? const <String>[];
     final String format =
         _format ?? (_hls ? ref.watch<String>(_defaultHlsFormat) : 'auto');
     final suffix = _hls && format != 'auto' ? '.$format' : _extension;
@@ -643,6 +649,21 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
                     ),
                 ],
               ],
+              if (tags.isNotEmpty)
+                SwitchListTile(
+                  key: const Key('download-import-tags'),
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(s.downloadImportTags(tags.length)),
+                  subtitle: Text(
+                    tags.join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  value: _importTags,
+                  onChanged: _busy
+                      ? null
+                      : (value) => setState(() => _importTags = value),
+                ),
               if (_failure != null) ...[
                 const SizedBox(height: 12),
                 Semantics(
@@ -998,14 +1019,13 @@ class DownloadCard extends ConsumerWidget {
             ),
             if (job.inlineMux ||
                 job.retries > 0 ||
-                (job.remuxing && (job.muxEta ?? 0) > 0) ||
+                job.showEta ||
                 (state == 'failed' && job.requiredSpace > 0)) ...[
               const SizedBox(height: 6),
               Text(
                 [
                   if (job.inlineMux) s.dl('liveMux'),
-                  if (job.remuxing && (job.muxEta ?? 0) > 0)
-                    s.transferEta(job.muxEta!),
+                  if (job.showEta) s.transferEta(job.downloadEta!),
                   if (job.retrySeconds > 0) ...[
                     s.networkReason(job.networkReason),
                     s.retryNotice(job.retrySeconds),

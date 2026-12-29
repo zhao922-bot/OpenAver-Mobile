@@ -12,11 +12,13 @@ Gallery media 路由 - 圖片／影片代理服務（TASK-150a-T1 自 web/router
 import json
 import os
 import time
+import threading
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request
+from pydantic import BaseModel, Field
 from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
 
 from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, uri_to_local_fs_path
@@ -264,7 +266,7 @@ def get_video(request: Request, path: str = Query(..., description="影片路徑
     return response
 
 
-def _subtitle_entries(path: str):
+def _local_video(path: str):
     """Require an actual playable video under a current source, excluding output roots."""
     config = _read_config()
     gallery = config.get("gallery", {})
@@ -288,9 +290,55 @@ def _subtitle_entries(path: str):
             return Response(status_code=403)
         if not video.is_file() or video.resolve(strict=True) != video:
             return Response(status_code=404)
+        return video
+    except (OSError, ValueError, RuntimeError):
+        return Response(status_code=404)
+
+
+def _subtitle_entries(path: str):
+    video = _local_video(path)
+    if isinstance(video, Response):
+        return video
+    try:
         return list_sidecars(video)
     except (OSError, ValueError, RuntimeError):
         return Response(status_code=404)
+
+
+_frame_slot = threading.BoundedSemaphore(1)
+
+
+class VideoFrameRequest(BaseModel):
+    path: str = Field(..., max_length=8192)
+    percent: int = Field(50, ge=1, le=99)
+    position_ms: Optional[int] = Field(None, ge=0, le=604800000)
+
+
+def _read_frame(path, position, percent):
+    from java import jclass
+    return bytes(jclass('dev.openaver.mobile.AndroidMediaProbe').frame(path, position, percent))
+
+
+@router.post("/video-frame")
+def preview_frame(request: VideoFrameRequest):
+    """Decode a single local still. No network fallback or disk cache."""
+    if '://' in request.path and not request.path.startswith('file:///'):
+        return Response(status_code=403)
+    video = _local_video(request.path)
+    if isinstance(video, Response):
+        return video
+    if not _frame_slot.acquire(blocking=False):
+        return Response(status_code=429)
+    try:
+        position = request.position_ms if request.position_ms is not None else -1
+        jpeg = _read_frame(str(video), position, request.percent)
+        if not jpeg.startswith(b'\xff\xd8\xff') or len(jpeg) > 2097152:
+            return Response(status_code=422)
+        return Response(jpeg, media_type='image/jpeg', headers={'Cache-Control': 'private, no-store'})
+    except Exception:
+        return Response(status_code=422)
+    finally:
+        _frame_slot.release()
 
 
 @router.get("/subtitles")

@@ -259,9 +259,9 @@ class _DownloadSettingsSheetState
                 ],
               ),
               const SizedBox(height: 8),
-              count('files', _files, 4, (v) => _files = v),
+              count('files', _files, 6, (v) => _files = v),
               const SizedBox(height: 4),
-              count('threads', _threads, 8, (v) => _threads = v),
+              count('threads', _threads, 16, (v) => _threads = v),
               const SizedBox(height: 12),
               Text(
                 s.dl('limitHelp'),

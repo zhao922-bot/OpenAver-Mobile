@@ -37,6 +37,8 @@ from core.database import (
     get_library_actresses,
 )
 from core.database.actress_library import get_favorite_actress_stats
+from core import mobile_actor_cards as cards
+from web.routers import actor_cards
 from core.scrapers.actress.graphis_pool import (
     candidate_id,
     graphis_candidates,
@@ -66,6 +68,7 @@ from core.logger import get_logger
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/actresses", tags=["actresses"])
+router.include_router(actor_cards.router)
 
 
 def _actress_text(key: str, locale: str | None = None, **params) -> str:
@@ -251,9 +254,15 @@ def _actress_to_response(
     video_count: int = 0,
     *,
     recent_score: float = 0.0,
+    local: Optional[dict] = None,
+    favorite: bool = True,
 ) -> dict:
     """將 Actress dataclass 轉為 API response dict"""
+    if local is None:
+        local = cards.extras(actress.name)
     local_path = get_local_photo_path(actress.name)
+    if local_path is None and local.get("photo"):
+        local_path = get_local_photo_path(local["photo"])
     if local_path is not None:
         photo_url = f"/api/actresses/photo/{quote(actress.name)}"
     else:
@@ -261,6 +270,7 @@ def _actress_to_response(
 
     return {
         "name": actress.name,
+        "grade": local.get("grade", 1) if favorite else 0,
         "name_en": actress.name_en,
         "birth": actress.birth,
         "age": _compute_age(actress.birth),
@@ -286,7 +296,7 @@ def _actress_to_response(
         "created_at": actress.created_at.isoformat() if actress.created_at else None,
         "video_count": video_count,
         "recent_score": round(recent_score, 6),
-        "is_favorite": True,
+        "is_favorite": favorite,
     }
 
 
@@ -468,6 +478,11 @@ def add_favorite(req: FavoriteRequest):
     sync_primary = sync_result["primary_name"]
     covered_names = alias_repo.resolve(sync_primary) | {name}
     recent_score = _safe_recent_score(actress.name, repo, alias_repo)
+    # Include locked local values applied by the repository on first save.
+    local = cards.extras(actress.name)
+    if local.get('managed'):
+        actress = repo.get_by_name(actress.name) or actress
+        actress.aliases = sorted(alias_repo.resolve(actress.name) - {actress.name})
     return JSONResponse(
         status_code=200,
         content={
@@ -476,6 +491,7 @@ def add_favorite(req: FavoriteRequest):
                 actress,
                 video_count,
                 recent_score=recent_score,
+                local=local,
             ),
             "photo_downloaded": photo_downloaded,
             "source_issues": source_issues,
@@ -699,6 +715,10 @@ def get_actress_photo(name: str):
     """
     path = get_local_photo_path(name)
     if path is None:
+        fallback = cards.extras(name).get('photo')
+        if fallback:
+            path = get_local_photo_path(fallback)
+    if path is None:
         return Response(b"", status_code=404)
 
     _MIME_MAP = {
@@ -731,6 +751,7 @@ def list_actresses():
         alias_repo=AliasRepository(),
     )
     result = []
+    overrides = cards.list_extras()
     for actress in actresses:
         stat = stats.get(actress.name)
         result.append(
@@ -738,6 +759,7 @@ def list_actresses():
                 actress,
                 stat.video_count if stat else 0,
                 recent_score=stat.score if stat else 0.0,
+                local=overrides.get(actress.name, {}),
             )
         )
     return JSONResponse(
@@ -1961,13 +1983,16 @@ def get_actress(name: str):
     init_db()
     repo = ActressRepository()
     actress = repo.get_by_name(name)
-    if actress is None:
-        return JSONResponse(
-            status_code=404,
-            content={"error": "not_found"}
-        )
+    favorite = actress is not None
+    local = cards.extras(name)
+    if not favorite:
+        if not local.get('managed'):
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+        actress = Actress(name=name, **{k: v for k, v in local.get('values', {}).items() if k in cards.FIELDS})
 
     alias_repo = AliasRepository()
+    if local.get('managed'):
+        actress.aliases = sorted(alias_repo.resolve(name) - {name})
     video_count = _count_logical_actress_videos(
         alias_repo.resolve(actress.name)
     )
@@ -1979,8 +2004,9 @@ def get_actress(name: str):
                 actress,
                 video_count,
                 recent_score=recent_score,
+                local=local, favorite=favorite,
             ),
-            "is_favorite": True,
+            "is_favorite": favorite,
         }
     )
 

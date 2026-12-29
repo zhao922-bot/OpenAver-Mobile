@@ -142,7 +142,11 @@ class ActressRepository:
         cursor = conn.cursor()
 
         try:
+            from core.mobile_actor_cards import local_values
+            cursor.execute("BEGIN IMMEDIATE")
+            creating = not cursor.execute('SELECT 1 FROM actresses WHERE name=?', (actress.name,)).fetchone()
             actress_dict = actress.to_dict()
+            actress_dict.update(local_values(conn, actress.name, creating=creating))
             actress_dict.pop('created_at', None)
             actress_dict.pop('updated_at', None)
 
@@ -253,6 +257,10 @@ class ActressRepository:
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
+            from core.mobile_actor_cards import local_values
+            cursor.execute("BEGIN IMMEDIATE")
+            locked = local_values(conn, name)
+            values = [locked.get(key, value) for key, value in zip(columns, values)]
             cursor.execute(sql, values + [name])
             conn.commit()
             return cursor.rowcount > 0
@@ -283,9 +291,13 @@ class ActressRepository:
         cursor = conn.cursor()
 
         try:
+            from core.mobile_actor_cards import clear_grade
             cursor.execute("DELETE FROM actresses WHERE name = ?", (name,))
+            removed = cursor.rowcount > 0
+            if removed:
+                clear_grade(conn, name)
             conn.commit()
-            return cursor.rowcount > 0
+            return removed
         finally:
             conn.close()
 
