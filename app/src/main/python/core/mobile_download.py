@@ -247,6 +247,9 @@ def _download_meta(raw) -> dict:
         return {}
     meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
             'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
+    from core.cast_source import site_id
+    if meta.get('actor') and (source := site_id(raw.get('actor_source'))):
+        meta['actor_source'] = source
     # Previous clients always sent genre, even if the user never chose tags.
     # Only the explicit list can opt a download in to importing search tags.
     selected = raw.get('import_tags')
@@ -279,6 +282,9 @@ def _index(path: Path, meta: dict):
     for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
         if meta.get(field) and not getattr(row, field):
             setattr(row, field, meta[field])
+            if field == 'actor':
+                from core.cast_source import credit_source
+                row.cast_source = credit_source('search', meta.get('actor_source'))
     repo = VideoRepository(get_db_path())
     candidate = Video.from_video_info(row)
     if meta.get('import_tags'):

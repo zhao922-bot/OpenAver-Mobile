@@ -45,10 +45,12 @@ public final class EmulatorSmoke extends Instrumentation {
     private UiAutomation automation;
     private boolean launcherRecovered;
     private boolean coldNotification;
+    private boolean imageLibrariesOnly;
 
     @Override
     public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        imageLibrariesOnly = arguments != null && "image-libraries".equals(arguments.getString("scenario"));
         coldNotification = arguments != null && "cold-notification".equals(arguments.getString("scenario"));
         start();
     }
@@ -67,6 +69,11 @@ public final class EmulatorSmoke extends Instrumentation {
             } else {
                 startHost();
                 verifyImageLibraries();
+                if (imageLibrariesOnly) {
+                    result.putString("stream", "\nJPEG, fonts and native portrait classifier passed\n");
+                    finish(Activity.RESULT_OK, result);
+                    return;
+                }
                 enableTaskNotifications();
                 File library = installFixture();
                 configureLibrary(library);
@@ -109,6 +116,7 @@ public final class EmulatorSmoke extends Instrumentation {
         stage("Host and Flutter UI launched");
     }
 
+    @SuppressWarnings("deprecation")
     private void verifyImageLibraries() {
         Python python = Python.getInstance();
         PyObject image = python.getModule("PIL.Image");
@@ -126,6 +134,31 @@ public final class EmulatorSmoke extends Instrumentation {
                 .callAttr("getmask", "OpenAver").callAttr("getbbox") == null) {
             throw new AssertionError("Pillow returned empty glyphs");
         }
+        PyObject testSize = python.getModule("builtins").callAttr("tuple", new int[]{160, 200});
+        PyObject blank = image.callAttr("new", "RGB", testSize, "gray");
+        String kind = python.getModule("core.focal.detector").callAttr("check_portrait", blank).toString();
+        if (!"none".equals(kind)) {
+            throw new AssertionError("Native portrait check of a blank sample returned " + kind);
+        }
+        android.graphics.Bitmap sample = android.graphics.Bitmap.createBitmap(
+                96, 120, android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try {
+            sample.eraseColor(android.graphics.Color.CYAN);
+            if (!sample.compress(android.graphics.Bitmap.CompressFormat.WEBP, 90, bytes)) {
+                throw new AssertionError("Unable to generate sample WebP");
+            }
+        } finally {
+            sample.recycle();
+        }
+        PyObject content = python.getModule("base64").callAttr("b64decode",
+                android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP));
+        PyObject check = python.getModule("web.routers.actress").callAttr("_validate_uploaded_photo", content);
+        PyObject extension = check.asList().get(2);
+        if (extension == null || !".webp".equals(extension.toString())) {
+            throw new AssertionError("WebP verification failed " + check);
+        }
+        stage("WebP input validated, original file format retained");
         stage("Pillow decoded JPEG and rendered TrueType glyphs, page size "
                 + android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE));
     }

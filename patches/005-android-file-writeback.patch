@@ -351,7 +351,7 @@
  from core.logger import get_logger
  from core.proxy_policy import proxy_kwargs
  from core.organizer import sanitize_filename
-@@ -48,6 +49,11 @@
+@@ -48,6 +49,17 @@
      "gfriends": "https://github.com/gfriends/gfriends",
      "wiki": "https://ja.wikipedia.org/",
      "xcity": "https://xcity.jp/",
@@ -360,10 +360,16 @@
 +    "tpowers": "https://www.t-powers.co.jp/",
 +    "capsule": "https://capsule.bz/",
 +    "cmore": "https://www.cmore.jp/",
++    "light": "https://lightpro.jp/",
++    "mines": "https://mines-pro.jp/",
++    "linx": "https://linx.live/",
++    "so": "https://so-agent.jp/",
++    "studio": "https://github.com/gfriends/gfriends",
++    "agency": "https://github.com/gfriends/gfriends",
  }
  
  
-@@ -67,6 +73,8 @@
+@@ -67,6 +79,8 @@
          return False
      if parsed.scheme not in ("http", "https"):
          return False
@@ -372,7 +378,7 @@
      allowed = download_hosts_for(photo_source)
      return parsed.hostname in allowed
  
-@@ -102,8 +110,12 @@
+@@ -102,8 +116,12 @@
  
      final_path = GFRIENDS_DIR / f"{safe_name}{ext}"
  
@@ -385,7 +391,7 @@
          referer = REFERER_MAP.get(photo_source, "")
          if referer:
              headers["Referer"] = referer
-@@ -113,6 +125,7 @@
+@@ -113,6 +131,7 @@
          # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
          resp = requests.get(
              photo_url, headers=headers, timeout=15, allow_redirects=False,
@@ -393,7 +399,7 @@
              **proxy_kwargs('actress'),
          )
  
-@@ -151,8 +164,23 @@
+@@ -151,8 +170,26 @@
          # 寫同一個 temp 檔互撞（CD-113d-4）。temp 的清理也一併交給 primitive——原本
          # 的 `finally: if tmp.exists(): unlink()` 因此整段移除，語意等價（成功路徑上
          # temp 已被 replace 搬走，那個 finally 永遠是 no-op）。
@@ -404,8 +410,11 @@
 +                data.extend(part)
 +                if len(data) > 10 * 1024 * 1024:
 +                    return False
-+            with Image.open(io.BytesIO(data)) as image:
-+                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(image.format)
++            from core.portrait_codec import decoded_webp
++            working = decoded_webp(data, 24_000_000)
++            with Image.open(io.BytesIO(working or data)) as image:
++                kind = "WEBP" if working else image.format
++                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(kind)
 +                if not ext or image.width * image.height > 24_000_000:
 +                    return False
 +                image.verify()
@@ -418,7 +427,7 @@
  
          # 5. 🔴 replace 成功「之後」才刪其他副檔名的舊檔（final_path 除外）。
          # 順序是承重的（spec-100 §3.3 + Codex P1）：原本是「先刪舊檔 → os.replace」，
-@@ -165,7 +193,7 @@
+@@ -165,7 +202,7 @@
          # 修掉（見該處 :538-547 註解），此處是被漏掉的雙胞胎。
          # 成功路徑行為不變（最終同樣只留 final_path 一個檔），兩個 caller
          # （add_favorite / set_actress_photo）皆不受影響。
@@ -427,7 +436,7 @@
              if old == final_path:
                  continue
              try:
-@@ -186,6 +214,9 @@
+@@ -186,6 +223,9 @@
      except Exception as e:
          logger.warning("[actress_photo] 下載例外 (%s): %s", name, e)
          return False
@@ -437,7 +446,7 @@
  
  
  def get_local_photo_path(name: str) -> Optional[Path]:
-@@ -216,7 +247,7 @@
+@@ -216,7 +256,7 @@
          找到回 Path，不存在回 None
      """
      safe_name = sanitize_filename(name)
@@ -446,7 +455,7 @@
      if len(matches) <= 1:
          return matches[0] if matches else None
  
-@@ -241,7 +272,7 @@
+@@ -241,7 +281,7 @@
      try:
          safe_name = sanitize_filename(name)
          deleted_any = False
@@ -455,7 +464,7 @@
              file.unlink()
              deleted_any = True
          if deleted_any:
-@@ -323,41 +354,41 @@
+@@ -323,41 +363,41 @@
          return None
  
      try:
@@ -743,8 +752,66 @@
 +    if error:
 +        raise AndroidStorageWriteError(str(error))
 --- /dev/null
++++ b/core/cast_source.py
+@@ -0,0 +1,24 @@
++"""Small provenance tokens for credits. Never store source URLs or credentials."""
++
++import re
++
++
++def site_id(value):
++    if not isinstance(value, str):
++        return ""
++    name = value.strip()
++    if name.lower() in {"auto", "scraper", "unknown", "none", "mixed"}:
++        return ""
++    return name if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name) else ""
++
++
++def credit_source(kind, site):
++    label = site_id(site)
++    return f"{kind}:{label}" if label else kind
++
++
++def stored_source(value):
++    if value == "nfo":
++        return value
++    kind, _, site = str(value or "").partition(":")
++    return credit_source(kind, site) if kind in {"search", "scrape"} else "unknown"
+--- /dev/null
++++ b/core/portrait_codec.py
+@@ -0,0 +1,28 @@
++"""Decode a bounded in-memory working copy for Android Pillow without libwebp."""
++import os
++
++from PIL import features
++
++from core.image_codec import image_media_type
++
++
++class PortraitTooLarge(ValueError):
++    pass
++
++
++def decoded_webp(data, max_pixels):
++    """Return a temporary JPEG, or None if the original works with Pillow."""
++    if (os.environ.get("OPENAVER_MOBILE") != "1"
++            or image_media_type(data) != "image/webp" or features.check("webp")):
++        return None
++    try:
++        from java import jclass
++        encoder = jclass("dev.openaver.mobile.ThumbnailEncoder")
++        result = bytes(encoder.decodeWebpPortrait(bytes(data), max_pixels))
++    except Exception as exc:
++        raise OSError("WebP decoder failed") from exc
++    if not result:
++        raise PortraitTooLarge()
++    if not result.startswith(b"\xff\xd8\xff"):
++        raise OSError("Invalid decoded portrait")
++    return result
+--- /dev/null
 +++ b/core/mobile_actor_cards.py
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,632 @@
 +"""Mobile actor cards: user changes, locked fields and reversible identity merges.
 +
 +An actress row denotes a favorite. Extra data for unstarred people is kept
@@ -758,6 +825,7 @@
 +import re
 +import sqlite3
 +import time
++import unicodedata
 +from contextlib import closing, contextmanager
 +from datetime import date
 +from types import SimpleNamespace
@@ -914,32 +982,91 @@
 +
 +
 +def list_profiles():
-+    """Only the portrait is needed for the wall. No per-person DB connections."""
++    """Read cached values once for local ordering, including cards without portraits."""
 +    with _session() as conn:
-+        return {key[len(_PROFILE):]: url for key, url in conn.execute(
-+            "SELECT key,json_extract(value,'$.photo_url') FROM app_meta WHERE key GLOB ?",
-+            (_PROFILE + '*',)) if url}
++        return {key[len(_PROFILE):]: json.loads(value) for key, value in conn.execute(
++            "SELECT key,value FROM app_meta WHERE key GLOB ?", (_PROFILE + '*',))}
++
++
++def has_profile_text(profile):
++    # Suggested aliases are useful, but do not constitute a completed profile.
++    text = (profile or {}).get('text') or {}
++    return any(text.get(k) for k in FIELDS)
 +
 +
 +def profile_due(profile):
 +    # A lone image or a transient failure must not suppress text for a week.
 +    if not profile:
 +        return True
-+    ttl = 600 if profile.get('no_text') or not profile.get('text') else 7 * 86400
++    ttl = 600 if profile.get('no_text') or not has_profile_text(profile) else 7 * 86400
 +    return not 0 <= time.time() - profile.get('saved_at', 0) < ttl
 +
 +
-+def cache_profile(name, profile):
-+    """Store remote suggestions separately from edits, aliases and favorite rows."""
++def store_grade(conn, name, tier):
++    value = FAVORITE_TIERS.get(tier)
++    if not value:
++        raise CardError('invalid', 'tier')
++    local = _meta(conn, _CARD + name)
++    _write_meta(conn, _CARD + name, {**local, 'grade': value})
++
++
++def star_library(name, tier):
++    """Commit the heart and its grade together. No scraper, filesystem scan or thumbnail I/O."""
 +    with _session(True) as conn:
 +        state = _state(conn, _name(name))
-+        if state['favorite'] or not _known(conn, state):
++        if state['favorite']:
++            return None  # caller returns the existing record, never re-grades it
++        if not _known(conn, state):
++            return None
++        group, local = state['group'], state['local']
++        if group and group['primary_name'] != name:
++            raise CardError('alias_conflict', name, 409)
++        profile = _meta(conn, _PROFILE + name)
++        text = profile.get('text', {})
++        fields = {**text, **local.get('values', {})}
++        row = {k: fields[k] for k in FIELDS if k in fields}
++        row.update(name=name, tags=_encode(text.get('tags') or []),
++                   aliases=_encode(_aliases(state)),
++                   photo_source=local.get('photo_source') or profile.get('photo_source'),
++                   auto_focal=local.get('auto_focal', ''), crop_mode=local.get('crop_mode', 'auto'),
++                   primary_text_source=profile.get('primary_text_source'))
++        _store(conn, name, row)
++        pending = profile_due(profile) or not has_profile_text(profile) or profile.get('no_text')
++        if pending:
++            _write_meta(conn, _CARD + name, {**local, 'pending_profile': True})
++        store_grade(conn, name, tier)
++        return dict(success=True, grade=FAVORITE_TIERS[tier], lookup_needed=pending and profile_due(profile))
++
++
++def cache_profile(name, profile, *, fill_favorite=False):
++    """Finish an in-flight lookup even if the user starred the person meanwhile."""
++    with _session(True) as conn:
++        state = _state(conn, _name(name))
++        row, local = state['favorite'], state['local']
++        if (row and not (fill_favorite or local.get('pending_profile'))) or not _known(conn, state):
 +            return
 +        prev = _meta(conn, _PROFILE + name)
 +        merged = {**prev, **profile, 'saved_at': int(time.time())}
 +        merged['text'] = {**prev.get('text', {}), **profile.get('text', {})}
-+        merged['no_text'] = not bool(profile.get('text'))
++        merged['no_text'] = not has_profile_text(profile)
 +        _write_meta(conn, _PROFILE + name, merged)
++        if row:
++            # Re-read state under this write lock. Never revive a deleted favorite
++            # or replace an edit, a deliberately cleared field, or a selected photo.
++            text = profile.get('text', {})
++            for k in FIELDS:
++                if (k in text and row.get(k) in (None, '') and k not in local.get('values', {})
++                        and k not in local.get('locked', [])):
++                    row[k] = text[k]
++            if text.get('tags') and row.get('tags') in (None, '', '[]'):
++                row['tags'] = _encode(text['tags'])
++            if not row.get('photo_source'):
++                row['photo_source'] = merged.get('photo_source')
++            if has_profile_text(profile):
++                row['primary_text_source'] = row.get('primary_text_source') or profile.get('primary_text_source')
++                local.pop('pending_profile', None)
++                _write_meta(conn, _CARD + name, local)
++            _store(conn, name, row)
 +
 +
 +def update_library_photo(name, **changes):
@@ -965,6 +1092,7 @@
 +        if not row:
 +            return False
 +        local.pop('grade', None)
++        local.pop('pending_profile', None)
 +        local.update(managed=True, photo_source=row['photo_source'],
 +                     crop_mode=row['crop_mode'], auto_focal=row['auto_focal'])
 +        local.setdefault('photo', name)
@@ -1127,8 +1255,79 @@
 +        state = _state(conn, name)
 +        if not state['favorite']:
 +            raise CardError('missing', status=404)
-+        _write_meta(conn, _CARD + name, {**state['local'], 'grade': value})
++        store_grade(conn, name, tier)
 +    return dict(success=True, grade=value)
++
++
++def primary_names(conn):
++    """Use the same preferred spelling as the library, only for committed groups."""
++    favorites = {row[0] for row in conn.execute('SELECT name FROM actresses')}
++    mapping = {}
++    for primary, aliases in conn.execute('SELECT primary_name,aliases FROM actress_aliases'):
++        members = [primary, *json.loads(aliases)]
++        shown = next((n for n in members if n in favorites), primary)
++        for n in members:
++            mapping[n] = shown
++    return mapping
++
++
++def display_names(db_path):
++    if not db_path.is_file():
++        return {}
++    with closing(connection.get_connection(db_path)) as conn:
++        return primary_names(conn)
++
++
++def _spelling(name):
++    return ''.join(unicodedata.normalize('NFKC', name).casefold().split())
++
++
++def duplicates():
++    """Review only. No network or fuzzy substring matching, even on a large library."""
++    with _session() as conn:
++        mapping = primary_names(conn)
++        names = {row[0] for row in conn.execute('SELECT name FROM actresses')}
++        names.update(row[0] for row in conn.execute(
++            "SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j "
++            "WHERE j.type='text' AND j.value != ''"))
++        present = {mapping.get(n, n) for n in names}
++        lookup = {}
++        pairs = {}
++
++        def offer(one, other, reason):
++            if one == other or one not in present or other not in present:
++                return
++            key = tuple(sorted((one, other)))
++            if reason == 'linked' or key not in pairs:
++                pairs[key] = reason
++
++        for n in names.union(mapping):
++            shown = mapping.get(n, n)
++            targets = lookup.setdefault(_spelling(n), set())
++            for target in targets:
++                offer(shown, target, 'spelling')
++            targets.add(shown)
++        verified = {}
++        for key, raw in conn.execute('SELECT key,value FROM app_meta WHERE key GLOB ?', (_PROFILE + '*',)):
++            name = key[len(_PROFILE):]
++            shown = mapping.get(name, name)
++            if shown not in present:
++                continue
++            profile = json.loads(raw)
++            for target in profile.get('lookup_names', []):
++                token = _spelling(target)
++                for found in lookup.get(token, ()):
++                    offer(shown, found, 'linked')
++                # Two local translations may point to a third, Japanese title.
++                offer(shown, verified.setdefault(token, shown), 'linked')
++            for target in profile.get('text', {}).get('aliases', []):
++                if isinstance(target, str):
++                    for found in lookup.get(_spelling(target), ()):
++                        offer(shown, found, 'alias')
++        return dict(success=True, pairs=[
++            dict(name=a, other=b, reason=reason)
++            for (a, b), reason in sorted(pairs.items(), key=lambda row: (row[1] != 'linked', row[0]))
++        ])
 +
 +
 +def choices():
@@ -1143,7 +1342,7 @@
 +        for (n,) in conn.execute('SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j '
 +                                 "WHERE j.type='text' AND j.value != ''"):
 +            names.add(mapping.get(n, n))
-+        return dict(success=True, names=sorted(names))
++    return dict(success=True, names=sorted(names), pairs=duplicates()["pairs"])
 +
 +
 +def _preview(conn, name, other):
@@ -1193,10 +1392,25 @@
 +        if keep['favorite'] or drop['favorite']:
 +            keep['local']['grade'] = strongest_rating(
 +                side['local'].get('grade', 1) for side in (keep, drop) if side['favorite'])
-+        if drop['favorite'] and (not keep['favorite'] or not keep['favorite']['photo_source']):
-+            keep['local'].setdefault('photo', drop['local'].get('photo', other))
++        # A chosen portrait may belong to an unstarred card. Carry its file
++        # reference and framing together, without moving either owner's image.
++        owner = None
++        for side in (keep, drop):
++            visual = side['favorite'] or side['local']
++            if visual.get('photo_source') or side['local'].get('photo_source'):
++                owner = side
++                break
++        if owner:
++            visual = {**owner['local'], **(owner['favorite'] or {})}
++            portrait = {k: visual.get(k) for k in ('photo_source', 'auto_focal', 'crop_mode')}
++            portrait['photo_source'] = portrait['photo_source'] or owner['local'].get('photo_source')
++            portrait['auto_focal'] = portrait['auto_focal'] or ''
++            portrait['crop_mode'] = portrait['crop_mode'] or 'auto'
++            keep['local'].update(portrait, photo=owner['local'].get('photo') or owner['name'])
 +        if not keep['favorite']:
 +            keep['favorite'] = drop['favorite']
++        if owner and keep['favorite']:
++            keep['favorite'].update(portrait)
 +        _store(conn, other, None)
 +        _write_meta(conn, _CARD + other, None)
 +        _save_card(conn, keep, name, aliases, fields, locks, groups)
@@ -1231,8 +1445,93 @@
 +        _write_meta(conn, _UNDO + name, None)
 +    return info(name)
 --- /dev/null
++++ b/core/mobile_cast.py
+@@ -0,0 +1,82 @@
++"""Display names for the mobile library and reversible, local edition corrections."""
++from contextlib import closing
++import json
++import logging
++from typing import Optional
++
++from pydantic import BaseModel, StrictStr
++
++from core.cast_source import stored_source
++from core.database import connection
++from core import mobile_actor_cards as cards
++
++
++class CastEdit(BaseModel):
++    path: StrictStr
++    revision: StrictStr
++    names: Optional[list[StrictStr]] = None
++    restore: bool = False
++
++
++def display(names, mapping):
++    """Keep original billing order. A person credited twice appears once."""
++    return list(dict.fromkeys(mapping.get(n, n) for n in names if n))
++
++
++def _snapshot(conn, paths, mapping):
++    marks = ','.join('?' for _ in paths)
++    data = conn.execute(
++        'SELECT id,path,number,actresses,cast_original,cast_source FROM videos '
++        f'WHERE path IN ({marks})', paths).fetchall()
++    by_path = {r[1]: r for r in data}
++    if len(data) != len(paths):
++        raise cards.CardError('stale', status=409)
++    rows = [tuple(by_path[path]) for path in paths]
++    names = json.loads(rows[0][3] or '[]')
++    shown = display(names, mapping)
++    origins = {'manual' if row[4] is not None else stored_source(row[5]) for row in rows}
++    origin = next(iter(origins)) if len(origins) == 1 else 'mixed'
++    return dict(success=True, names=names, display=shown, source=origin,
++                primary=[mapping.get(n, n) for n in names],
++                custom=any(r[4] is not None for r in rows), parts=len(rows),
++                revision=cards._revision([rows, shown]))
++
++
++def _validate(names):
++    if names is None or len(names) > 120:
++        raise cards.CardError('invalid', 'names')
++    cleaned = list(dict.fromkeys(cards._name(n) for n in names))
++    if any(any(ch in n for ch in ',，、') for n in cleaned):
++        raise cards.CardError('invalid', 'names')
++    return cleaned
++
++
++def cast(db_path, paths, change=None):
++    """Only update the edition resolved by the server. Preserve each part's original names."""
++    with closing(connection.get_connection(db_path)) as conn, conn:
++        conn.execute('BEGIN IMMEDIATE' if change else 'BEGIN')
++        mapping = cards.primary_names(conn)
++        snapshot = _snapshot(conn, paths, mapping)
++        if change is None:
++            return snapshot
++        cards._check(snapshot['revision'], change.revision)
++        if change.restore:
++            if change.names is not None or not snapshot['custom']:
++                raise cards.CardError('invalid', 'restore')
++            conn.executemany(
++                'UPDATE videos SET actresses=cast_original,cast_original=NULL,updated_at=CURRENT_TIMESTAMP '
++                'WHERE path=? AND cast_original IS NOT NULL', [(path,) for path in paths])
++        else:
++            names = cards._encode(_validate(change.names))
++            conn.executemany(
++                "UPDATE videos SET cast_original=COALESCE(cast_original,actresses,'[]'),"
++                "actresses=?,updated_at=CURRENT_TIMESTAMP WHERE path=?",
++                [(names, path) for path in paths])
++        result = _snapshot(conn, paths, mapping)
++        conn.commit()
++    try:
++        from core.similar.ranker_cache import SimilarRankerCache
++        SimilarRankerCache.invalidate()
++    except Exception:
++        logging.getLogger(__name__).exception("Failed to invalidate similarity cache")
++    return result
+--- /dev/null
 +++ b/core/mobile_download.py
-@@ -0,0 +1,1330 @@
+@@ -0,0 +1,1336 @@
 +"""Phone-only direct video queue. Called by the native bridge, never by HTTP.
 +
 +Workers transfer into a non-scannable sibling or an app-private checkpoint
@@ -1482,6 +1781,9 @@
 +        return {}
 +    meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
 +            'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
++    from core.cast_source import site_id
++    if meta.get('actor') and (source := site_id(raw.get('actor_source'))):
++        meta['actor_source'] = source
 +    # Previous clients always sent genre, even if the user never chose tags.
 +    # Only the explicit list can opt a download in to importing search tags.
 +    selected = raw.get('import_tags')
@@ -1514,6 +1816,9 @@
 +    for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
 +        if meta.get(field) and not getattr(row, field):
 +            setattr(row, field, meta[field])
++            if field == 'actor':
++                from core.cast_source import credit_source
++                row.cast_source = credit_source('search', meta.get('actor_source'))
 +    repo = VideoRepository(get_db_path())
 +    candidate = Video.from_video_info(row)
 +    if meta.get('import_tags'):
@@ -6632,7 +6937,7 @@
              ok, msg = self._check_global_uniqueness_cursor(
 --- a/core/database/actress.py
 +++ b/core/database/actress.py
-@@ -118,18 +118,22 @@
+@@ -118,27 +118,35 @@
          """取得資料庫連線"""
          return connection.get_connection(self.db_path)
  
@@ -6658,8 +6963,10 @@
 +                    conn.close()
          return self._columns_cache
  
-     def save(self, actress: Actress) -> None:
-@@ -138,7 +142,11 @@
+-    def save(self, actress: Actress) -> None:
++    def save(self, actress: Actress, *, tier: str | None = None) -> None:
+         """新增或更新女優（根據 name 判斷）"""
+         conn = self._get_connection()
          cursor = conn.cursor()
  
          try:
@@ -6671,7 +6978,17 @@
              actress_dict.pop('created_at', None)
              actress_dict.pop('updated_at', None)
  
-@@ -249,6 +257,10 @@
+@@ -162,6 +170,9 @@
+             """
+ 
+             cursor.execute(sql, list(actress_dict.values()))
++            if creating and tier:
++                from core.mobile_actor_cards import store_grade
++                store_grade(conn, actress.name, tier)
+             conn.commit()
+         finally:
+             conn.close()
+@@ -249,6 +260,10 @@
          conn = self._get_connection()
          cursor = conn.cursor()
          try:
@@ -6682,7 +6999,7 @@
              cursor.execute(sql, values + [name])
              conn.commit()
              return cursor.rowcount > 0
-@@ -264,7 +276,7 @@
+@@ -264,7 +279,7 @@
              cursor.execute("SELECT * FROM actresses WHERE name = ?", (name,))
              row = cursor.fetchone()
              if row:
@@ -6691,23 +7008,22 @@
              return None
          finally:
              conn.close()
-@@ -279,9 +291,13 @@
+@@ -279,9 +294,13 @@
          cursor = conn.cursor()
  
          try:
 +            from core.mobile_actor_cards import clear_grade
              cursor.execute("DELETE FROM actresses WHERE name = ?", (name,))
--            conn.commit()
--            return cursor.rowcount > 0
 +            removed = cursor.rowcount > 0
 +            if removed:
 +                clear_grade(conn, name)
-+            conn.commit()
+             conn.commit()
+-            return cursor.rowcount > 0
 +            return removed
          finally:
              conn.close()
  
-@@ -293,7 +309,8 @@
+@@ -293,7 +312,8 @@
          try:
              cursor.execute("SELECT * FROM actresses ORDER BY name")
              rows = cursor.fetchall()
@@ -6717,7 +7033,7 @@
          finally:
              conn.close()
  
-@@ -334,6 +351,27 @@
+@@ -334,6 +354,27 @@
      def count_videos_for_actress(self, name: str) -> int:
          """Count videos featuring this actress (backward-compatible single-name wrapper)."""
          return self.count_videos_for_actress_names({name})
@@ -6803,11 +7119,12 @@
  
      # name -> (primary_name, names_list)；names_list 對同一 group 內每個名字共用同一物件
      lookup: dict = {}
-@@ -64,14 +87,19 @@
+@@ -64,14 +87,22 @@
  
      favorite_names = {a.name for a in ActressRepository().get_all()}
  
 -    groups: dict = {}  # primary_name -> {"names": list, "rowids": set}
++    added = {v.id: v.created_at.isoformat() for v in videos if getattr(v, "created_at", None)}
 +    covers = {v.id: v.cover_path for v in videos if getattr(v, "cover_path", None)}
 +    groups: dict = {}  # primary_name -> {"names": list, "logical_ids": set}
      for rowid, name in pairs:
@@ -6818,6 +7135,8 @@
 +            group = {"names": names_list, "logical_ids": set()}
              groups[primary_name] = group
 -        group["rowids"].add(rowid)
++        if rowid in added:
++            group["latest_added_at"] = max(group.get("latest_added_at", ""), added[rowid])
 +        if rowid in covers:
 +            group.setdefault("sample_cover", covers[rowid])
 +        group["logical_ids"].add(
@@ -6826,13 +7145,14 @@
  
      result = []
      for primary_name, group in groups.items():
-@@ -85,9 +113,88 @@
+@@ -85,9 +116,89 @@
              {
                  "primary_name": display_name,
                  "names": names_list,
 -                "video_count": len(group["rowids"]),
 +                "video_count": len(group["logical_ids"]),
 +                "sample_cover": group.get("sample_cover"),
++                "latest_added_at": group.get("latest_added_at", ""),
                  "is_favorite": any(n in favorite_names for n in names_list),
              }
          )
@@ -7100,7 +7420,16 @@
      cursor = conn.cursor()
  
      # 創建影片表格
-@@ -151,10 +218,13 @@
+@@ -137,6 +204,8 @@
+             title TEXT,
+             original_title TEXT,
+             actresses TEXT,
++            cast_original TEXT,
++            cast_source TEXT DEFAULT '',
+             maker TEXT,
+             director TEXT DEFAULT '',
+             series TEXT,
+@@ -151,10 +220,13 @@
              release_date TEXT,
              mtime REAL,
              nfo_mtime REAL,
@@ -7114,7 +7443,7 @@
              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
          )
-@@ -310,6 +380,7 @@
+@@ -310,9 +382,15 @@
              value TEXT NOT NULL
          )
      """)
@@ -7122,7 +7451,15 @@
  
      # Migration: 加入 Phase 37 新欄位
      existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(videos)").fetchall()}
-@@ -323,10 +394,14 @@
++    if 'cast_source' not in existing_cols:
++        cursor.execute("ALTER TABLE videos ADD COLUMN cast_source TEXT DEFAULT ''")
++    if 'cast_original' not in existing_cols:
++        # NULL means ordinary scanner-managed cast. Otherwise hold the undo snapshot.
++        cursor.execute("ALTER TABLE videos ADD COLUMN cast_original TEXT")
+     if 'director' not in existing_cols:
+         cursor.execute("ALTER TABLE videos ADD COLUMN director TEXT DEFAULT ''")
+     if 'label' not in existing_cols:
+@@ -323,10 +401,14 @@
      # Migration: 加入 Phase 41b user_tags 欄位
      if 'user_tags' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN user_tags TEXT DEFAULT '[]'")
@@ -7137,7 +7474,7 @@
  
      # Migration: 加入 89b scrape_attempted_at 欄位 + 一次性 backfill
      if 'scrape_attempted_at' not in existing_cols:
-@@ -359,6 +434,16 @@
+@@ -359,6 +441,16 @@
      # 每次重掃無限重排。nullable：NULL = 從未偵測過，非 NULL = 偵測跑過（不論有臉/無臉）。
      if 'focal_attempted_at' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN focal_attempted_at TIMESTAMP DEFAULT NULL")
@@ -7154,7 +7491,7 @@
  
      # Migration: 加入 user_rating 欄位（videos，spec-123 精選標記；0=未精選，>0=已精選。
      # 只由 set_user_rating()/set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入，
-@@ -381,5 +466,43 @@
+@@ -381,5 +473,43 @@
      if 'photo_fp_size' not in existing_actress_cols:
          cursor.execute("ALTER TABLE actresses ADD COLUMN photo_fp_size INTEGER DEFAULT 0")
  
@@ -7259,7 +7596,7 @@
  
  
  @dataclass
-@@ -47,9 +85,10 @@
+@@ -47,9 +85,11 @@
      crop_mode: str = 'auto'
      focal_attempted_at: Optional[str] = None  # NULL=從未偵測過；非 NULL=偵測跑過（Codex PR#105 P2）
      user_rating: int = 0  # 精選標記（spec-123）；判準恆為 > 0，只由 set_user_rating()/
@@ -7268,10 +7605,19 @@
      created_at: Optional[datetime] = None
      updated_at: Optional[datetime] = None
 +    nfo_user_tags_mtime: Optional[float] = None
++    cast_source: str = ""
  
      @classmethod
      def from_video_info(cls, info) -> 'Video':
-@@ -88,12 +127,15 @@
+@@ -76,6 +116,7 @@
+             title=info.title,
+             original_title=info.originaltitle,
+             actresses=actresses,
++            cast_source=getattr(info, 'cast_source', '') if actresses else '',
+             maker=info.maker,
+             director=info.director or '',
+             series=info.series or None,
+@@ -88,12 +129,15 @@
              cover_path=info.img,
              release_date=info.date,
              mtime=mtime_unix,
@@ -7288,7 +7634,7 @@
          # 序列化 JSON 欄位
          data['actresses'] = json.dumps(self.actresses, ensure_ascii=False)
          data['tags'] = json.dumps(self.tags, ensure_ascii=False)
-@@ -106,43 +148,80 @@
+@@ -106,43 +150,84 @@
              data['updated_at'] = self.updated_at.isoformat()
          return data
  
@@ -7319,6 +7665,8 @@
 +        for field_name in ('actresses', 'tags'):
 +            if not getattr(self, field_name) and getattr(existing, field_name):
 +                setattr(self, field_name, list(getattr(existing, field_name)))
++                if field_name == 'actresses':
++                    self.cast_source = existing.cast_source
 +
 +        if self.duration is None and existing.duration is not None:
 +            self.duration = existing.duration
@@ -7349,6 +7697,8 @@
 +            existing_value = list(getattr(existing, field_name))
 +            if existing_value:
 +                setattr(self, field_name, existing_value)
++                if field_name == 'actresses':
++                    self.cast_source = existing.cast_source
 +
 +        if existing.duration is not None:
 +            self.duration = existing.duration
@@ -7401,7 +7751,7 @@
  
          # 反序列化 datetime
          if 'created_at' in data and data['created_at']:
-@@ -153,7 +232,14 @@
+@@ -153,7 +238,14 @@
              if isinstance(data['updated_at'], str):
                  data['updated_at'] = datetime.fromisoformat(data['updated_at'])
  
@@ -7416,7 +7766,23 @@
  
  
  # preserve-on-conflict 欄位集合（CD-98a-6）：比照 path — 首次 INSERT 帶 dataclass 預設值，
-@@ -190,6 +276,112 @@
+@@ -168,6 +260,15 @@
+ #   若 cover_path 不同（用戶換封面 / NFO・sidecar 選了不同封面）→ 重置為未偵測
+ #   （auto_focal='' + focal_attempted_at=NULL），否則舊封面的 stale 焦點結果會讓新
+ #   封面永遠不被 get_empty_focal_candidates 重新排入偵測，除非手動 force-detect。
++_KEEP_CAST = ("actresses = CASE WHEN videos.cast_original IS NOT NULL "
++              "THEN videos.actresses ELSE excluded.actresses END")
++# A scan of unchanged names should retain the first known source, including
++# when OpenAver wrote the NFO. A manual edit keeps the original for undo.
++_KEEP_CAST_SOURCE = (
++    "cast_source = CASE WHEN videos.cast_original IS NOT NULL "
++    "OR (videos.actresses IS excluded.actresses AND COALESCE(videos.cast_source, '') <> '') "
++    "THEN videos.cast_source ELSE excluded.cast_source END"
++)
+ _FOCAL_PRESERVE = frozenset({'auto_focal', 'crop_mode', 'focal_attempted_at'})
+ 
+ # ON CONFLICT DO UPDATE 用的條件式 CASE 片段（cover_path 相同才保留舊值，否則重置）。
+@@ -190,6 +291,112 @@
  )
  
  
@@ -7529,7 +7895,7 @@
  class VideoRepository:
      """影片資料存取層"""
  
-@@ -201,16 +393,19 @@
+@@ -201,16 +408,19 @@
          """取得資料庫連線"""
          return connection.get_connection(self.db_path)
  
@@ -7553,7 +7919,18 @@
          return self._columns_cache
  
      def upsert(self, video: Video) -> int:
-@@ -364,270 +559,453 @@
+@@ -236,6 +446,10 @@
+             for col in columns:
+                 if col == 'path':
+                     continue
++                elif col == 'actresses':
++                    update_parts.append(_KEEP_CAST)
++                elif col == 'cast_source':
++                    update_parts.append(_KEEP_CAST_SOURCE)
+                 elif col in _FOCAL_PRESERVE:
+                     if col == 'crop_mode':
+                         # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
+@@ -364,270 +578,468 @@
              self.upsert(video)
              return
  
@@ -7632,6 +8009,17 @@
 +                for col, val in video_dict.items():
 +                    if col == 'user_tags':
 +                        continue  # handled separately
++                    elif col == 'actresses':
++                        set_parts.append('actresses = CASE WHEN cast_original IS NULL THEN ? ELSE actresses END')
++                        set_values.append(val)
++                        continue
++                    elif col == 'cast_source':
++                        set_parts.append(
++                            "cast_source = CASE WHEN cast_original IS NOT NULL "
++                            "OR (actresses IS ? AND COALESCE(cast_source, '') <> '') "
++                            "THEN cast_source ELSE ? END")
++                        set_values.extend([video_dict['actresses'], val])
++                        continue
 +                    elif col == 'crop_mode':
 +                        if cover_unchanged:
 +                            continue  # 裁切模式偏好與封面無關，同封面一律保留 DB 既有值（CD-98a-6）
@@ -7801,6 +8189,10 @@
                      continue
 -                elif col == 'scrape_attempted_at' and not val:
 -                    # incoming scrape_attempted_at 為 0 → 保留既有值（不寫入），與 upsert() CASE-WHEN 對稱
++                elif col == 'actresses':
++                    update_parts.append(_KEEP_CAST)
++                elif col == 'cast_source':
++                    update_parts.append(_KEEP_CAST_SOURCE)
 +                elif col in _FOCAL_PRESERVE:
 +                    update_parts.append(f"{col} = excluded.{col}")
 +                elif col == 'created_at':
@@ -8257,7 +8649,7 @@
  
          Returns:
              Tuple[int, int]: (inserted, updated)
-@@ -639,11 +1017,17 @@
+@@ -639,11 +1051,17 @@
          cursor = conn.cursor()
  
          try:
@@ -8279,7 +8671,7 @@
  
              inserted = 0
              updated = 0
-@@ -655,8 +1039,11 @@
+@@ -655,12 +1073,19 @@
                  video_dict.pop('updated_at', None)
                  video_dict.pop('user_rating', None)  # CD-123-3：只由 set_user_rating() 寫入，排除在動態欄位外
  
@@ -8292,7 +8684,15 @@
                  update_parts = []
                  for col in columns:
                      if col == 'path':
-@@ -671,9 +1058,23 @@
+                         continue
++                    elif col == 'actresses':
++                        update_parts.append(_KEEP_CAST)
++                    elif col == 'cast_source':
++                        update_parts.append(_KEEP_CAST_SOURCE)
+                     elif col in _FOCAL_PRESERVE:
+                         if col == 'crop_mode':
+                             # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
+@@ -671,9 +1096,23 @@
                          elif col == 'focal_attempted_at':
                              update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
                      elif col == 'user_tags':
@@ -8318,7 +8718,7 @@
                          )
                      elif col == 'output_dir':
                          # output_dir = '' 時視同「不更新」，保留 DB 現有值（TASK-89a-T1，須與 upsert() 對稱）
-@@ -697,7 +1098,14 @@
+@@ -697,7 +1136,14 @@
                          updated_at = CURRENT_TIMESTAMP
                  """
  
@@ -8334,7 +8734,7 @@
  
                  if video.path in existing_paths:
                      updated += 1
-@@ -717,6 +1125,20 @@
+@@ -717,6 +1163,20 @@
          finally:
              conn.close()
  
@@ -8355,7 +8755,7 @@
      def get_by_path(self, path: str) -> Optional[Video]:
          """根據 path 查詢"""
          conn = self._get_connection()
-@@ -726,8 +1148,30 @@
+@@ -726,8 +1186,30 @@
              cursor.execute("SELECT * FROM videos WHERE path = ?", (path,))
              row = cursor.fetchone()
              if row:
@@ -8387,7 +8787,7 @@
          finally:
              conn.close()
  
-@@ -824,6 +1268,16 @@
+@@ -824,6 +1306,16 @@
          finally:
              conn.close()
  
@@ -8404,7 +8804,7 @@
      def get_all(self) -> List[Video]:
          """取得所有影片"""
          conn = self._get_connection()
-@@ -832,7 +1286,188 @@
+@@ -832,7 +1324,188 @@
          try:
              cursor.execute("SELECT * FROM videos ORDER BY id")
              rows = cursor.fetchall()
@@ -8594,7 +8994,7 @@
          finally:
              conn.close()
  
-@@ -850,8 +1485,8 @@
+@@ -850,8 +1523,8 @@
          finally:
              conn.close()
  
@@ -8605,7 +9005,7 @@
  
          sample_count（TASK-118b-T9）：合法 JSON list → 實際張數。空字串／NULL／
          損毀 JSON／非 list 的合法 JSON 這四種壞值一律回傳哨兵值
-@@ -859,15 +1494,45 @@
+@@ -859,15 +1532,45 @@
          裁決④：壞資料要 fail-safe 成「需要重掃」，不得讓單筆壞資料中止整個
          SELECT／整次掃描）。真實檔案系統算出來的張數恆為 >= 0，-1 必定與任何
          真實張數不相等，呼叫端的比對式因此自然觸發重掃，不需要額外的例外分支。
@@ -8658,7 +9058,7 @@
                  sample_count = _SAMPLE_COUNT_UNKNOWN
                  if sample_images_raw:
                      try:
-@@ -876,7 +1541,22 @@
+@@ -876,7 +1579,22 @@
                              sample_count = len(parsed)
                      except (json.JSONDecodeError, TypeError):
                          pass
@@ -8682,7 +9082,7 @@
              return result
          finally:
              conn.close()
-@@ -885,7 +1565,7 @@
+@@ -885,7 +1603,7 @@
          """取得 {path: scrape_attempted_at} 索引，供 T3 `_should_skip` 冷啟動判斷用（TASK-89b-T1）。
  
          Additive read-only method。回傳的是 {path: int}——**不是** get_mtime_index() 的
@@ -8691,7 +9091,7 @@
          含 scrape_attempted_at == 0 的 row（不過濾）——呼叫端用 `.get(path, 0) > 0`
          統一判斷「從未試過」（key 不存在或值為 0 皆視為未試過）。
          """
-@@ -912,9 +1592,15 @@
+@@ -912,9 +1630,15 @@
          cursor = conn.cursor()
  
          try:
@@ -8710,7 +9110,7 @@
              conn.commit()
  
              # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
-@@ -988,7 +1674,7 @@
+@@ -988,7 +1712,7 @@
              cursor.execute("SELECT * FROM videos WHERE id = ?", (video_id,))
              row = cursor.fetchone()
              if row:
@@ -8719,7 +9119,7 @@
              return None
          finally:
              conn.close()
-@@ -1008,7 +1694,7 @@
+@@ -1008,7 +1732,7 @@
              )
              row = cursor.fetchone()
              if row:
@@ -8728,7 +9128,7 @@
              return None
          finally:
              conn.close()
-@@ -1034,18 +1720,22 @@
+@@ -1034,18 +1758,22 @@
              upper_to_original = {n.upper(): n for n in numbers}
              upper_numbers = list(upper_to_original.keys())
  
@@ -8759,7 +9159,7 @@
                  if video.number:
                      # 找到原始輸入的 key
                      original_key = upper_to_original.get(video.number.upper())
-@@ -1109,7 +1799,8 @@
+@@ -1109,7 +1837,8 @@
                  (actress_name,)
              )
              rows = cursor.fetchall()
@@ -8769,7 +9169,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress json_each failed for %r (returning [])",
-@@ -1136,17 +1827,23 @@
+@@ -1136,17 +1865,23 @@
          if not names:
              return []
  
@@ -8804,7 +9204,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress_names json_each failed for %d names (returning [])",
-@@ -1156,25 +1853,151 @@
+@@ -1156,25 +1891,151 @@
          finally:
              conn.close()
  
@@ -8960,7 +9360,7 @@
          finally:
              conn.close()
  
-@@ -1193,6 +2016,20 @@
+@@ -1193,6 +2054,20 @@
              cursor.execute(
                  "UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, updated_at = CURRENT_TIMESTAMP WHERE path = ?",
                  (title, original_title, nfo_mtime, path)
@@ -8981,7 +9381,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1289,6 +2126,60 @@
+@@ -1289,6 +2164,60 @@
          finally:
              conn.close()
  
@@ -9042,7 +9442,7 @@
      def set_output_dir_if_empty(self, path: str, output_dir: str) -> bool:
          """安全設定 output_dir 欄位，僅在既有值為空時寫入（P2-B parity closeout）。
  
-@@ -1343,7 +2234,13 @@
+@@ -1343,7 +2272,13 @@
          finally:
              conn.close()
  
@@ -9057,7 +9457,7 @@
          """安全更新 auto_focal 欄位（不碰其他欄位，CD-98a-6 mutator，鏡射 update_user_tags）。
  
          同時蓋章 focal_attempted_at = CURRENT_TIMESTAMP（單條 UPDATE 原子寫，Codex PR#105
-@@ -1383,13 +2280,57 @@
+@@ -1383,13 +2318,57 @@
          cursor = conn.cursor()
          try:
              cursor.execute(
@@ -9117,7 +9517,7 @@
          finally:
              conn.close()
  
-@@ -1459,8 +2400,26 @@
+@@ -1459,8 +2438,26 @@
          try:
              cursor.execute(
                  "UPDATE videos SET cover_path = ?, updated_at = CURRENT_TIMESTAMP "
@@ -9145,7 +9545,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1533,16 +2492,18 @@
+@@ -1533,16 +2530,18 @@
          folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
          """
          assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
@@ -9168,7 +9568,7 @@
              ).fetchone()
              return row[0] if row else 0
          finally:
-@@ -1552,21 +2513,23 @@
+@@ -1552,21 +2551,23 @@
          """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
          分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
          例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
@@ -10439,7 +10839,7 @@
      cover_written: bool
 --- a/core/enricher.py
 +++ b/core/enricher.py
-@@ -2,12 +2,15 @@
+@@ -2,13 +2,17 @@
  enricher.py - 舊片原地補完（NFO / 封面 / 劇照），絕對不搬移、不改名、不建目錄
  """
  
@@ -10451,11 +10851,14 @@
  from pathlib import Path
 +from threading import Event
  from typing import List, NamedTuple, Optional
+-
 +from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
- 
++
++from core.cast_source import credit_source
  from core.config import STEM_IMAGE_MODES
  from core.cover_attributes import effective_tags
-@@ -22,7 +25,11 @@
+ from core.cover_layout import resolve_cover_target, same_target_verdict
+@@ -22,7 +26,11 @@
      should_preserve_cover,
  )
  from core.focal_trigger import schedule_focal_after_cover_write
@@ -10467,7 +10870,7 @@
  from core.nfo_read import (
      nfo_actor_names,
      nfo_first_text,
-@@ -35,14 +42,61 @@
+@@ -35,14 +43,61 @@
  from core.nfo_stat import NFO_MTIME_FILL_MISSING, NFO_MTIME_REFRESH, nfo_mtime_or_none
  from core.nfo_title_format import resolve_preserved_title_for_write, resolve_title_body
  from core.nfo_updater import parse_nfo
@@ -10531,7 +10934,7 @@
  
  
  _FILL_MISSING_REQUIRED = ["title", "actresses", "maker", "director", "series", "label", "tags", "release_date"]
-@@ -111,24 +165,6 @@
+@@ -111,24 +166,6 @@
      return has_subtitle, effective_tags(basename, base_tags)
  
  
@@ -10556,7 +10959,7 @@
  def _pick_row_for_path(videos: list, path_uri: str) -> Video:
      """同番號可能有多列（cd1/cd2、-4k/-uc 變體；見 config 的 suffix_keywords 預設值），
      優先挑路徑與當前檔案相符的那一列，挑不到才退回第一列。
-@@ -215,7 +251,9 @@
+@@ -215,7 +252,9 @@
      """合併 base + supplement，回傳 (merged, fields_filled)"""
      merged = dict(base)
      filled = []
@@ -10567,7 +10970,7 @@
          if not merged.get(key) and supplement.get(key):
              merged[key] = supplement[key]
              filled.append(key)
-@@ -253,54 +291,48 @@
+@@ -253,54 +292,48 @@
      has_fanart: bool = False,
      fs_path_for_db: str = None,
      nfo_title_format: str = '[{num}]{title}',
@@ -10660,7 +11063,7 @@
  
  
  def _write_cover(
-@@ -319,7 +351,12 @@
+@@ -319,7 +352,12 @@
          return False
  
      cover_path = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager)
@@ -10674,7 +11077,7 @@
          return False
  
      # CD-126-3／10：原址優先，取不到才退代理。gate **只看 preview 非空**，
-@@ -329,8 +366,10 @@
+@@ -329,8 +367,10 @@
      # 來源「逐字元相同」，而既有測試的 stub 簽名就是 (url, dest)——多一個 kwarg 會讓
      # 它們 TypeError。這不是為了配合測試，是那些測試正確地把 AC-5 焊死了。
      if preview_cover_url:
@@ -10687,7 +11090,7 @@
  
  
  def _write_external_images(
-@@ -390,7 +429,9 @@
+@@ -390,7 +430,9 @@
              fanart_ok = certain
          else:
              try:
@@ -10698,7 +11101,7 @@
                  fanart_ok = True
              except shutil.SameFileError:
                  fanart_ok = True
-@@ -423,6 +464,65 @@
+@@ -423,6 +465,65 @@
      uris: List[str]
      downloaded: int
      skipped_existing: int
@@ -10764,7 +11167,7 @@
  
  
  def _write_extrafanart(
-@@ -431,42 +531,132 @@
+@@ -431,42 +532,132 @@
      write_extrafanart: bool,
      path_mappings: dict = None,
      preview_sample_images: List[str] = None,
@@ -10915,7 +11318,7 @@
  
  
  def _preserve_nfo_only_fields(meta: dict, scraper_data: dict, fs_path: str) -> None:
-@@ -475,7 +665,7 @@
+@@ -475,7 +666,7 @@
      原地修改 meta，無回傳值。"""
      if "_summary" in scraper_data and "_rating" in scraper_data and "url" in scraper_data:
          return
@@ -10924,7 +11327,7 @@
      if not nfo_p.exists():
          return
      _, root = parse_nfo(str(nfo_p))
-@@ -519,7 +709,7 @@
+@@ -519,7 +710,7 @@
      if not preserve_title:
          return None
      try:
@@ -10933,7 +11336,7 @@
          if nfo_p.exists():
              _, root = parse_nfo(str(nfo_p))
              if root is not None:
-@@ -547,7 +737,10 @@
+@@ -547,7 +738,10 @@
      scraper_data: Optional[dict] = None,
      path_mappings: dict = None,
      preserve_title: bool = False, nfo_title_format: str = '[{num}]{title}',
@@ -10944,7 +11347,7 @@
      _empty = EnrichResult(
          success=False,
          nfo_written=False,
-@@ -559,12 +752,12 @@
+@@ -559,12 +753,12 @@
      )
  
      if not number:
@@ -10959,7 +11362,7 @@
          _empty.reason = "error"
          return _empty
  
-@@ -575,7 +768,7 @@
+@@ -575,7 +769,7 @@
      fs_path_for_db = uri_to_fs_path(file_path)  # uri-no-reverse: DB key must stay in DB's stored namespace; disk I/O uses fs_path
  
      if not os.path.exists(fs_path):
@@ -10968,7 +11371,7 @@
          _empty.reason = "error"
          return _empty
  
-@@ -589,10 +782,12 @@
+@@ -589,10 +783,12 @@
      if mode == "refresh_full":
          if scraper_data is None:
              scraper_data = search_jav(number,
@@ -10983,7 +11386,7 @@
              _empty.reason = "not_found"
              return _empty
          meta = _scraper_to_meta(scraper_data)
-@@ -603,7 +798,7 @@
+@@ -603,7 +799,7 @@
          db_hits = repo.get_by_numbers([number])
          videos = db_hits.get(number, [])
          if not videos:
@@ -10992,7 +11395,7 @@
              _empty.reason = "not_found"
              return _empty
          meta = _video_to_meta(_pick_row_for_path(videos, path_uri))
-@@ -617,7 +812,7 @@
+@@ -617,12 +813,14 @@
              meta = _video_to_meta(_pick_row_for_path(videos, path_uri))
              source_used = "db"
          else:
@@ -11001,7 +11404,14 @@
              if nfo_p.exists():
                  _, root = parse_nfo(str(nfo_p))
                  if root is not None:
-@@ -661,7 +856,7 @@
+                     meta = _nfo_to_meta(root, number, nfo_title_format)
+                     source_used = "nfo"
++                    if meta.get("actresses"):
++                        meta["_cast_source"] = "nfo"
+ 
+         # CD-145a-15：判定 title 是不是掃描時塞進來的佔位值（判定式本體見
+         # _is_filename_placeholder_title）。清空成 '' 才能讓 _missing_fields()
+@@ -661,7 +859,7 @@
                  else:
                      # missing 本來就有 title 以外的缺項：早退行為與今天完全一致
                      repo.update_scrape_attempted_at(to_file_uri(fs_path_for_db), time.time())  # db-ns-ok: fs_path_for_db, DB round-trip value, no reverse mapping applied
@@ -11010,7 +11420,7 @@
                      _empty.reason = "not_found"
                      return _empty
              else:
-@@ -677,9 +872,7 @@
+@@ -677,9 +875,7 @@
  
      has_subtitle, meta['tags'] = _resolve_subtitle_and_tags(fs_path, meta)
  
@@ -11020,7 +11430,7 @@
  
      # Bug 2 (feature/105): synthesize the EFFECTIVE original_title ONCE, before any
      # write branch, so both _write_nfo (<originaltitle>) and _db_upsert consume the
-@@ -693,25 +886,25 @@
+@@ -693,25 +889,25 @@
      nfo_written = False
      cover_written = False
  
@@ -11065,7 +11475,7 @@
              nfo_written = _write_nfo(
                  fs_path=fs_path,
                  number=number,
-@@ -719,19 +912,14 @@
+@@ -719,19 +915,14 @@
                  write_nfo=write_nfo,
                  overwrite_existing=overwrite_existing,
                  has_subtitle=has_subtitle,
@@ -11088,7 +11498,7 @@
              nfo_written = _write_nfo(
                  fs_path=fs_path,
                  number=number,
-@@ -739,82 +927,88 @@
+@@ -739,82 +930,90 @@
                  write_nfo=write_nfo,
                  overwrite_existing=overwrite_existing,
                  has_subtitle=has_subtitle,
@@ -11201,6 +11611,8 @@
 +            except OSError as e:
 +                logger.warning("nfo_mtime stat 失敗 (%s): %s", number, e)
 +                nfo_mtime = None
++            if meta.get("actresses") and (mode == "refresh_full" or "actresses" in fields_filled):
++                meta["_cast_source"] = credit_source("scrape", source_used)
 +            # db-ns-ok: fs_path_for_db passed through to _db_upsert's internal primitive sink
 +            _db_upsert(
 +                repo, number, fs_path_for_db, meta, local_cover_path=local_cover,
@@ -11245,7 +11657,7 @@
          source_used=source_used,
          has_servable_cover=has_servable_cover,
      )
-@@ -827,16 +1021,9 @@
+@@ -827,16 +1026,9 @@
      永遠視為 missing_nfo。覆寫語意為 fill-missing（`WHERE … AND (nfo_mtime IS NULL OR
      nfo_mtime = 0)`），與 enrich_single 內 S3 的無條件覆寫刻意不同（plan-113b CD-113b-3）。
  
@@ -11264,7 +11676,7 @@
      _NFO_MTIME_POLICY = NFO_MTIME_FILL_MISSING
      if not nfo_path.exists():
          return
-@@ -848,20 +1035,16 @@
+@@ -848,20 +1040,16 @@
      if nfo_mt is None:
          return
  
@@ -11288,7 +11700,7 @@
  
  
  def _db_upsert(
-@@ -870,84 +1053,104 @@
+@@ -870,84 +1058,105 @@
      nfo_mtime: float = 0.0,
      written_uris: List[str] = None,
      path_mappings: dict = None,
@@ -11406,6 +11818,7 @@
 +        title=meta.get("title", ""),
 +        original_title=meta.get("original_title", ""),
 +        actresses=meta.get("actresses", []),
++        cast_source=meta.get("_cast_source", ""),
 +        maker=meta.get("maker", ""),
 +        director=meta.get("director", ""),
 +        series=meta.get("series") or None,
@@ -11460,7 +11873,7 @@
      _empty = EnrichResult(
          success=False,
          nfo_written=False,
-@@ -957,6 +1160,21 @@
+@@ -957,6 +1166,21 @@
          source_used="",
          error=None,
      )
@@ -11482,7 +11895,7 @@
  
      try:
          fs_path = uri_to_local_fs_path(file_path, path_mappings)
-@@ -966,40 +1184,152 @@
+@@ -966,40 +1190,152 @@
  
      if not os.path.exists(fs_path):
          logger.warning("[fetch_samples_only] 檔案不存在: %s", fs_path)
@@ -11660,7 +12073,7 @@
  
  
  def resolve_nfo_cover_paths(file_path: str, path_mappings: dict = None, external_manager: str = "off") -> tuple:
-@@ -1026,6 +1356,6 @@
+@@ -1026,6 +1362,6 @@
          fs_path = uri_to_local_fs_path(file_path, path_mappings)
      except Exception:
          fs_path = file_path
@@ -12413,15 +12826,16 @@
  from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, ZERO_SIZE_EXTENSIONS
  
  logger = get_logger(__name__)
-@@ -70,6 +81,7 @@
+@@ -70,6 +81,8 @@
      sample_images: List[str] = field(default_factory=list)
      user_tags: List[str] = field(default_factory=list)
      nfo_thumb: Optional[str] = None  # 暫存用途，不序列化進 DB/cache
 +    nfo_user_tags_mtime: Optional[float] = None  # Version of the NFO actually parsed.
++    cast_source: str = ""
  
      def to_dict(self) -> dict:
          return {
-@@ -98,6 +110,37 @@
+@@ -98,6 +111,37 @@
          return cls(**{k: v for k, v in d.items() if k in known})
  
  
@@ -12459,7 +12873,7 @@
  # 支援的影片副檔名（from core.video_extensions Single Source of Truth）
  VIDEO_EXTENSIONS = set(DEFAULT_VIDEO_EXTENSIONS)
  
-@@ -115,6 +158,97 @@
+@@ -115,6 +159,97 @@
      """CD-159-1／CD-159-2 共用：NAS（Synology）系統目錄判斷，索引層（scan_recursive）
      與顯示層（browse_dir）共用同一份規則，避免各自維護排除清單而漂移。"""
      return name.lower() in _NAS_SYSTEM_DIR_NAMES or name.startswith('@')
@@ -12557,7 +12971,7 @@
  
  
  def fast_scan_directory(
-@@ -122,6 +256,10 @@
+@@ -122,6 +257,10 @@
      extensions: set,
      min_size_bytes: int = 0,
      on_skip: Optional[Callable[[str, Exception], None]] = None,
@@ -12568,7 +12982,7 @@
  ) -> List[dict]:
      """快速掃描目錄，一次取得所有檔案資訊
  
-@@ -137,6 +275,11 @@
+@@ -137,6 +276,11 @@
              用於讓呼叫端捕捉「因長路徑/權限而無法存取」的檔案，因為這類 entry
              根本不會進入回傳 results，僅透過 callback 讓呼叫端知道它們存在。
              callback 本身拋的例外會被吞掉，不影響掃描進度。
@@ -12580,7 +12994,7 @@
      """
      logger.debug(f"[FastScan] 掃描目錄: {directory}")
      results = []
-@@ -185,11 +328,14 @@
+@@ -185,11 +329,14 @@
                  dir_nfos = {}
  
                  for entry in entries:
@@ -12596,7 +13010,7 @@
                          elif entry.is_file(follow_symlinks=False):
                              ext = os.path.splitext(entry.name)[1].lower()
                              stem = os.path.splitext(entry.name)[0]
-@@ -202,10 +348,12 @@
+@@ -202,10 +349,12 @@
                                      on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                  )
                                  if mt is not None:
@@ -12611,7 +13025,7 @@
                                      dir_files.append({
                                          'path': entry.path,
                                          'mtime': stat.st_mtime,
-@@ -224,7 +372,15 @@
+@@ -224,7 +373,15 @@
  
                  # 將 NFO mtime 加入對應的影片資訊
                  for f in dir_files:
@@ -12628,7 +13042,7 @@
                      # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
                      # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
                      # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
-@@ -240,41 +396,127 @@
+@@ -240,41 +397,127 @@
      return results
  
  
@@ -12765,7 +13179,7 @@
          self.path_mappings = path_mappings or {}
          self.nfo_title_format = nfo_title_format
          self.prefix_mapping = load_prefix_mapping()
-@@ -308,8 +550,7 @@
+@@ -308,8 +551,7 @@
  
      def find_num_from_filename(self, filename: str) -> str:
          """從檔名提取番號"""
@@ -12775,7 +13189,7 @@
  
          for pattern, extractor in self.NUM_PATTERNS:
              match = re.match(pattern, name, re.IGNORECASE)
-@@ -340,11 +581,15 @@
+@@ -340,11 +582,15 @@
      def parse_nfo(self, nfo_path: str) -> Optional[VideoInfo]:
          """讀取 NFO 檔案"""
          try:
@@ -12793,7 +13207,16 @@
  
              # 原始標題
              info.originaltitle = nfo_text(root, 'originaltitle')
-@@ -486,28 +731,10 @@
+@@ -361,6 +607,8 @@
+             # 演員
+             actors = nfo_actor_names(root)
+             info.actor = ','.join(actors)
++            if info.actor:
++                info.cast_source = "nfo"
+ 
+             # 標題（需在番號/片商/日期/演員之後，resolve_title_body 依賴這些值）
+             raw_title = nfo_text(root, 'title')
+@@ -486,28 +734,10 @@
          """
          video_path = Path(video_path)
          video_dir = video_path.parent
@@ -12826,7 +13249,7 @@
  
          # L3: NFO <thumb>
          if nfo_thumb:
-@@ -576,10 +803,12 @@
+@@ -576,10 +806,12 @@
          except OSError:
              pass
  
@@ -12842,7 +13265,18 @@
              logger.debug(f"[Scan]   nfo_exists: {t_nfo_check - t_start:.2f}s")
              nfo_info = self.parse_nfo(str(nfo_path))
              t_parse = time.time()
-@@ -596,7 +825,8 @@
+@@ -587,7 +819,9 @@
+             if nfo_info:
+                 info.title = nfo_info.title or info.title
+                 info.originaltitle = nfo_info.originaltitle or info.originaltitle
+-                info.actor = nfo_info.actor or info.actor
++                if nfo_info.actor:
++                    info.actor = nfo_info.actor
++                    info.cast_source = "nfo"
+                 info.num = nfo_info.num or info.num
+                 info.maker = nfo_info.maker or info.maker
+                 info.date = nfo_info.date or info.date
+@@ -596,7 +830,8 @@
                  info.duration = nfo_info.duration if nfo_info.duration is not None else info.duration
                  info.series = nfo_info.series or info.series
                  info.label = nfo_info.label or info.label
@@ -12852,7 +13286,7 @@
                  info.nfo_thumb = nfo_info.nfo_thumb
  
          # 如果 NFO 沒有資料，從檔名解析
-@@ -679,12 +909,19 @@
+@@ -679,12 +914,19 @@
  
          # 步驟 1: 快速掃描檔案取得 mtime
          logger.info("[*] 快速掃描目錄中...")
@@ -12874,7 +13308,7 @@
  
          # 建立 file:/// 路徑到原始路徑的映射，以及原始路徑到 mtime 的映射
          # scan_file 會產生 file:/// 格式的路徑（使用 core.path_utils.to_file_uri）
-@@ -692,6 +929,7 @@
+@@ -692,6 +934,7 @@
          # 步驟 3: 比對決定需要處理的檔案
          needs_scan = []
          current_file_uris = set()
@@ -12882,7 +13316,7 @@
  
          for file_info in file_infos:
              fs_path = file_info['path']
-@@ -699,29 +937,34 @@
+@@ -699,29 +942,34 @@
              current_file_uris.add(file_uri)
  
              db_entry = db_index.get(file_uri)
@@ -12933,7 +13367,7 @@
  
          for i, file_info in enumerate(needs_scan, 1):
              video_name = os.path.basename(file_info['path'])
-@@ -733,8 +976,16 @@
+@@ -733,8 +981,16 @@
              logger.info(f"[{i}/{total_needs_scan}] 處理: {video_name}")
  
              try:
@@ -12950,7 +13384,7 @@
                  video.mtime = file_info['mtime']
                  video.nfo_mtime = file_info.get('nfo_mtime', 0)
                  videos_to_upsert.append(video)
-@@ -742,7 +993,7 @@
+@@ -742,7 +998,7 @@
                  logger.warning(f"  [!] 錯誤: {e}")
  
          # 批次寫入
@@ -12959,7 +13393,7 @@
          logger.info(f"[*] 完成: 新增 {inserted}, 更新 {updated}, 刪除 {deleted_count}")
  
          # 掃描 focal trigger（TASK-98b-T2 / Codex PR#105 P2）：與 web/routers/scanner.py
-@@ -765,13 +1016,19 @@
+@@ -765,13 +1021,19 @@
              logger.warning("[*] focal trigger 批次排程失敗（不影響掃描結果）", exc_info=True)
  
          # §b1 AC#2: sample_images 孤兒清理 pass（CLI / 直接呼叫路徑覆蓋）
@@ -12982,7 +13416,7 @@
          }
  
      def scan_directory(self, directory: str, recursive: bool = True,
-@@ -808,7 +1065,12 @@
+@@ -808,7 +1070,12 @@
          # 使用 fast_scan_directory 一次取得所有檔案資訊
          # 這大幅減少對 NAS 的系統呼叫次數
          logger.info("[*] 快速掃描目錄中...")
@@ -12996,7 +13430,7 @@
          logger.info(f"[*] 找到 {len(all_files)} 個影片檔案")
  
          # 統計緩存命中
-@@ -882,7 +1144,7 @@
+@@ -882,7 +1149,7 @@
  
  def _validate_sample_images(sample_images: list, video_path: str = "", path_mappings: dict = None) -> list:
      """驗證 sample_images 中的 file:/// URI 對應磁碟檔案存在性。
@@ -13005,7 +13439,7 @@
      非 file:/// 且非 http:// / https:// 格式（相對路徑、絕對 FS 路徑等）原樣保留 —
      cleanup pass 只管 file:/// URI 的磁碟失效情境。
      http:// / https:// 遠端 URL 為 Codex P1 修前 scraper URL 污染，一律清除。
-@@ -906,18 +1168,21 @@
+@@ -906,18 +1173,21 @@
              fs = uri_to_local_fs_path(uri, path_mappings)
          except Exception as e:
              logger.warning(
@@ -13035,7 +13469,7 @@
      if non_file_purged > 0:
          logger.info(
              "[sample_images cleanup] %s: purged %d non-file:// URI entries",
-@@ -926,15 +1191,29 @@
+@@ -926,15 +1196,29 @@
      return valid
  
  
@@ -20213,7 +20647,52 @@
 +        return result
 --- a/core/wishlist_cover_cache.py
 +++ b/core/wishlist_cover_cache.py
-@@ -47,15 +47,23 @@
+@@ -13,6 +13,8 @@
+ 
+ import hashlib
+ import io
++import os
++import re
+ from pathlib import Path
+ 
+ import requests
+@@ -43,19 +45,59 @@
+     return get_db_path().parent / "wishlist_cover" / h[:2] / f"{h}.webp"
+ 
+ 
++def remove_mobile_cache() -> None:
++    """Retire only the hash-bucketed Android wishlist cache. Never trust DB paths."""
++    if os.environ.get("OPENAVER_MOBILE") != "1":
++        return
++    try:
++        root = get_db_path().parent / "wishlist_cover"
++        if root.is_symlink() or not root.is_dir():
++            return
++        for bucket in root.iterdir():
++            if (not re.fullmatch(r"[0-9a-f]{2}", bucket.name)
++                    or bucket.is_symlink() or not bucket.is_dir()):
++                continue
++            for path in bucket.iterdir():
++                if (path.name.startswith(bucket.name)
++                        and re.fullmatch(r"[0-9a-f]{40}[.]webp", path.name)
++                        and not path.is_symlink() and path.is_file()):
++                    try:
++                        path.unlink(missing_ok=True)
++                    except OSError:
++                        logger.warning("Cannot remove a retired wishlist thumbnail")
++            try:
++                bucket.rmdir()  # Fails safely if any unrelated files remain.
++            except OSError:
++                pass
++        try:
++            root.rmdir()
++        except OSError:
++            pass
++    except OSError:
++        logger.warning("Could not finish retiring wishlist thumbnails")
++
++
+ def _fetch_image_bytes(url: str, timeout: float = 30) -> bytes | None:
      """下載封面 bytes；失敗回 None（不拋）。"""
      if not url:
          return None

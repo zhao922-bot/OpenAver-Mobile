@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_providers.dart';
 import 'native_bridge.dart';
 
-enum ChoiceGroup { browse, backfill, rescrape, tags, originals, photos }
+enum ChoiceGroup { browse, actressDisplay, backfill, rescrape, tags, originals, photos }
 
 final uiChoicesProvider = Provider<UiChoices>((ref) {
   final raw = ref.watch(bootstrapProvider.select((b) => b.uiChoices));

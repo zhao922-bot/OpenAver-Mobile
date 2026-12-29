@@ -473,6 +473,7 @@ void main() {
           });
         }
         if (opts.path == '/api/actresses/favorite') {
+          expect(opts.data, {'name': 'Sakura', 'tier': 'silver'});
           favoritedSakura = true;
           return _jsonResponse({
             'success': true,
@@ -652,6 +653,9 @@ void main() {
 
     // Favorite & Change Photo flow (preserves video count 3!)
     await tester.tap(find.text('Favorite'));
+    await tester.pumpAndSettle();
+    expect(favoritedSakura, false);
+    await tester.tap(find.text('Silver'));
     await tester.pumpAndSettle();
     expect(favoritedSakura, true);
     expect(find.text('View Videos (3)'), findsOneWidget);

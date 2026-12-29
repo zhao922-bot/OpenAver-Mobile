@@ -418,6 +418,8 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
           'series': movie.series,
           'label': movie.label,
           'actor': movie.actors.join(', '),
+          if (movie.actors.isNotEmpty && movie.source.trim().isNotEmpty)
+            'actor_source': movie.source.trim(),
           if (_importTags && movie.tags.isNotEmpty) 'import_tags': movie.tags,
           'date': movie.date,
         },

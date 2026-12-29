@@ -9,6 +9,7 @@ Routes:
     TD-1     : current_age computed from text.birth, never read from source
 """
 
+import re
 import time
 import unicodedata
 from collections import namedtuple
@@ -31,7 +32,7 @@ _MEANINGFUL_TEXT_FIELDS = (
     "nickname", "exclusive_makers", "debut_year", "other_names",
 )
 
-_FIELD_MERGE_PRIORITY = ("wiki", "xcity", "graphis", "avbase")  # 依序找第一個非空值
+_FIELD_MERGE_PRIORITY = ("wiki", "xcity", "graphis", "avbase", "wikidata", "wiki_zh")  # 依序找第一個非空值
 _COMMON_FIELDS = ("name_en", "birth", "height", "bust", "waist", "hip", "cup",
                   "hometown", "hobby")  # 不含 blood，見下方說明
 _WIKI_ONLY_FIELDS = ("nickname",)  # 不含 exclusive_makers/debut_year，見下方說明
@@ -149,7 +150,8 @@ def get_cached_profile(name: str) -> Optional[dict]:
     return None
 
 
-def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False) -> dict:
+def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False,
+                       linked=None, resolve_parallel=False) -> dict:
     """Ordinary requests use five seconds. A visible profile may await late text."""
     from concurrent.futures import ThreadPoolExecutor
     from core.scrapers.actress.xcity import scrape_xcity
@@ -166,14 +168,30 @@ def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False) -
         "graphis": (scrape_graphis_photo, name), "gfriends": (lookup_gfriends, name, makers),
         "avbase": (scrape_avbase, name),
     }
-    executor = ThreadPoolExecutor(max_workers=len(jobs))
+    if linked and linked.get("zh") and "article_fields" not in linked:
+        from core.scrapers.actress.linked_profiles import chinese_profile
+        jobs["wiki_zh"] = (chinese_profile, linked["zh"])
+    if resolve_parallel:
+        from core.scrapers.actress import linked_profiles
+        jobs["_identity"] = (linked_profiles.resolve, name)
+
+        def linked_fields(identity):
+            record, _ = identity.result()
+            if record and record.get("zh"):
+                return observe(linked_profiles.chinese_profile, record["zh"])
+            return None, None
+
+    executor = ThreadPoolExecutor(max_workers=len(jobs) + int(resolve_parallel))
     try:
         futures = {k: executor.submit(observe, *job) for k, job in jobs.items()}
+        if resolve_parallel:
+            # Preserve the resolved names even when the secondary article is slow.
+            futures["wiki_zh"] = executor.submit(linked_fields, futures["_identity"])
         done, pending = wait(futures.values(), timeout=_FETCH_BUDGET_S)
         if wait_for_text and pending:
             # On a cold mobile connection, Wikipedia can arrive just after the
             # normal budget. Reuse those exact futures; never resubmit a job.
-            text_jobs = {futures[k] for k in ("wiki", "xcity", "graphis", "avbase")}
+            text_jobs = {f for key, f in futures.items() if key != "gfriends"}
             deadline = time.monotonic() + 10
             while (pending & text_jobs and
                    not any(_has_meaningful_text(f.result()[0]) for f in done & text_jobs)):
@@ -187,9 +205,12 @@ def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False) -
         results = _FetchedSources()
         for key, future in futures.items():
             value, issue = future.result() if future in done else (None, "timeout")
-            results[key] = value
-            if issue:
+            if key == "_identity":
+                if issue and issue != "not_found":
+                    results.issues["wikidata"] = issue
+            elif issue:
                 results.issues[key] = issue
+            results[key] = value
         results.timed_out = "timeout" in results.issues.values()
         return results
     finally:
@@ -219,11 +240,30 @@ def get_actress_profile(name: str, makers: list = None, *, wait_for_text=False,
                         refresh=False) -> ProfileResult:
     """Return a merged actress profile and preserve the legacy return shape."""
     cached = None if refresh else get_cached_profile(name)
-    if cached is not None and (not wait_for_text or cached.get("text")):
+    if cached is not None and (not wait_for_text or any(
+            (cached.get("text") or {}).get(k) for k in _COMMON_FIELDS + _WIKI_ONLY_FIELDS)):
         return ProfileResult(data=cached, timed_out=False, source_issues=cached.get("source_issues", {}))
 
+    linked = None
     if wait_for_text:
-        sources = _fetch_all_sources(name, makers, wait_for_text=True)
+        from core.scrapers.actress import diagnostics, linked_profiles
+        if re.search(r"[\u3040-\u30ff]", _normalize_name(name)):
+            # A Japanese credit already works for the ordinary providers.
+            sources = _fetch_all_sources(name, makers, wait_for_text=True, resolve_parallel=True)
+            linked = sources.pop("_identity", None)
+            issue = None
+        else:
+            linked, issue = diagnostics.observe(linked_profiles.resolve, name)
+            query = linked["query"] if linked else name
+            sources = _fetch_all_sources(query, makers, wait_for_text=True, linked=linked)
+        if linked:
+            if "article_fields" in linked:
+                sources["wiki_zh"] = linked["article_fields"]
+            else:
+                sources["wikidata"] = linked["fields"]
+        elif issue and issue != "not_found":
+            sources.issues["wikidata"] = issue
+            sources.timed_out |= issue == "timeout"
     else:
         sources = _fetch_all_sources(name, makers)
     xcity_result = sources["xcity"]
@@ -237,6 +277,8 @@ def get_actress_profile(name: str, makers: list = None, *, wait_for_text=False,
 
     # C1 — each field takes the first non-empty value in source priority order.
     merged = _merge_text_fields(sources, name)
+    if linked and linked["names"]:
+        merged["aliases"] = list(dict.fromkeys([*linked["names"], *merged.get("aliases", [])]))
     text = merged or None
     primary_text_source = None
     for src in _FIELD_MERGE_PRIORITY:
@@ -272,6 +314,7 @@ def get_actress_profile(name: str, makers: list = None, *, wait_for_text=False,
         # === NEW nested fields (Phase 43 consumers) ===
         "primary_text_source": primary_text_source,   # "wiki"|"xcity"|"graphis"|"avbase"|None
         "text": text,                                  # merged text fields, or None
+        "lookup_names": linked["names"] if linked else [],
         "photo_url": photo_url,                        # winner of photo cascade, or None
         "photo_source": photo_source,                  # "graphis"|"gfriends"|"wiki"|"xcity"|None
         "backdrop_url": backdrop_url,                  # Graphis-only, or None

@@ -265,11 +265,38 @@ bool valid_dimensions(int width, int height) {
     return width > 0 && width <= 10000 && height > 0 && height <= 10000;
 }
 
+// The focal detector groups hits along the crop axis. A portrait filter
+// needs separate clusters for two faces on the same row, so use both axes.
+int portrait_count(std::vector<Face> hits) {
+    if (hits.size() > 4096) return -1;
+    std::sort(hits.begin(), hits.end(), [](const Face &a, const Face &b) {
+        return a.q > b.q;
+    });
+    int count = 0;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        const auto &anchor = hits[i];
+        if (anchor.q < 1.0f) continue;
+        float score = anchor.q;
+        for (size_t j = i + 1; j < hits.size(); ++j) {
+            auto &other = hits[j];
+            if (other.q <= 0) continue;
+            const float gap = 0.45f * std::max(anchor.scale, other.scale);
+            if (std::abs(other.row - anchor.row) < gap &&
+                std::abs(other.col - anchor.col) < gap) {
+                score += other.q;
+                other.q = 0;
+            }
+        }
+        if (score >= 6.0f && ++count == 2) break;
+    }
+    return count;
+}
+
 template <typename Clock = std::chrono::steady_clock>
 int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
                const char *cascade_path_utf8, float *out, int timeout_ms,
-               float ratio = 0.71f) {
-    if (rgb == nullptr || out == nullptr || !valid_dimensions(width, height) ||
+               float ratio = 0.71f, bool portrait = false) {
+    if (rgb == nullptr || (!portrait && out == nullptr) || !valid_dimensions(width, height) ||
         min_face <= 0 ||
         cascade_path_utf8 == nullptr || cascade_path_utf8[0] == '\0') {
         return -1;
@@ -289,7 +316,7 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
             : Clock::time_point::max();
         bool timed_out = false;
         const int max_face = static_cast<int>(float(width) * 0.8f);
-        const std::vector<Face> faces = run_cascade(
+        std::vector<Face> faces = run_cascade(
             *cascade, gray, height, width, min_face, max_face,
             deadline, timed_out
         );
@@ -299,6 +326,7 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
         if (faces.empty()) {
             return 0;
         }
+        if (portrait) return portrait_count(std::move(faces));
 
         const float effective_ratio =
             (std::isfinite(ratio) && ratio > 0.0f) ? ratio : 0.71f;
@@ -328,6 +356,12 @@ int detect_rgb(const uint8_t *rgb, int width, int height, int min_face,
 }
 
 } // namespace
+
+extern "C" __attribute__((visibility("default")))
+int openaver_portrait_count(const uint8_t *rgb, int width, int height, const char *path) {
+    if (width > 512 || height > 640) return -1;
+    return detect_rgb(rgb, width, height, 20, path, nullptr, 500, 0.71f, true);
+}
 
 extern "C" __attribute__((visibility("default")))
 int openaver_focal_detect(const uint8_t *rgb, int width, int height,

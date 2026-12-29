@@ -69,6 +69,37 @@ public final class ThumbnailEncoder {
         }
     }
 
+    /** Decode only the working image. Python keeps the original WebP for storage. */
+    public static byte[] decodeWebpPortrait(byte[] data, int maxPixels) throws IOException {
+        if (data == null || data.length < 12 || data.length > 20 * 1024 * 1024) {
+            throw new IOException("Invalid portrait input");
+        }
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        int w = options.outWidth;
+        int h = options.outHeight;
+        if (w < 1 || h < 1 || !"image/webp".equals(options.outMimeType)) {
+            throw new IOException("Invalid WebP portrait");
+        }
+        if ((long) w * h > Math.min(maxPixels, 50_000_000)) return new byte[0];
+        options.inJustDecodeBounds = false;
+        options.inScaled = false;
+        options.inSampleSize = 1;
+        while (Math.max(w, h) / options.inSampleSize > 1280) options.inSampleSize *= 2;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(data, 0, data.length, options);
+        if (bitmap == null) throw new IOException("Cannot read WebP portrait");
+        try {
+            ByteArrayOutputStream preview = new ByteArrayOutputStream(32768);
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 93, preview)) {
+                throw new IOException("Cannot prepare portrait preview");
+            }
+            return preview.toByteArray();
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
     @SuppressWarnings("deprecation")
     private static Bitmap.CompressFormat webpFormat() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

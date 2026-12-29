@@ -136,7 +136,7 @@ class ActressRepository:
                     conn.close()
         return self._columns_cache
 
-    def save(self, actress: Actress) -> None:
+    def save(self, actress: Actress, *, tier: str | None = None) -> None:
         """新增或更新女優（根據 name 判斷）"""
         conn = self._get_connection()
         cursor = conn.cursor()
@@ -170,6 +170,9 @@ class ActressRepository:
             """
 
             cursor.execute(sql, list(actress_dict.values()))
+            if creating and tier:
+                from core.mobile_actor_cards import store_grade
+                store_grade(conn, actress.name, tier)
             conn.commit()
         finally:
             conn.close()

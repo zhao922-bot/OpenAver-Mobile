@@ -14981,7 +14981,7 @@
          # 首次設定與已登入者改密碼共用：set_auth 撤銷了所有票，重發一張讓呼叫端不被登出。
 --- /dev/null
 +++ b/web/routers/actor_cards.py
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,83 @@
 +"""Transactional, device-local card editor. No network or sidecar I/O."""
 +from typing import Optional
 +
@@ -15037,6 +15037,11 @@
 +    return _result(cards.grade, request.name, request.tier)
 +
 +
++@router.get('/duplicates')
++def duplicates():
++    return _result(cards.duplicates)
++
++
 +@router.get('/choices')
 +def choices():
 +    return _result(cards.choices)
@@ -15062,7 +15067,7 @@
 +    return _result(cards.undo, request)
 --- a/web/routers/actress.py
 +++ b/web/routers/actress.py
-@@ -13,6 +13,7 @@
+@@ -13,16 +13,20 @@
  """
  
  import asyncio
@@ -15070,8 +15075,13 @@
  import json
  import random
  import re
-@@ -22,7 +23,8 @@
- from typing import Optional, List
+ import uuid
+ from datetime import datetime
+ from io import BytesIO
+-from typing import Optional, List
++from typing import Literal, Optional, List
++from functools import lru_cache
++from threading import BoundedSemaphore, Lock
  from urllib.parse import quote
  
 -from fastapi import APIRouter, UploadFile, File, Query, HTTPException
@@ -15080,7 +15090,7 @@
  from fastapi.responses import JSONResponse, Response, StreamingResponse
  from pydantic import BaseModel, ValidationError
  from PIL import Image
-@@ -33,6 +35,16 @@
+@@ -33,6 +37,16 @@
  from core.database import (
      ActressRepository, AliasRepository, VideoRepository, Actress, init_db,
      get_library_actresses,
@@ -15097,7 +15107,7 @@
  )
  from core.actress_photo import (
      download_actress_photo, get_local_photo_path, delete_local_photo,
-@@ -43,6 +55,9 @@
+@@ -43,6 +57,9 @@
  from core.organizer import sanitize_filename
  from core.path_utils import to_file_uri as to_file_uri, uri_to_fs_path, uri_to_local_fs_path, coerce_to_file_uri
  from core.config import load_config
@@ -15107,7 +15117,7 @@
  from core.scrapers.actress.orchestrator import (
      get_cached_profile,
      get_actress_profile,
-@@ -55,6 +70,16 @@
+@@ -55,6 +72,16 @@
  logger = get_logger(__name__)
  
  router = APIRouter(prefix="/api/actresses", tags=["actresses"])
@@ -15124,15 +15134,33 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -97,6 +122,7 @@
+@@ -63,6 +90,7 @@
+ 
+ class FavoriteRequest(BaseModel):
+     name: str
++    tier: Literal["gold", "silver", "bronze"] | None = None
+     makers: Optional[List[str]] = None
+ 
+ 
+@@ -97,6 +125,17 @@
      names: List[str]
      video_count: int
      is_favorite: bool
 +    photo_url: str = ""
++    grade: int = 0
++    age: Optional[int] = None
++    height: str = ""
++    cup: str = ""
++    bust: Optional[int] = None
++    waist: Optional[int] = None
++    hip: Optional[int] = None
++    latest_added_at: str = ""
++    auto_focal: str = ""
++    crop_mode: str = "auto"
  
  
  class LibraryActressesResponse(BaseModel):
-@@ -132,24 +158,25 @@
+@@ -132,24 +171,25 @@
  })
  
  
@@ -15164,7 +15192,7 @@
          elif k == "height":
              if v != "":
                  # TASK-157-F4：\d+ 不限位數，4301+ 位數字字串會讓下面 int() 撞上
-@@ -161,32 +188,32 @@
+@@ -161,32 +201,32 @@
                      (isinstance(v, int) and -999 <= v <= 999) or
                      (isinstance(v, str) and re.fullmatch(r"\d{1,3}(?:cm)?", v))
                  ):
@@ -15206,7 +15234,7 @@
  
  
  def _flatten_aliases(raw) -> list:
-@@ -208,9 +235,37 @@
+@@ -208,9 +248,37 @@
      return [a.get("ja", "") if isinstance(a, dict) else str(a) for a in raw]
  
  
@@ -15245,7 +15273,7 @@
      if local_path is not None:
          photo_url = f"/api/actresses/photo/{quote(actress.name)}"
      else:
-@@ -218,6 +273,7 @@
+@@ -218,6 +286,7 @@
  
      return {
          "name": actress.name,
@@ -15253,7 +15281,7 @@
          "name_en": actress.name_en,
          "birth": actress.birth,
          "age": _compute_age(actress.birth),
-@@ -242,7 +298,8 @@
+@@ -242,7 +311,8 @@
          "crop_mode": actress.crop_mode,
          "created_at": actress.created_at.isoformat() if actress.created_at else None,
          "video_count": video_count,
@@ -15263,7 +15291,7 @@
      }
  
  
-@@ -262,11 +319,15 @@
+@@ -262,15 +332,27 @@
      4. 組裝 Actress → DB save → 下載照片
      5. 回傳 200 with actress data
      """
@@ -15280,7 +15308,19 @@
          )
  
      init_db()
-@@ -302,18 +363,33 @@
+     repo = ActressRepository()
++
++    if req.tier:
++        try:
++            added = cards.star_library(name, req.tier)
++        except cards.CardError as exc:
++            return JSONResponse(status_code=exc.status, content={"error": exc.code})
++        if added is not None:
++            return JSONResponse(content=added)
+ 
+     # 1. 已收藏檢查 → 409
+     if repo.exists(name):
+@@ -302,18 +384,34 @@
          resolved_makers = ordered or None
  
      # 3. cache hit — 不打網路
@@ -15298,8 +15338,10 @@
      local_crop_ok = False
      crop_attempted = False
      if profile is None:
-         result = get_actress_profile(name, makers=resolved_makers)
+-        result = get_actress_profile(name, makers=resolved_makers)
 -        if result.data is None:
++        result = (get_actress_profile(name, makers=resolved_makers, wait_for_text=True)
++                  if req.tier else get_actress_profile(name, makers=resolved_makers))
 +        source_issues = getattr(result, 'source_issues', None) or {}
 +        if result.data is None and (saved.get('text') or keep_photo or local.get('values')):
 +            profile = saved or {"name": name, "text": {}, "primary_text_source": "local"}
@@ -15316,7 +15358,7 @@
                  )
              # TASK-122-T10：五來源全 miss、非超時 —— 片庫裡若有這位女優的片
              # （NFO 已掃描寫進 videos.actresses），改建一張只有名字的本地卡，
-@@ -324,7 +400,11 @@
+@@ -324,7 +422,11 @@
              if not videos:
                  return JSONResponse(
                      status_code=404,
@@ -15329,16 +15371,26 @@
                  )
              local_crop_ok = _try_local_crop_photo(name, videos)
              profile = {
-@@ -342,7 +422,7 @@
+@@ -341,8 +443,8 @@
+     text = profile.get("text") or {}
  
      actress = Actress(
-         name=profile.get("name") or name,
+-        name=profile.get("name") or name,
 -        name_en=profile.get("name_en"),
++        name=name if req.tier else profile.get("name") or name,
 +        name_en=profile.get("name_en") or text.get("name_en"),
          birth=text.get("birth"),
          height=text.get("height"),
          cup=text.get("cup"),
-@@ -358,7 +438,9 @@
+@@ -351,19 +453,26 @@
+         hip=_safe_int(text.get("hip")),
+         hometown=text.get("hometown"),
+         hobby=text.get("hobby"),
+-        aliases=_flatten_aliases(text.get("aliases")),
++        aliases=[] if req.tier else _flatten_aliases(text.get("aliases")),
+         agency=text.get("agency"),
+         debut_work=text.get("debut_work"),
+         tags=text.get("tags") or [],
          nickname=text.get("nickname"),
          blog_url=text.get("blog_url"),
          official_url=text.get("official_url"),
@@ -15349,7 +15401,32 @@
          primary_text_source=profile.get("primary_text_source"),
      )
  
-@@ -387,7 +469,7 @@
+     # DB save（ON CONFLICT DO UPDATE）
+-    repo.save(actress)
++    if req.tier:
++        repo.save(actress, tier=req.tier)
++        # The user selected a favorite grade, not a new primary name or alias group.
++        cards.cache_profile(name, _profile_subset(profile), fill_favorite=True)
++    else:
++        repo.save(actress)
+     actress = repo.get_by_name(actress.name) or actress  # re-read for created_at
+     logger.info("[actress] 收藏女優：%s", actress.name)
+ 
+@@ -373,9 +482,10 @@
+     sync_result = {"primary_name": actress.name}
+     try:
+         alias_repo = AliasRepository()
+-        sync_result = alias_repo.sync_from_favorite(
+-            actress.name, actress.aliases or []
+-        )
++        if not req.tier:
++            sync_result = alias_repo.sync_from_favorite(
++                actress.name, actress.aliases or []
++            )
+         skipped_aliases = sync_result.get("skipped_aliases", [])
+         if skipped_aliases:
+             logger.warning("[actress] alias sync skipped: %s", skipped_aliases)
+@@ -387,7 +497,7 @@
      # 必須在別名同步「之後」：新別名（例：維基／avbase 帶來的舊藝名）剛寫進 actress_aliases，
      # 她的片可能全以舊名登錄；影片查詢與 video_count 同一來源（resolve(actress.name)），
      # 被拒的衝突別名自然不納入。不碰 profile（共享快取 dict，I-P1）；只更新 DB 與本次回應。
@@ -15358,7 +15435,7 @@
          videos = _get_actress_videos(actress.name)
          if videos and _try_local_crop_photo(actress.name, videos):
              local_crop_ok = True
-@@ -397,22 +479,36 @@
+@@ -397,22 +507,36 @@
      # 5. 下載照片（photo_url 可能為 None，函數內部已有 guard）
      # TASK-122-T10：local_crop fallback 已經裁圖成功時（local_crop_ok=True）
      # short-circuit，不呼叫 download_actress_photo（沒有 profile["photo_url"] 可下載）。
@@ -15398,7 +15475,7 @@
              "skipped_aliases": skipped_aliases,
              "covered_names": sorted(covered_names),
          }
-@@ -425,10 +521,14 @@
+@@ -425,10 +549,14 @@
  
  @router.post("/preview")
  def preview_actress(req: PreviewActressRequest):
@@ -15414,7 +15491,7 @@
  
          preview = get_actress_profile_preview(name)
          repo = ActressRepository()
-@@ -443,6 +543,7 @@
+@@ -443,6 +571,7 @@
              result = {
                  "name": name,
                  "sources": preview["sources"],
@@ -15422,7 +15499,7 @@
                  "current": _actress_to_response(primary_actress) if primary_actress else None,
                  "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
                  "alias_of": primary_name,
-@@ -452,6 +553,7 @@
+@@ -452,6 +581,7 @@
              result = {
                  "name": name,
                  "sources": preview["sources"],
@@ -15430,7 +15507,7 @@
                  "current": _actress_to_response(actress) if actress else None,
                  "photo_candidates": _sources_to_photo_candidates(preview["sources"]),
              }
-@@ -460,7 +562,10 @@
+@@ -460,7 +590,10 @@
          raise
      except Exception:
          logger.exception("[actress] preview_actress 失敗 name=%s", req.name)
@@ -15442,7 +15519,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -493,20 +598,28 @@
+@@ -493,20 +626,28 @@
      return None
  
  
@@ -15474,7 +15551,7 @@
      else:
          repo.save(Actress(name=name, **fields))
  
-@@ -540,18 +653,19 @@
+@@ -540,18 +681,19 @@
      # 別名擋下／500 update_fields 回 False 都是本函式既有的正常控制流）；其餘
      # 例外一律 log 後回固定中文 JSON 500，body 形狀沿用 `{"detail": ...}`
      # （不是照片家族用的 `{"error": ...}`）。
@@ -15498,7 +15575,7 @@
          fields = {k: v for k, v in payload.items() if k != "photo"}
          if "height" in fields and fields["height"] != "":
              fields["height"] = f"{int(str(fields['height']).removesuffix('cm'))}cm"
-@@ -561,7 +675,9 @@
+@@ -561,7 +703,9 @@
          fields["primary_text_source"] = "ai"
  
          try:
@@ -15509,7 +15586,7 @@
          except HTTPException:
              raise
          except Exception:
-@@ -570,7 +686,10 @@
+@@ -570,7 +714,10 @@
              # 會原樣逸出到這個 async route。同一種 body 形狀 `{"detail": ...}`，沿用
              # 同一函式內既有的 `raise HTTPException(500, detail="操作失敗")`（:477）。
              logger.exception("[actress] AI 提交寫入失敗 name=%s", name)
@@ -15521,7 +15598,7 @@
  
          # 🔴 PR #211 第三輪 v3（owner 拍板保守補償）：`rollback_safe` 只在
          # `_apply_photo_change` 五個「確定尚未觸碰任何照片檔」的 return 點為
-@@ -578,18 +697,23 @@
+@@ -578,18 +725,23 @@
          # `_actress_to_response` 也在同一段外層防護內——此時文字已寫入成功，
          # 例外時只回固定中文 500，不做補償。
          if photo_req is not None:
@@ -15548,7 +15625,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -604,6 +728,10 @@
+@@ -604,6 +756,10 @@
      FastAPI 自動 decode URL-encoded path parameter。
      """
      path = get_local_photo_path(name)
@@ -15559,7 +15636,7 @@
      if path is None:
          return Response(b"", status_code=404)
  
-@@ -631,12 +759,23 @@
+@@ -631,12 +787,23 @@
      """
      init_db()
      repo = ActressRepository()
@@ -15586,7 +15663,7 @@
      return JSONResponse(
          status_code=200,
          content={
-@@ -652,17 +791,30 @@
+@@ -652,17 +819,42 @@
  # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
@@ -15614,17 +15691,29 @@
 +        photos = set()
 +    for group in groups:
 +        name = group['primary_name']
-+        fallback = extras.get(name, {}).get('photo') or name
++        local = extras.get(name, {})
++        profile = profiles.get(name, {})
++        values = {**profile.get('text', {}), **local.get('values', {})}
++        # Never issue an online request or a per-person query to sort a wall.
++        # Explicitly cleared fields must win over a stale cached value as well.
++        group.update(
++            grade=local.get('grade', 1) if group.get('is_favorite') else 0,
++            age=_compute_age(values.get('birth')), height=str(values.get('height') or ''),
++            cup=str(values.get('cup') or ''), bust=_safe_int(values.get('bust')),
++            waist=_safe_int(values.get('waist')), hip=_safe_int(values.get('hip')),
++            auto_focal=local.get('auto_focal') or '', crop_mode=local.get('crop_mode') or 'auto',
++        )
++        fallback = local.get('photo') or name
 +        if sanitize_filename(name) in photos or sanitize_filename(fallback) in photos:
 +            group['photo_url'] = '/api/actresses/photo/' + quote(name, safe='')
-+        elif profiles.get(name):
-+            group['photo_url'] = _proxy_portrait(profiles[name])
++        elif profile.get('photo_url'):
++            group['photo_url'] = _proxy_portrait(profile['photo_url'])
 +        elif group.get('sample_cover'):
 +            group['photo_url'] = _local_crop_path(group['sample_cover'])
      return LibraryActressesResponse(success=True, actresses=groups, total=len(groups))
  
  
-@@ -690,19 +842,46 @@
+@@ -690,19 +882,46 @@
          elif source == "wiki":
              from core.scrapers.actress.wiki_ja import scrape_wiki_ja
              r = scrape_wiki_ja(name)
@@ -15673,7 +15762,7 @@
      """
      取得女優隨機影片（有封面的）。
  
-@@ -721,7 +900,18 @@
+@@ -721,7 +940,18 @@
          videos = repo.get_videos_by_actress_names(names)
          with_covers = [v for v in videos if v.cover_path]
          random.shuffle(with_covers)
@@ -15693,7 +15782,7 @@
      except Exception as e:
          logger.warning("[actress] _get_random_videos_with_covers 失敗: %s", e)
          return []
-@@ -732,17 +922,60 @@
+@@ -732,18 +962,107 @@
  # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
@@ -15725,6 +15814,52 @@
 +                await self.body_iterator.aclose()
 +
 +
++_thumbnail_slots = BoundedSemaphore(3)
++
++
++@lru_cache(maxsize=96)
++def _portrait_thumbnail(url, epoch):
++    from PIL import ImageOps
++    from core.focal.detector import check_portrait
++    from web.routers.search import proxy_image
++
++    # Use the same public-target checks and byte limits as a normal preview.
++    from core.portrait_codec import PortraitTooLarge, decoded_webp
++    response = proxy_image(url)
++    if response.headers.get("X-OA-Transient") == "1":
++        # A single retry only for transient transport / upstream failures.
++        response = proxy_image(url)
++    if response.status_code != 200:
++        raise HTTPException(status_code=response.status_code, detail="image_unavailable")
++    try:
++        working = decoded_webp(response.body, 20_000_000)
++    except PortraitTooLarge:
++        raise HTTPException(413, detail="image_too_large") from None
++    with Image.open(BytesIO(working or response.body)) as im:
++        if im.width * im.height > 20_000_000:
++            raise HTTPException(413, detail="image_too_large")
++        im.thumbnail((360, 540), reducing_gap=2)
++        thumb = ImageOps.exif_transpose(im).convert("RGB")
++        result = check_portrait(thumb)
++        data = BytesIO()
++        thumb.save(data, "JPEG", quality=84)
++        return data.getvalue(), result
++
++
++@router.get("/portrait/thumbnail")
++def portrait_thumbnail(source: str, url: str):
++    import time
++    if source not in ALBUM_PATHS or not validate_photo_url(url, source):
++        raise HTTPException(400, detail="invalid_portrait")
++    with _thumbnail_slots:
++        try:
++            data, result = _portrait_thumbnail(url, int(time.monotonic() // 1800))
++        except (OSError, ValueError, Image.DecompressionBombError):
++            raise HTTPException(422, detail="unreadable_image") from None
++    return Response(content=data, media_type="image/jpeg",
++                    headers={"X-Portrait": result, "Cache-Control": "private, max-age=1800"})
++
++
  @router.get("/{name}/photo-candidates")
 -async def list_photo_candidates(name: str, attempt: int = Query(0, ge=0)):
 -    """
@@ -15748,6 +15883,7 @@
      0/省略＝請求 name；N>0＝依 alias 穩定排序輪替雲端查詢名，只影響雲端 4 源，
      本機補位與 current_source 排除邏輯不受影響（CD-7）。
 -    """
+-    _, actress = await asyncio.to_thread(_load_actress, name)
 +
 +    exclude：逗號分隔的候選 id，用來略過本次換照片已看過的圖片。
 +    """
@@ -15756,10 +15892,11 @@
 +    if article and (album != "life" or not re.fullmatch(r"[0-9]{1,9}", article)):
 +        return JSONResponse({"error": "invalid_article"}, status_code=400)
 +    limit = 12 if album else 6
-     _, actress = await asyncio.to_thread(_load_actress, name)
++    repository, actress = await asyncio.to_thread(_load_actress, name)
      if actress is None:
          return JSONResponse(
-@@ -751,7 +984,12 @@
+             status_code=404,
+@@ -751,7 +1070,12 @@
          )
  
      current_source = actress.photo_source
@@ -15773,16 +15910,21 @@
  
      def _resolve_query_names(n: str) -> list:
          # CD-2：序位 0 = 請求的 name（URL path param），不是 record.primary_name。
-@@ -762,7 +1000,7 @@
+@@ -760,9 +1084,10 @@
+         # 逐位一致」的回歸底線。正常情境（請求名＝主名）下與 spec §4.2「主名固定
+         # 第一」等價。其餘名字用 sorted() 保穩定序（resolve() 回傳的是無序 set）。
          resolved = AliasRepository().resolve(n)  # set；miss → {n}
-         return [n] + sorted(resolved - {n})
- 
+-        return [n] + sorted(resolved - {n})
+-
 -    if attempt == 0:
++        linked = cards.cached_profile(n).get('lookup_names', []) if repository is not None else []
++        return list(dict.fromkeys([n, *linked, *sorted(resolved - {n})]))
++
 +    if not isinstance(attempt, int) or attempt == 0 or album not in ("", "mixed"):
          # names[0] 恆為請求 name（見上方 CD-2 註解），attempt=0 不需要 resolve()
          # 就能算出 query_name==name——省一次 DB 呼叫，也讓 attempt 省略/0 的路徑
          # 與 0.12.3（未帶輪替邏輯前）resolve() 呼叫次數逐位一致，不動既有回歸測試。
-@@ -770,73 +1008,239 @@
+@@ -770,73 +1095,247 @@
      else:
          names = await asyncio.to_thread(_resolve_query_names, name)
          query_name = names[attempt % len(names)]  # len(names) >= 1 恆成立
@@ -15843,6 +15985,11 @@
 +                        seen.add(cid)
 +                        yield _event(row)
 +                        total += 1
++                if total == limit and pending:
++                    # The next request uses exclude IDs. An unfinished source can
++                    # supply the next page without delaying this one or retrying.
++                    more = True
++                    break
 +        finally:
 +            for task in pending:
 +                task.cancel()
@@ -15850,8 +15997,11 @@
 +                await asyncio.gather(*tasks, return_exceptions=True)
 +
 +        if album == "life":
-+            issues = {"fempass": diagnostics.reason(issues.values())} if issues and not total and (article or not exclude_ids) else {}
-+        elif total or exclude_ids:
++            magazine = [reason for key, reason in issues.items() if key != 'studio']
++            issues = {'studio': issues['studio']} if 'studio' in issues else {}
++            if magazine:
++                issues['fempass'] = diagnostics.reason(magazine)
++        if total or exclude_ids:
 +            issues = {k: v for k, v in issues.items() if v not in ("not_found", "no_photo")}
 +        data = json.dumps({"total": total, "source_issues": issues, "has_more": more})
 +        yield f"event: done\ndata: {data}\n\n"
@@ -16067,7 +16217,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -854,15 +1258,29 @@
+@@ -854,15 +1353,29 @@
      return VideoRepository().is_known_cover_path(fs_path)
  
  
@@ -16103,7 +16253,7 @@
  
  
  def _get_actress_videos(name: str) -> list:
-@@ -875,6 +1293,26 @@
+@@ -875,6 +1388,26 @@
      """
      names = list(AliasRepository().resolve(name))
      return VideoRepository().get_videos_by_actress_names(names)
@@ -16130,7 +16280,7 @@
  
  
  def _try_local_crop_photo(name: str, videos: list) -> bool:
-@@ -951,8 +1389,8 @@
+@@ -951,8 +1484,8 @@
      # warn-and-continue 缺的雙胞胎（該處已修，本函式當時漏補）。log 後繼續下一個
      # sibling 檔，不中斷、不上拋。missing_ok=True 保留在 try 內：良性 TOCTOU（併發
      # 寫者搶先刪掉同一殘檔）靜默通過、不留 warning log；try 只負責真異常（PermissionError）。
@@ -16141,7 +16291,7 @@
              try:
                  old.unlink(missing_ok=True)
              except Exception as e:
-@@ -1098,14 +1536,14 @@
+@@ -1098,14 +1631,14 @@
  # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
@@ -16159,7 +16309,7 @@
  
  # P3-1（PR #211 review）：_apply_photo_change 是 set_actress_photo（UI 端點）與
  # submit_actress（AI-facing API 端點）共用的函式。set_actress_photo 沿用下列
-@@ -1115,32 +1553,33 @@
+@@ -1115,32 +1648,33 @@
  # 是 AI 呼叫的 API contract，AGENTS.md:81 要求新增／AI 呼叫路徑一律回固定中文，
  # 不可把內部 code 原樣透給呼叫端——故只在 submit_actress 收到 err 之後做轉譯，
  # 不動 _apply_photo_change 本體（set_actress_photo 既有測試仍斷言舊 code）。
@@ -16205,7 +16355,7 @@
      """Return (URL, error, rollback_safe).
  
      v3（owner 拍板，PR #211 第三輪 followup2）：不追蹤「照片是否已安裝」，改追蹤
-@@ -1155,6 +1594,9 @@
+@@ -1155,6 +1689,9 @@
      其他非預期例外 log 後轉既有固定中文 JSON 500，rollback_safe=False（狀態不
      明，不補償）。
      """
@@ -16215,7 +16365,7 @@
      try:
          if req.source not in CLOUD_SOURCES and req.source != "local_crop":
              return None, JSONResponse(status_code=400, content={"error": "unknown_source"}), True
-@@ -1176,9 +1618,9 @@
+@@ -1176,9 +1713,9 @@
              # 是舊碼 snake_case 就跟著新增一條違規——TASK-100a-T3 已裁決過同一件事）。
              if not validate_photo_url(req.url, req.source):
                  logger.warning("[actress] set_photo URL 不在白名單 source=%s", req.source)
@@ -16227,7 +16377,7 @@
              if err:
                  return None, err, False
              ok = await asyncio.to_thread(download_actress_photo, name, req.url, req.source)
-@@ -1214,7 +1656,7 @@
+@@ -1214,7 +1751,7 @@
                  # （final3.txt：符合 owner 選擇的保守語義，不因它「其實也在寫入前」而放行）。
                  return None, JSONResponse(status_code=500, content={"error": "crop_failed"}), False
              # 🔴 CD-4 pre-invalidate：local_crop 分支插入點——crop 成功之後、寫入之前。
@@ -16236,7 +16386,7 @@
              if err:
                  return None, err, False
              # glob 刪舊副檔名 + 寫入
-@@ -1227,11 +1669,11 @@
+@@ -1227,11 +1764,11 @@
                  await asyncio.to_thread(_write_actress_photo, name, crop_bytes)
              except Exception:
                  logger.exception("[actress] set_photo local_crop 寫檔失敗 name=%s", name)
@@ -16250,7 +16400,7 @@
          if err:
              return None, err, False
  
-@@ -1240,7 +1682,7 @@
+@@ -1240,7 +1777,7 @@
          # 可能回 None（GFRIENDS_DIR 綁定不一致／外部同時刪除）——不 guard 會 None.stat()
          # 拋 AttributeError（mirror T2 review finding）。
          photo_url, err = await _photo_url_with_fp_cache_bust(
@@ -16259,7 +16409,7 @@
          if err:
              return None, err, False
          return photo_url, None, False
-@@ -1248,7 +1690,7 @@
+@@ -1248,7 +1785,7 @@
          raise
      except Exception:
          logger.exception("[actress] set_photo 未預期例外 name=%s", name)
@@ -16268,7 +16418,7 @@
  
  
  @router.post("/{name}/photo")
-@@ -1273,6 +1715,7 @@
+@@ -1273,6 +1810,7 @@
      photo_url；`auto_focal`/`crop_mode` 直接寫死（clear_focal 語意已知，不多一次
      DB round-trip），與 T2 上傳端點回應對稱（plan-100b CD-10 需要）。
      """
@@ -16276,7 +16426,7 @@
      repo, actress = await asyncio.to_thread(_load_actress, name)
      # 🔴 PR #211 第三輪 v3：身分守衛擴及本端點（原本只有 submit_actress／
      # upload_actress_photo 擋，set_actress_photo 完全沒查）——在判斷「女優是否
-@@ -1284,11 +1727,20 @@
+@@ -1284,11 +1822,20 @@
      primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
      if primary_name:
          return JSONResponse(status_code=400, content={
@@ -16301,7 +16451,7 @@
      if err:
          return err
      return JSONResponse(status_code=200, content={
-@@ -1309,10 +1761,10 @@
+@@ -1309,10 +1856,10 @@
  _UPLOAD_FORMAT_TO_EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
  
  # CD-8：錯誤訊息一律固定中文，機械分流走 HTTP status（不用 snake_case error code）。
@@ -16316,7 +16466,34 @@
  
  # ruff B008：fastapi.File 不在 ruff 預設 immutable-calls 允許清單內（Query/Depends/Body/
  # Form 都在，File 不在）。用模組層級單例取代 inline File(...) 呼叫，避免逐一 noqa 或改動
-@@ -1381,25 +1833,33 @@
+@@ -1336,12 +1883,16 @@
+         (status, error_msg, ext) — 驗證失敗時 status/error_msg 非 None、ext 為 None；
+         成功時 status/error_msg 為 None、ext 為 PIL 驗出的真實格式副檔名。
+     """
++    from core.portrait_codec import PortraitTooLarge, decoded_webp
+     try:
+-        img = Image.open(BytesIO(data))
++        working = decoded_webp(data, _UPLOAD_MAX_PIXELS)
++        img = Image.open(BytesIO(working or data))
+         w, h = img.size  # header-only，不解碼像素
+         if w * h > _UPLOAD_MAX_PIXELS:
+             return 413, _UPLOAD_ERR_TOO_LARGE, None
+         img.verify()
++    except PortraitTooLarge:
++        return 413, _UPLOAD_ERR_TOO_LARGE, None
+     except Exception:
+         # 細節必須進 log（DoD⑨）。不可靜默吞——v0.11.12 的 javdb 事故就是
+         # `except ImportError` 靜默吞掉真實失敗、零 log，事後「排查最貴的成本
+@@ -1350,7 +1901,7 @@
+         logger.warning("[actress] upload 圖片驗證失敗（回 415）", exc_info=True)
+         return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
+ 
+-    ext = _UPLOAD_FORMAT_TO_EXT.get(img.format)
++    ext = _UPLOAD_FORMAT_TO_EXT.get("WEBP" if working else img.format)
+     if ext is None:
+         return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
+     return None, None, ext
+@@ -1381,25 +1932,33 @@
      HTTPException（別名擋下的 400）原樣放行；其他例外一律 log 後回既有固定
      中文 `_UPLOAD_ERR_FAILED`，不洩漏例外內容。
      """
@@ -16355,7 +16532,7 @@
  
          # 4. 女優存在 + 別名擋下（CD-157 身分守衛，同 submit_actress 的判準，
          # PR #211 Codex P2-2）——必須在任何寫入之前執行，且不論 name 自己有沒有
-@@ -1408,16 +1868,23 @@
+@@ -1408,16 +1967,23 @@
          primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
          if primary_name:
              raise HTTPException(
@@ -16382,7 +16559,7 @@
          if err:
              return err
  
-@@ -1425,17 +1892,17 @@
+@@ -1425,17 +1991,17 @@
              await asyncio.to_thread(_write_actress_photo, name, data, ext)
          except Exception:
              logger.exception("[actress] upload 寫檔失敗 name=%s", name)
@@ -16403,7 +16580,7 @@
          if err:
              return err
          return JSONResponse(status_code=200, content={
-@@ -1448,7 +1915,7 @@
+@@ -1448,7 +2014,7 @@
          raise
      except Exception:
          logger.exception("[actress] upload_actress_photo 未預期例外 name=%s", name)
@@ -16412,7 +16589,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1471,11 +1938,11 @@
+@@ -1471,11 +2037,11 @@
  _FOCAL_DETECT_RATIO = 0.75
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  
@@ -16429,7 +16606,7 @@
  
  
  @router.post("/{name}/detect-focal")
-@@ -1513,14 +1980,21 @@
+@@ -1513,14 +2079,21 @@
      CD-13：不進 `web/routers/capabilities.py`（比照 showcase 的兩支 focal
      端點皆未揭露——同家族純預覽/寫入端點對 AI agent 用起來無明顯優勢）。
      """
@@ -16453,7 +16630,7 @@
  
          # 152d-T-D8：同 showcase，停用時不要進 run_detection 的全域鎖排隊。
          # 這支沒有預先載入的 config，而 is_disabled() 內部會讀檔 + 取鎖 ⇒ 必須 to_thread。
-@@ -1559,7 +2033,10 @@
+@@ -1559,7 +2132,10 @@
          )
      except Exception:
          logger.exception("[actress] 偵測焦點失敗 name=%s", name)
@@ -16465,7 +16642,7 @@
  
  
  @router.post("/{name}/focal")
-@@ -1589,14 +2066,21 @@
+@@ -1589,14 +2165,21 @@
      `async def` + `asyncio.to_thread`（同 detect-focal，理由見該端點 docstring）。
      CD-13：不進 capabilities（同 detect-focal）。
      """
@@ -16489,7 +16666,7 @@
  
          normalized = format_focal(parsed)
          written = await asyncio.to_thread(repo.update_manual_focal, name, normalized)
-@@ -1604,38 +2088,118 @@
+@@ -1604,38 +2187,134 @@
              # 理論不該發生（女優已確認存在）——唯一情境是驗證與寫入之間的 race，
              # spec §1.4 明示接受。無 compare token 可用，故視為一般失敗，非 409。
              logger.warning("[actress] update_manual_focal 回 False（race）name=%s", name)
@@ -16531,6 +16708,9 @@
 +        if isinstance(values, list):
 +            fields[key] = [v for v in _flatten_aliases(values) if isinstance(v, str) and 0 < len(v) <= 180][:120]
 +    clean = {}
++    linked = profile.get('lookup_names')
++    if isinstance(linked, list):
++        clean['lookup_names'] = [n for n in linked if isinstance(n, str) and 0 < len(n) <= 80][:5]
 +    if any(fields.values()):
 +        clean.update(text=fields, primary_text_source=profile.get('primary_text_source'))
 +    url, source = profile.get('photo_url'), profile.get('photo_source')
@@ -16547,11 +16727,10 @@
 +    alias_repo = AliasRepository()
 +    names = alias_repo.resolve(name)
 +    video_count = _count_logical_actress_videos(names)
-+    profile = {}
++    profile = cards.cached_profile(name)
 +    if not favorite:
 +        if not video_count and not local.get('managed'):
 +            return None
-+        profile = cards.cached_profile(name)
 +        text = profile.get('text', {})
 +        values = {**text, **local.get('values', {})}
 +        actress = Actress(
@@ -16569,10 +16748,15 @@
 +        actress, video_count, recent_score=_safe_recent_score(name, repo, alias_repo) if favorite else 0,
 +        local=local, favorite=favorite,
 +    )
++    result['confirmed_aliases'] = sorted(names - {name})
++    result['suggested_aliases'] = list(dict.fromkeys(
++        n for n in [*profile.get('lookup_names', []), *profile.get('text', {}).get('aliases', [])]
++        if n not in names and n != name))
 +    if not result.get('photo_url') and profile.get('photo_url'):
 +        result['photo_url'] = _proxy_portrait(profile['photo_url'])
-+    return {'actress': result, 'is_favorite': favorite, 'no_text': profile.get('no_text', False),
-+            'lookup_needed': not favorite and cards.profile_due(profile)}
++    enrich = not favorite or bool(local.get('pending_profile'))
++    return {'actress': result, 'is_favorite': favorite, 'no_text': enrich and profile.get('no_text', False),
++            'lookup_needed': enrich and cards.profile_due(profile)}
 +
  
  @router.get("/{name}")
@@ -16603,6 +16787,11 @@
 +    return JSONResponse(content=details)
 +
 +
++@lru_cache(maxsize=128)
++def _profile_lock(name):
++    return Lock()
++
++
 +@router.post("/{name}/profile-lookup")
 +def lookup_library_actress(name: str, refresh: bool = False):
 +    """Enrich only the opened library card, without adding a favorite or changing aliases."""
@@ -16611,24 +16800,28 @@
 +        return JSONResponse(status_code=404, content={"error": "not_found"})
 +    issues = {}
 +    no_text = False
-+    if not ActressRepository().exists(name):
-+        try:
-+            result = get_actress_profile(name, wait_for_text=True, refresh=refresh)
-+            issues = getattr(result, 'source_issues', None) or {}
-+            clean = _profile_subset(result.data or {})
-+        except Exception:
-+            logger.warning("[actress] profile lookup failed", exc_info=False)
-+            clean, issues = {}, {'profile': 'error'}
-+        no_text = not clean.get('text')
-+        cards.cache_profile(name, clean)
++    with _profile_lock(name):
++        # The detail and wall can ask for the same person concurrently.
++        # Recheck after the other lookup committed, not before waiting.
++        can_fill = not ActressRepository().exists(name) or cards.extras(name).get('pending_profile')
++        if refresh or (can_fill and cards.profile_due(cards.cached_profile(name))):
++            try:
++                result = get_actress_profile(name, wait_for_text=True, refresh=refresh)
++                issues = getattr(result, 'source_issues', None) or {}
++                clean = _profile_subset(result.data or {})
++            except Exception:
++                logger.warning("[actress] profile lookup failed", exc_info=False)
++                clean, issues = {}, {'profile': 'error'}
++            no_text = not cards.has_profile_text(clean)
++            cards.cache_profile(name, clean, fill_favorite=refresh)
 +    details = _profile_details(name)
 +    if details is None:
 +        return JSONResponse(status_code=404, content={"error": "not_found"})
-+    return JSONResponse(content={**details, 'source_issues': issues, 'no_text': no_text})
++    return JSONResponse(content={**details, 'source_issues': issues, 'no_text': no_text or details['no_text']})
  
  
  # ---------------------------------------------------------------------------
-@@ -1643,7 +2207,7 @@
+@@ -1643,7 +2322,7 @@
  # ---------------------------------------------------------------------------
  
  @router.delete("/{name}")
@@ -16637,7 +16830,7 @@
      """
      刪除已收藏的女優（DB + 本地照片）。
      """
-@@ -1656,8 +2220,12 @@
+@@ -1656,8 +2335,12 @@
              content={"error": "not_found"}
          )
  
@@ -17408,7 +17601,15 @@
          )
 --- a/web/routers/wishlist.py
 +++ b/web/routers/wishlist.py
-@@ -13,6 +13,7 @@
+@@ -4,6 +4,7 @@
+ 六個端點連接 WishlistRepository、wishlist_cover_cache 與 VideoRepository。
+ 一律使用同步 def，FastAPI 自動交由 threadpool 處理。
+ """
++import os
+ from typing import List, Optional
+ 
+ from fastapi import APIRouter, Query
+@@ -13,6 +14,7 @@
  from core import wishlist_cover_cache
  from core.database import VideoRepository, WishlistRepository, get_db_path as get_db_path, init_db
  from core.logger import get_logger
@@ -17416,7 +17617,42 @@
  from core.scraper import normalize_number
  from core.wishlist_reconcile import reconcile_wishlist, format_wishlist_removed_message
  from web.routers.notifications import emit_notification as _emit_notif
-@@ -123,10 +124,11 @@
+@@ -65,6 +67,8 @@
+         }
+ 
+     repo = WishlistRepository()
++    # The Android wishlist is text only, including requests from older clients.
++    cache_cover = os.environ.get("OPENAVER_MOBILE") != "1"
+     added = repo.add(
+         number,
+         title=req.title,
+@@ -76,14 +80,14 @@
+         label=req.label,
+         duration=req.duration,
+         release_date=req.date,
+-        cover_path=str(wishlist_cover_cache.cover_file_for(number)),
++        cover_path=str(wishlist_cover_cache.cover_file_for(number)) if cache_cover else "",
+         sample_images=req.sample_images,
+         preview_sample_images=req.preview_sample_images,
+         source=req.source,
+         source_url=req.url,
+     )
+     cover_available = False
+-    if added:
++    if added and cache_cover:
+         primary_url = req.preview_cover_url or req.cover
+         if primary_url:
+             try:
+@@ -91,7 +95,7 @@
+             except Exception:
+                 logger.warning("wishlist cover 下載/寫檔失敗: number=%s", number, exc_info=True)
+                 cover_available = False
+-    else:
++    elif cache_cover:
+         cover_available = wishlist_cover_cache.cover_file_for(number).exists()
+     # 🔴 branch review P2-1（2026-09-02）：多回一個 `added`。`success` 維持 True
+     # （加入書籤是冪等的，重複加入不是錯誤——既有契約由
+@@ -123,10 +127,11 @@
          _emit_notif("warn", "notif.wishlist_reconcile_failed", task_type="wishlist_reconcile")
          removed = []
      if removed:

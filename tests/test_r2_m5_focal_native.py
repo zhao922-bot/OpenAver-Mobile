@@ -35,7 +35,7 @@ def native_harness(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize("case", ["abi", "model", "deadline", "concurrent_probe", "jni"])
+@pytest.mark.parametrize("case", ["abi", "model", "deadline", "concurrent_probe", "jni", "portraits"])
 def test_native_contract(native_harness, case, tmp_path):
     bundled = ROOT / "app/src/main/python/core/focal/facefinder"
     subprocess.run([native_harness, case, bundled], cwd=tmp_path, check=True, timeout=20)

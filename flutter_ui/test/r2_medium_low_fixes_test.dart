@@ -182,6 +182,155 @@ Widget videoPage(List<VideoItem> updates) => VideoDetailPage(
 );
 
 void main() {
+  testWidgets('correct cast for this edition even if empty, cancel and restore', (tester) async {
+    var custom = false;
+    final server = _Server((r) {
+      if (r.path!='/api/showcase/video/cast') return null;
+      if (r.method=='POST') custom=r.data['restore']!=true;
+      return jsonBody({
+        'success':true, 'revision':custom?'after':'before','parts':1,
+        'names':custom?['New','Second']:[], 'primary':custom?['Main','Second']:[],
+        'display':custom?['Main','Second']:[], 'custom':custom,
+        'source':custom?'manual':'search:JavBus',
+      });
+    });
+    final updates=<VideoItem>[];
+    await mount(tester,ApiClient(port:8765,token:'x',httpClientAdapter:server), videoPage(updates));
+    Future<void> open() async {
+      await press(tester,find.byKey(const Key('edit-cast')));
+      await tester.pumpAndSettle();
+    }
+    await open();
+    expect(find.textContaining('Search result · JavBus'),findsOneWidget);
+    await tester.enterText(find.byKey(const Key('cast-names')),'New，Second');
+    await press(tester,find.text('Cancel').last);
+    await tester.pumpAndSettle();
+    expect(updates,isEmpty);
+    await open();
+    await tester.enterText(find.byKey(const Key('cast-names')),'New，Second');
+    await tester.pump();
+    await press(tester,find.byKey(const Key('save-cast')));
+    await tester.pumpAndSettle();
+    expect(updates.last.actresses,['Main','Second']);
+    await open();
+    expect(find.textContaining('New → Main'),findsOneWidget);
+    expect(find.textContaining('Manual edit'),findsOneWidget);
+    await press(tester,find.byKey(const Key('reset-cast')));
+    await tester.pumpAndSettle();
+    await press(tester,find.text('Confirm').last);
+    await tester.pumpAndSettle();
+    expect(updates.last.actresses,isEmpty);
+    final writes=server.calls('/api/showcase/video/cast').where((r)=>r.method=='POST').toList();
+    expect(writes.first.data,{'path':movie,'names':['New','Second'],'revision':'before'});
+    expect(writes.last.data,{'path':movie,'restore':true,'revision':'after'});
+    expect(writes,hasLength(2));
+  });
+
+  testWidgets('portrait picker separates props, groups and uncertain people from portraits', (tester) async {
+    final server = _Server((r) {
+      if (r.path != '/api/actresses/portrait/thumbnail') return null;
+      final id = Uri.parse(r.queryParameters['url'] as String).pathSegments.last.split('.').first;
+      return ResponseBody.fromBytes(
+        base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='),
+        200, headers: {'x-portrait': [id == 'item' ? 'none' : id == 'group' ? 'multiple' : 'single']},
+      );
+    });
+    final api = _DelayedCandidates(server);
+    await mount(tester, api, actressPage());
+    await press(tester, find.text(strings.changeCoverPhoto));
+    await tester.pump(const Duration(milliseconds: 400));
+    await press(tester, find.byKey(const Key('album-events')));
+    for (final id in ['actor','item','group','staff']) {
+      final url = 'https://upload.wikimedia.org/wikipedia/commons/a/ab/$id.jpg';
+      api.batches.last.add(SseEvent({
+        'id':id, 'source':'commons','full_url':url,'thumb_url':url,
+        'uncertain':id=='staff',
+      }));
+    }
+    api.batches.last.add(const SseEvent({'type':'done','has_more':false}));
+    unawaited(api.batches.last.close());
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('photo-actor')),findsOneWidget);
+    for (final id in ['item','group','staff']) {
+      expect(find.byKey(Key('photo-$id')), findsNothing);
+    }
+    await press(tester, find.byKey(const Key('show-uncertain')));
+    await tester.pumpAndSettle();
+    for (final id in ['item','group','staff','actor']) {
+      expect(find.byKey(Key('photo-$id')),findsOneWidget);
+    }
+    expect(server.calls('/api/actresses/portrait/thumbnail'),hasLength(4));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.batches.first.close();
+  });
+
+  testWidgets('actress facts align in columns and long values get a whole row', (tester) async {
+    final server = _Server((r) => jsonBody({
+      'is_favorite': true,
+      'actress': {
+        'name': 'A', 'birth': '1997-10-20', 'age': 29,
+        'height': '169cm', 'cup':'Dcup', 'hometown': '東京都',
+        'hobby': 'Long mixed language hobby 旅行 読書 and photography',
+      },
+    }));
+    await mount(tester, _Client(server), actressPage());
+    tester.view.physicalSize = const Size(440, 1120);
+    await tester.pumpAndSettle();
+    Offset point(String text) => tester.getTopLeft(find.textContaining(text, findRichText:true));
+    expect(point('1997-10-20').dy, closeTo(point('169 cm').dy, 1));
+    expect(point('東京都').dy, closeTo(point('Dcup').dy, 1));
+    expect(point('東京都').dx, closeTo(point('169 cm').dx, 1));
+    expect(point('Long mixed').dx, closeTo(point('1997-10-20').dx, 1));
+    expect(point('Long mixed').dy, greaterThan(point('東京都').dy));
+    tester.view.physicalSize = const Size(320, 1120);
+    await tester.pumpAndSettle();
+    expect(point('169 cm').dx,closeTo(point('1997-10-20').dx,1));
+  });
+
+  testWidgets('a first favorite does not wait for a pending profile or lose its choice on a late response', (tester) async {
+    final result = Completer<ResponseBody>();
+    final updates = <ActressProfile>[];
+    final server = _Server((r) {
+      if (r.path == '/api/actresses/A/profile-lookup') return result.future;
+      if (r.path == '/api/actresses/favorite') {
+        return jsonBody({'success':true, 'lookup_needed':true});
+      }
+      return jsonBody({
+        'is_favorite':false, 'lookup_needed':true,
+        'actress': {'name':'A', 'is_favorite':false, 'grade':0},
+      });
+    });
+    final api = _Client(server);
+    final scope = ProviderContainer(overrides: [
+      apiClientProvider.overrideWithValue(api), stringsProvider.overrideWithValue(strings),
+    ]);
+    addTearDown(scope.dispose);
+    addTearDown(api.dio.close);
+    await tester.pumpWidget(UncontrolledProviderScope(container:scope, child:MaterialApp(home:
+      ActressDetailPage(
+        actresses:[ActressProfile.fromJson({'name':'A','is_favorite':false})],
+        initialIndex:0, onActressUpdated:updates.add, onViewVideos:(_) {},
+      ),
+    )));
+    await tester.pump(const Duration(milliseconds: 200));
+    await press(tester, find.text(strings.favoriteActress));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(server.calls('/api/actresses/favorite'), isEmpty);
+    await press(tester, find.text(strings.gradeBronze));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(server.calls('/api/actresses/favorite').single.data, {'name':'A','tier':'bronze'});
+    expect(updates.last.grade,3);
+    expect(updates.last.isFavorite,true);
+    result.complete(jsonBody({
+      'is_favorite':false, 'actress': {'name':'A','height':'169cm','grade':0},
+    }));
+    await tester.pumpAndSettle();
+    expect(server.calls('/api/actresses/A/profile-lookup'),hasLength(1));
+    expect(updates.last.height,'169cm');
+    expect(updates.last.isFavorite,true);
+    expect(updates.last.grade,3);
+  });
+
   testWidgets('a late result never replaces the next actress after a swipe', (tester) async {
     final response = Completer<ResponseBody>();
     final updates = <ActressProfile>[];

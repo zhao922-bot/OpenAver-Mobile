@@ -181,3 +181,117 @@ def test_disallow_expanding_a_stale_delete_to_newly_joined_segments(library):
     assert showcase.delete_video(one, expected=json.dumps([one])).status_code == 409
     assert read()['videos'][0]['part_paths'] == [one, two]
     assert len(list(folder.glob('*.mp4'))) == 2
+
+
+def test_verified_aliases_are_shown_once_on_cards_details_and_in_search_without_rewriting_cast(library):
+    from core.database import AliasRepository
+    add,read,folder,idx=library
+    path=add('TST-111',num='TST-111')
+    db=showcase.get_db_path()
+    repo=VideoRepository(db)
+    video=repo.get_by_path(path)
+    video.actresses=['Original','Confirmed','Another']
+    repo.upsert(video)
+    AliasRepository(db).add('Confirmed',['Original','Former'])
+    result=read()['videos'][0]
+    assert result['actresses']=='Confirmed,Another'
+    assert read(q='former')['videos'][0]['path']==path
+    assert read(actress='Confirmed')['total']==1
+    assert showcase._mobile_for_path(db,path,showcase.load_config(),'en')['actresses']=='Confirmed,Another'
+    assert repo.get_by_path(path).actresses == ['Original','Confirmed','Another']
+
+
+def test_local_cast_override_is_reversible_survives_scan_and_does_not_change_nfo_or_other_editions(library):
+    from core.database import AliasRepository
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    add,read,folder,idx=library
+    one,two=[add('ABC-123-cd'+str(x),seconds=300) for x in (1,2)]
+    other=add('ABC-123-4K',resolution=(3840,2160),seconds=1200)
+    nfo=folder/'ABC-123.nfo'
+    nfo.write_bytes(b'<movie><actor><name>A</name></actor></movie>')
+    db=showcase.get_db_path()
+    repo=VideoRepository(db)
+    for uri in (one,two,other):
+        video=repo.get_by_path(uri)
+        video.actresses=['A','Keep'] if uri!=two else ['B']
+        repo.upsert(video)
+    AliasRepository(db).add('Main',['A'])
+    read()
+    app=FastAPI()
+    app.include_router(showcase.router)
+    url='/api/showcase/video/cast'
+    with TestClient(app) as client:
+        def get():
+            res=client.get(url,params={'path':one})
+            assert res.status_code==200,res.text
+            return res.json()
+        info=get()
+        assert info['names']==['A','Keep'] and info['display']==['Main','Keep']
+        assert info['parts']==2 and not info['custom']
+        args={'path':one, 'names':['New','Keep','New'],'revision':info['revision']}
+        assert client.post(url,json={**args,'names':['Bad/Name']}).status_code==400
+        response=client.post(url,json=args)
+        assert response.status_code==200, response.text
+        assert response.json()['custom'] and response.json()['display']==['New','Keep']
+        assert client.post(url,json=args).status_code==409
+        for uri in (one,two):
+            assert repo.get_by_path(uri).actresses==['New','Keep']
+            stale=repo.get_by_path(uri)
+            stale.actresses=['old']
+            repo.upsert_batch([stale])
+            repo.upsert(stale)
+            assert repo.get_by_path(uri).actresses==['New','Keep']
+        assert repo.get_by_path(other).actresses==['A','Keep']
+        assert read(actress='New')['total']==1
+        assert client.post(url,json={'path':one,'revision':get()['revision'],'restore':True}).json()['success']
+        assert repo.get_by_path(one).actresses==['A','Keep']
+        assert repo.get_by_path(two).actresses==['B']
+        assert not get()['custom']
+        assert nfo.read_bytes()==b'<movie><actor><name>A</name></actor></movie>'
+        assert client.get(url,params={'path':'file:///unknown.mp4'}).status_code==404
+
+
+def test_cast_source_follows_the_actual_winner_and_survives_manual_restore(library, monkeypatch):
+    from core import database, mobile_cast, mobile_download, gallery_scanner
+    from core.similar.ranker_cache import SimilarRankerCache
+    from unittest.mock import Mock
+
+    add, _, folder, _ = library
+    db = folder.parent / "openaver.db"
+    monkeypatch.setattr(database, "get_db_path", lambda: db)
+    monkeypatch.setattr(mobile_download, "load_config", lambda: {})
+    old = add("QA-701")
+    assert mobile_cast.cast(db, [old])["source"] == "unknown"
+    bad = mobile_download._download_meta({"actor": "A", "actor_source": "https://example.org/?secret=private"})
+    assert "actor_source" not in bad
+    common = mobile_download._download_meta({"actor": "Search credit", "actor_source": "JavBus"})
+    assert common["actor_source"] == "JavBus"
+    path = folder / "QA-702.mp4"
+    path.write_bytes(b"synthetic")
+    uri = mobile_download._index(path, common)
+    get = lambda: mobile_cast.cast(db, [uri])
+    assert get()["names"] == ["Search credit"]
+    assert get()["source"] == "search:JavBus"
+    row = gallery_scanner.VideoScanner().scan_file(str(path))
+    repo = VideoRepository(db)
+    video = Video.from_video_info(row)
+    video.preserve_existing_metadata(repo.get_by_path(uri))
+    repo.upsert_batch([video])
+    assert get()["source"] == "search:JavBus"
+    inv = Mock()
+    monkeypatch.setattr(SimilarRankerCache, "invalidate", inv)
+    mobile_cast.cast(db, [uri], mobile_cast.CastEdit(path=uri, names=["Mine"], revision=get()["revision"]))
+    assert get()["source"] == "manual"
+    inv.assert_called_once()
+    path.with_suffix(".nfo").write_text("<movie><actor><name>Later</name></actor></movie>")
+    repo.upsert(Video.from_video_info(gallery_scanner.VideoScanner().scan_file(str(path))))
+    mobile_cast.cast(db, [uri], mobile_cast.CastEdit(path=uri, restore=True, revision=get()["revision"]))
+    assert get()["source"] == "search:JavBus" and get()["names"] == ["Search credit"]
+    repo.upsert(Video.from_video_info(gallery_scanner.VideoScanner().scan_file(str(path))))
+    assert get()["source"] == "nfo" and get()["names"] == ["Later"]
+    other = folder / "QA-703.mp4"
+    other.write_bytes(b"synthetic")
+    other.with_suffix(".nfo").write_text("<movie><actor><name>Local</name></actor></movie>")
+    nfo = mobile_cast.cast(db, [mobile_download._index(other, common)])
+    assert nfo["names"] == ["Local"] and nfo["source"] == "nfo"

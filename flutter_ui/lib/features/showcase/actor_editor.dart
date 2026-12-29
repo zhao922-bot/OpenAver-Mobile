@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/l10n.dart';
+import '../../core/actor_source_strings.dart';
 
 Map<String, String> profileLabels(AppStrings s) => {
   'name_en': s.profileLatin,
@@ -235,6 +236,12 @@ class _ActorEditorState extends ConsumerState<ActorEditor> {
     try {
       final resp = await _api.getJson('$_base/choices');
       if (!mounted || !_current) return;
+      final reasons = <String,String>{};
+      for (final pair in (resp['pairs'] as List? ?? const []).whereType<Map>()) {
+        final other = pair['name'] == name ? pair['other'] :
+            pair['other'] == name ? pair['name'] : null;
+        if (other is String) reasons[other] = s.duplicateReason(pair['reason'] as String);
+      }
       final names = (resp['names'] as List)
           .cast<String>()
           .where((n) => n != name)
@@ -244,7 +251,9 @@ class _ActorEditorState extends ConsumerState<ActorEditor> {
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
-        builder: (ctx) => _ActorPicker(names: names, s: s),
+        builder: (ctx) => _ActorPicker(names: [
+          ...names.where(reasons.containsKey),...names.where((n)=>!reasons.containsKey(n)),
+        ], s: s, reasons:reasons),
       );
       if (other == null || !_current) return;
       setState(() => _busy = true);
@@ -415,8 +424,139 @@ class _ActorEditorState extends ConsumerState<ActorEditor> {
   }
 }
 
+class DuplicateActorsPage extends ConsumerStatefulWidget {
+  const DuplicateActorsPage({super.key});
+
+  @override
+  ConsumerState<DuplicateActorsPage> createState() => _DuplicateActorsPageState();
+}
+
+class _DuplicateActorsPageState extends ConsumerState<DuplicateActorsPage> {
+  late final ApiClient _api;
+  List<Map> _pairs = const [];
+  bool _busy = true;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _api = ref.read(apiClientProvider);
+    _load();
+  }
+
+  bool get _current => mounted && ref.read(apiClientProvider) == _api;
+  Future<void> _load() async {
+    setState(() { _busy = true; _failed = false; });
+    try {
+      final response = await _api.getJson('$_base/duplicates');
+      if (!_current) return;
+      _pairs = (response['pairs'] as List).whereType<Map>().toList();
+    } catch (_) {
+      if (_current) _failed = true;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _review(Map pair) async {
+    if (!_current || _busy) return;
+    final s=ref.read(stringsProvider);
+    final refresh=ref.read(libraryRevisionProvider.notifier).refreshOnCommit(_api);
+    final names=[pair['name'] as String,pair['other'] as String];
+    setState(()=>_busy=true);
+    try {
+      final preview=await _api.postJson('$_base/preview',data:{'name':names.first,'other':names.last});
+      if(!mounted || !_current) return;
+      if(preview['success']!=true) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s.profileStale)));
+        await _load();
+        return;
+      }
+      setState(()=>_busy=false);
+      final selected = await showModalBottomSheet<String>(
+        context:context,isScrollControlled:true,useSafeArea:true,
+        builder:(ctx)=>_Comparison(data:preview,s:s),
+      );
+      if (selected==null || !_current) return;
+      setState(()=>_busy=true);
+      final result=await _api.postJson('$_base/merge',data:{
+        'name':selected,'other':names.firstWhere((value)=>value!=selected),'revision':preview['revision'],
+      });
+      if (result['success']==true) refresh();
+      if (!mounted || !_current) return;
+      final message = result['success']==true ? s.profileSaved :
+          result['code']=='alias_conflict' ? s.profileConflict : s.profileStale;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content:Text(message),persist:false,duration:const Duration(seconds:3),
+        action:result['success']==true ? SnackBarAction(
+          label:s.profileEdit,
+          onPressed:() async {
+            if(!mounted) return;
+            await Navigator.of(context).push<void>(MaterialPageRoute(
+              builder:(_)=>ActorEditor(name:selected,onChanged:(_){})));
+            if(_current) await _load();
+          },
+        ) : null,
+      ));
+      await _load();
+    } catch (_) {
+      if (mounted && _current) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s.saveFailed)));
+      }
+    } finally {
+      if(mounted) setState(()=>_busy=false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s=ref.watch(stringsProvider);
+    final theme=Theme.of(context);
+    return Scaffold(
+      appBar:AppBar(
+        title:Text(s.reviewDuplicates),
+        actions:[IconButton(tooltip:s.retry,onPressed:_busy?null:_load,icon:const Icon(Icons.refresh_rounded))],
+      ),
+      body:SafeArea(child:Column(children:[
+        if (_busy) const LinearProgressIndicator(),
+        Expanded(child:ListView.builder(
+          padding:const EdgeInsets.fromLTRB(14,8,14,24),
+          itemCount:_pairs.length+1,
+          itemBuilder:(ctx,i) {
+            if (i==0) {
+              return Padding(
+                padding:const EdgeInsets.fromLTRB(6,0,6,16),
+                child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                  Text(s.duplicateHint,style:theme.textTheme.bodyMedium?.copyWith(height:1.55)),
+                  if (_failed || (!_busy && _pairs.isEmpty)) ...[
+                    const SizedBox(height:36),
+                    Text(_failed?s.loadLibraryFailed:s.noDuplicate,style:theme.textTheme.bodyMedium),
+                  ],
+                ]),
+              );
+            }
+            final pair=_pairs[i-1];
+            return Card(
+              clipBehavior:Clip.antiAlias,
+              elevation:0,
+              child:ListTile(
+                contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:6),
+                title:Text('${pair['name']}   ↔   ${pair['other']}'),
+                subtitle:Text(s.duplicateReason(pair['reason'] as String)),
+                trailing:const Icon(Icons.compare_arrows_rounded),
+                onTap:_busy?null:()=>_review(pair),
+              ),
+            );
+          },
+        )),
+      ])),
+    );
+  }
+}
+
 class _ActorPicker extends StatefulWidget {
-  const _ActorPicker({required this.names, required this.s});
+  const _ActorPicker({required this.names, required this.s, required this.reasons});
+  final Map<String,String> reasons;
   final List<String> names;
   final AppStrings s;
   @override
@@ -455,6 +595,8 @@ class _PickerState extends State<_ActorPicker> {
                       itemCount: names.length,
                       itemBuilder: (ctx, i) => ListTile(
                         title: Text(names[i]),
+                        subtitle: widget.reasons[names[i]] == null ? null :
+                            Text(widget.reasons[names[i]]!),
                         trailing: const Icon(Icons.compare_arrows_rounded),
                         onTap: () => Navigator.pop(context, names[i]),
                       ),
@@ -477,7 +619,7 @@ class _Comparison extends StatefulWidget {
 }
 
 class _ComparisonState extends State<_Comparison> {
-  late String selected = widget.data['keep']['name'] as String;
+  String? selected;
 
   @override
   Widget build(BuildContext context) {
@@ -607,7 +749,7 @@ class _ComparisonState extends State<_Comparison> {
               child: SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: () => Navigator.pop(context, selected),
+                  onPressed: selected==null?null:() => Navigator.pop(context, selected),
                   child: Text(
                     '${s.profileApply} · ${s.videosUnit(widget.data["affected"] as int)}',
                   ),

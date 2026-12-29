@@ -366,17 +366,24 @@
      ensure_schema()
  
      try:
-@@ -214,27 +199,36 @@
+@@ -210,45 +195,53 @@
+     # 上的 .nfo，所以放背景 daemon thread，lifespan 不等它（就緒不等任何遠端 I/O）。
+     # create_task 回傳值存 app.state 保留強引用（event loop 只持弱引用）。
+     app.state.nfo_backfill_task = asyncio.create_task(_run_nfo_backfill_once())
++    if os.environ.get("OPENAVER_MOBILE") == "1":
++        from core.wishlist_cover_cache import remove_mobile_cache
++        app.state.wishlist_cleanup = asyncio.create_task(asyncio.to_thread(remove_mobile_cache))
+ 
      # TASK-63e-1／166-T2: auto-reconnect metatube from persisted config，同樣放背景。
      app.state.metatube_reconnect_task = asyncio.create_task(_startup_metatube_reconnect())
- 
+-
 -    # TASK-107-P1-T2: 背景（非阻塞）啟動更新檢查。lifespan 不 await 此 task，
 -    # yield 立刻放行，App 啟動不被 GitHub 網路往返拖慢（AC-A6）。
 -    # create_task 回傳值須保留強引用（event loop 只持 weak ref），否則 task 可能
 -    # 執行中途被 GC 回收 —— 存 app.state（app 已建立、比 module global 乾淨，無需 global）。
 -    app.state.startup_check_task = asyncio.create_task(_startup_update_check())
 -    app.state.periodic_update_check_task = asyncio.create_task(_periodic_update_check_loop())
--
+ 
      # TASK-144-T5: 12 小時排程 loop；create_task 回傳值須保留強引用（同上一段理由，
      # event loop 只持 weak ref，task 可能執行中途被 GC 回收）。
      app.state.auto_organize_task = asyncio.create_task(auto_organize_loop())
@@ -410,13 +417,17 @@
 -    for _task_name in ("nfo_backfill_task", "metatube_reconnect_task"):
 +    for _task_name in (
 +        "nfo_backfill_task",
++        "wishlist_cleanup",
 +        "metatube_reconnect_task",
 +        "source_reachability_task",
 +    ):
          try:
-             _task = getattr(app.state, _task_name)
+-            _task = getattr(app.state, _task_name)
++            _task = getattr(app.state, _task_name, None)
++            if _task is None:
++                continue
              _task.cancel()
-@@ -242,13 +236,6 @@
+             with contextlib.suppress(asyncio.CancelledError):
                  await _task
          except Exception:
              logger.warning("lifespan: %s shutdown failed unexpectedly", _task_name, exc_info=True)
@@ -430,7 +441,7 @@
  
      try:
          app.state.auto_organize_task.cancel()
-@@ -286,13 +273,16 @@
+@@ -286,13 +279,16 @@
  
  # 靜態檔案
  app.mount("/static", NoCacheStaticFiles(directory=STATIC_DIR), name="static")
@@ -448,7 +459,7 @@
  from web.routers import config as config_router
  from web.routers import scraper as scraper_router
  from web.routers import translate as translate_router
-@@ -303,7 +293,7 @@
+@@ -303,7 +299,7 @@
  from web.routers import claude_translate as claude_translate_router
  from web.routers import filename as filename_router
  from web.routers import showcase as showcase_router
@@ -457,7 +468,7 @@
  from web.routers import capabilities as capabilities_router
  from web.routers import collection as collection_router
  from web.routers import actress as actress_router
-@@ -319,24 +309,30 @@
+@@ -319,24 +315,30 @@
  # 改由 web/app.py 在 module level 註冊通知埠——import 這件事在所有進入點
  # （含不啟動 lifespan 的桌面版與 TestClient）都必然發生，比 lifespan 更早、更穩。
  device_state.set_notification_sink(emit_notification)
@@ -490,7 +501,7 @@
  app.include_router(config_router.router)
  app.include_router(scraper_router.router)
  app.include_router(translate_router.router)
-@@ -347,7 +343,7 @@
+@@ -347,7 +349,7 @@
  app.include_router(claude_translate_router.router)
  app.include_router(filename_router.router)
  app.include_router(showcase_router.router)
@@ -499,7 +510,7 @@
  app.include_router(capabilities_router.router)
  app.include_router(collection_router.router)
  app.include_router(collection_router.user_tags_router)
-@@ -363,37 +359,34 @@
+@@ -363,37 +365,34 @@
  app.include_router(scraper_sources_router.router)
  app.include_router(settings_metatube_router.router)
  app.include_router(cf_router.router)
@@ -547,7 +558,7 @@
          return True
      return bool(server_mode)
  
-@@ -405,12 +398,6 @@
+@@ -405,12 +404,6 @@
  _VERIFY_ENDPOINT = ("POST", "/api/access/verify")
  _HEALTH_ENDPOINT = ("GET", "/api/health")
  _AUTH_ALLOWLIST = frozenset({_VERIFY_ENDPOINT, _HEALTH_ENDPOINT})
@@ -560,7 +571,7 @@
  
  def render_access_gate_page(request: Request):
      """偽裝頁：獨立完整 HTML，不透露任何真實內容存在與否。
-@@ -481,8 +468,7 @@
+@@ -481,8 +474,7 @@
      單機模式下的所有非 loopback 流量，本 middleware 只處理「已經被放行
      進來」的 LAN 流量要不要認證。
  
@@ -570,7 +581,7 @@
      """
      client_host = request.client.host if request.client else None
      if _is_loopback_host(client_host):
-@@ -512,7 +498,7 @@
+@@ -512,7 +504,7 @@
                  "access_gate: cold-load ensure_schema() failed, "
                  "fail-closed to masked page"
              )
@@ -579,7 +590,7 @@
  
      if not snap.enabled:
          return await call_next(request)
-@@ -523,10 +509,6 @@
+@@ -523,10 +515,6 @@
  
      if (method, path) == _VERIFY_ENDPOINT:
          # 登入入口本身，永遠可達，不比對 authed。
@@ -590,7 +601,7 @@
          return await call_next(request)
  
      if (method, path) == _HEALTH_ENDPOINT:
-@@ -539,7 +521,7 @@
+@@ -539,7 +527,7 @@
          # 持票但請求是「別的網站帶過來的、打向 /api/ 的」——一律當未認證處理
          # （Codex PR#129 round-2 P3 的替代修法，見 `_is_cross_site_api_request`）。
          # 回應與未認證完全同形，不新增可辨識的第四種形狀。
@@ -599,7 +610,7 @@
  
      if authed:
          return await call_next(request)
-@@ -550,121 +532,32 @@
+@@ -550,121 +538,32 @@
              {"success": False, "reason": "unauthorized"}, status_code=401
          )
  
@@ -729,7 +740,7 @@
      token = cf_handoff.current_key.set(shell_key(request))
      try:
          return await call_next(request)
-@@ -673,54 +566,50 @@
+@@ -673,54 +572,50 @@
  
  
  def _is_loopback_host(host):
@@ -814,7 +825,7 @@
      config = load_config()
  
      # Font size mapping
-@@ -739,7 +628,7 @@
+@@ -739,7 +634,7 @@
              if 'general' not in config:
                  config['general'] = {}
              config['general']['locale'] = locale  # 本地副本供 template context 用
@@ -823,7 +834,7 @@
              # （load_config→mutate→save_config）跨兩次 lock，會與 threadpool 上的
              # config/metatube 寫入交錯 → lost-update。改 mutate_config 在單一
              # critical section 內「只設 locale」於 fresh-load 的 cfg，不蓋他人欄位。
-@@ -748,6 +637,7 @@
+@@ -748,6 +643,7 @@
              mutate_config(_persist_locale)
          except Exception as e:
              logger.warning("[i18n] 首次偵測語系寫入 config 失敗: %s", e)
@@ -831,7 +842,7 @@
  
      merged_translations = get_merged_translations(locale)
  
-@@ -788,16 +678,14 @@
+@@ -788,16 +684,14 @@
      # 在 web/shell_identity.py::cf_availability_here，SSR 與 /api/cf/availability 共用。
      _cf_avail = cf_availability_here(request)
  
@@ -849,7 +860,7 @@
          "sidebar_collapsed": config.get('general', {}).get('sidebar_collapsed', False),
          "font_size": font_size,
          "font_size_px": font_size_px,
-@@ -805,21 +693,26 @@
+@@ -805,21 +699,26 @@
          "locale": locale,
          "merged_translations": merged_translations,
          "t": _t_bound,
@@ -883,7 +894,7 @@
      config = load_config()
      default_page = config.get('general', {}).get('default_page', 'search')
  
-@@ -836,7 +729,8 @@
+@@ -836,7 +735,8 @@
  
  
  @app.get("/search")
@@ -893,7 +904,7 @@
      """搜尋頁面"""
      context = get_common_context(request)
      context["page"] = "search"
-@@ -850,24 +744,9 @@
+@@ -850,24 +750,9 @@
      return templates.TemplateResponse(request, "search.html", context)
  
  
@@ -920,7 +931,7 @@
      """Scanner 頁面"""
      context = get_common_context(request)
      context["page"] = "scanner"
-@@ -881,7 +760,8 @@
+@@ -881,7 +766,8 @@
  
  
  @app.get("/showcase")
@@ -930,7 +941,7 @@
      """Showcase 頁面"""
      context = get_common_context(request)
      context["page"] = "showcase"
-@@ -889,25 +769,17 @@
+@@ -889,25 +775,17 @@
  
  
  @app.get("/insights")
@@ -960,7 +971,7 @@
      """設定頁面"""
      context = get_common_context(request)
      context["page"] = "settings"
-@@ -919,26 +791,26 @@
+@@ -919,26 +797,26 @@
  
  
  @app.get("/help")
@@ -994,7 +1005,7 @@
      # 兩個旗標刻意分開（Codex PR review P2）：
      #   `show_agent_auth` 守的是**祕密**（token 面板）→ 密碼開啟時，
      #       只有本機或已用密碼登入的瀏覽器（cookie）可看到 token 真值。
-@@ -953,15 +825,7 @@
+@@ -953,15 +831,7 @@
      if show_agent_auth:
          context["agent_token"] = snap.agent_token
  
@@ -1011,7 +1022,7 @@
  
  
  # ============ API 路由（稍後移到 routers/）============
-@@ -970,119 +834,3 @@
+@@ -970,119 +840,3 @@
  async def health_check():
      """健康檢查"""
      return {"status": "ok", "version": VERSION}

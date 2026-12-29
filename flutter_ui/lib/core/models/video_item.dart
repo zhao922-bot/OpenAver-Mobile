@@ -207,6 +207,7 @@ class VideoItem {
   }
 
   VideoItem copyWith({
+    List<String>? actresses,
     String? title,
     String? originalTitle,
     List<String>? userTags,
@@ -225,7 +226,7 @@ class VideoItem {
       path: path,
       title: title ?? this.title,
       originalTitle: originalTitle ?? this.originalTitle,
-      actresses: actresses,
+      actresses: actresses ?? this.actresses,
       number: number,
       maker: maker,
       releaseDate: releaseDate,

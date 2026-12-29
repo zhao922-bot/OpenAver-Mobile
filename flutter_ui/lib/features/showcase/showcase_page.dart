@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
+import '../../core/actor_source_strings.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
@@ -15,6 +16,8 @@ import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
 import '../shared/thumbnail_warmup.dart';
 import 'actress_detail_page.dart';
+import 'actress_display.dart';
+import 'actor_editor.dart';
 import 'library_media.dart';
 import 'favorite_grade.dart';
 import 'continue_watching_tile.dart';
@@ -40,7 +43,51 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
 
   bool _actressMode = false;
   bool _favoritesOnly = false;
-  FavoriteFilter _tier = (grade: 0, op: 'eq');
+  static const FavoriteFilter _allGrades = (grade: 0, op: 'eq');
+  FavoriteFilter _videoTier = _allGrades;
+  FavoriteFilter _actorTier = _allGrades;
+  FavoriteFilter get _tier => _actressMode ? _actorTier : _videoTier;
+  ActressDisplay _actorDisplay = const ActressDisplay();
+  String _videoQuery = '';
+  String _actorQuery = '';
+
+  void _setCategory({required bool actors, required bool favorites}) {
+    if (_actressMode != actors) {
+      if (actors) {
+        _videoQuery = _searchCtrl.text;
+        _searchCtrl.text = _actorQuery;
+      } else {
+        _actorQuery = _searchCtrl.text;
+        _searchCtrl.text = _videoQuery;
+      }
+    }
+    _actressMode = actors;
+    _favoritesOnly = favorites;
+    _page = 1;
+  }
+
+  Future<void> _chooseFeatured() async {
+    final actors = await chooseFeaturedType(context,ref.read(stringsProvider),
+        current: _favoritesOnly ? _actressMode : null);
+    if (!mounted || actors == null || (_favoritesOnly && _actressMode == actors)) return;
+    setState(() => _setCategory(actors:actors,favorites:true));
+    _saveBrowse();
+    await _loadData();
+  }
+
+  Future<void> _showActorDisplay(AppStrings s) async {
+    final next = await Navigator.of(context).push<ActressDisplay>(
+      MaterialPageRoute(builder: (_) => ActressDisplayPage(
+        initial:_actorDisplay, strings:s, favoritesOnly:_favoritesOnly,
+      )),
+    );
+    if (!mounted || next == null) return;
+    setState(() {
+      _actorDisplay = next;
+      _actresses = next.sorted(_actresses);
+    });
+    ref.read(uiChoicesProvider).save(ChoiceGroup.actressDisplay,next.encode());
+  }
 
   Future<void> _chooseGradeFilter() async {
     final choice = await chooseGrade(context, ref.read(stringsProvider),
@@ -48,7 +95,11 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     if (!mounted || choice == null) return;
     setState(() {
       _favoritesOnly = true;
-      _tier = choice;
+      if (_actressMode) {
+        _actorTier = choice;
+      } else {
+        _videoTier = choice;
+      }
       _page = 1;
     });
     _saveBrowse();
@@ -77,7 +128,9 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   double _listHeight = 96;
 
   void _restoreBrowse() {
-    final saved = ref.read(uiChoicesProvider).read(ChoiceGroup.browse);
+    final preferences = ref.read(uiChoicesProvider);
+    _actorDisplay = ActressDisplay.restore(preferences.read(ChoiceGroup.actressDisplay));
+    final saved = preferences.read(ChoiceGroup.browse);
     String choice(String key, List<String> allowed) {
       final value = saved[key];
       return value is String && allowed.contains(value) ? value : allowed.first;
@@ -93,6 +146,16 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final columns = saved['columns'];
     if (columns is int && columns >= 2 && columns <= 4) _columnOverride = columns;
     _listView = saved['list'] == true;
+    FavoriteFilter restoreGrade(String prefix) {
+      final previous = saved['favorites'] == true &&
+          (saved['actresses'] == true) == (prefix == 'actor');
+      final useOld = previous && !saved.containsKey('${prefix}Grade');
+      final grade = saved[useOld ? 'grade' : '${prefix}Grade'];
+      if (grade is! int || grade < 1 || grade > 3) return _allGrades;
+      return (grade: grade, op: choice(useOld ? 'op' : '${prefix}Op',const ['eq','gte','lte']));
+    }
+    _actorTier = restoreGrade('actor');
+    _videoTier = restoreGrade('video');
     // Explicit navigation to a search result takes precedence over the
     // previous home category. It does not replace the saved home choices.
     if (ref.read(showcaseActressFilterProvider) != null ||
@@ -103,10 +166,6 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     }
     _actressMode = saved['actresses'] == true;
     _favoritesOnly = saved['favorites'] == true;
-    final grade = saved['grade'];
-    if (_favoritesOnly && grade is int && grade >= 1 && grade <= 3) {
-      _tier = (grade: grade, op: choice('op', const ['eq', 'gte', 'lte']));
-    }
   }
 
   void _saveBrowse() {
@@ -119,8 +178,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       'columns': ?_columnOverride,
       'actresses': _actressMode,
       'favorites': _favoritesOnly,
-      'grade': _tier.grade,
-      'op': _tier.op,
+      'videoGrade': _videoTier.grade,
+      'videoOp': _videoTier.op,
+      'actorGrade': _actorTier.grade,
+      'actorOp': _actorTier.op,
     });
   }
 
@@ -192,7 +253,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   }
 
   void _onFilterChanged(String? previous, String? next) {
-    _actressMode = false;
+    if (_actressMode) _setCategory(actors:false,favorites:false);
     // Clearing both filters is a single user action.
     _scheduleLoad(Duration.zero);
   }
@@ -459,34 +520,20 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       final seenNames = <String>{};
       for (final raw in libList.whereType<Map>()) {
         final g = LibraryActressGroup.fromJson(Map<String, dynamic>.from(raw));
+        final card = ActressProfile.fromJson(Map<String, dynamic>.from(raw));
         final rich = favByName[g.primaryName];
         seenNames.add(g.primaryName);
         if (rich != null) {
           merged.add(rich.copyWith(
             videoCount: g.videoCount,
+            latestAddedAt: card.latestAddedAt,
             aliases: g.aliases.isNotEmpty ? g.aliases : rich.aliases,
             photoUrl: g.photoUrl.isNotEmpty ? g.photoUrl : rich.photoUrl,
             isFavorite: true,
           ));
         } else {
-          merged.add(ActressProfile(
-            name: g.primaryName,
-            aliases: g.aliases,
-            birth: '',
-            age: null,
-            height: '',
-            cup: '',
-            bust: '',
-            waist: '',
-            hip: '',
-            hometown: '',
-            hobby: '',
-            photoUrl: g.photoUrl,
-            photoSource: '',
-            autoFocal: '',
-            cropMode: 'auto',
-            isFavorite: g.isFavorite,
-            videoCount: g.videoCount,
+          merged.add(card.copyWith(
+            name:g.primaryName, aliases:g.aliases, isFavorite:g.isFavorite,
           ));
         }
       }
@@ -499,8 +546,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       }
 
       final query = _searchCtrl.text.trim().toLowerCase();
-      final filtered = merged.where((a) => _matchesActress(a, query)).toList()
-        ..sort(_compareActresses);
+      final filtered = _actorDisplay.sorted(merged.where((a) => _matchesActress(a, query)));
       setState(() {
         _actresses = filtered;
         _total = filtered.length;
@@ -516,7 +562,31 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     }
   }
 
+  final _pendingHearts = <String>{};
+
+  Future<void> _completeProfile(ApiClient api, String name) async {
+    final initial = _actresses.where((item) => item.name == name).firstOrNull;
+    try {
+      final result = await api.postJson('/api/actresses/${Uri.encodeComponent(name)}/profile-lookup');
+      if (!mounted || ref.read(apiClientProvider) != api || !_actressMode ||
+          initial == null || !_actresses.contains(initial) || result['is_favorite'] != true) {
+        return;
+      }
+      final raw = result['actress'];
+      if (raw is! Map || raw['name'] != name) return;
+      final detail = ActressProfile.fromJson(Map<String, dynamic>.from(raw));
+      _updateActressItem(detail.copyWith(
+        photoUrl: detail.photoUrl.isEmpty ? initial.photoUrl : detail.photoUrl,
+        grade: initial.grade,
+        isFavorite: true,
+      ));
+    } catch (_) {
+      // Star is already saved. Opening the card retries an unfinished lookup.
+    }
+  }
+
   Future<void> _toggleActressFavoriteInline(ActressProfile actress) async {
+    if (!_pendingHearts.add(actress.name)) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
     try {
@@ -543,14 +613,19 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
           _toast(strings.actressRemoved);
         }
       } else {
+        final choice = await chooseGrade(context, strings, current: 0);
+        if (choice == null || !mounted || ref.read(apiClientProvider) != api ||
+            !_actresses.contains(actress)) {
+          return;
+        }
         final resp = await api.dio.post<dynamic>(
           '/api/actresses/favorite',
-          data: {'name': actress.name},
+          data: {'name': actress.name, 'tier': gradeKeys[choice.grade]},
         );
         final body = resp.data is Map
             ? Map<String, dynamic>.from(resp.data as Map)
             : const <String, dynamic>{};
-        if (!mounted) return;
+        if (!mounted || ref.read(apiClientProvider) != api) return;
         if ((resp.statusCode == 200 || resp.statusCode == 409) && body['actress'] is Map) {
           final updated = ActressProfile.fromJson(
             Map<String, dynamic>.from(body['actress'] as Map),
@@ -559,7 +634,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
           _updateActressItem(updated);
           _toast(resp.statusCode == 409 ? strings.actressAlreadyExists : strings.actressAdded);
         } else if (body['success'] == true) {
-          _updateActressItem(actress.copyWith(isFavorite: true));
+          _updateActressItem(actress.copyWith(isFavorite: true, grade: choice.grade));
+          if (body['lookup_needed'] == true) {
+            unawaited(_completeProfile(api, actress.name));
+          }
           _toast(strings.actressAdded);
         } else {
           _toast((body['message'] ?? body['error'] ?? strings.saveFailed).toString());
@@ -568,6 +646,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     } catch (e) {
       debugPrint('toggleActressFavoriteInline error: $e');
       _toast(strings.requestFailed('$e'));
+    } finally {
+      _pendingHearts.remove(actress.name);
     }
   }
 
@@ -582,16 +662,19 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     );
     if (!mounted || name == null || name.trim().isEmpty) return;
     final api = ref.read(apiClientProvider);
+    final choice = await chooseGrade(context, strings, current: 0);
+    if (choice == null || !mounted || ref.read(apiClientProvider) != api) return;
     try {
       final resp = await api.dio.post<dynamic>(
         '/api/actresses/favorite',
-        data: {'name': name.trim()},
+        data: {'name': name.trim(), 'tier': gradeKeys[choice.grade]},
       );
       final body = resp.data is Map
           ? Map<String, dynamic>.from(resp.data as Map)
           : const <String, dynamic>{};
       if (!mounted) return;
       if (resp.statusCode == 200 || resp.statusCode == 409) {
+        if (body['lookup_needed'] == true) unawaited(_completeProfile(api, name.trim()));
         _toast(resp.statusCode == 409 ? strings.actressAlreadyExists : strings.actressAdded);
         if (_actressMode) _loadData();
       } else {
@@ -618,32 +701,20 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
         a.aliases.any((al) => al.toLowerCase().contains(query));
   }
 
-  static int _compareActresses(ActressProfile a, ActressProfile b) {
-    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
-    if (a.isFavorite) {
-      final grade = a.grade.compareTo(b.grade);
-      if (grade != 0) return grade;
-    }
-    final count = b.videoCount.compareTo(a.videoCount);
-    if (count != 0) return count;
-    final name = a.name.toLowerCase().compareTo(b.name.toLowerCase());
-    return name != 0 ? name : a.name.compareTo(b.name);
-  }
-
   void _updateActressItem(ActressProfile updated) {
     if (!mounted || !_actressMode) return;
     final index = _actresses.indexWhere((a) => a.name == updated.name);
     // Keep the library's alias-merged work count when a detail response
     // carries a count for only one spelling of the name.
-    final item = index < 0 ? updated : updated.copyWith(videoCount: _actresses[index].videoCount);
+    final item = index < 0 ? updated : updated.copyWith(
+      videoCount: _actresses[index].videoCount,
+      latestAddedAt: _actresses[index].latestAddedAt,
+    );
     final visible = _matchesActress(item, _searchCtrl.text.trim().toLowerCase());
     if (!visible && index < 0) return;
     final copy = List<ActressProfile>.from(_actresses);
     if (index >= 0) copy.removeAt(index);
-    if (visible) {
-      final next = copy.indexWhere((other) => _compareActresses(item, other) < 0);
-      copy.insert(next < 0 ? copy.length : next, item);
-    }
+    if (visible) _actorDisplay.insertSorted(copy, item);
     setState(() {
       _actresses = copy;
       _total = copy.length;
@@ -665,11 +736,15 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   }
 
   void _showActressVideos(String name) {
+    final fromActors = _actressMode;
+    if (fromActors) {
+      _setCategory(actors:false, favorites:false);
+      _searchCtrl.clear();
+      _quality = '';
+      ref.read(showcaseTagFilterProvider.notifier).setTag(null);
+    }
     if (ref.read(showcaseActressFilterProvider) == name) {
-      if (_actressMode) {
-        setState(() => _actressMode = false);
-        _loadData();
-      }
+      if (fromActors) _loadData();
       return;
     }
     ref.read(showcaseActressFilterProvider.notifier).setActress(name);
@@ -906,8 +981,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     ref.listen<String?>(showcaseTagFilterProvider, _onFilterChanged);
     ref.listen<String?>(showcaseSearchTextFilterProvider, (prev, next) {
       if (next != null && next.isNotEmpty && next != prev) {
+        if (_actressMode) _setCategory(actors:false,favorites:false);
         _searchCtrl.text = next;
-        _actressMode = false;
         Future.microtask(() {
           if (mounted) ref.read(showcaseSearchTextFilterProvider.notifier).setText(null);
         });
@@ -930,7 +1005,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       builder: (context, value, _) => TextField(
                         controller: _searchCtrl,
                         decoration: InputDecoration(
-                          hintText: strings.searchLibraryHint,
+                          hintText: _actressMode ? strings.actressSearchHint : strings.searchLibraryHint,
                           prefixIcon: const Icon(Icons.search_rounded, size: 20),
                           suffixIcon: value.text.isEmpty
                               ? null
@@ -980,10 +1055,23 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                         icon: const Icon(Icons.person_add_alt_1_rounded),
                       ),
                     ),
+                  if (_actressMode)
+                    Padding(
+                      padding: const EdgeInsets.only(right:6),
+                      child: IconButton.filledTonal(
+                        key: const Key('review-duplicates'),
+                        style: toolbarStyle,
+                        tooltip: strings.reviewDuplicates,
+                        onPressed: () => Navigator.of(context).push<void>(
+                          MaterialPageRoute(builder: (_) => const DuplicateActorsPage()),
+                        ),
+                        icon: const Icon(Icons.people_alt_outlined),
+                      ),
+                    ),
                   IconButton.filledTonal(
                     style: toolbarStyle,
                     tooltip: strings.sortAndDisplay,
-                    onPressed: () => _showSortSheet(strings),
+                    onPressed: () => _actressMode ? _showActorDisplay(strings) : _showSortSheet(strings),
                     icon: const Icon(Icons.tune_rounded),
                   ),
                 ],
@@ -998,15 +1086,13 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   FilterChip(
                     showCheckmark: false,
                     avatar: const Icon(Icons.grid_view_rounded, size: 16),
-                    label: Text('${strings.allVideos} ($_total)'),
+                    label: Text(_actressMode || _favoritesOnly ? strings.allVideos : '${strings.allVideos} ($_total)'),
                     selected: !_actressMode && !_favoritesOnly && _quality.isEmpty && actressFilter == null && tagFilter == null,
                     onSelected: (_) {
                       final hasFilters = ref.read(showcaseActressFilterProvider) != null ||
                           ref.read(showcaseTagFilterProvider) != null;
                       setState(() {
-                        _actressMode = false;
-                        _favoritesOnly = false;
-                        _tier = (grade: 0, op: 'eq');
+                        _setCategory(actors:false,favorites:false);
                         _quality = '';
                       });
                       _saveBrowse();
@@ -1022,34 +1108,35 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       _favoritesOnly ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                       size: 16,
                     ),
-                    label: Text(gradeLabel(strings, _tier)),
-                    deleteIcon: const Icon(Icons.expand_more_rounded, size: 18),
-                    deleteButtonTooltipMessage: strings.gradeFilter,
-                    onDeleted: _chooseGradeFilter,
+                    label: Text(!_favoritesOnly ? strings.favoritesOnly :
+                        _actressMode ? strings.featuredActresses : strings.featuredVideos),
                     selected: _favoritesOnly,
-                    onSelected: (v) {
-                      setState(() {
-                        _favoritesOnly = v;
-                        _tier = (grade: 0, op: 'eq');
-                        _page = 1;
-                      });
-                      _saveBrowse();
-                      _loadData();
-                    },
+                    onSelected: (_) => _chooseFeatured(),
                   ),
+                  if (_favoritesOnly) ...[
+                    const SizedBox(width:8),
+                    Tooltip(
+                      message:strings.gradeFilter,
+                      child:ActionChip(
+                        avatar:const Icon(Icons.workspace_premium_outlined, size:16),
+                        label: Text(_tier.grade == 0 ? strings.gradeEvery : gradeLabel(strings, _tier)),
+                        onPressed: _chooseGradeFilter,
+                      ),
+                    ),
+                  ],
                   const SizedBox(width: 8),
                   FilterChip(
                     showCheckmark: false,
                     avatar: const Icon(Icons.people_alt_outlined, size: 16),
                     label: Text(strings.actresses),
-                    selected: _actressMode,
-                    onSelected: (v) {
-                      setState(() => _actressMode = v);
+                    selected: _actressMode && !_favoritesOnly,
+                    onSelected: (_) {
+                      setState(() => _setCategory(actors:true,favorites:false));
                       _saveBrowse();
                       _loadData();
                     },
                   ),
-                  if (actressFilter != null && actressFilter.isNotEmpty) ...[
+                  if (!_actressMode && actressFilter != null && actressFilter.isNotEmpty) ...[
                     const SizedBox(width: 8),
                     InputChip(
                       label: Text(actressFilter),
@@ -1059,7 +1146,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       },
                     ),
                   ],
-                  if (tagFilter != null && tagFilter.isNotEmpty) ...[
+                  if (!_actressMode && tagFilter != null && tagFilter.isNotEmpty) ...[
                     const SizedBox(width: 8),
                     InputChip(
                       avatar: const Icon(Icons.label_outline_rounded, size: 15),
@@ -1086,7 +1173,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             Expanded(
               child: LayoutBuilder(
                 builder: (_, constraints) {
-                  final columns = _columnOverride ?? defaultGridColumns(constraints.maxWidth);
+                  final columns = (_actressMode ? _actorDisplay.columns : _columnOverride) ??
+                      defaultGridColumns(constraints.maxWidth);
                   _columns = _listView ? 1 : columns;
                   _listHeight = max(96.0, MediaQuery.textScalerOf(context).scale(44) + 52);
                   _rowExtent = _listView ? _listHeight + 8 :
@@ -1122,7 +1210,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                                       ],
                                     )
                                   : (_actressMode
-                                      ? _buildActressGrid(api, palette, strings, columns, itemWidthPx)
+                                      ? _buildActressGrid(api, palette, strings, columns, itemWidthPx, constraints.maxWidth)
                                       : _buildVideoView(api, palette, strings, columns, itemWidthPx)),
                         ),
                       ),
@@ -1381,6 +1469,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     AppStrings strings,
     int columns,
     int decodeWidth,
+    double width,
   ) {
     if (_actresses.isEmpty) {
       return ListView(
@@ -1395,20 +1484,84 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       );
     }
 
+    String photo(ActressProfile a) => a.photoUrl.isNotEmpty
+        ? a.photoUrl : '/api/actresses/photo/${Uri.encodeComponent(a.name)}';
+    if (_actorDisplay.listView) {
+      final light = Theme.of(context).brightness == Brightness.light;
+      return ListView.separated(
+        key: const Key('actor-list'),
+        padding: const EdgeInsets.fromLTRB(12,6,12,20),
+        itemCount: _actresses.length,
+        separatorBuilder: (_,_) => const SizedBox(height:8),
+        itemBuilder: (context, index) {
+          final a = _actresses[index];
+          final facts = [
+            if (a.age != null && a.age! > 0 && _actorDisplay.sort!=ActressSort.age)
+              strings.ageInYears(a.age!),
+            if (a.height.isNotEmpty && _actorDisplay.sort!=ActressSort.height) a.height,
+            if (a.cup.isNotEmpty && _actorDisplay.sort!=ActressSort.cup) '${strings.cupLabel} ${a.cup}',
+          ];
+          return Material(
+            color: palette.surface,
+            shape: RoundedRectangleBorder(borderRadius:BorderRadius.circular(12),
+                side:BorderSide(color:palette.stroke)),
+            clipBehavior:Clip.antiAlias,
+            child: InkWell(
+              onTap:()=>_openActressDetail(index),
+              child:Padding(
+                padding:const EdgeInsets.fromLTRB(8,8,4,8),
+                child: Row(children:[
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child:SizedBox(
+                      width:66,height:99,
+                      child:OpenAverNetworkImage(api:api,url:photo(a),
+                        alignment:a.focalAlignment,errorIcon:Icons.person_rounded,
+                        targetDecodeWidth:(66*MediaQuery.devicePixelRatioOf(context)).ceil()),
+                    ),
+                  ),
+                  const SizedBox(width:14),
+                  Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                    Text(a.name, maxLines:1,overflow:TextOverflow.ellipsis,
+                      style:TextStyle(fontSize:16,fontWeight:FontWeight.w700,color:palette.textPrimary)),
+                    const SizedBox(height:5),
+                    Text(_actorDisplay.caption(a,strings),style:TextStyle(color:palette.accent,fontSize:13)),
+                    if(facts.isNotEmpty) ...[
+                      const SizedBox(height:4),
+                      Text(facts.join(' · '),style:TextStyle(color:palette.textMuted,fontSize:12)),
+                    ],
+                  ])),
+                  IconButton(
+                    tooltip:a.isFavorite ? strings.unfavoriteActress : strings.favoriteActress,
+                    onPressed:()=>_toggleActressFavoriteInline(a),
+                    icon:Icon(a.isFavorite?Icons.favorite_rounded:Icons.favorite_border_rounded,
+                        color:a.isFavorite?gradeColor(a.grade,light:light):palette.textMuted),
+                  ),
+                ]),
+              ),
+            ),
+          );
+        },
+      );
+    }
+
+    // The caption must never consume space from the portrait, even at 4 columns.
+    final innerWidth = (width - 20 - 8 * (columns - 1)) / columns - 2;
+    final scaler = MediaQuery.textScalerOf(context);
+    final caption = 14 + (scaler.scale(12) * 1.4).ceil() +
+        (scaler.scale(10.5) * 1.4).ceil();
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(10, 6, 10, 20),
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,
         mainAxisSpacing: 8,
         crossAxisSpacing: 8,
-        childAspectRatio: 0.78,
+        mainAxisExtent: innerWidth / actorPortraitRatio + caption + 2,
       ),
       itemCount: _actresses.length,
       itemBuilder: (_, index) {
         final a = _actresses[index];
-        final photoUrl = a.photoUrl.isNotEmpty
-            ? a.photoUrl
-            : '/api/actresses/photo/${Uri.encodeComponent(a.name)}';
+        final photoUrl = photo(a);
         return GestureDetector(
           onTap: () => _openActressDetail(index),
           child: Container(
@@ -1421,7 +1574,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(
+                AspectRatio(
+                  aspectRatio: actorPortraitRatio,
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -1455,7 +1609,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.all(6),
+                  padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1463,11 +1617,13 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                         a.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: palette.textPrimary),
+                        style: TextStyle(fontSize: 12, height: 1.4, fontWeight: FontWeight.w600, color: palette.textPrimary),
                       ),
                       Text(
-                        strings.videosUnit(a.videoCount),
-                        style: TextStyle(fontSize: 10.5, color: palette.textMuted),
+                        _actorDisplay.caption(a, strings),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10.5, height: 1.4, color: palette.textMuted),
                       ),
                     ],
                   ),

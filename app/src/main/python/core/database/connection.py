@@ -204,6 +204,8 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
             title TEXT,
             original_title TEXT,
             actresses TEXT,
+            cast_original TEXT,
+            cast_source TEXT DEFAULT '',
             maker TEXT,
             director TEXT DEFAULT '',
             series TEXT,
@@ -384,6 +386,11 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
 
     # Migration: 加入 Phase 37 新欄位
     existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(videos)").fetchall()}
+    if 'cast_source' not in existing_cols:
+        cursor.execute("ALTER TABLE videos ADD COLUMN cast_source TEXT DEFAULT ''")
+    if 'cast_original' not in existing_cols:
+        # NULL means ordinary scanner-managed cast. Otherwise hold the undo snapshot.
+        cursor.execute("ALTER TABLE videos ADD COLUMN cast_original TEXT")
     if 'director' not in existing_cols:
         cursor.execute("ALTER TABLE videos ADD COLUMN director TEXT DEFAULT ''")
     if 'label' not in existing_cols:

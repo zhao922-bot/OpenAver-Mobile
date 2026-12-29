@@ -11125,7 +11125,7 @@
      if not verdict.allowed:
          logger.warning(
              "proxy_image 拒絕: host=%s scheme=%s 原因=%s",
-@@ -253,12 +297,25 @@
+@@ -253,14 +297,28 @@
      return _image_verdict(url).allowed
  
  
@@ -11151,8 +11151,11 @@
 +    verdict = _image_verdict(url, resolve_dns=False) if has_proxy else _image_verdict(url)
      if not verdict.allowed:
          return Response(status_code=403)
++    transient = False
      try:
-@@ -278,32 +335,43 @@
+         # 根據 URL 設置對應的 Referer
+         referer = ""
+@@ -278,33 +336,49 @@
  
          # SSRF guard: 不跟隨 redirect（CD-113c-7）。白名單只驗原始 URL，
          # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
@@ -11196,6 +11199,9 @@
 +                    "proxy_image 拒絕 3xx: host=%s status=%s location_host=%s",
 +                    req_host, resp.status_code, loc_host,
                  )
+-    except Exception:
++            elif resp.status_code in (502, 503, 504):
++                transient = "Retry-After" not in resp.headers
 +            elif resp.status_code == 200:
 +                host = (urlparse(url).hostname or "").lower()
 +                length = resp.headers.get("Content-Length", "")
@@ -11218,10 +11224,24 @@
 +                        media_type=image_media_type(payload) or "image/jpeg",
 +                        headers={"Cache-Control": "public, max-age=86400"},
 +                    )
-     except Exception:
++    except Exception as exc:
++        transient = (isinstance(exc, (requests.Timeout, requests.ConnectionError,
++                                      requests.exceptions.ChunkedEncodingError))
++                     and not isinstance(exc, requests.exceptions.SSLError))
          # CD-113c-8 的同一條原則（圖片 URL 常帶簽名／token，不記完整 URL）套用到
          # 例外路徑：原本這行記的是**完整 url**——含 query 的 token，以及 T3b 之後
-@@ -331,6 +399,10 @@
+         # 可能出現的 metatube base_url userinfo（Codex PR review P1 的相鄰洩漏點，
+@@ -315,7 +389,8 @@
+         )
+ 
+     # 返回空圖片
+-    return Response(content=b'', media_type='image/jpeg', status_code=404)
++    return Response(content=b'', media_type='image/jpeg', status_code=404,
++                    headers={"X-OA-Transient": "1"} if transient else None)
+ 
+ 
+ @router.get("/search")
+@@ -331,6 +406,10 @@
      maker: Optional[str] = Query(None, description="片商顯示名"),
      spellings: Annotated[Optional[List[str]], Query(description="片商的片庫寫法（可重複）")] = None,
      cursor: CursorParam = None,
@@ -11232,7 +11252,7 @@
  ) -> dict:
      """
      搜尋 JAV 資訊
-@@ -350,31 +422,40 @@
+@@ -350,31 +429,40 @@
      - **limit**: 每頁結果數（預設 20，最大 50）
      - **offset**: 跳過前 N 個結果，用於載入更多
      """
@@ -11280,7 +11300,7 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      # discovery 僅在明確指定 actress/partial/prefix 模式時生效
-@@ -401,6 +482,7 @@
+@@ -401,6 +489,7 @@
              try:
                  data = search_jav_single_source(
                      q, source, surface_access_errors=True,
@@ -11288,7 +11308,7 @@
                  )
              # CD-70c-4: search entry does NOT wire the interactive CF flow (no begin_solve,
              # no cf_needed). The JavLibrary pill is hidden in search context when
-@@ -412,7 +494,11 @@
+@@ -412,7 +501,11 @@
                  logger.warning("search: CfChallengeRequired for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -11301,7 +11321,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -423,7 +509,11 @@
+@@ -423,7 +516,11 @@
                  logger.warning("search: CfTransportUnavailable for source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -11314,7 +11334,7 @@
                      "data": [],
                      "total": 0,
                      "mode": "exact",
-@@ -435,7 +525,7 @@
+@@ -435,7 +532,7 @@
                  logger.warning("search: parse_empty source=%s q=%s", source, q)
                  return {
                      "success": False,
@@ -11323,7 +11343,7 @@
                      "custom_error": "parse_empty",
                      "source": source,
                      "data": [],
-@@ -445,7 +535,7 @@
+@@ -445,7 +542,7 @@
                      "actress_profile": None,
                  }
              except (SourceBlocked, SourceUnreachable) as e:
@@ -11332,7 +11352,7 @@
                  logger.warning("search: %s source=%s q=%s", info["access_error"], source, q)
                  return {
                      "success": False,
-@@ -509,7 +599,7 @@
+@@ -509,7 +606,7 @@
  
      base_response = {
          "success": False,
@@ -11341,7 +11361,7 @@
          "data": [],
          "total": 0,
          "mode": detected_mode,
-@@ -721,16 +811,25 @@
+@@ -721,16 +818,25 @@
      ))
  
      if not numbers:
@@ -11370,7 +11390,7 @@
              if data:
                  entry = data[0]
                  entry['found'] = True
-@@ -748,6 +847,8 @@
+@@ -748,6 +854,8 @@
      if not body.include_covers:
          for entry in results.values():
              entry.pop('cover_url', None)
@@ -11379,7 +11399,7 @@
  
      found_count = sum(1 for e in results.values() if e.get('found'))
      return {
-@@ -760,8 +861,39 @@
+@@ -760,8 +868,39 @@
      }
  
  
@@ -11419,7 +11439,7 @@
      q: Optional[str] = Query(None, description="番號、局部番號、或女優名"),
      limit: int = Query(20, description="每頁結果數", ge=1, le=50),
      offset: int = Query(0, description="跳過前 N 個結果（用於分頁）", ge=0),
-@@ -769,6 +901,7 @@
+@@ -769,6 +908,7 @@
      maker: Optional[str] = Query(None, description="片商顯示名"),
      spellings: Annotated[Optional[List[str]], Query(description="片商的片庫寫法（可重複）")] = None,
      cursor: CursorParam = None,
@@ -11427,7 +11447,7 @@
  ):
      """
      串流搜尋 API（SSE）- 即時回報搜尋狀態
-@@ -779,18 +912,19 @@
+@@ -779,18 +919,19 @@
      """
      mark_manual_activity()
      cursor = _cursor_arg(cursor)
@@ -11451,7 +11471,7 @@
      uncensored_mode = is_uncensored_mode_effective(config)
  
      status_queue = Queue()
-@@ -819,7 +953,9 @@
+@@ -819,7 +960,9 @@
          if is_maker:
              maker_out.append(_run_maker_search(maker_key, maker, spellings, offset, status_callback, result_callback, cursor, meta))
              return maker_out[0].results
@@ -11462,7 +11482,7 @@
  
      async def event_generator():
          nonlocal sent_seed
-@@ -828,121 +964,118 @@
+@@ -828,121 +971,118 @@
          yield f"data: {json.dumps({'type': 'mode', 'mode': mode})}\n\n"
  
          # 啟動搜尋線程
@@ -11673,7 +11693,7 @@
      for source_id in switchable_ids:
          sources.append({
              "id": source_id,
-@@ -974,6 +1107,7 @@
+@@ -974,6 +1114,7 @@
      from core.favorite_scan import list_favorite_video_files, resolve_favorite_folder
  
      config = load_config()
@@ -11681,7 +11701,7 @@
      original_folder = config.get('search', {}).get('favorite_folder', '').strip()
  
      # 處理資料夾路徑
-@@ -983,7 +1117,7 @@
+@@ -983,7 +1124,7 @@
          logger.error("路徑轉換失敗: %s", e)
          return {
              "success": False,
@@ -11690,7 +11710,7 @@
              "folder": original_folder
          }
  
-@@ -994,7 +1128,11 @@
+@@ -994,7 +1135,11 @@
      if not folder_path.exists():
          return {
              "success": False,
@@ -11703,7 +11723,7 @@
              "folder": original_folder or folder
          }
  
-@@ -1004,14 +1142,14 @@
+@@ -1004,14 +1149,14 @@
      except PermissionError:
          return {
              "success": False,
@@ -11720,7 +11740,7 @@
              "folder": folder
          }
  
-@@ -1159,8 +1297,13 @@
+@@ -1159,8 +1304,13 @@
              "total_rejected": 0
          }
      """
@@ -11736,7 +11756,7 @@
      return await asyncio.to_thread(_filter_files_sync, paths)
  
  
-@@ -1173,7 +1316,17 @@
+@@ -1173,7 +1323,17 @@
  
      Returns:
          {
@@ -11755,7 +11775,7 @@
              "ABW-001": { "exists": false }
          }
  
-@@ -1195,23 +1348,72 @@
+@@ -1195,23 +1355,72 @@
      init_db()  # 確保 DB 存在
      repo = VideoRepository()
      videos_by_number = repo.get_by_numbers(number_list)
@@ -12046,7 +12066,7 @@
  from core.focal.subprocess_runner import run_detection
 -from core import thumbnail_cache
 -from core.multipart_group import group_rows, resolve_group
-+from core import thumbnail_cache, mobile_media, mobile_works
++from core import thumbnail_cache, mobile_media, mobile_works, mobile_actor_cards, mobile_cast
 +from core.multipart_group import VideoGroup, group_rows, part_token, resolve_group
 +from core.i18n import get_config_locale, t as i18n_t
  
@@ -12165,7 +12185,7 @@
  
      return {
          "path": v.path,                                          # file:/// URI（開啟影片用）
-@@ -119,47 +210,256 @@
+@@ -119,47 +210,263 @@
          "user_tags": v.user_tags or [],              # list[str]，空時回空 list
          "user_rating": v.user_rating or 0,            # 精選標記（spec-123）；無條件輸出，未精選為 0（FE-ALPINE-06）
          "has_cover": bool(v.cover_path),             # DB 初判（不做 IO）
@@ -12276,7 +12296,8 @@
 +    return [value for part in ','.join(values or []).split(',') if (value := part.strip())]
 +
 +
-+def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=()) -> bool:
++def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=(),
++                            alias_hits=()) -> bool:
 +    if favorites_only and (video.user_rating or 0) <= 0:
          return False
 -    return etag in [tag.strip().removeprefix("W/") for tag in if_none_match.split(",")]
@@ -12287,6 +12308,8 @@
 +        return False
 +    if not keyword:
 +        return True
++    if alias_hits and any(n in alias_hits for n in video.actresses or []):
++        return True
 +    fields = (
 +        video.number, video.title, video.maker, video.director, video.series, video.label,
 +        *_browse_csv_values(video.actresses), *tags,
@@ -12295,7 +12318,7 @@
 +
 +
 +def _sort_groups(groups, sort: str, order: str, *,
-+                 random_seed: Optional[int] = None, filtered: bool = False):
++                 random_seed: Optional[int] = None, filtered: bool = False, aliases=None):
 +    """Sort before slicing so server pages have stable global order."""
 +    if sort == 'random':
 +        shuffled = list(groups)
@@ -12304,11 +12327,12 @@
 +
 +    def key(group):
 +        value = _group_sort_key(group, sort)
++        if sort == 'actor' and (filtered or aliases):
++            raw = _browse_csv_values(group.members[0].actresses)
++            value = ','.join(mobile_cast.display(raw, aliases) if aliases else raw)
 +        if not filtered:
 +            return value
 +        # Filtered mobile lists previously sorted their decoded display fields.
-+        if sort == 'actor':
-+            value = ','.join(_browse_csv_values(group.members[0].actresses))
 +        if sort in {'actor', 'title', 'num', 'maker'}:
 +            value = _browse_lower(value)
 +        if sort == 'mdate':
@@ -12327,11 +12351,14 @@
 +    return strongest_rating(getattr(g.members[0], 'user_rating', 0) for g in (work.lead, *work.others))
 +
 +
-+def _mobile_card(work, facts, mappings, thumbs, locale, hidden=()):
++def _mobile_card(work, facts, mappings, thumbs, locale, hidden=(), aliases=None):
 +    rating = _work_rating(work)
 +
 +    def version(group):
 +        data = _serialize_group(group, mappings, thumbs, locale, hidden)
++        if aliases:
++            names = _browse_csv_values(group.members[0].actresses)
++            data['actresses'] = ','.join(mobile_cast.display(names, aliases))
 +        data['user_rating'] = rating
 +        data['media'] = mobile_works.media_for(group, facts)
 +        return data
@@ -12449,7 +12476,7 @@
  
      帶 ETag（CD-145a-8/11/12）：涵蓋 DB 內部寫入 revision、DB/-wal 檔案指紋（涵蓋外部
      抽換或還原備份）、無機密設定投影（來源資料夾／path_mappings／縮圖開關）三項，
-@@ -172,6 +472,8 @@
+@@ -172,6 +479,8 @@
  
          # 空庫情境：資料庫檔案不存在
          if not db_path.exists():
@@ -12458,7 +12485,7 @@
              return JSONResponse({
                  "success": True,
                  "videos": [],
-@@ -182,93 +484,367 @@
+@@ -182,93 +491,396 @@
  
          # 只取「當前設定資料夾」底下的記錄（DB 保留全部當 cache）
          config = load_config()
@@ -12550,7 +12577,10 @@
 +            db_fingerprint=db_fingerprint,
 +        )
 +
++        aliases = mobile_actor_cards.display_names(db_path) if mobile_view else {}
 +        if mobile_view:
++            matching = {shown for name, shown in aliases.items() if keyword and keyword in _browse_lower(name)}
++            alias_hits = {name for name, shown in aliases.items() if shown in matching}
 +            index = mobile_media.library_index(db_path)
 +            index.register((v for group in groups for v in mobile_works.playable(group)),
 +                           config, partial=bool(actress_names),
@@ -12558,7 +12588,7 @@
 +            facts = index.snapshot()
 +            groups = mobile_works.group_works(
 +                groups, facts, index.choices(), quality=quality,
-+                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden))
++                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
 +                if keyword or browse_tag else None,
 +            )
 +            if favorites_only or favorite_tier:
@@ -12577,7 +12607,7 @@
 +                    bucket = by_grade[rating]
 +                    if use_pagination and requested_sort != 'random':
 +                        bucket = _sort_groups(bucket, requested_sort, requested_order,
-+                                              filtered=bool(keyword or browse_tag))
++                                              filtered=bool(keyword or browse_tag), aliases=aliases)
 +                    groups.extend(bucket)
 +        elif has_browse_filters:
 +            groups = [
@@ -12592,7 +12622,7 @@
 +            if not (mobile_view and (favorites_only or favorite_tier)):
 +                groups = _sort_groups(
 +                    groups, requested_sort, requested_order,
-+                    random_seed=random_seed, filtered=has_browse_filters,
++                    random_seed=random_seed, filtered=has_browse_filters, aliases=aliases,
 +                )
 +            if mobile_view and anchor_path:
 +                anchor_index = next((i for i, w in enumerate(groups)
@@ -12627,7 +12657,7 @@
 +            }, headers={"Cache-Control": "no-store"})
 +
 +        videos_json = [
-+            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden) if mobile_view
++            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden, aliases) if mobile_view
 +            else _serialize_group(g, path_mappings, thumb_enabled, locale, hidden)
 +            for g in groups
 +        ]
@@ -12834,8 +12864,34 @@
 +        for edition in editions:
 +            if any(member.path == path for member in edition.members):
 +                chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
-+                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path))
++                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False),
++                                    locale, hidden_tags(db_path), mobile_actor_cards.display_names(db_path))
 +    return None
++
++
++def _video_cast(path, change=None):
++    db_path = get_db_path()
++    if db_path.is_file():
++        config = load_config()
++        card = _mobile_for_path(db_path, path, config, _showcase_locale(config))
++        if card and card['path'] == path:
++            # Re-resolve the edition on every change. Client input never supplies extra paths.
++            paths = list(dict.fromkeys([path, *card['part_paths']]))
++            try:
++                return mobile_cast.cast(db_path, paths, change)
++            except mobile_actor_cards.CardError as exc:
++                return JSONResponse(dict(success=False, code=exc.code), status_code=exc.status)
++    return JSONResponse(dict(success=False, code='missing'), status_code=404)
++
++
++@router.get('/video/cast')
++def video_cast(path: str):
++    return _video_cast(path)
++
++
++@router.post('/video/cast')
++def edit_video_cast(request: mobile_cast.CastEdit):
++    return _video_cast(request.path, request)
 +
 +
 +def _confirmed_edition(db_path, path, expected):
@@ -12860,7 +12916,7 @@
      """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
  
      只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
-@@ -294,6 +870,15 @@
+@@ -294,6 +906,15 @@
  
      init_db(db_path)
      repo = VideoRepository(db_path)
@@ -12876,7 +12932,7 @@
  
      group = None
      try:
-@@ -319,6 +904,7 @@
+@@ -319,6 +940,7 @@
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  _MANUAL_DETECT_WALL_BUDGET_S = 5.0
  _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
@@ -12884,7 +12940,7 @@
  
  
  @router.post("/video/detect-focal")
-@@ -353,30 +939,58 @@
+@@ -353,30 +975,58 @@
      ⚠️ 停用狀態已於上方端點層短路，不會走到這裡，所以「關掉之後直接進手動」不受鎖排隊影響。
      **不進 capabilities（不揭露）。**
      """
@@ -12948,7 +13004,7 @@
  
          # 152d-T-D8：停用時在這裡就回，不要進 run_detection ——
          # pre_spawn_check 跑在全域 _slot_lock 裡面（subprocess_runner.py:298→309），
-@@ -405,17 +1019,24 @@
+@@ -405,17 +1055,24 @@
          def _on_outcome(o):
              decision["just_disabled"] = device_state.record_manual_outcome(o)
  
@@ -12981,7 +13037,7 @@
          focal = outcome.focal if outcome.kind == "FOUND" else None
          auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
          reason = device_state.classify_manual_reason(
-@@ -429,8 +1050,14 @@
+@@ -429,8 +1086,14 @@
          })
  
      except Exception as e:
@@ -12998,7 +13054,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +1078,164 @@
+@@ -451,148 +1114,164 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -13268,7 +13324,7 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1245,29 @@
+@@ -602,25 +1281,29 @@
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """

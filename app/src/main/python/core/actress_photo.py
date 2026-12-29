@@ -54,6 +54,12 @@ REFERER_MAP: dict[str, str] = {
     "tpowers": "https://www.t-powers.co.jp/",
     "capsule": "https://capsule.bz/",
     "cmore": "https://www.cmore.jp/",
+    "light": "https://lightpro.jp/",
+    "mines": "https://mines-pro.jp/",
+    "linx": "https://linx.live/",
+    "so": "https://so-agent.jp/",
+    "studio": "https://github.com/gfriends/gfriends",
+    "agency": "https://github.com/gfriends/gfriends",
 }
 
 
@@ -171,8 +177,11 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
                 data.extend(part)
                 if len(data) > 10 * 1024 * 1024:
                     return False
-            with Image.open(io.BytesIO(data)) as image:
-                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(image.format)
+            from core.portrait_codec import decoded_webp
+            working = decoded_webp(data, 24_000_000)
+            with Image.open(io.BytesIO(working or data)) as image:
+                kind = "WEBP" if working else image.format
+                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(kind)
                 if not ext or image.width * image.height > 24_000_000:
                     return False
                 image.verify()

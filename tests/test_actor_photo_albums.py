@@ -241,3 +241,282 @@ def test_early_cancel_still_starts_a_response_for_starlette_middleware(gzip):
         assert messages == ['http.response.start']
 
     asyncio.run(run())
+
+def test_archive_match_by_exact_alias_works_even_if_fempass_page_links_are_dead(monkeypatch):
+    calls = []
+    def get(url, **kw):
+        calls.append(url)
+        if url == "https://fempass.today/article/2704":
+            return """<article><h1 class="article__heading">COVER MODEL Vol.8 河北彩花「Test」</h1>
+              <a href="/article/2704/photo/1"><img src="/wp-content/uploads/2021/06/portrait.jpg"></a>
+              <a href="/article/2704/photo/2"><img alt="オリジナルグッズ" src="/wp-content/uploads/2021/06/bag.jpg"></a>
+              <a href="/article/2704/photo/3"><img src="/wp-content/uploads/2021/06/logo.png"></a>
+              </article>"""
+        if '/series/' in url:
+            return """<a class="c-card" href="/article/911"><h3 class="c-card__heading">COVER MODEL Vol.77 別人「Test」</h3></a>"""
+        raise albums.requests.Timeout()
+    monkeypatch.setattr(albums, '_get', get)
+    rows = albums.fetch('cover_model', ('New Name', '河北彩花'))
+    assert [r['full_url'] for r in rows] == ['https://fempass.today/wp-content/uploads/2021/06/portrait.jpg']
+    assert not albums.fetch('cover_model', ('河北',))
+    assert calls.count("https://fempass.today/article/2704") == 1
+
+
+def test_capsule_reads_the_next_same_host_page_once_and_ignores_unrelated_links(monkeypatch):
+    first = 'https://capsule.bz/model/'
+    pages = {
+        first: """<p class="title"><a href="/model/a/">A</a></p>
+          <a href="https://example.com/model/page/2/">2</a>
+          <a href="/model/page/2/">2</a>
+          <a href="/model/page/2/">Next</a>""",
+        first + 'page/2/': """<p class="title"><a href="/model/b/">Bea</a></p>
+          <a href="/model/page/2/">Back</a>""",
+        first + 'b/': """<h1 class="model-name"><b class="name">Bea</b></h1>
+          <div class="model-image pc-elem"><img src="/wp-content/uploads/2025/03/B.jpg"></div>""",
+    }
+    calls = []
+    def get(url):
+        calls.append(url)
+        return pages[url]
+    monkeypatch.setattr(albums, '_get', get)
+    rows = albums.fetch('capsule', ('Bea',))
+    assert [r['full_url'] for r in rows] == ['https://capsule.bz/wp-content/uploads/2025/03/B.jpg']
+    assert not albums.fetch('capsule', ('B',))
+    assert calls == list(pages)
+
+
+@pytest.mark.parametrize('source,index,link,card,header,container,image', [
+    ('mines','https://mines-pro.jp/model/','/model/10786','<h4 class="name">Ann</h4>',
+     '<h1 class="profileName_name">Ann</h1>', 'profilePhoto','/talent_images/p_10786_1.jpg'),
+    ('light','https://lightpro.jp/talent/','/talent/ann.html','<div class="name"><p class="main">Ann</p></div>',
+     '<h2 class="name_main">Ann</h2>', 'photo','/img/talent/ann_l.jpg'),
+    ('linx','https://linx.live/model/','/model/ann/','<p class="name">Ann</p>',
+     '<div class="model_prof"><h1 class="lv01"><p>Ann<span class="en">A N</span></p></h1></div>',
+     'model_prof', '/_astro/img_b.abd_12.webp'),
+    ('so','https://so-agent.jp/','/model/ann/','<div class="sec_top_model_name">Ann</div>',
+     '<div class="sec_prf_txt_name">Ann</div>', 'sec_prf_imgbox_img','/model/ann/img01.jpg'),
+])
+def test_new_offices_require_matching_name_in_directory_and_detail(monkeypatch,source,index,link,card,header,container,image):
+    from urllib.parse import urljoin
+    detail = urljoin(index, link)
+    pages = {
+        index: f'<a href="{link}">{card}</a>',
+        detail: f'{header}<div class="{container}"><figure><img src="{image}"></figure></div><img src="/logo.jpg">',
+    }
+    monkeypatch.setattr(albums, '_get', pages.__getitem__)
+    rows = albums.fetch(source, ('An n',))
+    assert [r['full_url'] for r in rows] == [urljoin(index,image)]
+    assert validate_photo_url(rows[0]['full_url'], source)
+    assert not validate_photo_url(urljoin(index,'/other/' + image.rsplit('/',1)[-1]),source)
+    pages[detail] = pages[detail].replace('Ann','Anna')
+    albums.clear_cache()
+    assert not albums.fetch(source, ('Ann',))
+
+
+def test_shared_portrait_catalog_only_exposes_right_folder_and_exact_name(monkeypatch):
+    calls = []
+    def get(url):
+        calls.append(url)
+        return json.dumps({'Content':{
+            '6-Mines': {'花 子.jpg':'AI-Fix-花 子.jpg?t=123','花.jpg':'花.jpg?t=123'},
+            '7-S1': {'花子.jpg':'花子.jpg?t=414'},
+            '8-GRAPHIS': {'花子.jpg':'花子.jpg?t=456'},
+            '3-Lovepop': {'花子.jpg':'別人.jpg?t=123'},
+            '8-Cmore': {'花子.jpg':'../admin.jpg'},
+            'random': {'花子.jpg':'花子.jpg?t=143'},
+        }})
+    monkeypatch.setattr(albums, '_get', get)
+    life = albums.fetch('studio', ('花子',))
+    office = albums.fetch('agency', ('A','花子'))
+    assert len(calls) == 1
+    assert len(life) == 1 and '/8-GRAPHIS/' in life[0]['full_url']
+    assert len(office) == 2
+    assert all(validate_photo_url(r['full_url'],r['source']) for r in [*life,*office])
+    assert not validate_photo_url(life[0]['full_url'],'agency')
+    assert 'AI-Fix' in next(r['full_url'] for r in office if '/6-Mines/' in r['full_url'])
+    assert not albums.fetch('studio', ('花',))
+    assert not validate_photo_url('https://raw.githubusercontent.com/gfriends/gfriends/master/Content/8-GRAPHIS/..%2fpic.jpg','studio')
+
+
+def test_event_pages_keep_identity_evidence_separate_and_skip_staff_objects_and_unrelated_subcats(monkeypatch):
+    title = 'Category:Ann Lee'
+    requested = []
+    def file(i,stem):
+        return {'pageid': i, 'title': 'File:'+stem+'.jpg', 'ns':6, 'imageinfo':[{
+            'width': 800, 'height':1200,'mime':'image/jpeg','size':123,
+            'url':f'https://upload.wikimedia.org/wikipedia/commons/d/d1/P{i}.jpg',
+            'descriptionurl':f'https://commons.wikimedia.org/wiki/File:P{i}.jpg'}]}
+    def claim(q):
+        return {'mainsnak':{'datavalue':{'value':{'id':q}}}}
+    def get(url, *,params):
+        if 'ja.wikipedia' in url:
+            if params['titles'] != 'Ann': return json.dumps({'query':{'pages':[{}]}})
+            return json.dumps({'query':{'pages':[{'pageprops':{'wikibase_item':'Q42'}}]}})
+        if 'wikidata' in url:
+            return json.dumps({'entities': {'Q42':{'claims':{'P31':[claim('Q5')]},
+                'sitelinks':{'commonswiki':{'title':title}}}}})
+        if params['action']=='wbgetentities':
+            return json.dumps({'entities':{f'M{i}':{'statements':{'P180':[claim(q)]}}
+                for i,q in [(1,'Q42'),(2,'Q88'),(6,'Q42'),(8,'Q42')]}})
+        cat = params['gcmtitle']
+        requested.append(cat)
+        if cat == title and 'gcmcontinue' not in params:
+            return json.dumps({'query':{'pages':[
+                file(1,'Lee Ann at 2018'), file(2,'Someone else'),file(3,'Ann Lee event staff'),
+                file(4,'Ann Lee autograph'),file(5,'Festival 2025'),
+                file(9,'Ann Lee and her fan'),file(10,'Bus with Ann Lee'),
+                {'ns':14, 'title':'Category:All convention attendees'},
+                {'ns':14, 'title':'Category:Ann Lee at EXPO'},
+            ]},'continue':{'gcmcontinue':'token','continue':'gcmcontinue||'}})
+        if cat == title:
+            assert params['gcmcontinue'] == 'token'
+            return json.dumps({'query':{'pages':[file(6,'Expo 123'),file(1,'Lee Ann')]}})
+        assert cat == 'Category:Ann Lee at EXPO'
+        return json.dumps({'query':{'pages':[file(8,'IMG 33'),file(7,'Ann Lee portrait')]}})
+    monkeypatch.setattr(albums,'_get',get)
+    rows = albums.fetch('commons', ('Alias1','Alias2','Ann'))
+    assert {r['full_url'].split('/')[-1] for r in rows if not r.get('uncertain')} == {'P1.jpg','P6.jpg','P7.jpg','P8.jpg'}
+    assert [r['full_url'].split('/')[-1] for r in rows if r.get('uncertain')] == ['P5.jpg']
+    assert sorted(requested) == [title,title,'Category:Ann Lee at EXPO']
+
+
+def test_review_thumbnails_are_private_bounded_and_do_not_download_twice(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.responses import Response
+    from fastapi.testclient import TestClient
+    from web.routers import search
+    from PIL import Image
+    from io import BytesIO
+    app = FastAPI()
+    app.include_router(actress.router)
+    calls = []
+    def get(url):
+        calls.append(url)
+        data = BytesIO()
+        Image.new('RGB', (800,1200),'navy').save(data,'PNG')
+        return Response(content=data.getvalue(), media_type='image/png')
+    monkeypatch.setattr(search,'proxy_image',get)
+    url = 'https://fempass.today/wp-content/uploads/2025/01/example.jpg'
+    path = '/api/actresses/portrait/thumbnail'
+    with TestClient(app) as client:
+        assert client.get(path,params={'source':'fempass','url':'https://example.com/test.jpg'}).status_code==400
+        args = {'source':'fempass','url':url}
+        res = client.get(path,params=args)
+        assert res.status_code == 200 and res.headers['content-type'] == 'image/jpeg'
+        assert res.headers['x-portrait'] in ('none','unchecked')
+        assert 'private' in res.headers['cache-control']
+        with Image.open(BytesIO(res.content)) as im:
+            assert im.width <= 400 and im.height == im.width * 1.5
+        assert client.get(path,params=args).content == res.content
+        assert calls == [url]
+
+
+def test_full_photo_page_finishes_while_unneeded_provider_is_still_busy(monkeypatch):
+    # A blocked source must not hold the completed first page or trigger a retry.
+    original = asyncio.to_thread
+    waiting = False
+    cancelled = False
+
+    async def controlled(fn, *args):
+        nonlocal waiting, cancelled
+        if fn is actress.diagnostics.observe and args[0] is albums.fetch:
+            if args[1] == "slow":
+                waiting = True
+                try:
+                    await asyncio.sleep(0.2)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                return [], "timeout"
+            while not waiting:
+                await asyncio.sleep(0)
+            return ([{"source": "mines", "thumb_url": str(i), "full_url": str(i)}
+                     for i in range(13)], None)
+        return await original(fn, *args)
+
+    monkeypatch.setitem(albums.ALBUMS, "official", ("fast", "slow"))
+    monkeypatch.setattr(asyncio, "to_thread", controlled)
+    done = _stream(monkeypatch, album="official", exclude="")[-1]
+    assert done["total"] == 12 and done["has_more"]
+    assert cancelled and "slow" not in done["source_issues"]
+
+
+def test_webp_album_on_android_decodes_in_memory_but_keeps_the_original(monkeypatch, tmp_path):
+    import sys
+    from io import BytesIO
+    from PIL import Image, features
+    from core import actress_photo
+    from web.routers import search
+    from fastapi.responses import Response
+
+    data = b"RIFF\x08\0\0\0WEBPdemo"
+    converted = BytesIO()
+    Image.new("RGB", (180, 270), "teal").save(converted, "JPEG")
+    monkeypatch.setenv("OPENAVER_MOBILE", "1")
+    monkeypatch.setattr(features, "check", lambda codec: False)
+    calls = []
+
+    def jpeg(raw, pixels):
+        calls.append((bytes(raw), pixels))
+        return converted.getvalue()
+
+    bridge = SimpleNamespace(decodeWebpPortrait=jpeg)
+    monkeypatch.setitem(sys.modules, "java", SimpleNamespace(jclass=lambda name: bridge))
+    url = "https://linx.live/_astro/img_b.test_103.webp"
+    monkeypatch.setattr(search, "proxy_image", lambda url: Response(content=data, media_type="image/webp"))
+    monkeypatch.setattr(actress_photo, "GFRIENDS_DIR", tmp_path)
+    monkeypatch.setattr(actress_photo, "bump_showcase_revision", lambda: None)
+    monkeypatch.setattr(actress_photo.requests, "get", lambda *a, **kw: SimpleNamespace(
+        status_code=200, headers={"Content-Type":"image/webp"}, iter_content=lambda _: iter([data]), close=lambda:None))
+    preview = actress.portrait_thumbnail("linx", url)
+    assert preview.status_code == 200
+    assert Image.open(BytesIO(preview.body)).size == (180, 270)
+    assert actress_photo.download_actress_photo("Test", url, "linx")
+    assert (tmp_path / "Test.webp").read_bytes() == data
+    assert actress._validate_uploaded_photo(data) == (None, None, ".webp")
+    assert [pixels for raw, pixels in calls if raw == data] == [20_000_000, 24_000_000, 50_000_000]
+    assert actress._validate_uploaded_photo(converted.getvalue())[2] == ".jpg"
+    assert len(calls) == 3
+    bridge.decodeWebpPortrait = lambda *args: b''
+    assert actress._validate_uploaded_photo(data)[0] == 413
+    bridge.decodeWebpPortrait = lambda *args: b'bad'
+    assert actress._validate_uploaded_photo(data)[0] == 415
+
+
+@pytest.mark.parametrize("retryable", [False, True])
+def test_portrait_previews_retry_only_transient_image_errors(monkeypatch, retryable):
+    from io import BytesIO
+    from PIL import Image
+    from web.routers import search
+    from fastapi.responses import Response
+    from fastapi import HTTPException
+    data = BytesIO()
+    Image.new("RGB", (180, 240), "teal").save(data, "JPEG")
+    attempts = []
+    def proxy(url):
+        attempts.append(url)
+        if len(attempts) == 1:
+            return Response(status_code=404,headers={"X-OA-Transient":"1"} if retryable else {})
+        return Response(content=data.getvalue(), media_type="image/jpeg")
+    monkeypatch.setattr(search, 'proxy_image', proxy)
+    url = f'https://mines-pro.jp/talent_images/fixture-{retryable}.jpg'
+    if retryable:
+        assert actress.portrait_thumbnail("mines", url).status_code == 200
+        assert len(attempts) == 2
+    else:
+        with pytest.raises(HTTPException):
+            actress.portrait_thumbnail("mines", url)
+        assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("code,expected", [(404,False),(403,False),(429,False),(503,True),(502,True)])
+def test_proxy_distinguishes_transient_failures_without_retrying_denials(monkeypatch, code, expected):
+    from web.routers import search
+    from contextlib import nullcontext
+    monkeypatch.setattr(search, "_image_verdict", lambda *a, **kw: SimpleNamespace(allowed=True))
+    monkeypatch.setattr(search, "proxy_kwargs", lambda *a, **kw: {})
+    response = SimpleNamespace(status_code=code, headers={})
+    monkeypatch.setattr(search._ImageProxySession, "get", lambda *a, **kw: nullcontext(response))
+    result = search.proxy_image("https://example.org/a.jpg")
+    assert result.status_code == 404
+    assert (result.headers.get("X-OA-Transient") == "1") is expected

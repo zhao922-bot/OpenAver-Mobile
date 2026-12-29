@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import re
 from pathlib import Path
 
 import requests
@@ -41,6 +43,38 @@ def cover_file_for(number: str) -> Path:
     """
     h = hashlib.sha1(normalize_number(number).encode("utf-8")).hexdigest()
     return get_db_path().parent / "wishlist_cover" / h[:2] / f"{h}.webp"
+
+
+def remove_mobile_cache() -> None:
+    """Retire only the hash-bucketed Android wishlist cache. Never trust DB paths."""
+    if os.environ.get("OPENAVER_MOBILE") != "1":
+        return
+    try:
+        root = get_db_path().parent / "wishlist_cover"
+        if root.is_symlink() or not root.is_dir():
+            return
+        for bucket in root.iterdir():
+            if (not re.fullmatch(r"[0-9a-f]{2}", bucket.name)
+                    or bucket.is_symlink() or not bucket.is_dir()):
+                continue
+            for path in bucket.iterdir():
+                if (path.name.startswith(bucket.name)
+                        and re.fullmatch(r"[0-9a-f]{40}[.]webp", path.name)
+                        and not path.is_symlink() and path.is_file()):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning("Cannot remove a retired wishlist thumbnail")
+            try:
+                bucket.rmdir()  # Fails safely if any unrelated files remain.
+            except OSError:
+                pass
+        try:
+            root.rmdir()
+        except OSError:
+            pass
+    except OSError:
+        logger.warning("Could not finish retiring wishlist thumbnails")
 
 
 def _fetch_image_bytes(url: str, timeout: float = 30) -> bytes | None:

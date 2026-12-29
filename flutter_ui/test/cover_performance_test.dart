@@ -11,6 +11,7 @@ import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/core/models/video_item.dart';
 import 'package:flutter_ui/features/downloads/downloads.dart';
 import 'package:flutter_ui/features/search/search_page.dart';
+import 'package:flutter_ui/features/search/wishlist_cache_migration.dart';
 import 'package:flutter_ui/features/search/search_result_detail_page.dart';
 import 'package:flutter_ui/features/shared/openaver_image.dart';
 import 'package:flutter_ui/features/shared/thumbnail_warmup.dart';
@@ -27,13 +28,13 @@ class _Api extends ApiClient {
       InterceptorsWrapper(
         onRequest: (options, handler) {
           if (options.path == '/api/wishlist' && options.method == 'POST') {
-            saved = options.data['cover'] as String;
+            savedBookmark = Map<String, dynamic>.from(options.data as Map);
           }
           handler.resolve(
             Response(
               requestOptions: options,
               data: options.path == '/api/wishlist' && options.method == 'GET'
-                  ? []
+                  ? wishlist
                   : {'success': true},
             ),
           );
@@ -42,7 +43,8 @@ class _Api extends ApiClient {
     );
   }
 
-  String? saved;
+  Map<String, dynamic>? savedBookmark;
+  final wishlist = <Map<String, dynamic>>[];
   List<String> covers = [_cover];
 
   @override
@@ -192,6 +194,75 @@ void main() {
     });
   });
 
+  test(
+    'retired bookmark cache migration only targets local wishlist requests',
+    () {
+      const url = 'http://127.0.0.1:9044/api/wishlist/cover?number=QA-3';
+      bool targeted(String path, {String? key, String file = 'thumb.webp'}) =>
+          isWishlistCacheEntry(
+            CacheObject(
+              path,
+              key: key,
+              relativePath: file,
+              validTill: DateTime(2026),
+            ),
+          );
+      expect(targeted(url), isTrue);
+      expect(
+        targeted('http://127.0.0.1:8899/api/wishlist/cover?number=QA-4'),
+        isTrue,
+      );
+      expect(
+        targeted('http://127.0.0.1:8899/api/gallery/thumb?number=QA-4'),
+        isFalse,
+      );
+      expect(
+        targeted(
+          'http://127.0.0.1:8899/api/proxy-image?url=${Uri.encodeComponent(url)}',
+        ),
+        isFalse,
+      );
+      expect(
+        targeted('https://example.test/api/wishlist/cover?number=QA-3'),
+        isFalse,
+      );
+      expect(targeted(url, key: 'library'), isFalse);
+      expect(targeted(url, file: '../poster.webp'), isFalse);
+    },
+  );
+
+  testWidgets('wishlist skips old covers and leaves no icon or empty column', (
+    tester,
+  ) async {
+    api.wishlist.addAll([
+      {
+        'number': 'LOCAL-900',
+        'title': 'Plain title',
+        'cover_path': '/cache/file.webp',
+      },
+      {'number': 'LOCAL-901', 'title': 'Long title ' * 16, 'cover': _cover},
+    ]);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [apiClientProvider.overrideWithValue(api)],
+        child: const MaterialApp(home: SearchPage()),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byIcon(Icons.bookmark_border_rounded));
+    await tester.pumpAndSettle();
+    for (final number in ['LOCAL-900', 'LOCAL-901']) {
+      final row = tester.widget<ListTile>(
+        find.ancestor(of: find.text(number), matching: find.byType(ListTile)),
+      );
+      expect(row.leading, isNull);
+      expect(row.onTap, isNotNull);
+    }
+    expect(find.byIcon(Icons.delete_outline_rounded), findsNWidgets(2));
+    expect(files.requests, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('only a plain DMM pics_dig URL may be resized', (tester) async {
     tester.view.physicalSize = const Size(850, 2000);
     tester.view.devicePixelRatio = 1;
@@ -215,7 +286,7 @@ void main() {
   });
 
   testWidgets(
-    'results request only the resized DMM image through the local proxy, while bookmarks and gallery keep the original',
+    'results use resized covers, the gallery keeps the original and bookmarks skip images',
     (tester) async {
       tester.view.physicalSize = const Size(430, 960);
       tester.view.devicePixelRatio = 1;
@@ -236,7 +307,9 @@ void main() {
       );
       await tester.tap(find.byIcon(Icons.bookmark_add_outlined));
       await tester.pumpAndSettle();
-      expect(api.saved, _cover);
+      expect(api.savedBookmark?['number'], 'TEST-0');
+      expect(api.savedBookmark, isNot(contains('cover')));
+      expect(api.savedBookmark, isNot(contains('preview_cover_url')));
       final detail = tester.widget<SearchResultDetailPage>(
         find.byType(SearchResultDetailPage),
       );

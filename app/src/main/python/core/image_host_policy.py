@@ -41,7 +41,22 @@ class ImageHost:
 
 # The picker accepts image paths only, never an arbitrary URL from a profile.
 _ALBUM_UPLOAD = r"/wp-content/uploads/\d{4}/\d{2}/[^/]+"
+# Archive folders represent photo studios and official agency/label catalogs.
+# Skip unsourced uploads and unrelated collections.
+PORTRAIT_FOLDERS = {
+    "studio": ("8-GRAPHIS", "8-Digigra", "3-Lovepop", "2-Juicy-Honey"),
+    "agency": ("6-Tpowers", "6-Mines", "6-Capsule", "8-Bambi", "8-Cmore", "9-Eightman",
+               "3-Arrows", "3-Allpro", "y-Attractive", "7-S1", "7-Moodyz", "7-Madonna",
+               "4-Kawaii", "8-Ideapocket", "8-Honnaka", "1-FALENO", "2-Dahlia", "v-Prestige"),
+}
 ALBUM_PATHS = {
+    **{source: (("raw.githubusercontent.com",),
+                r"/gfriends/gfriends/master/Content/(?:" + "|".join(folders) + r")/[^/]+")
+       for source, folders in PORTRAIT_FOLDERS.items()},
+    "mines": (("mines-pro.jp",), r"/talent_images/[^/]+"),
+    "light": (("lightpro.jp",), r"/img/talent/[\w-]+"),
+    "linx": (("linx.live",), r"/_astro/img_b[.][A-Za-z0-9_-]+"),
+    "so": (("so-agent.jp",), r"/model/[\w-]+/img[0-9]+"),
     "commons": (("upload.wikimedia.org", "thumb.wikimedia.org"),
                 r"/wikipedia/commons/(?:thumb/)?[0-9a-f]/[0-9a-f]{2}/[^/]+(?:/\d+px-[^/]+)?"),
     "fempass": (("fempass.today",), _ALBUM_UPLOAD),

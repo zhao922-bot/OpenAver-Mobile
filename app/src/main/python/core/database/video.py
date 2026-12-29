@@ -89,6 +89,7 @@ class Video:
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     nfo_user_tags_mtime: Optional[float] = None
+    cast_source: str = ""
 
     @classmethod
     def from_video_info(cls, info) -> 'Video':
@@ -115,6 +116,7 @@ class Video:
             title=info.title,
             original_title=info.originaltitle,
             actresses=actresses,
+            cast_source=getattr(info, 'cast_source', '') if actresses else '',
             maker=info.maker,
             director=info.director or '',
             series=info.series or None,
@@ -175,6 +177,8 @@ class Video:
         for field_name in ('actresses', 'tags'):
             if not getattr(self, field_name) and getattr(existing, field_name):
                 setattr(self, field_name, list(getattr(existing, field_name)))
+                if field_name == 'actresses':
+                    self.cast_source = existing.cast_source
 
         if self.duration is None and existing.duration is not None:
             self.duration = existing.duration
@@ -205,6 +209,8 @@ class Video:
             existing_value = list(getattr(existing, field_name))
             if existing_value:
                 setattr(self, field_name, existing_value)
+                if field_name == 'actresses':
+                    self.cast_source = existing.cast_source
 
         if existing.duration is not None:
             self.duration = existing.duration
@@ -254,6 +260,15 @@ _VIDEO_FIELD_NAMES = frozenset(f.name for f in fields(Video))
 #   若 cover_path 不同（用戶換封面 / NFO・sidecar 選了不同封面）→ 重置為未偵測
 #   （auto_focal='' + focal_attempted_at=NULL），否則舊封面的 stale 焦點結果會讓新
 #   封面永遠不被 get_empty_focal_candidates 重新排入偵測，除非手動 force-detect。
+_KEEP_CAST = ("actresses = CASE WHEN videos.cast_original IS NOT NULL "
+              "THEN videos.actresses ELSE excluded.actresses END")
+# A scan of unchanged names should retain the first known source, including
+# when OpenAver wrote the NFO. A manual edit keeps the original for undo.
+_KEEP_CAST_SOURCE = (
+    "cast_source = CASE WHEN videos.cast_original IS NOT NULL "
+    "OR (videos.actresses IS excluded.actresses AND COALESCE(videos.cast_source, '') <> '') "
+    "THEN videos.cast_source ELSE excluded.cast_source END"
+)
 _FOCAL_PRESERVE = frozenset({'auto_focal', 'crop_mode', 'focal_attempted_at'})
 
 # ON CONFLICT DO UPDATE 用的條件式 CASE 片段（cover_path 相同才保留舊值，否則重置）。
@@ -431,6 +446,10 @@ class VideoRepository:
             for col in columns:
                 if col == 'path':
                     continue
+                elif col == 'actresses':
+                    update_parts.append(_KEEP_CAST)
+                elif col == 'cast_source':
+                    update_parts.append(_KEEP_CAST_SOURCE)
                 elif col in _FOCAL_PRESERVE:
                     if col == 'crop_mode':
                         # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
@@ -609,6 +628,17 @@ class VideoRepository:
                 for col, val in video_dict.items():
                     if col == 'user_tags':
                         continue  # handled separately
+                    elif col == 'actresses':
+                        set_parts.append('actresses = CASE WHEN cast_original IS NULL THEN ? ELSE actresses END')
+                        set_values.append(val)
+                        continue
+                    elif col == 'cast_source':
+                        set_parts.append(
+                            "cast_source = CASE WHEN cast_original IS NOT NULL "
+                            "OR (actresses IS ? AND COALESCE(cast_source, '') <> '') "
+                            "THEN cast_source ELSE ? END")
+                        set_values.extend([video_dict['actresses'], val])
+                        continue
                     elif col == 'crop_mode':
                         if cover_unchanged:
                             continue  # 裁切模式偏好與封面無關，同封面一律保留 DB 既有值（CD-98a-6）
@@ -742,6 +772,10 @@ class VideoRepository:
             for col in columns:
                 if col == 'path':
                     continue
+                elif col == 'actresses':
+                    update_parts.append(_KEEP_CAST)
+                elif col == 'cast_source':
+                    update_parts.append(_KEEP_CAST_SOURCE)
                 elif col in _FOCAL_PRESERVE:
                     update_parts.append(f"{col} = excluded.{col}")
                 elif col == 'created_at':
@@ -1048,6 +1082,10 @@ class VideoRepository:
                 for col in columns:
                     if col == 'path':
                         continue
+                    elif col == 'actresses':
+                        update_parts.append(_KEEP_CAST)
+                    elif col == 'cast_source':
+                        update_parts.append(_KEEP_CAST_SOURCE)
                     elif col in _FOCAL_PRESERVE:
                         if col == 'crop_mode':
                             # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）

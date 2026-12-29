@@ -78,6 +78,11 @@ def _get_lib():
                 ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
             ]
             loaded.openaver_focal_detect_timed.restype = ctypes.c_int
+            if hasattr(loaded, 'openaver_portrait_count'):
+                loaded.openaver_portrait_count.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
+                ]
+                loaded.openaver_portrait_count.restype = ctypes.c_int
             if hasattr(loaded, 'openaver_focal_detect_timed_ratio'):
                 loaded.openaver_focal_detect_timed_ratio.argtypes = [
                     ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -181,6 +186,18 @@ def _native_detect_focal(img, timeout_ms=0):
     """Return the native focal centroid for an already-resized RGB image."""
     focal, _status = _native_detect_focal_status(img, timeout_ms)
     return focal
+
+
+def check_portrait(thumb):
+    """Count plausible faces on-device. This never compares identities."""
+    try:
+        if thumb.mode != "RGB":
+            thumb = thumb.convert("RGB")
+        count = _get_lib().openaver_portrait_count(
+            thumb.tobytes(), thumb.width, thumb.height, os.fsencode(_cascade_path()))
+    except (AttributeError, OSError):
+        return "unchecked"
+    return {0: "none", 1: "single", 2: "multiple"}.get(count, "unchecked")
 
 
 def native_focal_status():
@@ -423,7 +440,22 @@ def detect_focal_with_status(fs_path, ratio, work_width=MAX_IMAGE_WIDTH,
     """Return (focal, status) where status is found/no_face/timeout/failed."""
     try:
         with ExitStack() as stack:
-            img = stack.enter_context(Image.open(fs_path))
+            try:
+                img = stack.enter_context(Image.open(fs_path))
+            except Image.UnidentifiedImageError:
+                if (os.environ.get("OPENAVER_MOBILE") != "1" or
+                        not str(fs_path).lower().endswith(".webp")):
+                    raise
+                from io import BytesIO
+                from core.portrait_codec import decoded_webp
+                with open(fs_path, "rb") as src:
+                    data = src.read(10 * 1024 * 1024 + 1)
+                if len(data) > 10 * 1024 * 1024:
+                    raise
+                working = decoded_webp(data, 50_000_000)
+                if not working:
+                    raise
+                img = stack.enter_context(Image.open(BytesIO(working)))
             w, h = img.size
             if w > work_width:
                 nh = max(1, int(round(work_width * h / w)))

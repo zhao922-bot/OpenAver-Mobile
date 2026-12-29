@@ -15,6 +15,7 @@ import 'features/insights/insights_page.dart';
 import 'features/player/builtin_player_page.dart';
 import 'features/scanner/scanner_page.dart';
 import 'features/search/search_page.dart';
+import 'features/search/wishlist_cache_migration.dart';
 import 'features/settings/ai_backfill_bar.dart';
 import 'features/settings/settings_page.dart';
 import 'features/showcase/showcase_page.dart';
@@ -28,6 +29,9 @@ void main() {
   }
   MediaKit.ensureInitialized();
   runApp(const ProviderScope(child: OpenAverApp()));
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(retireWishlistImages());
+  });
 }
 
 class OpenAverApp extends ConsumerStatefulWidget {

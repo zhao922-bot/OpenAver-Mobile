@@ -20,7 +20,9 @@ import re
 import uuid
 from datetime import datetime
 from io import BytesIO
-from typing import Optional, List
+from typing import Literal, Optional, List
+from functools import lru_cache
+from threading import BoundedSemaphore, Lock
 from urllib.parse import quote
 
 from anyio import CancelScope
@@ -88,6 +90,7 @@ def _actress_text(key: str, locale: str | None = None, **params) -> str:
 
 class FavoriteRequest(BaseModel):
     name: str
+    tier: Literal["gold", "silver", "bronze"] | None = None
     makers: Optional[List[str]] = None
 
 
@@ -123,6 +126,16 @@ class LibraryActressItem(BaseModel):
     video_count: int
     is_favorite: bool
     photo_url: str = ""
+    grade: int = 0
+    age: Optional[int] = None
+    height: str = ""
+    cup: str = ""
+    bust: Optional[int] = None
+    waist: Optional[int] = None
+    hip: Optional[int] = None
+    latest_added_at: str = ""
+    auto_focal: str = ""
+    crop_mode: str = "auto"
 
 
 class LibraryActressesResponse(BaseModel):
@@ -333,6 +346,14 @@ def add_favorite(req: FavoriteRequest):
     init_db()
     repo = ActressRepository()
 
+    if req.tier:
+        try:
+            added = cards.star_library(name, req.tier)
+        except cards.CardError as exc:
+            return JSONResponse(status_code=exc.status, content={"error": exc.code})
+        if added is not None:
+            return JSONResponse(content=added)
+
     # 1. 已收藏檢查 → 409
     if repo.exists(name):
         existing = repo.get_by_name(name)
@@ -377,7 +398,8 @@ def add_favorite(req: FavoriteRequest):
     local_crop_ok = False
     crop_attempted = False
     if profile is None:
-        result = get_actress_profile(name, makers=resolved_makers)
+        result = (get_actress_profile(name, makers=resolved_makers, wait_for_text=True)
+                  if req.tier else get_actress_profile(name, makers=resolved_makers))
         source_issues = getattr(result, 'source_issues', None) or {}
         if result.data is None and (saved.get('text') or keep_photo or local.get('values')):
             profile = saved or {"name": name, "text": {}, "primary_text_source": "local"}
@@ -421,7 +443,7 @@ def add_favorite(req: FavoriteRequest):
     text = profile.get("text") or {}
 
     actress = Actress(
-        name=profile.get("name") or name,
+        name=name if req.tier else profile.get("name") or name,
         name_en=profile.get("name_en") or text.get("name_en"),
         birth=text.get("birth"),
         height=text.get("height"),
@@ -431,7 +453,7 @@ def add_favorite(req: FavoriteRequest):
         hip=_safe_int(text.get("hip")),
         hometown=text.get("hometown"),
         hobby=text.get("hobby"),
-        aliases=_flatten_aliases(text.get("aliases")),
+        aliases=[] if req.tier else _flatten_aliases(text.get("aliases")),
         agency=text.get("agency"),
         debut_work=text.get("debut_work"),
         tags=text.get("tags") or [],
@@ -445,7 +467,12 @@ def add_favorite(req: FavoriteRequest):
     )
 
     # DB save（ON CONFLICT DO UPDATE）
-    repo.save(actress)
+    if req.tier:
+        repo.save(actress, tier=req.tier)
+        # The user selected a favorite grade, not a new primary name or alias group.
+        cards.cache_profile(name, _profile_subset(profile), fill_favorite=True)
+    else:
+        repo.save(actress)
     actress = repo.get_by_name(actress.name) or actress  # re-read for created_at
     logger.info("[actress] 收藏女優：%s", actress.name)
 
@@ -455,9 +482,10 @@ def add_favorite(req: FavoriteRequest):
     sync_result = {"primary_name": actress.name}
     try:
         alias_repo = AliasRepository()
-        sync_result = alias_repo.sync_from_favorite(
-            actress.name, actress.aliases or []
-        )
+        if not req.tier:
+            sync_result = alias_repo.sync_from_favorite(
+                actress.name, actress.aliases or []
+            )
         skipped_aliases = sync_result.get("skipped_aliases", [])
         if skipped_aliases:
             logger.warning("[actress] alias sync skipped: %s", skipped_aliases)
@@ -808,11 +836,23 @@ def list_library_actresses() -> LibraryActressesResponse:
         photos = set()
     for group in groups:
         name = group['primary_name']
-        fallback = extras.get(name, {}).get('photo') or name
+        local = extras.get(name, {})
+        profile = profiles.get(name, {})
+        values = {**profile.get('text', {}), **local.get('values', {})}
+        # Never issue an online request or a per-person query to sort a wall.
+        # Explicitly cleared fields must win over a stale cached value as well.
+        group.update(
+            grade=local.get('grade', 1) if group.get('is_favorite') else 0,
+            age=_compute_age(values.get('birth')), height=str(values.get('height') or ''),
+            cup=str(values.get('cup') or ''), bust=_safe_int(values.get('bust')),
+            waist=_safe_int(values.get('waist')), hip=_safe_int(values.get('hip')),
+            auto_focal=local.get('auto_focal') or '', crop_mode=local.get('crop_mode') or 'auto',
+        )
+        fallback = local.get('photo') or name
         if sanitize_filename(name) in photos or sanitize_filename(fallback) in photos:
             group['photo_url'] = '/api/actresses/photo/' + quote(name, safe='')
-        elif profiles.get(name):
-            group['photo_url'] = _proxy_portrait(profiles[name])
+        elif profile.get('photo_url'):
+            group['photo_url'] = _proxy_portrait(profile['photo_url'])
         elif group.get('sample_cover'):
             group['photo_url'] = _local_crop_path(group['sample_cover'])
     return LibraryActressesResponse(success=True, actresses=groups, total=len(groups))
@@ -950,6 +990,52 @@ class _CandidateStream(StreamingResponse):
                 await self.body_iterator.aclose()
 
 
+_thumbnail_slots = BoundedSemaphore(3)
+
+
+@lru_cache(maxsize=96)
+def _portrait_thumbnail(url, epoch):
+    from PIL import ImageOps
+    from core.focal.detector import check_portrait
+    from web.routers.search import proxy_image
+
+    # Use the same public-target checks and byte limits as a normal preview.
+    from core.portrait_codec import PortraitTooLarge, decoded_webp
+    response = proxy_image(url)
+    if response.headers.get("X-OA-Transient") == "1":
+        # A single retry only for transient transport / upstream failures.
+        response = proxy_image(url)
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail="image_unavailable")
+    try:
+        working = decoded_webp(response.body, 20_000_000)
+    except PortraitTooLarge:
+        raise HTTPException(413, detail="image_too_large") from None
+    with Image.open(BytesIO(working or response.body)) as im:
+        if im.width * im.height > 20_000_000:
+            raise HTTPException(413, detail="image_too_large")
+        im.thumbnail((360, 540), reducing_gap=2)
+        thumb = ImageOps.exif_transpose(im).convert("RGB")
+        result = check_portrait(thumb)
+        data = BytesIO()
+        thumb.save(data, "JPEG", quality=84)
+        return data.getvalue(), result
+
+
+@router.get("/portrait/thumbnail")
+def portrait_thumbnail(source: str, url: str):
+    import time
+    if source not in ALBUM_PATHS or not validate_photo_url(url, source):
+        raise HTTPException(400, detail="invalid_portrait")
+    with _thumbnail_slots:
+        try:
+            data, result = _portrait_thumbnail(url, int(time.monotonic() // 1800))
+        except (OSError, ValueError, Image.DecompressionBombError):
+            raise HTTPException(422, detail="unreadable_image") from None
+    return Response(content=data, media_type="image/jpeg",
+                    headers={"X-Portrait": result, "Cache-Control": "private, max-age=1800"})
+
+
 @router.get("/{name}/photo-candidates")
 async def list_photo_candidates(
     name: str,
@@ -976,7 +1062,7 @@ async def list_photo_candidates(
     if article and (album != "life" or not re.fullmatch(r"[0-9]{1,9}", article)):
         return JSONResponse({"error": "invalid_article"}, status_code=400)
     limit = 12 if album else 6
-    _, actress = await asyncio.to_thread(_load_actress, name)
+    repository, actress = await asyncio.to_thread(_load_actress, name)
     if actress is None:
         return JSONResponse(
             status_code=404,
@@ -998,7 +1084,8 @@ async def list_photo_candidates(
         # 逐位一致」的回歸底線。正常情境（請求名＝主名）下與 spec §4.2「主名固定
         # 第一」等價。其餘名字用 sorted() 保穩定序（resolve() 回傳的是無序 set）。
         resolved = AliasRepository().resolve(n)  # set；miss → {n}
-        return [n] + sorted(resolved - {n})
+        linked = cards.cached_profile(n).get('lookup_names', []) if repository is not None else []
+        return list(dict.fromkeys([n, *linked, *sorted(resolved - {n})]))
 
     if not isinstance(attempt, int) or attempt == 0 or album not in ("", "mixed"):
         # names[0] 恆為請求 name（見上方 CD-2 註解），attempt=0 不需要 resolve()
@@ -1062,6 +1149,11 @@ async def list_photo_candidates(
                         seen.add(cid)
                         yield _event(row)
                         total += 1
+                if total == limit and pending:
+                    # The next request uses exclude IDs. An unfinished source can
+                    # supply the next page without delaying this one or retrying.
+                    more = True
+                    break
         finally:
             for task in pending:
                 task.cancel()
@@ -1069,8 +1161,11 @@ async def list_photo_candidates(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
         if album == "life":
-            issues = {"fempass": diagnostics.reason(issues.values())} if issues and not total and (article or not exclude_ids) else {}
-        elif total or exclude_ids:
+            magazine = [reason for key, reason in issues.items() if key != 'studio']
+            issues = {'studio': issues['studio']} if 'studio' in issues else {}
+            if magazine:
+                issues['fempass'] = diagnostics.reason(magazine)
+        if total or exclude_ids:
             issues = {k: v for k, v in issues.items() if v not in ("not_found", "no_photo")}
         data = json.dumps({"total": total, "source_issues": issues, "has_more": more})
         yield f"event: done\ndata: {data}\n\n"
@@ -1788,12 +1883,16 @@ def _validate_uploaded_photo(data: bytes):
         (status, error_msg, ext) — 驗證失敗時 status/error_msg 非 None、ext 為 None；
         成功時 status/error_msg 為 None、ext 為 PIL 驗出的真實格式副檔名。
     """
+    from core.portrait_codec import PortraitTooLarge, decoded_webp
     try:
-        img = Image.open(BytesIO(data))
+        working = decoded_webp(data, _UPLOAD_MAX_PIXELS)
+        img = Image.open(BytesIO(working or data))
         w, h = img.size  # header-only，不解碼像素
         if w * h > _UPLOAD_MAX_PIXELS:
             return 413, _UPLOAD_ERR_TOO_LARGE, None
         img.verify()
+    except PortraitTooLarge:
+        return 413, _UPLOAD_ERR_TOO_LARGE, None
     except Exception:
         # 細節必須進 log（DoD⑨）。不可靜默吞——v0.11.12 的 javdb 事故就是
         # `except ImportError` 靜默吞掉真實失敗、零 log，事後「排查最貴的成本
@@ -1802,7 +1901,7 @@ def _validate_uploaded_photo(data: bytes):
         logger.warning("[actress] upload 圖片驗證失敗（回 415）", exc_info=True)
         return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
 
-    ext = _UPLOAD_FORMAT_TO_EXT.get(img.format)
+    ext = _UPLOAD_FORMAT_TO_EXT.get("WEBP" if working else img.format)
     if ext is None:
         return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
     return None, None, ext
@@ -2124,6 +2223,9 @@ def _profile_subset(profile: dict) -> dict:
         if isinstance(values, list):
             fields[key] = [v for v in _flatten_aliases(values) if isinstance(v, str) and 0 < len(v) <= 180][:120]
     clean = {}
+    linked = profile.get('lookup_names')
+    if isinstance(linked, list):
+        clean['lookup_names'] = [n for n in linked if isinstance(n, str) and 0 < len(n) <= 80][:5]
     if any(fields.values()):
         clean.update(text=fields, primary_text_source=profile.get('primary_text_source'))
     url, source = profile.get('photo_url'), profile.get('photo_source')
@@ -2140,11 +2242,10 @@ def _profile_details(name: str):
     alias_repo = AliasRepository()
     names = alias_repo.resolve(name)
     video_count = _count_logical_actress_videos(names)
-    profile = {}
+    profile = cards.cached_profile(name)
     if not favorite:
         if not video_count and not local.get('managed'):
             return None
-        profile = cards.cached_profile(name)
         text = profile.get('text', {})
         values = {**text, **local.get('values', {})}
         actress = Actress(
@@ -2162,10 +2263,15 @@ def _profile_details(name: str):
         actress, video_count, recent_score=_safe_recent_score(name, repo, alias_repo) if favorite else 0,
         local=local, favorite=favorite,
     )
+    result['confirmed_aliases'] = sorted(names - {name})
+    result['suggested_aliases'] = list(dict.fromkeys(
+        n for n in [*profile.get('lookup_names', []), *profile.get('text', {}).get('aliases', [])]
+        if n not in names and n != name))
     if not result.get('photo_url') and profile.get('photo_url'):
         result['photo_url'] = _proxy_portrait(profile['photo_url'])
-    return {'actress': result, 'is_favorite': favorite, 'no_text': profile.get('no_text', False),
-            'lookup_needed': not favorite and cards.profile_due(profile)}
+    enrich = not favorite or bool(local.get('pending_profile'))
+    return {'actress': result, 'is_favorite': favorite, 'no_text': enrich and profile.get('no_text', False),
+            'lookup_needed': enrich and cards.profile_due(profile)}
 
 
 @router.get("/{name}")
@@ -2178,6 +2284,11 @@ def get_actress(name: str):
     return JSONResponse(content=details)
 
 
+@lru_cache(maxsize=128)
+def _profile_lock(name):
+    return Lock()
+
+
 @router.post("/{name}/profile-lookup")
 def lookup_library_actress(name: str, refresh: bool = False):
     """Enrich only the opened library card, without adding a favorite or changing aliases."""
@@ -2186,20 +2297,24 @@ def lookup_library_actress(name: str, refresh: bool = False):
         return JSONResponse(status_code=404, content={"error": "not_found"})
     issues = {}
     no_text = False
-    if not ActressRepository().exists(name):
-        try:
-            result = get_actress_profile(name, wait_for_text=True, refresh=refresh)
-            issues = getattr(result, 'source_issues', None) or {}
-            clean = _profile_subset(result.data or {})
-        except Exception:
-            logger.warning("[actress] profile lookup failed", exc_info=False)
-            clean, issues = {}, {'profile': 'error'}
-        no_text = not clean.get('text')
-        cards.cache_profile(name, clean)
+    with _profile_lock(name):
+        # The detail and wall can ask for the same person concurrently.
+        # Recheck after the other lookup committed, not before waiting.
+        can_fill = not ActressRepository().exists(name) or cards.extras(name).get('pending_profile')
+        if refresh or (can_fill and cards.profile_due(cards.cached_profile(name))):
+            try:
+                result = get_actress_profile(name, wait_for_text=True, refresh=refresh)
+                issues = getattr(result, 'source_issues', None) or {}
+                clean = _profile_subset(result.data or {})
+            except Exception:
+                logger.warning("[actress] profile lookup failed", exc_info=False)
+                clean, issues = {}, {'profile': 'error'}
+            no_text = not cards.has_profile_text(clean)
+            cards.cache_profile(name, clean, fill_favorite=refresh)
     details = _profile_details(name)
     if details is None:
         return JSONResponse(status_code=404, content={"error": "not_found"})
-    return JSONResponse(content={**details, 'source_issues': issues, 'no_text': no_text})
+    return JSONResponse(content={**details, 'source_issues': issues, 'no_text': no_text or details['no_text']})
 
 
 # ---------------------------------------------------------------------------

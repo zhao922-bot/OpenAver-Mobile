@@ -12,6 +12,7 @@ from threading import Event
 from typing import List, NamedTuple, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
+from core.cast_source import credit_source
 from core.config import STEM_IMAGE_MODES
 from core.cover_attributes import effective_tags
 from core.cover_layout import resolve_cover_target, same_target_verdict
@@ -818,6 +819,8 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
                 if root is not None:
                     meta = _nfo_to_meta(root, number, nfo_title_format)
                     source_used = "nfo"
+                    if meta.get("actresses"):
+                        meta["_cast_source"] = "nfo"
 
         # CD-145a-15：判定 title 是不是掃描時塞進來的佔位值（判定式本體見
         # _is_filename_placeholder_title）。清空成 '' 才能讓 _missing_fields()
@@ -970,6 +973,8 @@ def enrich_single(  # ranker-invalidate-ok: (no literal SQL here; corpus writes 
             except OSError as e:
                 logger.warning("nfo_mtime stat 失敗 (%s): %s", number, e)
                 nfo_mtime = None
+            if meta.get("actresses") and (mode == "refresh_full" or "actresses" in fields_filled):
+                meta["_cast_source"] = credit_source("scrape", source_used)
             # db-ns-ok: fs_path_for_db passed through to _db_upsert's internal primitive sink
             _db_upsert(
                 repo, number, fs_path_for_db, meta, local_cover_path=local_cover,
@@ -1103,6 +1108,7 @@ def _db_upsert(
         title=meta.get("title", ""),
         original_title=meta.get("original_title", ""),
         actresses=meta.get("actresses", []),
+        cast_source=meta.get("_cast_source", ""),
         maker=meta.get("maker", ""),
         director=meta.get("director", ""),
         series=meta.get("series") or None,

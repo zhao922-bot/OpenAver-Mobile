@@ -46,7 +46,7 @@ from core.organizer import generate_nfo
 from core.title_writeback import apply_title_writeback
 from core.focal import device_state, format_focal, parse_focal
 from core.focal.subprocess_runner import run_detection
-from core import thumbnail_cache, mobile_media, mobile_works
+from core import thumbnail_cache, mobile_media, mobile_works, mobile_actor_cards, mobile_cast
 from core.multipart_group import VideoGroup, group_rows, part_token, resolve_group
 from core.i18n import get_config_locale, t as i18n_t
 
@@ -292,7 +292,8 @@ def _browse_csv_values(values):
     return [value for part in ','.join(values or []).split(',') if (value := part.strip())]
 
 
-def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=()) -> bool:
+def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool, hidden=(),
+                            alias_hits=()) -> bool:
     if favorites_only and (video.user_rating or 0) <= 0:
         return False
     if not (tag or keyword):
@@ -302,6 +303,8 @@ def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool,
         return False
     if not keyword:
         return True
+    if alias_hits and any(n in alias_hits for n in video.actresses or []):
+        return True
     fields = (
         video.number, video.title, video.maker, video.director, video.series, video.label,
         *_browse_csv_values(video.actresses), *tags,
@@ -310,7 +313,7 @@ def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool,
 
 
 def _sort_groups(groups, sort: str, order: str, *,
-                 random_seed: Optional[int] = None, filtered: bool = False):
+                 random_seed: Optional[int] = None, filtered: bool = False, aliases=None):
     """Sort before slicing so server pages have stable global order."""
     if sort == 'random':
         shuffled = list(groups)
@@ -319,11 +322,12 @@ def _sort_groups(groups, sort: str, order: str, *,
 
     def key(group):
         value = _group_sort_key(group, sort)
+        if sort == 'actor' and (filtered or aliases):
+            raw = _browse_csv_values(group.members[0].actresses)
+            value = ','.join(mobile_cast.display(raw, aliases) if aliases else raw)
         if not filtered:
             return value
         # Filtered mobile lists previously sorted their decoded display fields.
-        if sort == 'actor':
-            value = ','.join(_browse_csv_values(group.members[0].actresses))
         if sort in {'actor', 'title', 'num', 'maker'}:
             value = _browse_lower(value)
         if sort == 'mdate':
@@ -342,11 +346,14 @@ def _work_rating(work):
     return strongest_rating(getattr(g.members[0], 'user_rating', 0) for g in (work.lead, *work.others))
 
 
-def _mobile_card(work, facts, mappings, thumbs, locale, hidden=()):
+def _mobile_card(work, facts, mappings, thumbs, locale, hidden=(), aliases=None):
     rating = _work_rating(work)
 
     def version(group):
         data = _serialize_group(group, mappings, thumbs, locale, hidden)
+        if aliases:
+            names = _browse_csv_values(group.members[0].actresses)
+            data['actresses'] = ','.join(mobile_cast.display(names, aliases))
         data['user_rating'] = rating
         data['media'] = mobile_works.media_for(group, facts)
         return data
@@ -561,7 +568,10 @@ def get_videos(
             db_fingerprint=db_fingerprint,
         )
 
+        aliases = mobile_actor_cards.display_names(db_path) if mobile_view else {}
         if mobile_view:
+            matching = {shown for name, shown in aliases.items() if keyword and keyword in _browse_lower(name)}
+            alias_hits = {name for name, shown in aliases.items() if shown in matching}
             index = mobile_media.library_index(db_path)
             index.register((v for group in groups for v in mobile_works.playable(group)),
                            config, partial=bool(actress_names),
@@ -569,7 +579,7 @@ def get_videos(
             facts = index.snapshot()
             groups = mobile_works.group_works(
                 groups, facts, index.choices(), quality=quality,
-                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden))
+                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
                 if keyword or browse_tag else None,
             )
             if favorites_only or favorite_tier:
@@ -588,7 +598,7 @@ def get_videos(
                     bucket = by_grade[rating]
                     if use_pagination and requested_sort != 'random':
                         bucket = _sort_groups(bucket, requested_sort, requested_order,
-                                              filtered=bool(keyword or browse_tag))
+                                              filtered=bool(keyword or browse_tag), aliases=aliases)
                     groups.extend(bucket)
         elif has_browse_filters:
             groups = [
@@ -603,7 +613,7 @@ def get_videos(
             if not (mobile_view and (favorites_only or favorite_tier)):
                 groups = _sort_groups(
                     groups, requested_sort, requested_order,
-                    random_seed=random_seed, filtered=has_browse_filters,
+                    random_seed=random_seed, filtered=has_browse_filters, aliases=aliases,
                 )
             if mobile_view and anchor_path:
                 anchor_index = next((i for i, w in enumerate(groups)
@@ -638,7 +648,7 @@ def get_videos(
             }, headers={"Cache-Control": "no-store"})
 
         videos_json = [
-            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden) if mobile_view
+            _mobile_card(g, facts, path_mappings, thumb_enabled, locale, hidden, aliases) if mobile_view
             else _serialize_group(g, path_mappings, thumb_enabled, locale, hidden)
             for g in groups
         ]
@@ -823,8 +833,34 @@ def _mobile_for_path(db_path, path, config, locale):
         for edition in editions:
             if any(member.path == path for member in edition.members):
                 chosen = mobile_works.Work(edition, [g for g in editions if g is not edition])
-                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False), locale, hidden_tags(db_path))
+                return _mobile_card(chosen, facts, mappings, config.get('thumbnail_cache_enabled', False),
+                                    locale, hidden_tags(db_path), mobile_actor_cards.display_names(db_path))
     return None
+
+
+def _video_cast(path, change=None):
+    db_path = get_db_path()
+    if db_path.is_file():
+        config = load_config()
+        card = _mobile_for_path(db_path, path, config, _showcase_locale(config))
+        if card and card['path'] == path:
+            # Re-resolve the edition on every change. Client input never supplies extra paths.
+            paths = list(dict.fromkeys([path, *card['part_paths']]))
+            try:
+                return mobile_cast.cast(db_path, paths, change)
+            except mobile_actor_cards.CardError as exc:
+                return JSONResponse(dict(success=False, code=exc.code), status_code=exc.status)
+    return JSONResponse(dict(success=False, code='missing'), status_code=404)
+
+
+@router.get('/video/cast')
+def video_cast(path: str):
+    return _video_cast(path)
+
+
+@router.post('/video/cast')
+def edit_video_cast(request: mobile_cast.CastEdit):
+    return _video_cast(request.path, request)
 
 
 def _confirmed_edition(db_path, path, expected):

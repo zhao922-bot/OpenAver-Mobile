@@ -4,6 +4,7 @@ web.routers.wishlist — 書籤路由（TASK-140-T4）。
 六個端點連接 WishlistRepository、wishlist_cover_cache 與 VideoRepository。
 一律使用同步 def，FastAPI 自動交由 threadpool 處理。
 """
+import os
 from typing import List, Optional
 
 from fastapi import APIRouter, Query
@@ -66,6 +67,8 @@ def add_wishlist(req: WishlistAddRequest) -> dict:
         }
 
     repo = WishlistRepository()
+    # The Android wishlist is text only, including requests from older clients.
+    cache_cover = os.environ.get("OPENAVER_MOBILE") != "1"
     added = repo.add(
         number,
         title=req.title,
@@ -77,14 +80,14 @@ def add_wishlist(req: WishlistAddRequest) -> dict:
         label=req.label,
         duration=req.duration,
         release_date=req.date,
-        cover_path=str(wishlist_cover_cache.cover_file_for(number)),
+        cover_path=str(wishlist_cover_cache.cover_file_for(number)) if cache_cover else "",
         sample_images=req.sample_images,
         preview_sample_images=req.preview_sample_images,
         source=req.source,
         source_url=req.url,
     )
     cover_available = False
-    if added:
+    if added and cache_cover:
         primary_url = req.preview_cover_url or req.cover
         if primary_url:
             try:
@@ -92,7 +95,7 @@ def add_wishlist(req: WishlistAddRequest) -> dict:
             except Exception:
                 logger.warning("wishlist cover 下載/寫檔失敗: number=%s", number, exc_info=True)
                 cover_available = False
-    else:
+    elif cache_cover:
         cover_available = wishlist_cover_cache.cover_file_for(number).exists()
     # 🔴 branch review P2-1（2026-09-02）：多回一個 `added`。`success` 維持 True
     # （加入書籤是冪等的，重複加入不是錯誤——既有契約由

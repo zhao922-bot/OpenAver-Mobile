@@ -9,6 +9,7 @@ import 'package:flutter_ui/core/api_client.dart';
 import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/core/models/actress_models.dart';
 import 'package:flutter_ui/features/shared/hidden_tags.dart';
+import 'package:flutter_ui/features/shared/openaver_image.dart';
 import 'package:flutter_ui/features/showcase/showcase_page.dart';
 
 class _EnglishLocale extends LocaleNotifier {
@@ -99,6 +100,191 @@ Finder _detailHeading(String number) =>
     find.descendant(of: find.byType(AppBar), matching: find.text(number));
 
 void main() {
+  testWidgets('duplicate review never chooses a primary name on its own', (tester) async {
+    var merged = false;
+    Map<String,dynamic> info(String n) => {
+      'name':n, 'locked':[], 'aliases':[], 'count':1, 'fields':{'height':'167cm'}
+    };
+    final adapter = _ShowcaseAdapter((o) {
+      if(o.path.endsWith('/duplicates')) {
+        return {
+        'success':true,'pairs':[if(!merged) {'name':'Aki','other':'秋','reason':'linked'}],
+        };
+      }
+      if(o.path.endsWith('/preview')) {
+        return {
+        'success':true,'keep':info('Aki'),'other':info('秋'),'affected':2,'revision':'v',
+        };
+      }
+      if(o.path.endsWith('/merge')){
+        merged=true;
+        return {'success':true,'name':'秋','revision':'next'};
+      }
+      if(o.path.startsWith('/api/actresses')) return {'actresses':[]};
+      return _page(1,1,'V-001');
+    });
+    await _pumpShowcase(tester,adapter);
+    Future<void> tap(Finder f) async {
+      await tester.ensureVisible(f);
+      await tester.tap(f);
+      await tester.pumpAndSettle();
+    }
+    await tap(find.text('Actresses'));
+    await tap(find.byKey(const Key('review-duplicates')));
+    await tap(find.text('Same linked profile'));
+    expect(find.text('Compare profiles'), findsOneWidget);
+    expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton,'Confirm merge · 2 videos')).onPressed,isNull);
+    await tap(find.text('秋'));
+    expect(merged,isFalse);
+    await tap(find.textContaining('Confirm merge'));
+    expect(adapter.requests.singleWhere((q)=>q.path.endsWith('/merge')).data,
+        {'name':'秋','other':'Aki','revision':'v'});
+    expect(find.text('Same linked profile'),findsNothing);
+    await tester.pump(const Duration(seconds:5));
+    await tester.pumpAndSettle();
+    expect(find.text('Profile saved'),findsNothing);
+  });
+
+  testWidgets('favorites require a choice and keep actress tools separate from videos', (tester) async {
+    final adapter = _ShowcaseAdapter((o) => switch(o.path) {
+      '/api/actresses/library' => {'actresses': [
+        {'primary_name':'BronzeOne', 'video_count':5, 'is_favorite':true},
+        {'primary_name':'GoldTall', 'video_count':1, 'is_favorite':true},
+        {'primary_name':'GoldMissing', 'video_count':4, 'is_favorite':true},
+        {'primary_name':'GoldShort', 'video_count':3, 'is_favorite':true},
+        {'primary_name':'Tall', 'video_count':1, 'height':'178cm'},
+        {'primary_name':'Tiny', 'video_count':10, 'height':'155cm'},
+      ]},
+      '/api/actresses' => {'actresses': [
+        {'name':'GoldTall','grade':1,'height':'175cm'},
+        {'name':'GoldShort','grade':1,'height':'160cm'},
+        {'name':'GoldMissing','grade':1},
+        {'name':'BronzeOne','grade':3,'height':'176cm'},
+      ]},
+      _ => _page(1,1,'X-123'),
+    });
+    await _pumpShowcase(tester,adapter);
+    tester.view.physicalSize = const Size(400,960);
+    Future<void> tap(Finder f) async {
+      await tester.ensureVisible(f);
+      await tester.tap(f);
+      await tester.pumpAndSettle();
+    }
+    final names = {'GoldShort','GoldTall','GoldMissing','BronzeOne','Tall','Tiny'};
+    List<String> visible() => tester.widgetList<Text>(find.byType(Text))
+        .map((w) => w.data ?? '').where(names.contains).toList();
+    await tap(find.text('Favorites'));
+    expect(find.byKey(const Key('featured-videos')), findsOneWidget);
+    expect(find.byKey(const Key('featured-actresses')), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('X-123'), findsOneWidget);
+    await tap(find.text('Favorites'));
+    await tap(find.byKey(const Key('featured-actresses')));
+    expect(visible(), ['GoldMissing','GoldShort','GoldTall','BronzeOne']);
+    expect(find.byTooltip('Quality'), findsNothing);
+    await tap(find.byIcon(Icons.tune_rounded));
+    expect(find.text('Height'), findsOneWidget);
+    expect(find.text('File size'), findsNothing);
+    await tap(find.text('Height'));
+    await tap(find.text('Apply'));
+    expect(visible(), ['GoldTall','GoldShort','GoldMissing','BronzeOne']);
+    expect(find.textContaining('175'), findsWidgets);
+    await tap(find.byIcon(Icons.tune_rounded));
+    await tap(find.text('List'));
+    await tap(find.text('Apply'));
+    expect(find.byKey(const Key('actor-list')), findsOneWidget);
+    expect(visible(), ['GoldTall','GoldShort','GoldMissing','BronzeOne']);
+    expect(adapter.requests.where((r)=>r.path=='/api/actresses/library'),hasLength(1));
+    await tap(find.text('Actresses'));
+    expect(visible(), ['GoldTall','GoldShort','GoldMissing','BronzeOne','Tall','Tiny']);
+    await tap(find.text('Favorites'));
+    await tap(find.byKey(const Key('featured-videos')));
+    expect(find.byTooltip('Quality'), findsOneWidget);
+    expect(find.text('X-123'), findsOneWidget);
+    expect(adapter.requests.lastWhere((r)=>r.path=='/api/showcase/videos').queryParameters,
+        containsPair('favorites_only',true));
+    await tap(find.byIcon(Icons.tune_rounded));
+    expect(find.text('Height'), findsNothing);
+  });
+
+  testWidgets('the wall asks before saving an actress grade and cancel does nothing', (tester) async {
+    final adapter = _ShowcaseAdapter((o) => switch (o.path) {
+      '/api/actresses/library' => {
+        'actresses': [{'primary_name':'Lia','video_count':1}],
+      },
+      '/api/actresses' => {'actresses': []},
+      '/api/actresses/favorite' => {'success':true, 'lookup_needed':false},
+      _ => _page(1, 1, 'TEST'),
+    });
+    await _pumpShowcase(tester, adapter);
+    await tester.tap(find.text('Actresses'));
+    await tester.pumpAndSettle();
+    final heart = find.byIcon(Icons.favorite_border_rounded).last;
+    await tester.tap(heart);
+    await tester.pumpAndSettle();
+    final writes = adapter.requests.where((o) => o.method == 'POST');
+    expect(writes, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(writes, isEmpty);
+    await tester.tap(heart);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Silver'));
+    await tester.pumpAndSettle();
+    expect(writes.single.data, {'name':'Lia', 'tier':'silver'});
+    expect(tester.widget<Icon>(find.byIcon(Icons.favorite_rounded)).color,
+        const Color(0xffc4def7));
+  });
+
+  testWidgets('portrait area stays tall on the wall and detail keeps the top of a new photo', (tester) async {
+    final server = _ShowcaseAdapter((o) => switch (o.path) {
+      '/api/actresses/library' => {
+        'actresses': [
+          {'primary_name': 'Ada', 'video_count': 5, 'photo_url': '/portrait'},
+        ],
+      },
+      '/api/actresses' => {'actresses': []},
+      '/api/actresses/Ada' => {
+        'actress': {'name': 'Ada', 'photo_url': '/portrait', 'is_favorite': false},
+      },
+      _ => _page(1, 1, 'T-101'),
+    });
+    await _pumpShowcase(tester, server);
+    await tester.tap(find.text('Actresses'));
+    await tester.pumpAndSettle();
+    final photo = find.byWidgetPredicate((w) =>
+        w is OpenAverNetworkImage && w.url == '/portrait');
+    void checkPortrait() {
+      final size = tester.getSize(photo);
+      expect(size.height / size.width, closeTo(1.5, 0.025));
+      final image = tester.widget<OpenAverNetworkImage>(photo);
+      expect(image.fit, BoxFit.cover);
+      expect(image.alignment, Alignment.topCenter);
+    }
+    for (final width in [360.0, 520.0, 800.0]) {
+      tester.view.physicalSize = Size(width, 820);
+      await tester.pumpAndSettle();
+      checkPortrait();
+      expect(tester.getBottomLeft(photo).dy, lessThan(tester.getTopLeft(find.text('Ada')).dy));
+    }
+    await tester.tap(photo);
+    await tester.pumpAndSettle();
+    checkPortrait();
+    tester.view.physicalSize = const Size(380, 820);
+    await tester.pumpAndSettle();
+    checkPortrait();
+  });
+
+  test('new portraits protect the top edge while explicit focal choices win', () {
+    final actor = ActressProfile.fromJson({'name': 'Test'});
+    expect(actor.focalAlignment, Alignment.topCenter);
+    expect(actor.copyWith(autoFocal: 'NaN,0.7').focalAlignment, Alignment.topCenter);
+    expect(actor.copyWith(cropMode: 'manual', autoFocal: '0.25,0.75').focalAlignment,
+        const Alignment(-0.5, 0.5));
+    expect(actor.copyWith(cropMode: 'default').focalAlignment, Alignment.center);
+  });
+
   testWidgets(
     'favorites sort by grade, work count and name; nonfavorites follow',
     (tester) async {
@@ -170,6 +356,8 @@ void main() {
         'Others',
       ]);
       await tester.tap(find.text('Favorites'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('featured-actresses')));
       await tester.pumpAndSettle();
       expect(visible(), ['Gold', 'Ada', 'Zoe', 'NoWorks', 'Silver', 'Copper']);
       await tester.tap(find.text('Gold'));
@@ -551,6 +739,10 @@ void main() {
     );
     await tester.pageBack();
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Favorites'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('featured-videos')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Filter by grade'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('At least'));
@@ -745,6 +937,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Favorites'));
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('featured-videos')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byIcon(Icons.tune_rounded));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Random'));
@@ -804,7 +998,7 @@ void main() {
               'video': _video('TGT-002', path: targetPath),
             };
           case '/api/user-rating':
-            expect(options.data, {'file_path': targetPath, 'picked': true});
+            expect(options.data, {'file_path': targetPath, 'picked': true, 'tier': 'bronze'});
             return {
               'success': true,
               'picked': true,
@@ -851,6 +1045,13 @@ void main() {
       );
 
       await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+      await tester.pumpAndSettle();
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(adapter.requests.where((o) => o.path == '/api/user-rating'), isEmpty);
+      await tester.tap(find.byIcon(Icons.favorite_border_rounded));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bronze'));
       await tester.pumpAndSettle();
       expect(find.byIcon(Icons.favorite_rounded), findsOneWidget);
       await tester.pageBack();

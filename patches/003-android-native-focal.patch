@@ -13,7 +13,7 @@
  
  from PIL import Image
  
-@@ -43,6 +47,53 @@
+@@ -43,6 +47,58 @@
  _CASCADE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'facefinder')
  
  _classifier = None
@@ -48,6 +48,11 @@
 +                ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_float),
 +            ]
 +            loaded.openaver_focal_detect_timed.restype = ctypes.c_int
++            if hasattr(loaded, 'openaver_portrait_count'):
++                loaded.openaver_portrait_count.argtypes = [
++                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_char_p,
++                ]
++                loaded.openaver_portrait_count.restype = ctypes.c_int
 +            if hasattr(loaded, 'openaver_focal_detect_timed_ratio'):
 +                loaded.openaver_focal_detect_timed_ratio.argtypes = [
 +                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
@@ -67,7 +72,7 @@
  
  
  def _get_classifier():
-@@ -72,6 +123,82 @@
+@@ -72,6 +128,94 @@
      for a in angles:
          faces.extend(pg.run_cascade(cp, a))
      return faces
@@ -131,6 +136,18 @@
 +    return focal
 +
 +
++def check_portrait(thumb):
++    """Count plausible faces on-device. This never compares identities."""
++    try:
++        if thumb.mode != "RGB":
++            thumb = thumb.convert("RGB")
++        count = _get_lib().openaver_portrait_count(
++            thumb.tobytes(), thumb.width, thumb.height, os.fsencode(_cascade_path()))
++    except (AttributeError, OSError):
++        return "unchecked"
++    return {0: "none", 1: "single", 2: "multiple"}.get(count, "unchecked")
++
++
 +def native_focal_status():
 +    """Exercise the native entry point so health is not just a load check."""
 +    try:
@@ -150,7 +167,7 @@
  
  
  def _rotate_point(x, y, width, height, angle_deg):
-@@ -254,6 +381,20 @@
+@@ -254,6 +398,20 @@
      return x_ratio, y_ratio
  
  
@@ -171,7 +188,7 @@
  def find_primary_face_axis_ratio(img, ratio, advanced, work_width=MAX_IMAGE_WIDTH):
      """detector.go FindPrimaryFaceAxisRatio.
  
-@@ -277,7 +418,36 @@
+@@ -277,7 +435,51 @@
      return pos, found, faces, (ww, wh), axis
  
  
@@ -181,7 +198,22 @@
 +    """Return (focal, status) where status is found/no_face/timeout/failed."""
 +    try:
 +        with ExitStack() as stack:
-+            img = stack.enter_context(Image.open(fs_path))
++            try:
++                img = stack.enter_context(Image.open(fs_path))
++            except Image.UnidentifiedImageError:
++                if (os.environ.get("OPENAVER_MOBILE") != "1" or
++                        not str(fs_path).lower().endswith(".webp")):
++                    raise
++                from io import BytesIO
++                from core.portrait_codec import decoded_webp
++                with open(fs_path, "rb") as src:
++                    data = src.read(10 * 1024 * 1024 + 1)
++                if len(data) > 10 * 1024 * 1024:
++                    raise
++                working = decoded_webp(data, 50_000_000)
++                if not working:
++                    raise
++                img = stack.enter_context(Image.open(BytesIO(working)))
 +            w, h = img.size
 +            if w > work_width:
 +                nh = max(1, int(round(work_width * h / w)))
@@ -209,7 +241,7 @@
      """Product entry point (CD-98a-1/-2/-4): single-angle face detection ->
      2D focal centroid.
  
-@@ -288,23 +458,12 @@
+@@ -288,23 +490,12 @@
      missing/corrupt cascade it logs a warning and returns None so callers
      fall back to the existing right-crop behavior (load-bearing wall).
      """
@@ -239,7 +271,7 @@
  
  
  # --- serde (CD-98a-3: canonical "x,y" 4-decimal string) --------------------
-@@ -366,3 +525,4 @@
+@@ -366,3 +557,4 @@
      right = min(x + w, width)
      bottom = min(y + h, height)
      return img.crop((x, y, right, bottom))

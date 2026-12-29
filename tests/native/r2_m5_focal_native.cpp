@@ -150,5 +150,19 @@ int main(int argc, char **argv) {
     else if (test == "deadline") check_deadline();
     else if (test == "concurrent_probe") check_concurrent_probe();
     else if (test == "jni") check_jni();
+    else if (test == "portraits") {
+        // Isolated weak hits on texture are not a face. Overlapping scales
+        // represent one sitter. An equally high face beside them is a group.
+        std::vector<Face> hits{{30, 20, 35, 0.6f}, {145, 90, 26, 0.4f}};
+        assert(portrait_count(hits) == 0);
+        hits.push_back({38, 70, 48, 4.5f});
+        hits.push_back({40, 70, 52, 5.2f});
+        assert(portrait_count(hits) == 1);
+        hits.push_back({39, 180, 49, 8.3f});
+        assert(portrait_count(hits) == 2);
+        std::vector<uint8_t> rgb(180 * 270 * 3, 60);
+        assert(openaver_portrait_count(rgb.data(), 180, 270, argv[2]) == 0);
+        assert(openaver_portrait_count(nullptr, 180, 270, argv[2]) < 0);
+    }
     else return 2;
 }

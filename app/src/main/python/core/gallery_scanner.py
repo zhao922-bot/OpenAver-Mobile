@@ -82,6 +82,7 @@ class VideoInfo:
     user_tags: List[str] = field(default_factory=list)
     nfo_thumb: Optional[str] = None  # 暫存用途，不序列化進 DB/cache
     nfo_user_tags_mtime: Optional[float] = None  # Version of the NFO actually parsed.
+    cast_source: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -606,6 +607,8 @@ class VideoScanner:
             # 演員
             actors = nfo_actor_names(root)
             info.actor = ','.join(actors)
+            if info.actor:
+                info.cast_source = "nfo"
 
             # 標題（需在番號/片商/日期/演員之後，resolve_title_body 依賴這些值）
             raw_title = nfo_text(root, 'title')
@@ -816,7 +819,9 @@ class VideoScanner:
             if nfo_info:
                 info.title = nfo_info.title or info.title
                 info.originaltitle = nfo_info.originaltitle or info.originaltitle
-                info.actor = nfo_info.actor or info.actor
+                if nfo_info.actor:
+                    info.actor = nfo_info.actor
+                    info.cast_source = "nfo"
                 info.num = nfo_info.num or info.num
                 info.maker = nfo_info.maker or info.maker
                 info.date = nfo_info.date or info.date

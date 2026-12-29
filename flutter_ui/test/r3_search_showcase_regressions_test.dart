@@ -360,7 +360,7 @@ void main() {
         onRequest: (opts) {
           if (opts.path == '/api/user-rating') {
             ratingRequests++;
-            expect(opts.data, {'file_path': _first, 'picked': true});
+            expect(opts.data, {'file_path': _first, 'picked': true, 'tier': 'gold'});
             return {
               'success': true,
               'picked': true,
@@ -388,12 +388,14 @@ void main() {
       final heart = find.byIcon(Icons.favorite_border_rounded);
       await tester.tap(heart);
       await tester.pumpAndSettle();
+      await _tapText(tester, _strings.gradeGold);
       expect(find.text(_strings.saveFailed), findsOneWidget);
       expect(updated, isEmpty);
       expect(heart, findsOneWidget);
 
       await tester.tap(heart);
       await tester.pumpAndSettle();
+      await _tapText(tester, _strings.gradeGold);
       expect(refreshes, 1);
       expect(heart, findsOneWidget);
       expect(updated, isEmpty);
@@ -423,6 +425,7 @@ void main() {
       await _tapText(tester, 'Open video');
       await tester.tap(find.byIcon(Icons.favorite_border_rounded));
       await tester.pumpAndSettle();
+      await _tapText(tester, _strings.gradeGold);
 
       // Cover the detail route without starting native playback in the fixture.
       final detailContext = tester.element(find.byType(VideoDetailPage));
@@ -477,6 +480,7 @@ void main() {
     await _tapText(tester, 'Open video');
     await tester.tap(find.byIcon(Icons.favorite_border_rounded));
     await tester.pumpAndSettle();
+    await _tapText(tester, _strings.gradeGold);
     final pages = find.byType(PageView);
     await tester.drag(pages, const Offset(-700, 0));
     await tester.pumpAndSettle();
@@ -578,6 +582,7 @@ void main() {
       await _tapText(tester, 'Open video');
       await tester.tap(find.byIcon(Icons.favorite_border_rounded));
       await tester.pumpAndSettle();
+      await _tapText(tester, _strings.gradeGold);
       expect(
         tester
             .widget<IconButton>(
@@ -661,6 +666,7 @@ void main() {
       await _tapText(tester, 'Open video');
       await tester.tap(find.byIcon(Icons.favorite_border_rounded));
       await tester.pumpAndSettle();
+      await _tapText(tester, _strings.gradeGold);
       container.read(_clientRevision.notifier).advance();
       await tester.pumpAndSettle();
       rating.complete({

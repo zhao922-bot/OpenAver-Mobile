@@ -53,6 +53,11 @@ def set_grade(request: GradeRequest):
     return _result(cards.grade, request.name, request.tier)
 
 
+@router.get('/duplicates')
+def duplicates():
+    return _result(cards.duplicates)
+
+
 @router.get('/choices')
 def choices():
     return _result(cards.choices)

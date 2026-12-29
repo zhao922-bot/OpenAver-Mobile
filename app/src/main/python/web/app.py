@@ -195,6 +195,9 @@ async def lifespan(app: FastAPI):
     # 上的 .nfo，所以放背景 daemon thread，lifespan 不等它（就緒不等任何遠端 I/O）。
     # create_task 回傳值存 app.state 保留強引用（event loop 只持弱引用）。
     app.state.nfo_backfill_task = asyncio.create_task(_run_nfo_backfill_once())
+    if os.environ.get("OPENAVER_MOBILE") == "1":
+        from core.wishlist_cover_cache import remove_mobile_cache
+        app.state.wishlist_cleanup = asyncio.create_task(asyncio.to_thread(remove_mobile_cache))
 
     # TASK-63e-1／166-T2: auto-reconnect metatube from persisted config，同樣放背景。
     app.state.metatube_reconnect_task = asyncio.create_task(_startup_metatube_reconnect())
@@ -226,11 +229,14 @@ async def lifespan(app: FastAPI):
     # 排程 task 的 cancel，反之亦然。
     for _task_name in (
         "nfo_backfill_task",
+        "wishlist_cleanup",
         "metatube_reconnect_task",
         "source_reachability_task",
     ):
         try:
-            _task = getattr(app.state, _task_name)
+            _task = getattr(app.state, _task_name, None)
+            if _task is None:
+                continue
             _task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _task

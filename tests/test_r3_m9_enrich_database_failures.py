@@ -278,3 +278,21 @@ def test_cancelled_samples_do_not_persist_after_download(library, tmp_path, monk
     assert result["error_code"] == "cancelled"
     assert result["extrafanart_written"] == 1
     assert repo.get_by_path(uri).sample_images == []
+
+
+def test_credit_origin_only_changes_when_actor_field_is_supplied(library, tmp_path):
+    from core.mobile_cast import cast
+    repo, _ = library
+    path = tmp_path / "ABC-123.mp4"
+    uri = _video(repo, path)
+    for mode, actor, source, expected in [
+        ("fill_missing", "A", "TestSite", "scrape:TestSite"),
+        ("fill_missing", "B", "OtherSite", "scrape:TestSite"),
+        ("refresh_full", "B", "OtherSite", "scrape:OtherSite"),
+    ]:
+        res = enricher.enrich_single(
+            uri, NUMBER, mode=mode, write_nfo=False, write_cover=False, locale="en",
+            scraper_data={"source": source, "title": "Fixture", "actors": [actor]},
+        )
+        assert res.success
+        assert cast(repo.db_path, [uri])["source"] == expected

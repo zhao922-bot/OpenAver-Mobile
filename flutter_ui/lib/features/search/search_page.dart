@@ -9,7 +9,6 @@ import '../../core/models/search_models.dart';
 import '../../core/native_bridge.dart';
 import '../downloads/downloads.dart';
 import '../player/builtin_player_page.dart';
-import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
 import 'search_cover.dart';
 import 'search_result_detail_page.dart';
@@ -608,7 +607,6 @@ class SearchPageState extends ConsumerState<SearchPage> {
           'label': item.label,
           'duration': item.duration,
           'date': item.date,
-          'cover': item.cover,
           'sample_images': item.sampleImages,
           'source': item.source,
           'url': item.url,
@@ -664,34 +662,12 @@ class SearchPageState extends ConsumerState<SearchPage> {
                           itemBuilder: (_, idx) {
                             final w = items[idx];
                             final num = (w['number'] ?? '').toString();
-                            final title = (w['title'] ?? '').toString();
-                            final rawCoverPrimary = (w['cover'] as String?)?.trim() ?? '';
-                            final rawCoverFallback = (w['cover_url'] as String?)?.trim() ?? '';
-                            final coverRaw = rawCoverPrimary.isNotEmpty ? rawCoverPrimary : rawCoverFallback;
-                            final coverUrl = coverRaw.isNotEmpty
-                                ? (coverRaw.startsWith('/api/')
-                                    ? coverRaw
-                                    : '/api/proxy-image?url=${Uri.encodeQueryComponent(coverRaw)}')
-                                : (num.isNotEmpty
-                                    ? '/api/wishlist/cover?number=${Uri.encodeQueryComponent(num)}'
-                                    : '');
+                            final title = (w['title'] ?? '').toString().trim();
                             return ListTile(
-                              leading: coverUrl.isNotEmpty
-                                  ? ClipRRect(
-                                      borderRadius: BorderRadius.circular(6),
-                                      child: SizedBox(
-                                        width: 56,
-                                        height: 40,
-                                        child: OpenAverNetworkImage(
-                                          api: api,
-                                          url: coverUrl,
-                                          targetDecodeWidth: 160,
-                                        ),
-                                      ),
-                                    )
-                                  : null,
                               title: Text(num, style: const TextStyle(fontWeight: FontWeight.w700)),
-                              subtitle: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: title.isEmpty || title == num
+                                  ? null
+                                  : Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
                               trailing: IconButton(
                                 icon: const Icon(Icons.delete_outline_rounded),
                                 onPressed: () async {

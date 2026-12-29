@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import time
+import unicodedata
 from contextlib import closing, contextmanager
 from datetime import date
 from types import SimpleNamespace
@@ -167,32 +168,91 @@ def cached_profile(name):
 
 
 def list_profiles():
-    """Only the portrait is needed for the wall. No per-person DB connections."""
+    """Read cached values once for local ordering, including cards without portraits."""
     with _session() as conn:
-        return {key[len(_PROFILE):]: url for key, url in conn.execute(
-            "SELECT key,json_extract(value,'$.photo_url') FROM app_meta WHERE key GLOB ?",
-            (_PROFILE + '*',)) if url}
+        return {key[len(_PROFILE):]: json.loads(value) for key, value in conn.execute(
+            "SELECT key,value FROM app_meta WHERE key GLOB ?", (_PROFILE + '*',))}
+
+
+def has_profile_text(profile):
+    # Suggested aliases are useful, but do not constitute a completed profile.
+    text = (profile or {}).get('text') or {}
+    return any(text.get(k) for k in FIELDS)
 
 
 def profile_due(profile):
     # A lone image or a transient failure must not suppress text for a week.
     if not profile:
         return True
-    ttl = 600 if profile.get('no_text') or not profile.get('text') else 7 * 86400
+    ttl = 600 if profile.get('no_text') or not has_profile_text(profile) else 7 * 86400
     return not 0 <= time.time() - profile.get('saved_at', 0) < ttl
 
 
-def cache_profile(name, profile):
-    """Store remote suggestions separately from edits, aliases and favorite rows."""
+def store_grade(conn, name, tier):
+    value = FAVORITE_TIERS.get(tier)
+    if not value:
+        raise CardError('invalid', 'tier')
+    local = _meta(conn, _CARD + name)
+    _write_meta(conn, _CARD + name, {**local, 'grade': value})
+
+
+def star_library(name, tier):
+    """Commit the heart and its grade together. No scraper, filesystem scan or thumbnail I/O."""
     with _session(True) as conn:
         state = _state(conn, _name(name))
-        if state['favorite'] or not _known(conn, state):
+        if state['favorite']:
+            return None  # caller returns the existing record, never re-grades it
+        if not _known(conn, state):
+            return None
+        group, local = state['group'], state['local']
+        if group and group['primary_name'] != name:
+            raise CardError('alias_conflict', name, 409)
+        profile = _meta(conn, _PROFILE + name)
+        text = profile.get('text', {})
+        fields = {**text, **local.get('values', {})}
+        row = {k: fields[k] for k in FIELDS if k in fields}
+        row.update(name=name, tags=_encode(text.get('tags') or []),
+                   aliases=_encode(_aliases(state)),
+                   photo_source=local.get('photo_source') or profile.get('photo_source'),
+                   auto_focal=local.get('auto_focal', ''), crop_mode=local.get('crop_mode', 'auto'),
+                   primary_text_source=profile.get('primary_text_source'))
+        _store(conn, name, row)
+        pending = profile_due(profile) or not has_profile_text(profile) or profile.get('no_text')
+        if pending:
+            _write_meta(conn, _CARD + name, {**local, 'pending_profile': True})
+        store_grade(conn, name, tier)
+        return dict(success=True, grade=FAVORITE_TIERS[tier], lookup_needed=pending and profile_due(profile))
+
+
+def cache_profile(name, profile, *, fill_favorite=False):
+    """Finish an in-flight lookup even if the user starred the person meanwhile."""
+    with _session(True) as conn:
+        state = _state(conn, _name(name))
+        row, local = state['favorite'], state['local']
+        if (row and not (fill_favorite or local.get('pending_profile'))) or not _known(conn, state):
             return
         prev = _meta(conn, _PROFILE + name)
         merged = {**prev, **profile, 'saved_at': int(time.time())}
         merged['text'] = {**prev.get('text', {}), **profile.get('text', {})}
-        merged['no_text'] = not bool(profile.get('text'))
+        merged['no_text'] = not has_profile_text(profile)
         _write_meta(conn, _PROFILE + name, merged)
+        if row:
+            # Re-read state under this write lock. Never revive a deleted favorite
+            # or replace an edit, a deliberately cleared field, or a selected photo.
+            text = profile.get('text', {})
+            for k in FIELDS:
+                if (k in text and row.get(k) in (None, '') and k not in local.get('values', {})
+                        and k not in local.get('locked', [])):
+                    row[k] = text[k]
+            if text.get('tags') and row.get('tags') in (None, '', '[]'):
+                row['tags'] = _encode(text['tags'])
+            if not row.get('photo_source'):
+                row['photo_source'] = merged.get('photo_source')
+            if has_profile_text(profile):
+                row['primary_text_source'] = row.get('primary_text_source') or profile.get('primary_text_source')
+                local.pop('pending_profile', None)
+                _write_meta(conn, _CARD + name, local)
+            _store(conn, name, row)
 
 
 def update_library_photo(name, **changes):
@@ -218,6 +278,7 @@ def unfavorite(name):
         if not row:
             return False
         local.pop('grade', None)
+        local.pop('pending_profile', None)
         local.update(managed=True, photo_source=row['photo_source'],
                      crop_mode=row['crop_mode'], auto_focal=row['auto_focal'])
         local.setdefault('photo', name)
@@ -380,8 +441,79 @@ def grade(name, tier):
         state = _state(conn, name)
         if not state['favorite']:
             raise CardError('missing', status=404)
-        _write_meta(conn, _CARD + name, {**state['local'], 'grade': value})
+        store_grade(conn, name, tier)
     return dict(success=True, grade=value)
+
+
+def primary_names(conn):
+    """Use the same preferred spelling as the library, only for committed groups."""
+    favorites = {row[0] for row in conn.execute('SELECT name FROM actresses')}
+    mapping = {}
+    for primary, aliases in conn.execute('SELECT primary_name,aliases FROM actress_aliases'):
+        members = [primary, *json.loads(aliases)]
+        shown = next((n for n in members if n in favorites), primary)
+        for n in members:
+            mapping[n] = shown
+    return mapping
+
+
+def display_names(db_path):
+    if not db_path.is_file():
+        return {}
+    with closing(connection.get_connection(db_path)) as conn:
+        return primary_names(conn)
+
+
+def _spelling(name):
+    return ''.join(unicodedata.normalize('NFKC', name).casefold().split())
+
+
+def duplicates():
+    """Review only. No network or fuzzy substring matching, even on a large library."""
+    with _session() as conn:
+        mapping = primary_names(conn)
+        names = {row[0] for row in conn.execute('SELECT name FROM actresses')}
+        names.update(row[0] for row in conn.execute(
+            "SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j "
+            "WHERE j.type='text' AND j.value != ''"))
+        present = {mapping.get(n, n) for n in names}
+        lookup = {}
+        pairs = {}
+
+        def offer(one, other, reason):
+            if one == other or one not in present or other not in present:
+                return
+            key = tuple(sorted((one, other)))
+            if reason == 'linked' or key not in pairs:
+                pairs[key] = reason
+
+        for n in names.union(mapping):
+            shown = mapping.get(n, n)
+            targets = lookup.setdefault(_spelling(n), set())
+            for target in targets:
+                offer(shown, target, 'spelling')
+            targets.add(shown)
+        verified = {}
+        for key, raw in conn.execute('SELECT key,value FROM app_meta WHERE key GLOB ?', (_PROFILE + '*',)):
+            name = key[len(_PROFILE):]
+            shown = mapping.get(name, name)
+            if shown not in present:
+                continue
+            profile = json.loads(raw)
+            for target in profile.get('lookup_names', []):
+                token = _spelling(target)
+                for found in lookup.get(token, ()):
+                    offer(shown, found, 'linked')
+                # Two local translations may point to a third, Japanese title.
+                offer(shown, verified.setdefault(token, shown), 'linked')
+            for target in profile.get('text', {}).get('aliases', []):
+                if isinstance(target, str):
+                    for found in lookup.get(_spelling(target), ()):
+                        offer(shown, found, 'alias')
+        return dict(success=True, pairs=[
+            dict(name=a, other=b, reason=reason)
+            for (a, b), reason in sorted(pairs.items(), key=lambda row: (row[1] != 'linked', row[0]))
+        ])
 
 
 def choices():
@@ -396,7 +528,7 @@ def choices():
         for (n,) in conn.execute('SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j '
                                  "WHERE j.type='text' AND j.value != ''"):
             names.add(mapping.get(n, n))
-        return dict(success=True, names=sorted(names))
+    return dict(success=True, names=sorted(names), pairs=duplicates()["pairs"])
 
 
 def _preview(conn, name, other):
@@ -446,10 +578,25 @@ def merge(req):
         if keep['favorite'] or drop['favorite']:
             keep['local']['grade'] = strongest_rating(
                 side['local'].get('grade', 1) for side in (keep, drop) if side['favorite'])
-        if drop['favorite'] and (not keep['favorite'] or not keep['favorite']['photo_source']):
-            keep['local'].setdefault('photo', drop['local'].get('photo', other))
+        # A chosen portrait may belong to an unstarred card. Carry its file
+        # reference and framing together, without moving either owner's image.
+        owner = None
+        for side in (keep, drop):
+            visual = side['favorite'] or side['local']
+            if visual.get('photo_source') or side['local'].get('photo_source'):
+                owner = side
+                break
+        if owner:
+            visual = {**owner['local'], **(owner['favorite'] or {})}
+            portrait = {k: visual.get(k) for k in ('photo_source', 'auto_focal', 'crop_mode')}
+            portrait['photo_source'] = portrait['photo_source'] or owner['local'].get('photo_source')
+            portrait['auto_focal'] = portrait['auto_focal'] or ''
+            portrait['crop_mode'] = portrait['crop_mode'] or 'auto'
+            keep['local'].update(portrait, photo=owner['local'].get('photo') or owner['name'])
         if not keep['favorite']:
             keep['favorite'] = drop['favorite']
+        if owner and keep['favorite']:
+            keep['favorite'].update(portrait)
         _store(conn, other, None)
         _write_meta(conn, _CARD + other, None)
         _save_card(conn, keep, name, aliases, fields, locks, groups)

@@ -318,6 +318,7 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
     verdict = _image_verdict(url, resolve_dns=False) if has_proxy else _image_verdict(url)
     if not verdict.allowed:
         return Response(status_code=403)
+    transient = False
     try:
         # 根據 URL 設置對應的 Referer
         referer = ""
@@ -350,6 +351,8 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
                     "proxy_image 拒絕 3xx: host=%s status=%s location_host=%s",
                     req_host, resp.status_code, loc_host,
                 )
+            elif resp.status_code in (502, 503, 504):
+                transient = "Retry-After" not in resp.headers
             elif resp.status_code == 200:
                 host = (urlparse(url).hostname or "").lower()
                 length = resp.headers.get("Content-Length", "")
@@ -372,7 +375,10 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
                         media_type=image_media_type(payload) or "image/jpeg",
                         headers={"Cache-Control": "public, max-age=86400"},
                     )
-    except Exception:
+    except Exception as exc:
+        transient = (isinstance(exc, (requests.Timeout, requests.ConnectionError,
+                                      requests.exceptions.ChunkedEncodingError))
+                     and not isinstance(exc, requests.exceptions.SSLError))
         # CD-113c-8 的同一條原則（圖片 URL 常帶簽名／token，不記完整 URL）套用到
         # 例外路徑：原本這行記的是**完整 url**——含 query 的 token，以及 T3b 之後
         # 可能出現的 metatube base_url userinfo（Codex PR review P1 的相鄰洩漏點，
@@ -383,7 +389,8 @@ def proxy_image(url: str = Query(..., description="圖片 URL")):
         )
 
     # 返回空圖片
-    return Response(content=b'', media_type='image/jpeg', status_code=404)
+    return Response(content=b'', media_type='image/jpeg', status_code=404,
+                    headers={"X-OA-Transient": "1"} if transient else None)
 
 
 @router.get("/search")

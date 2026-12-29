@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
+import '../../core/actor_source_strings.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
@@ -22,6 +23,7 @@ import '../shared/thumbnail_warmup.dart';
 import 'sample_gallery_viewer.dart';
 import 'library_media.dart';
 import 'favorite_grade.dart';
+import 'cast_editor.dart';
 
 class DelayedDetailRefresh {
   DelayedDetailRefresh(this.isCurrent, this.refresh);
@@ -586,7 +588,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final notifyUpdated = widget.onUpdated;
     final notifyDeleted = widget.onDeleted;
     final path = video.path;
-    final nextGrade = grade ?? (video.isFavorite ? 0 : 1);
+    if (grade == null && !video.isFavorite) return _chooseFavorite();
+    final nextGrade = grade ?? 0;
     final nextPicked = nextGrade > 0;
     setState(() => _savingFavorite = true);
     updateKeepAlive();
@@ -751,6 +754,21 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     } finally {
       if (mounted) setState(() => _translatingPlot = false);
     }
+  }
+
+  Future<void> _editCast() async {
+    final path = widget.video.path;
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      builder: (_) => CastEditor(
+        path: path,
+        onCastChanged: (names) {
+          if (!mounted || !widget.isCurrentVideo()) return;
+          final current = widget.readLatestVideo();
+          if (current == null || current.path != path) return;
+          widget.onUpdated(current.copyWith(actresses: names));
+        },
+      ),
+    ));
   }
 
   Future<void> _saveTitle(String newTitle) async {
@@ -1324,7 +1342,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                       ),
                       icon: Icon(v.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                         color: v.isFavorite ? gradeColor(v.userRating) : null,
-                        semanticLabel: v.isFavorite ? gradeName(strings, v.userRating) : strings.gradeHint),
+                        semanticLabel: v.isFavorite ? gradeName(strings, v.userRating) : strings.gradeChoose),
                       onPressed: canEdit && !_savingFavorite ? _toggleFavorite : null,
                       onLongPress: canEdit && !_savingFavorite ? _chooseFavorite : null,
                     ),
@@ -1495,9 +1513,19 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           ],
         ),
 
+        const SizedBox(height: 14),
+        DetailHeader(
+          title:strings.actresses,
+          actions:[
+            TextButton.icon(
+              key:const Key('edit-cast'),
+              icon:const Icon(Icons.edit_outlined,size:16),
+              label:Text(strings.editCast),
+              onPressed:canEdit && !_rescraping && !_savingTitle && !_savingUserTags ? _editCast : null,
+            ),
+          ],
+        ),
         if (v.actresses.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          Text(strings.actresses, style: TextStyle(fontWeight: FontWeight.w700, color: palette.textPrimary)),
           const SizedBox(height: 6),
           Wrap(
             spacing: 8,

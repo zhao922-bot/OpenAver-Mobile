@@ -105,6 +105,8 @@ void main() {
     'browse choices survive a cold start and restore before the first query',
     (tester) async {
       await boot(tester, const ShowcasePage());
+      await tap(tester, find.text('Favorites'));
+      await tap(tester, find.byKey(const Key('featured-videos')));
       await tap(tester, find.byTooltip(strings.gradeFilter));
       await tap(tester, find.text(strings.gradeGte));
       await tap(tester, find.text(strings.gradeSilver));
@@ -164,18 +166,13 @@ void main() {
       expect(api.calls.single['sort'], 'date');
       expect(api.calls.single, isNot(contains('quality')));
       await tap(tester, find.text('Favorites'));
-      await tap(tester, find.text('Actresses'));
+      await tap(tester, find.byKey(const Key('featured-actresses')));
       api.calls.clear();
       await boot(tester, const ShowcasePage());
       expect(api.calls, isEmpty);
-      for (final label in ['Actresses', 'Favorites']) {
-        expect(
-          tester
-              .widget<FilterChip>(find.widgetWithText(FilterChip, label))
-              .selected,
-          true,
-        );
-      }
+      expect(tester.widget<FilterChip>(find.widgetWithText(FilterChip, 'Favorite actresses')).selected,isTrue);
+      expect(tester.widget<FilterChip>(find.widgetWithText(FilterChip, 'Actresses')).selected,isFalse);
+      expect(find.byTooltip('Quality'),findsNothing);
     },
   );
 
@@ -188,6 +185,7 @@ void main() {
       final seed = api.calls.last['random_seed'];
       expect(seed, isA<int>());
       await tap(tester, find.text('Favorites'));
+      await tap(tester, find.byKey(const Key('featured-videos')));
       await boot(tester, const ShowcasePage());
       expect(api.calls.last['random_seed'], seed);
       await tap(tester, find.textContaining(strings.allVideos).first);
@@ -196,6 +194,42 @@ void main() {
       expect(api.calls.last['random_seed'], seed);
     },
   );
+
+  testWidgets('actress order, random seed, columns and both grade filters survive restart independently', (tester) async {
+    await boot(tester,const ShowcasePage());
+    await tap(tester,find.text('Favorites'));
+    await tap(tester,find.byKey(const Key('featured-videos')));
+    await tap(tester,find.byTooltip(strings.gradeFilter));
+    await tap(tester,find.text('Silver'));
+    await tap(tester,find.text('Favorite videos'));
+    await tap(tester,find.byKey(const Key('featured-actresses')));
+    await tap(tester,find.byTooltip(strings.gradeFilter));
+    await tap(tester,find.text('Bronze'));
+    await tap(tester,find.byIcon(Icons.tune_rounded));
+    await tap(tester,find.text('Random'));
+    await tap(tester,find.text(strings.columnsCount(4)));
+    await tap(tester,find.text('Apply'));
+    final settings = jsonDecode(stored)['actressDisplay'];
+    final seed = settings['seed'];
+    expect(settings['columns'],4);
+    expect(settings['sort'],'random');
+    expect(seed,isPositive);
+    api.calls.clear();
+    await boot(tester,const ShowcasePage());
+    expect(api.calls,isEmpty);
+    expect(find.text('Favorite actresses'), findsOneWidget);
+    expect(find.text('Bronze'), findsOneWidget);
+    await tap(tester,find.byIcon(Icons.tune_rounded));
+    await tap(tester,find.text('Shuffle again'));
+    await tap(tester,find.text('Apply'));
+    expect(jsonDecode(stored)['actressDisplay']['seed'],isNot(seed));
+    await tap(tester,find.text('Favorite actresses'));
+    await tap(tester,find.byKey(const Key('featured-videos')));
+    expect(api.calls.last['sort'],'date');
+    expect(api.calls.last['favorite_tier'],'silver');
+    expect(api.calls.last, isNot(contains('random_seed')));
+    expect(find.text('Silver'),findsOneWidget);
+  });
 
   SourceSelection? submitted;
   Future<void> sheet(WidgetTester tester, {bool single = false}) async {

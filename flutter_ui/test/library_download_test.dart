@@ -405,6 +405,7 @@ void main() {
         'title': '北海岸',
         'tags': ['海景', '旅行'],
         'actors': ['Actor'],
+        'source': 'JavBus',
         'url': 'https://example.org/page',
       });
       await tester.binding.setSurfaceSize(const Size(360, 780));
@@ -444,6 +445,7 @@ void main() {
       expect(sent.single['url'], 'https://example.org/video.mp4?token=a');
       expect(sent.single['meta']['number'], 'MV-021');
       expect(sent.single['meta']['actor'], 'Actor');
+      expect(sent.single['meta']['actor_source'], 'JavBus');
       expect(sent.single['meta'], isNot(contains('genre')));
       expect(sent.single['meta'], isNot(contains('import_tags')));
 

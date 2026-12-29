@@ -958,7 +958,7 @@ class AppStrings {
   String get gradeEq => tr(zhCn: '等于', zhTw: '等於', ja: '一致', en: 'Exactly', ko: '일치');
   String get gradeGte => tr(zhCn: '至少', zhTw: '至少', ja: '以上', en: 'At least', ko: '이상');
   String get gradeLte => tr(zhCn: '至多', zhTw: '至多', ja: '以下', en: 'At most', ko: '이하');
-  String get gradeHint => tr(zhCn: '长按爱心选择等级', zhTw: '長按愛心選擇等級', ja: 'ハートを長押ししてランクを選択', en: 'Hold the heart to choose a grade', ko: '하트를 길게 눌러 등급 선택');
+  String get gradeHint => tr(zhCn: '点爱心选择等级，长按已收藏的爱心可改级', zhTw: '點愛心選擇等級，長按已收藏的愛心可改級', ja: 'ハートでランクを選択、登録後は長押しで変更', en: 'Tap to choose a grade. Hold a saved heart to change it.', ko: '하트를 눌러 등급을 선택하고, 저장한 하트를 길게 눌러 변경하세요.');
 
   String get tagBlacklist => tr(zhCn: '标签黑名单', zhTw: '標籤黑名單', ja: '非表示タグ', en: 'Hidden tags', ko: '숨긴 태그');
   String get tagMaskAbout => tr(zhCn: '隐藏指定标签和同组别名，移出后恢复显示。保留原始资料和 NFO。', zhTw: '隱藏指定標籤和同組別名，移除後恢復顯示。保留原始資料和 NFO。', ja: 'タグと同じグループの別名を非表示にします。元のデータと NFO は保持されます。', en: 'Hide tags and their aliases. Remove them here to show them again. Original data and NFO files stay intact.', ko: '태그와 같은 그룹의 별칭을 숨깁니다. 원본 자료와 NFO는 유지됩니다.');
