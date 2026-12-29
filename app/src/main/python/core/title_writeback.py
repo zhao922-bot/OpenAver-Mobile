@@ -204,6 +204,8 @@ def apply_title_writeback(
     path_mappings: dict,
     *,
     create_nfo=None,
+    expected_title: str | None = None,
+    expected_original_title: str | None = None,
 ) -> dict:
     """Write one title to its sidecar and DB, preserving other NFO fields.
 
@@ -218,6 +220,12 @@ def apply_title_writeback(
         video = repo.get_by_path(video.path)
         if video is None:
             return {"success": False, "error": "not_found"}
+        # Check inside the write lock. A model reply can arrive after a manual
+        # edit, a different translation, or a batch update of the same title.
+        if ((expected_title is not None and (video.title or "") != expected_title)
+                or (expected_original_title is not None
+                    and (video.original_title or "") != expected_original_title)):
+            return {"success": False, "error": "source_changed"}
         _, body = build_display_title(
             video.number or "", clean_title, "", video.actresses, video.maker,
             video.release_date, fmt,

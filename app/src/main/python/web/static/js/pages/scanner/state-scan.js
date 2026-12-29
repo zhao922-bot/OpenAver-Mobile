@@ -51,7 +51,7 @@ export function stateScan() {
         copyFailDump: '',
 
         // ===== T7b: State Machine =====
-        state: 'idle',  // idle | generating | nfoUpdating | tagSourceUpdating | renamePreviewing | jellyfinUpdating | enriching | titleBackfilling | elementBackfilling | plotTranslating | done | error | cancelled
+        state: 'idle',  // idle | generating | nfoUpdating | renamePreviewing | jellyfinUpdating | enriching | titleBackfilling | elementBackfilling | plotTranslating | done | error | cancelled
 
         // ===== T7b: Progress =====
         progressStatus: '',
@@ -91,10 +91,6 @@ export function stateScan() {
         nfoUpdateVisible: false,
         nfoSelectedPaths: [],
         nfoPreviewPage: 1,
-
-        // ===== r16: Batch tag source update =====
-        tagSourceUpdateSource: '',
-        tagSourceTaskSource: '',
 
         // ===== r18: NFO confirmation =====
         nfoUpdateConfirmModalOpen: false,
@@ -157,7 +153,7 @@ export function stateScan() {
         },
 
         get taskEtaText() {
-            if (!this.isGenerating || !['nfo-update', 'tag-update', 'rename-preview', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind)) {
+            if (!this.isGenerating || !['nfo-update', 'rename-preview', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind)) {
                 return '';
             }
             let seconds = this.taskEtaSeconds;
@@ -175,7 +171,7 @@ export function stateScan() {
         get taskCanRetry() {
             return !this.isGenerating
                 && this.taskFailedItems.length > 0
-                && ['nfo-update', 'tag-update', 'jellyfin-update', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind);
+                && ['nfo-update', 'jellyfin-update', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind);
         },
 
         get maintenanceSummaryText() {
@@ -211,7 +207,6 @@ export function stateScan() {
 
         get isGenerating() {
             return this.state === 'generating' || this.state === 'nfoUpdating'
-                || this.state === 'tagSourceUpdating'
                 || this.state === 'renamePreviewing'
                 || this.state === 'jellyfinUpdating' || this.state === 'enriching'
                 || this.state === 'titleBackfilling' || this.state === 'elementBackfilling' || this.state === 'plotTranslating';
@@ -233,10 +228,6 @@ export function stateScan() {
 
         get renameSourceOptions() {
             return this.maintenanceSourceOptions.filter(source => !source.disabled);
-        },
-
-        get tagSourceOptions() {
-            return this.renameSourceOptions;
         },
 
         get maintenanceSourceOptions() {
@@ -264,33 +255,6 @@ export function stateScan() {
                 options.push({ id, display_name, disabled: false, requires_cf: true });
             }
             return options;
-        },
-
-        get selectedTagSourceLabel() {
-            const selected = this.tagSourceOptions.find(
-                (source) => source.id === this.tagSourceUpdateSource
-            );
-            return selected ? selected.display_name : this.tagSourceUpdateSource;
-        },
-
-        get selectedTagSourceRequiresCf() {
-            const selected = this.tagSourceOptions.find(
-                (source) => source.id === this.tagSourceUpdateSource
-            );
-            return !!selected?.requires_cf;
-        },
-
-        get tagSourceUpdateButtonDisabled() {
-            return this.isBusy || !this.tagSourceUpdateSource || this.statTotal === 0;
-        },
-
-        get tagSourceUpdateButtonText() {
-            if (this.state === 'tagSourceUpdating') {
-                return '<span class="loading loading-spinner loading-sm"></span> '
-                    + window.t('scanner.stats.tag_source_updating');
-            }
-            return '<i class="bi bi-tags"></i> '
-                + window.t('scanner.stats.tag_source_update_btn');
         },
 
         get generateButtonText() {
@@ -479,10 +443,6 @@ export function stateScan() {
                 if (result.success) {
                     this.config = result.data;
                     this.directories = this.config.gallery?.directories || [];
-                    const tagSources = this.tagSourceOptions;
-                    if (!tagSources.some((source) => source.id === this.tagSourceUpdateSource)) {
-                        this.tagSourceUpdateSource = tagSources[0]?.id || '';
-                    }
                     const renameSources = this.renameSourceOptions;
                     if (!renameSources.some((source) => source.id === this.renameSource)) {
                         this.renameSource = renameSources[0]?.id || '';
@@ -1124,15 +1084,10 @@ export function stateScan() {
 
         retryFailedItems() {
             if (!this.taskCanRetry) return;
-            const numbers = [...new Set(this.taskFailedItems.map(item => item.number).filter(Boolean))];
             const paths = [...new Set(this.taskFailedItems.map(item => item.path).filter(Boolean))];
 
             if (this.taskKind === 'nfo-update' && paths.length > 0) {
                 this.openNfoUpdateConfirm(paths);
-                return;
-            }
-            if (this.taskKind === 'tag-update' && numbers.length > 0) {
-                this.startTagSourceUpdate({ numbers, source: this.tagSourceTaskSource });
                 return;
             }
             if (this.taskKind === 'jellyfin-update') {
@@ -1455,82 +1410,6 @@ export function stateScan() {
             } else {
                 this.nfoSelectedPaths = this.nfoUpdatePaths.slice();
             }
-        },
-
-        // ===== r16: Batch tag source update =====
-        async startTagSourceUpdate({ numbers = [], source = this.tagSourceUpdateSource } = {}) {
-            if (this.isGenerating || !source) return;
-            this.tagSourceTaskSource = source;
-
-            this.state = 'tagSourceUpdating';
-            this._startTask(
-                'tag-update',
-                window.t('scanner.stats.tag_source_preparing'),
-                numbers.length || this.statTotal
-            );
-            this.clearLogs();
-            localStorage.setItem('avlist_generating', 'true');
-
-            const params = new URLSearchParams({
-                source,
-            });
-            if (numbers.length > 0) params.set('numbers', numbers.join(','));
-            this.eventSource = new EventSource(`/api/gallery/tag-source-update?${params.toString()}`);
-
-            this.eventSource.onmessage = (event) => {
-                const data = JSON.parse(event.data);
-
-                if (data.type === 'progress') {
-                    this.progressStatus = data.status || window.t('scanner.stats.tag_source_updating');
-                    this.progressCurrent = data.current || 0;
-                    this.progressTotal = data.total || this.statTotal;
-                    this._applyTaskMetrics(data);
-                    this._saveLastStatus(this.progressStatus);
-                } else if (data.type === 'log') {
-                    this.addLog(data.level || 'info', data.message || '');
-                } else if (data.type === 'done') {
-                    this.eventSource.close();
-                    this.eventSource = null;
-                    this.progressCurrent = this.progressTotal;
-                    this._finishTask(
-                        data.summary?.cancelled ? 'cancelled' : 'done',
-                        data.message || window.t('scanner.stats.tag_source_done'),
-                        data.summary || null
-                    );
-                    localStorage.setItem('avlist_generating', 'false');
-                    const failed = data.summary?.failed || 0;
-                    this.showToast(
-                        failed > 0
-                            ? window.t('scanner.task.done_with_failures', { failed })
-                            : window.t('scanner.toast.tag_source_update_done'),
-                        failed > 0 ? 'warn' : 'success',
-                        4000
-                    );
-                    if (data.message) this.addLog('info', data.message);
-                    this.flushLogs();
-                } else if (data.type === 'error') {
-                    this.eventSource.close();
-                    this.eventSource = null;
-                    this.addLog(
-                        'error',
-                        window.t('scanner.stats.log_error_prefix', { message: data.message || '' })
-                    );
-                    this._finishTask('error', data.message || window.t('scanner.task.failed'));
-                    this.flushLogs();
-                    localStorage.setItem('avlist_generating', 'false');
-                }
-            };
-
-            this.eventSource.onerror = () => {
-                if (this.state === 'done' || this.state === 'error' || this.state === 'cancelled') return;
-                this.eventSource.close();
-                this.eventSource = null;
-                this.addLog('error', window.t('scanner.stats.log_disconnected'));
-                this._finishTask('error', window.t('scanner.task.failed'));
-                this.flushLogs();
-                localStorage.setItem('avlist_generating', 'false');
-                this.showToast(window.t('scanner.toast.tag_source_update_error'), 'error', 4000);
-            };
         },
 
         // ===== T6d: Jellyfin Image Update Flow =====

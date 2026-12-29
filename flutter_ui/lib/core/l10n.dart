@@ -135,7 +135,7 @@ class AppStrings {
         en: 'Failed to load library',
         ko: '라이브러리 로드 실패',
       );
-  String videosUnit(int n) => tr(zhCn: '$n 部', zhTw: '$n 部', ja: '$n本', en: '$n videos', ko: '$n편');
+  String videosUnit(int n) => tr(zhCn: '$n 部', zhTw: '$n 部', ja: '$n本', en: n == 1 ? '1 video' : '$n videos', ko: '$n편');
   String get prevPage => tr(zhCn: '上一页', zhTw: '上一頁', ja: '前へ', en: 'Prev', ko: '이전');
   String get nextPage => tr(zhCn: '下一页', zhTw: '下一頁', ja: '次へ', en: 'Next', ko: '다음');
   String get loadingMore => tr(zhCn: '加载更多…', zhTw: '載入更多…', ja: '読み込み中…', en: 'Loading more…', ko: '더 불러오는 중…');
@@ -145,6 +145,13 @@ class AppStrings {
   String get actressDetail => tr(zhCn: '女优资料', zhTw: '女優資料', ja: '女優プロフィール', en: 'Actress Profile', ko: '배우 프로필');
   String get favoriteActress => tr(zhCn: '精选女优', zhTw: '精選女優', ja: 'お気に入り登録', en: 'Favorite', ko: '즐겨찾기 추가');
   String get unfavoriteActress => tr(zhCn: '已精选', zhTw: '已精選', ja: 'お気に入り済み', en: 'Favorited', ko: '즐겨찾기됨');
+  String get confirmUnfavoriteVideo => tr(
+        zhCn: '要将这部影片移出精选吗？影片和资料都会保留。',
+        zhTw: '要將這部影片移出精選嗎？影片和資料都會保留。',
+        ja: 'この作品をお気に入りから外しますか？動画と作品情報は残ります。',
+        en: 'Remove this video from favorites? The video and its metadata will be kept.',
+        ko: '이 영상을 즐겨찾기에서 제거할까요? 영상과 정보는 유지됩니다.',
+      );
   String get confirmUnfavoriteActress => tr(
         zhCn: '取消精选后，资料和照片会保留。要继续吗？',
         zhTw: '取消精選後，資料和照片會保留。要繼續嗎？',
@@ -234,7 +241,30 @@ class AppStrings {
       ? tr(zhCn: '已从 $src 重新获取简介', zhTw: '已從 $src 重新取得簡介', ja: '$src から再取得しました', en: 'Fetched synopsis from $src', ko: '$src에서 줄거리를 가져옴')
       : tr(zhCn: '已重新获取简介', zhTw: '已重新取得簡介', ja: 'あらすじを再取得しました', en: 'Synopsis refetched', ko: '줄거리를 다시 가져옴');
   String get refetchPlotEmpty => tr(zhCn: '未获取到简介', zhTw: '未取得到簡介', ja: 'あらすじが見つかりません', en: 'No synopsis found', ko: '줄거리를 찾지 못했습니다');
+  String get retranslateTitleAi => tr(
+    zhCn: 'AI 重新翻译', zhTw: 'AI 重新翻譯', ja: 'AI で再翻訳', en: 'Retranslate with AI', ko: 'AI로 다시 번역',
+  );
+  String get titleTranslationUnchanged => tr(
+    zhCn: '本次译文与当前标题相同。', zhTw: '本次譯文與目前標題相同。', ja: '翻訳結果は現在のタイトルと同じです。',
+    en: 'The title translation is unchanged.', ko: '번역 결과가 현재 제목과 같습니다.',
+  );
   String get translateAi => tr(zhCn: 'AI 翻译', zhTw: 'AI 翻譯', ja: 'AI 翻訳', en: 'AI Translate', ko: 'AI 번역');
+  String get translationSourceChanged => tr(
+    zhCn: '翻译期间原文已更改，已保留新内容。', zhTw: '翻譯期間原文已變更，已保留新內容。',
+    ja: '翻訳中に原文が変更されたため、新しい内容を保持しました。',
+    en: 'The text changed during translation. Your changes were kept.',
+    ko: '번역 중 원문이 변경되어 새 내용을 유지했습니다.',
+  );
+  String translationFailures(int count) => tr(
+    zhCn: '查看翻译失败明细（$count）', zhTw: '查看翻譯失敗明細（$count）',
+    ja: '翻訳失敗の詳細（$count）', en: 'View translation failures ($count)',
+    ko: '번역 실패 내역 보기 ($count)',
+  );
+  String get chooseTranslationBatch => tr(
+    zhCn: '选择要翻译的简介批次', zhTw: '選擇要翻譯的簡介批次',
+    ja: '翻訳するあらすじのグループを選択', en: 'Choose a batch of synopses',
+    ko: '번역할 줄거리 묶음 선택',
+  );
   String get translateFailed => tr(zhCn: '翻译失败', zhTw: '翻譯失敗', ja: '翻訳失敗', en: 'Translation failed', ko: '번역 실패');
   String get aiAutoTag => tr(zhCn: 'AI 打标签', zhTw: 'AI 標籤', ja: 'AI タグ付け', en: 'AI Tags', ko: 'AI 태그');
   String get sampleImages => tr(zhCn: '剧照', zhTw: '劇照', ja: 'サンプル画像', en: 'Samples', ko: '샘플 이미지');
@@ -711,43 +741,6 @@ class AppStrings {
         ja: '合計 $total 件（新規 $inserted / 更新 $updated / 削除 $deleted）',
         en: '$total videos (+$inserted / ~$updated / -$deleted)',
         ko: '총 $total편 (추가 $inserted / 갱신 $updated / 삭제 $deleted)',
-      );
-
-  // Batch tag source fetch / replace
-  String get batchTagSourceTitle => tr(
-        zhCn: '批量获取 / 更换视频标签',
-        zhTw: '批次取得 / 更換影片標籤',
-        ja: '動画タグの一括取得・切替',
-        en: 'Batch Fetch / Replace Tags',
-        ko: '동영상 태그 일괄 가져오기 / 교체',
-      );
-  String get batchTagSourceDesc => tr(
-        zhCn: '从指定资料源批量获取并更新全库影片普通标签（保留自定义标签）',
-        zhTw: '從指定資料來源批次取得並更新全庫影片一般標籤（保留自訂標籤）',
-        ja: '指定ソースから全動画の通常タグを一括取得・置換（カスタムタグは保持）',
-        en: 'Fetch or replace ordinary tags across the library from one source',
-        ko: '지정한 소스에서 전체 라이브러리 일반 태그를 일괄 가져오기/교체',
-      );
-  String get batchTagSourceSelectHint => tr(
-        zhCn: '选择用于获取视频标签的资料源，可先预览变更再正式写入 NFO 与数据库。',
-        zhTw: '選擇用於取得影片標籤的資料來源，可先預覽變更再正式寫入 NFO 與資料庫。',
-        ja: 'タグを取得するソースを選択してください。書き込み前のプレビューも可能です。',
-        en: 'Choose a source to fetch video tags from. You can preview changes before writing.',
-        ko: '태그를 가져올 소스를 선택하세요. 저장 전 변경 사항을 미리 볼 수 있습니다.',
-      );
-  String get batchTagSourcePreviewBtn => tr(
-        zhCn: '预览变更',
-        zhTw: '預覽變更',
-        ja: '変更をプレビュー',
-        en: 'Preview Changes',
-        ko: '변경 미리보기',
-      );
-  String get batchTagSourceRunBtn => tr(
-        zhCn: '开始批量获取',
-        zhTw: '開始批次取得',
-        ja: '一括取得を開始',
-        en: 'Run Batch Update',
-        ko: '일괄 업데이트 시작',
       );
 
   String tagSourceSummary(String source, int fetched, int kept, int failed) => tr(

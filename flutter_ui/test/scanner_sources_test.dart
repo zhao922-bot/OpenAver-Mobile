@@ -94,12 +94,6 @@ Future<void> _tap(WidgetTester tester, String label) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> _openTags(WidgetTester tester, _ScannerApi api) async {
-  await _mount(tester, api);
-  await _tap(tester, _strings.advancedMaintenance);
-  await _tap(tester, _strings.batchTagSourceTitle);
-}
-
 void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
@@ -176,295 +170,45 @@ void main() {
     expect(api.reads, hasLength(2));
   });
 
-  testWidgets(
-    'catalog failure, malformed tags and empty tags block batch requests until retry',
-    (tester) async {
-      final api = _ScannerApi()
-        ..catalog = {'success': false, 'error': 'Catalog unavailable'};
-      await _openTags(tester, api);
-      void expectBlocked() {
-        expect(find.byType(ChoiceChip), findsNothing);
-        expect(find.text(_strings.batchTagSourceRunBtn), findsNothing);
-        expect(find.text(_strings.batchTagSourcePreviewBtn), findsNothing);
-        expect(api.requests, isEmpty);
-      }
+  testWidgets('tag source selection belongs to Metadata Backfill only', (
+    tester,
+  ) async {
+    final api = _ScannerApi();
+    await _mount(tester, api);
+    await _tap(tester, _strings.advancedMaintenance);
+    await tester.ensureVisible(find.text(_strings.renameNormalize).first);
+    await tester.pumpAndSettle();
+    expect(find.text('Batch Fetch / Replace Tags'), findsNothing);
+    expect(find.text(_strings.tagBlacklist), findsOneWidget);
+    expect(api.reads, isNot(contains(_catalogPath)));
+    await _tap(tester, _strings.metadataBackfill);
+    await tester.tap(find.byKey(const ValueKey('tags')));
+    await tester.pumpAndSettle();
+    await _tap(tester, 'Jable');
+    await _tap(tester, _strings.runMetadataBackfill);
+    expect(api.requests.single.$1, '/api/gallery/backfill-elements');
+    expect(TaskCenter.forApi(api).jobs.single.kind, TaskKind.metadataBackfill);
+  });
 
-      expect(find.textContaining('Catalog unavailable'), findsOneWidget);
-      expectBlocked();
-      api.catalog = {
-        'success': true,
-        'sources': {'tags': {}},
-      };
-      await _tap(tester, _strings.retry);
-      expect(find.textContaining(_strings.invalidSourceList), findsOneWidget);
-      expectBlocked();
-      api.catalog = _catalog([]);
-      await _tap(tester, _strings.retry);
-      expect(find.text(_strings.noMetadataSources), findsOneWidget);
-      expectBlocked();
-      api.catalog = _catalog([
-        {'id': 'AUTO', 'label': 'Auto'},
-        {'id': ' ', 'label': 'Bad id'},
-        {'id': 'extra', 'label': ' '},
-        {'id': 'fc-javten', 'label': 'FC2-javten'},
-        {'id': 'fc-javten', 'label': 'FC2-javten'},
-        {'id': 'javlibrary', 'label': 'JavLibrary'},
-      ]);
-      await _tap(tester, _strings.retry);
-      expect(api.reads, [
-        '/api/gallery/stats',
-        ...List.filled(4, _catalogPath),
-      ]);
-      expect(find.byType(ChoiceChip), findsNWidgets(2));
-      expect(find.text('FC2-javten'), findsOneWidget);
-      expect(find.text('JavLibrary'), findsOneWidget);
-      expect(
-        tester.widget<ChoiceChip>(find.byType(ChoiceChip).first).selected,
-        isTrue,
-      );
-      await tester.tap(find.byType(CloseButton));
-      await tester.pumpAndSettle();
-      api.catalog = _catalog([]);
-      await _tap(tester, _strings.batchTagSourceTitle);
-      expectBlocked();
-      expect(find.text(_strings.noMetadataSources), findsOneWidget);
-    },
-  );
-
-  testWidgets(
-    'dismissing a loading picker isolates late responses from the next picker',
-    (tester) async {
-      final pending = Completer<Map<String, dynamic>>();
-      final api = _ScannerApi()..catalog = pending.future;
-      await _mount(tester, api);
-      await _tap(tester, _strings.advancedMaintenance);
-      await tester.tap(find.text(_strings.batchTagSourceTitle));
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 500));
-      expect(find.byType(LinearProgressIndicator), findsOneWidget);
-      await tester.tap(find.byType(CloseButton));
-      await tester.pumpAndSettle();
-      api.catalog = _catalog([
-        {'id': 'jable', 'label': 'Jable'},
-      ]);
-      await _tap(tester, _strings.batchTagSourceTitle);
-      pending.completeError(StateError('late failure'));
-      await tester.pumpAndSettle();
-      expect(find.text('Jable'), findsOneWidget);
-      expect(find.textContaining('late failure'), findsNothing);
-      expect(api.requests, isEmpty);
-    },
-  );
-
-  testWidgets(
-    'a rapid second submission cannot pop the scanner or start another task',
-    (tester) async {
-      final api = _ScannerApi()
-        ..events = [
-          {
-            'type': 'done',
-            'summary': {'success': 0, 'failed': 0, 'skipped': 2, 'total': 2},
-          },
-        ];
-      await _openTags(tester, api);
-      final action = find.widgetWithText(
-        FilledButton,
-        _strings.batchTagSourceRunBtn,
-      );
-      final submit = tester.widget<FilledButton>(action).onPressed!;
-      await tester.tap(action);
-      submit();
-      await tester.pumpAndSettle();
-      expect(find.byType(ScannerPage), findsOneWidget);
-      expect(api.requests, hasLength(1));
-      expect(TaskCenter.forApi(api).jobs.single.status, TaskStatus.succeeded);
-    },
-  );
-
-  for (final preview in [false, true]) {
-    final path = '/api/gallery/tag-source-${preview ? 'preview' : 'update'}';
-    testWidgets(
-      '$path keeps failed numbers through a MetaTube outage and rechecks before each retry',
-      (tester) async {
-        const source = 'metatube:example';
-        final available = _catalog([
-          {'id': source, 'label': 'MetaTube Example'},
-        ]);
-        final api = _ScannerApi()
-          ..catalog = available
-          ..events = [
-            {
-              'type': 'done',
-              if (!preview) 'message': '1 succeeded, 1 failed, 1 skipped',
-              'summary': {
-                'total': 2,
-                // Old update summaries included skipped items in success.
-                'success': preview ? 0 : 1,
-                'skipped': 1,
-                'failed': 1,
-                'failed_items': [
-                  {'number': 'A-01', 'error': 'Timed out'},
-                ],
-              },
-            },
-          ];
-        await _openTags(tester, api);
-        await _tap(
-          tester,
-          preview
-              ? _strings.batchTagSourcePreviewBtn
-              : _strings.batchTagSourceRunBtn,
-        );
-        final center = TaskCenter.forApi(api);
-        final job = center.jobs.single;
-        expect(job.status, TaskStatus.failed);
-        expect(find.text(_strings.taskFailed), findsOneWidget);
-        expect(find.textContaining('1 succeeded'), findsNothing);
-        expect(find.text('100%'), findsNothing);
-
-        final pending = Completer<Map<String, dynamic>>();
-        api.catalog = pending.future;
-        final retry = job.retry();
-        expect(job.canRetry, isFalse);
-        await job.retry();
-        expect(api.reads.where((p) => p == _catalogPath), hasLength(2));
-        expect(api.requests, hasLength(1));
-        pending.complete(
-          _catalog([
-            {'id': 'jable', 'label': 'MetaTube Example'},
-          ]),
-        );
-        await retry;
-        await tester.pumpAndSettle();
-        expect(
-          find.textContaining(_strings.metatubeUnavailable),
-          findsOneWidget,
-        );
-        expect(center.jobs.single, same(job));
-        expect(job.failureExamples.single, contains('A-01'));
-        expect(job.canRetry, isTrue);
-
-        api.catalog = {'success': false, 'error': 'Catalog offline'};
-        await job.retry();
-        await tester.pumpAndSettle();
-        expect(center.jobs.single, same(job));
-        expect(api.requests, hasLength(1));
-        expect(job.canRetry, isTrue);
-
-        api.catalog = available;
-        api.events = [
-          {'type': 'error', 'message': 'MetaTube unavailable'},
-        ];
-        await job.retry();
-        await tester.pumpAndSettle();
-        final rejected = center.jobs.first;
-        expect(rejected.status, TaskStatus.failed);
-        expect(rejected.canRetry, isTrue);
-        api.events = []; // Transport closed before any terminal event.
-        await rejected.retry();
-        await tester.pumpAndSettle();
-        final interrupted = center.jobs.first;
-        expect(interrupted.status, TaskStatus.interrupted);
-        expect(interrupted.canRetry, isTrue);
-        api.events = [
-          {
-            'type': 'done',
-            'summary': {'total': 1, 'success': 1, 'failed': 0},
-          },
-        ];
-        await interrupted.retry();
-        await tester.pumpAndSettle();
-        expect(api.reads.where((p) => p == _catalogPath), hasLength(6));
-        expect(api.requests, hasLength(4));
-        for (final request in api.requests.skip(1)) {
-          expect(request.$1, path);
-          expect(request.$2, {'source': source, 'numbers': 'A-01'});
-        }
-        expect(center.jobs.first.status, TaskStatus.succeeded);
-      },
-    );
-
-    testWidgets(
-      '$path reports all failures and limits retries to failed numbers',
-      (tester) async {
-        final api = _ScannerApi()
-          ..events = [
-            {'type': 'progress', 'current': 1, 'total': 2},
-            {
-              'type': 'done',
-              'summary': {
-                'total': 2,
-                if (!preview) 'success': 0,
-                'failed': 2,
-                'failed_items': [
-                  {'number': 'A-01', 'error': 'Lookup failed'},
-                  {'number': 'B-02', 'error': 'Timed out'},
-                ],
-              },
-            },
-          ];
-        await _openTags(tester, api);
-        await _tap(tester, 'Jable');
-        await _tap(
-          tester,
-          preview
-              ? _strings.batchTagSourcePreviewBtn
-              : _strings.batchTagSourceRunBtn,
-        );
-        expect(api.requests.single.$1, path);
-        expect(api.requests.single.$2, {'source': 'jable'});
-        final job = TaskCenter.forApi(api).jobs.single;
-        expect(job.subject, 'Jable');
-        expect(job.status, TaskStatus.failed);
-        expect(job.failureCount, 2);
-        expect(job.canRetry, isTrue);
-        expect(find.text(_strings.taskFailed), findsOneWidget);
-        expect(find.text('100%'), findsNothing);
-        api.events = [
-          {
-            'type': 'done',
-            'summary': {'success': 1, 'failed': 1, 'total': 2},
-          },
-        ];
-        await job.retry();
-        await tester.pumpAndSettle();
-        expect(api.requests.last.$2, {
-          'source': 'jable',
-          'numbers': 'A-01,B-02',
-        });
-        final mixed = TaskCenter.forApi(api).jobs.first;
-        expect(mixed.status, TaskStatus.succeeded);
-        expect(mixed.failureCount, 1);
-        expect(
-          find.text(_strings.taskCenterCompletedWithFailures),
-          findsOneWidget,
-        );
-      },
-    );
-  }
-
-  testWidgets(
-    'cancelled preview retains its status even when every attempted item failed',
-    (tester) async {
-      final api = _ScannerApi()
-        ..events = [
-          {
-            'type': 'done',
-            'summary': {
-              'total': 1,
-              'cancelled': true,
-              'success': 0,
-              'failed': 1,
-            },
-          },
-        ];
-      await _openTags(tester, api);
-      await _tap(tester, _strings.batchTagSourcePreviewBtn);
-      expect(api.requests.single.$2, {'source': 'custom:test'});
-      expect(TaskCenter.forApi(api).jobs.single.status, TaskStatus.cancelled);
-      expect(find.text(_strings.taskCancelled), findsOneWidget);
-    },
-  );
+  testWidgets('metadata can retry an invalid source catalog without submitting', (
+    tester,
+  ) async {
+    final api = _ScannerApi()..catalog = {'success': false, 'error': 'Offline'};
+    await _mount(tester, api);
+    await _tap(tester, _strings.metadataBackfill);
+    expect(find.textContaining('Offline'), findsOneWidget);
+    expect(find.byKey(const ValueKey('tags')), findsNothing);
+    api.catalog = _catalog([
+      {'id': 'jable', 'label': 'Jable'},
+      {'id': 'auto', 'label': 'Invalid source'},
+    ]);
+    await _tap(tester, _strings.retry);
+    await tester.tap(find.byKey(const ValueKey('tags')));
+    await tester.pumpAndSettle();
+    expect(find.text('Jable'), findsOneWidget);
+    expect(find.text('Invalid source'), findsNothing);
+    expect(api.requests, isEmpty);
+  });
 
   for (final evidence in ['both', 'summary', 'event']) {
     testWidgets(

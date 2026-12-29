@@ -186,3 +186,66 @@ def test_newer_candidate_invalidates_earlier_review(library, movie):
     assert not post(first, title=True)['success']
     assert post(latest, title=True)['success']
     assert library.repo.get_by_path(uri).title == '新しい候補'
+
+
+def _rescan_pair(library, movie, title, original):
+    from core.database import Video
+    from core.gallery_scanner import VideoScanner
+    from core.title_writeback import apply_title_writeback
+
+    file, uri, _nfo, *_ = movie
+    saved = apply_title_writeback(library.repo, library.repo.get_by_path(uri),
+                                  title, original, library.config, {})
+    assert saved['success']
+    scanned = Video.from_video_info(VideoScanner().scan_file(str(file)))
+    assert (scanned.title, scanned.original_title) == (title, original)
+    library.repo.upsert(scanned)
+    review.clear()
+
+
+@pytest.mark.parametrize('detail,review_all', [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize('translated', ['小港镇的冒险 第3集', 'Adventure in a small port town', '小さな町での冒険'])
+def test_rescan_does_not_offer_to_replace_a_translation_or_custom_name(
+        library, movie, translated, detail, review_all):
+    file, uri, nfo, full, extra, check, _ = movie
+    _rescan_pair(library, movie, translated, full)
+    assert check(detail=detail, review_all=review_all) == []
+    assert library.repo.get_by_path(uri).title == translated
+    assert translated in ET.parse(nfo).findtext('title')
+
+
+@pytest.mark.parametrize('remote', [
+    {'title': 'ABC-123 港の冒険　第３話'},
+    {'title': '另一个译名', 'original_title': '港の冒険 第３話'},
+    {'title': '港の冒険！第3話', 'original_title': ''},
+])
+def test_title_review_compares_originals_across_provider_formatting(library, movie, remote):
+    _, _, _, _, extra, check, _ = movie
+    _rescan_pair(library, movie, '港口的冒险 第3集', '[ABC-123]港の冒険 第3話')
+    extra.clear()
+    extra.update(remote)
+    assert not check(review_all=True)
+
+
+@pytest.mark.parametrize('original', ['', '港の冒険', '港の冒険…', '別の原題です'])
+def test_translation_kept_when_only_original_needs_attention(library, movie, original):
+    _, uri, nfo, _, extra, check, post = movie
+    translated = '港口的冒险 第3集'
+    _rescan_pair(library, movie, translated, original)
+    extra.update(title='ABC-123 港の冒険 第3話', original_title='港の冒険 第3話')
+    item, = check(review_all=True)
+    assert item['suggested_title'] == ''
+    assert item['suggested_original'] == '港の冒険 第3話'
+    assert not post(item, title=True)['success']
+    assert post(item, original=True)['success']
+    assert library.repo.get_by_path(uri).title == translated
+    assert translated in ET.parse(nfo).findtext('title')
+    assert not check(review_all=True)
+
+
+def test_matching_original_does_not_hide_a_genuinely_clipped_display_title(library, movie):
+    _, _, _, full, _, check, _ = movie
+    _rescan_pair(library, movie, full[:15] + '…', full)
+    item, = check(review_all=True)
+    assert item['suspect'] and item['suggested_title'] == full
+    assert not item['suggested_original']

@@ -4,7 +4,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/task_history_labels.dart';
 import '../downloads/downloads.dart';
+import 'history_controls.dart';
 import 'task_center.dart';
 
 class TaskCenterPage extends ConsumerWidget {
@@ -14,10 +16,15 @@ class TaskCenterPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final strings = ref.watch(stringsProvider);
     final center = TaskCenter.forApi(ref.watch(apiClientProvider));
-    final hasDownloads = ref.watch(downloadsProvider.select((jobs) => jobs.isNotEmpty));
+    final hasDownloads = ref.watch(
+      downloadsProvider.select((jobs) => jobs.isNotEmpty),
+    );
 
     return Scaffold(
-      appBar: AppBar(title: Text(strings.taskCenterTitle)),
+      appBar: AppBar(
+        title: Text(strings.taskCenterTitle),
+        actions: [TaskHistoryButton(center: center, strings: strings)],
+      ),
       body: SafeArea(
         top: false,
         child: Center(
@@ -28,27 +35,73 @@ class TaskCenterPage extends ConsumerWidget {
               listenable: center,
               builder: (context, _) {
                 final jobs = center.jobs;
-                if (jobs.isEmpty && !hasDownloads) return _EmptyTasks(strings: strings);
+                if (jobs.isEmpty && !hasDownloads) {
+                  return _EmptyTasks(strings: strings);
+                }
 
                 final active = jobs.where((job) => job.isActive).toList();
                 final recent = jobs.where((job) => !job.isActive).toList();
-                return ListView(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
-                  children: [
-                    if (hasDownloads) ...[
-                      const DownloadShortcut(),
-                      const SizedBox(height: 16),
-                    ],
-                    if (active.isNotEmpty) ...[
-                      _SectionHeading(title: strings.taskCenterCurrent),
-                      for (final job in active) _taskCard(job, strings),
-                    ],
-                    if (recent.isNotEmpty) ...[
-                      if (active.isNotEmpty) const SizedBox(height: 12),
-                      _SectionHeading(title: strings.taskCenterRecent),
-                      for (final job in recent) _taskCard(job, strings),
-                    ],
+                final header = <Widget>[
+                  if (hasDownloads) ...[
+                    const DownloadShortcut(),
+                    const SizedBox(height: 16),
                   ],
+                  if (active.isNotEmpty) ...[
+                    _SectionHeading(title: strings.taskCenterCurrent),
+                    for (final job in active) _taskCard(job, strings, center),
+                  ],
+                  if (recent.isNotEmpty) ...[
+                    if (active.isNotEmpty) const SizedBox(height: 12),
+                    _SectionHeading(
+                      title: strings.taskCenterRecent,
+                      count: Text(
+                        '${recent.length} / ${center.policy.limit}',
+                        semanticsLabel: strings.historyUsage(
+                          recent.length,
+                          center.policy.limit,
+                        ),
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(
+                              color: OpenAverPalette.of(context).textSecondary,
+                            ),
+                      ),
+                      action: TextButton.icon(
+                        key: const Key('task-history-clear'),
+                        onPressed: () => confirmHistoryRemoval(
+                          context,
+                          center,
+                          strings,
+                          recent,
+                        ),
+                        icon: const Icon(Icons.delete_sweep_outlined, size: 20),
+                        label: Text(strings.clear),
+                      ),
+                    ),
+                  ],
+                ];
+                return ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+                  itemCount: header.length + recent.length,
+                  // A live job or a new result can move visible cards while
+                  // their details are expanded or a retry is in flight.
+                  findChildIndexCallback: (key) {
+                    if (key case ObjectKey(value: final TaskJob job)) {
+                      final head = header.indexWhere(
+                        (child) => child.key == key,
+                      );
+                      if (head >= 0) return head;
+                      final index = recent.indexOf(job);
+                      if (index >= 0) return header.length + index;
+                    }
+                    return null;
+                  },
+                  itemBuilder: (_, index) => index < header.length
+                      ? header[index]
+                      : _taskCard(
+                          recent[index - header.length],
+                          strings,
+                          center,
+                        ),
                 );
               },
             ),
@@ -58,8 +111,13 @@ class TaskCenterPage extends ConsumerWidget {
     );
   }
 
-  _TaskCard _taskCard(TaskJob job, AppStrings strings) =>
-      _TaskCard(key: ObjectKey(job), job: job, strings: strings);
+  _TaskCard _taskCard(TaskJob job, AppStrings strings, TaskCenter center) =>
+      _TaskCard(
+        key: ObjectKey(job),
+        job: job,
+        strings: strings,
+        center: center,
+      );
 }
 
 class _EmptyTasks extends StatelessWidget {
@@ -76,11 +134,7 @@ class _EmptyTasks extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              Icons.task_alt_rounded,
-              size: 36,
-              color: palette.accent,
-            ),
+            Icon(Icons.task_alt_rounded, size: 36, color: palette.accent),
             const SizedBox(height: 12),
             Text(strings.taskCenterEmpty, textAlign: TextAlign.center),
           ],
@@ -91,25 +145,61 @@ class _EmptyTasks extends StatelessWidget {
 }
 
 class _SectionHeading extends StatelessWidget {
-  const _SectionHeading({required this.title});
+  const _SectionHeading({required this.title, this.count, this.action});
 
   final String title;
+  final Widget? count;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-      child: Semantics(
-        header: true,
-        child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+      child: Row(
+        children: [
+          Expanded(
+            child: Semantics(
+              header: true,
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(title, style: Theme.of(context).textTheme.titleMedium),
+                  if (count != null)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: OpenAverPalette.of(context).surfaceHigh,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 9,
+                          vertical: 3,
+                        ),
+                        child: count,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          ?action,
+        ],
       ),
     );
   }
 }
 
 class _TaskCard extends StatefulWidget {
-  const _TaskCard({super.key, required this.job, required this.strings});
+  const _TaskCard({
+    super.key,
+    required this.job,
+    required this.strings,
+    required this.center,
+  });
 
+  final TaskCenter center;
   final TaskJob job;
   final AppStrings strings;
 
@@ -118,6 +208,9 @@ class _TaskCard extends StatefulWidget {
 }
 
 class _TaskCardState extends State<_TaskCard> {
+  // Preserve expansion when a card scrolls off screen without retaining
+  // timestamp keys in the route's PageStorage after its history is cleared.
+  static final _expanded = Expando<bool>();
   bool _acting = false;
   bool _actionFailed = false;
 
@@ -147,7 +240,10 @@ class _TaskCardState extends State<_TaskCard> {
     );
     final (title, icon) = switch (job.kind) {
       TaskKind.scan => (strings.taskCenterScan, Icons.radar_rounded),
-      TaskKind.metadataBackfill => (strings.metadataBackfill, Icons.library_books_outlined),
+      TaskKind.metadataBackfill => (
+        strings.metadataBackfill,
+        Icons.library_books_outlined,
+      ),
       TaskKind.batchTag => (strings.taskCenterBatchTag, Icons.sell_outlined),
       TaskKind.batchTagPreview => (
         strings.taskCenterBatchTagPreview,
@@ -223,21 +319,38 @@ class _TaskCardState extends State<_TaskCard> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 10),
+            padding: EdgeInsets.fromLTRB(16, job.isActive ? 16 : 4, 16, 10),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Icon(icon, size: 22, color: palette.accent),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(title, style: theme.textTheme.titleMedium),
                     ),
+                    if (!job.isActive)
+                      IconButton(
+                        key: const Key('task-history-remove'),
+                        tooltip: strings.historyRemove,
+                        onPressed: _acting
+                            ? null
+                            : () => confirmHistoryRemoval(
+                                context,
+                                widget.center,
+                                strings,
+                                [job],
+                              ),
+                        icon: Icon(
+                          Icons.close_rounded,
+                          color: palette.textSecondary,
+                          size: 20,
+                        ),
+                      ),
                   ],
                 ),
-                const SizedBox(height: 8),
+                if (job.isActive) const SizedBox(height: 8),
                 Wrap(
                   spacing: 12,
                   runSpacing: 6,
@@ -344,7 +457,8 @@ class _TaskCardState extends State<_TaskCard> {
             ),
           ),
           ExpansionTile(
-            key: PageStorageKey((job.kind, job.startedAt)),
+            initiallyExpanded: _expanded[job] ?? false,
+            onExpansionChanged: (value) => _expanded[job] = value ? true : null,
             title: Text(
               strings.taskCenterDetails,
               style: theme.textTheme.bodyMedium,

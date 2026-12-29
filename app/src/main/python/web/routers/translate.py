@@ -8,17 +8,17 @@
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from typing import Optional, List
+from typing import Optional, List, Literal
 import asyncio
 import threading
 import httpx
 
 from core.config import load_config
-from core.cloud_translate import TranslateError, failure_category
-from core.translate_service import create_translate_service
+from core.cloud_translate import TranslateError, failure_category, translation_error_key
+from core.translate_service import create_translate_service, validated_translation
 from core.logger import get_logger
 from core.i18n import get_config_locale, t as i18n_t
-from core.title_language import title_needs_translation
+from core.title_language import title_needs_translation, plot_needs_translation
 
 logger = get_logger(__name__)
 
@@ -31,6 +31,7 @@ def _translate_text(locale: str, key: str, **params) -> str:
 
 class TranslateRequest(BaseModel):
     text: str
+    kind: Literal["title", "plot"] = "title"
     mode: str = "translate"  # "translate" (日文→中文) 或 "optimize" (清理中文)
     actors: Optional[List[str]] = None
     number: Optional[str] = None
@@ -88,7 +89,7 @@ def reset_translate_service():
 
 @router.post("/translate")
 async def translate_title(request: TranslateRequest) -> dict:
-    """翻譯或優化標題（支援 Ollama/Gemini）"""
+    """Translate a title or a complete synopsis, or optimize a title."""
     import re
 
     config = await asyncio.to_thread(load_config)
@@ -101,10 +102,12 @@ async def translate_title(request: TranslateRequest) -> dict:
             "error": _translate_text(locale, "disabled"),
         }
 
+    plot = request.kind == "plot"
+    needs_translation = plot_needs_translation if plot else title_needs_translation
     if (
         request.mode == "translate"
         and not request.force
-        and not title_needs_translation(
+        and not needs_translation(
             request.text,
             locale,
             proper_terms=request.actors or (),
@@ -126,14 +129,9 @@ async def translate_title(request: TranslateRequest) -> dict:
                 "actors": request.actors or [],
                 "number": request.number or ""
             }
-            result = await translate_service.translate_or_raise(request.text, context)
-
-            if not result:
-                return {
-                    "success": False,
-                    "error": _translate_text(locale, "empty_result"),
-                    "reason": "other",
-                }
+            run = translate_service.translate_plot_or_raise if plot else translate_service.translate_or_raise
+            result = validated_translation(request.text, await run(request.text, context),
+                                           locale, context, plot=plot)
 
             return {
                 "success": True,
@@ -142,18 +140,12 @@ async def translate_title(request: TranslateRequest) -> dict:
             }
 
         except TranslateError as e:
-            if e.kind == "truncated":
-                message = _translate_text(locale, "truncated")
-                return {
-                    "success": False,
-                    "reason": "truncated",
-                    "error": message,
-                    "message": message,
-                }
+            message = _translate_text(locale, translation_error_key(e))
             return {
                 "success": False,
-                "error": _translate_text(locale, "empty_result"),
-                "reason": failure_category(e.kind),
+                "reason": "truncated" if e.kind == "truncated" else failure_category(e.kind),
+                "error": message,
+                "message": message,
             }
         except ValueError as e:
             # API Key 未設定等配置錯誤

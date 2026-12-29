@@ -40,18 +40,20 @@
 | **多源聚合搜索** | 流式搜索与翻页加载、片商与常收女优胶囊、批量搜番号、以图查番、愿望单书签；内置 WebView Cloudflare 验证通路（JavLibrary / FC2-javten / Jable）与 Metatube 扩展 |
 | **内置与外置播放** | 内置播放器支持独立版本进度、同名 SRT 字幕、分段续播、倍速记忆和本地 HTTP Range 拖动，也可调用外部播放器 |
 | **片库维护与 AI** | 前台服务保活后台扫描；一键补齐 NFO / 简介 / 标题翻译 / 剧照；统一文件名与目录规范化；片库健康分析与异常番号修复；支持 Ollama / Gemini / Claude / OpenAI 翻译、封面相似度、远端人脸与 AI 视觉标签 |
+| **任务中心** | 查看任务进度和失败明细。最近任务可单条移除、清空或自动清理。上限可设为 1–200 条，默认 20 条。按时间清理可选 1 小时、6 小时、1 天、3 天、7 天或 30 天 |
+| **收藏与分析** | 影片和女优首次收藏可选等级，点按已收藏项确认移除，长按调整等级。可查看收藏偏好、片库分布和待整理项目。年龄按参演人次统计，身高、罩杯和三围按人数统计 |
 | **安全与存储兼容** | 仅监听 `127.0.0.1` 随机端口 + 进程内随机 Token 鉴权；支持 Android SAF 外置 SD 卡目录授权写回与数据库 ZIP 一键备份/恢复 |
 
 ---
 
 ## 📦 下载与安装
 
-> 移动版沿用 `v0.18.17` 版本线。详见 [r109 更新说明](docs/releases/v0.18.17-android-r109.md)。请使用同一签名的 APK 覆盖升级。
+> 移动版沿用 `v0.18.17` 版本线。详见 [r112 更新说明](docs/releases/v0.18.17-android-r112.md)。请使用同一签名的 APK 覆盖升级。
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **直接下载** | [`openaver-v0.18.17-android-r109-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r109/openaver-v0.18.17-android-r109-arm64-v8a.apk) |
-| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r109` (`versionCode 18109`) |
+| **直接下载** | [`openaver-v0.18.17-android-r112-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r112/openaver-v0.18.17-android-r112-arm64-v8a.apk) |
+| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r112` (`versionCode 18112`) |
 | **系统与架构要求** | Android 10+ (API 29+) · 仅 `arm64-v8a` |
 | **校验文件** | 见 Release 附件中的 `SHA256SUMS.txt` |
 

@@ -14,15 +14,42 @@ String gradeName(AppStrings strings, int grade) => switch (grade) {
 };
 
 Color gradeColor(int grade, {bool light = false}) => switch (grade) {
-  2 => light ? const Color(0xff486783) : const Color(0xffc4def7),
-  3 => light ? const Color(0xff984929) : const Color(0xffffa67d),
-  _ => light ? const Color(0xff916000) : const Color(0xffffd163),
+  2 => light ? const Color(0xff606060) : const Color(0xffd6d6d6),
+  3 => light ? const Color(0xff862e13) : const Color(0xffec784b),
+  _ => light ? const Color(0xff866600) : const Color(0xffffe13b),
 };
 
 VideoItem withVideoGrade(VideoItem item, int grade) => item.copyWith(
   userRating: grade,
   otherVersions: [for (final v in item.otherVersions) v.copyWith(userRating: grade)],
 );
+
+// Only for hearts drawn over gallery thumbnails. Detail controls stay opaque.
+const previewHeartBackdrop = Color(0x58000000);
+const previewHeartAlpha = 0.84;
+
+Future<int?> chooseVideoGrade(
+  BuildContext context, AppStrings strings, VideoItem video, {bool editGrade = false}
+) async {
+  if (!video.isFavorite || editGrade) {
+    final choice = await chooseGrade(context, strings, current: video.userRating);
+    if (choice == null || choice.grade == video.userRating) return null;
+    if (choice.grade != 0) return choice.grade;
+    if (!context.mounted) return null;
+  }
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(strings.gradeRemove),
+      content: Text(strings.confirmUnfavoriteVideo),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(strings.cancel)),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(strings.confirm)),
+      ],
+    ),
+  );
+  return confirmed == true ? 0 : null;
+}
 
 Future<({bool ok, bool missing, String? error})> saveVideoGrade(
   ApiClient api, String path, int? grade,
@@ -108,6 +135,10 @@ Future<FavoriteFilter?> chooseGrade(
                 ),
                 title: Text(
                   grade == 0 && filter ? s.gradeEvery : gradeName(s, grade),
+                  style: grade == 0 ? null : TextStyle(
+                    color: gradeColor(grade, light: light),
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
                 trailing: current == grade
                     ? const Icon(Icons.check_rounded)

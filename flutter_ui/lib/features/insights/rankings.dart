@@ -115,7 +115,7 @@ extension _Rankings on _InsightsPageState {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '$title · ${names.length}',
+                '$title (${names.length})',
                 style: Theme.of(ctx).textTheme.titleMedium,
               ),
               Flexible(
@@ -178,14 +178,18 @@ extension _Rankings on _InsightsPageState {
     final saved = pref ? e.rows.length : e.liked;
     final caption = switch (kind) {
       'actorBytes' || 'bytes' => prettyBytes(e.bytes),
-      'rate' => '$saved / ${e.rows.length} · ${percent(saved, e.rows.length)}',
+      'rate' => _withShare(
+        saved,
+        e.rows.length,
+        label: '$saved / ${e.rows.length}',
+      ),
       _ =>
         pref && o.weighted ||
                 !pref &&
                     o.page == 2 &&
                     o.order == 'score' &&
                     kind != 'actorGrade'
-            ? '$value · ${s.videosUnit(e.rows.length)}'
+            ? '${s.scoreUnit(value)} (${s.videosUnit(e.rows.length)})'
             : !pref && o.page == 2 && o.order == 'liked' && kind != 'actorGrade'
             ? '$saved / ${e.rows.length}'
             : s.videosUnit(e.rows.length),
@@ -194,7 +198,7 @@ extension _Rankings on _InsightsPageState {
         ? gradeName(s, r.gradeOf(e.label))
         : pref || kind == 'rate' || kind == 'bytes' || o.page == 0
         ? null
-        : '${t("favorites")} $saved · ${percent(saved, e.rows.length)}';
+        : _withShare(saved, e.rows.length, label: s.favoriteTotal(saved));
     final label = name ?? e.label;
     return meter(
       label,
@@ -331,6 +335,9 @@ extension _Rankings on _InsightsPageState {
     final saved = r.saved;
     String label(int grade) =>
         grade == 0 ? t('unstarred') : gradeName(s, grade);
+    Color tint(int grade) => grade == 0
+        ? p.textMuted
+        : gradeColor(grade, light: p.brightness == Brightness.light);
     final suggestions = r.suggestions;
     return [
       summary(
@@ -367,15 +374,20 @@ extension _Rankings on _InsightsPageState {
                             ? Icons.favorite_border_rounded
                             : Icons.workspace_premium_rounded,
                         size: 18,
-                        color: g == 0
-                            ? p.textMuted
-                            : gradeColor(
-                                g,
-                                light: p.brightness == Brightness.light,
-                              ),
+                        color: tint(g),
                       ),
                       const SizedBox(width: 5),
-                      Expanded(child: Text(label(g))),
+                      Expanded(
+                        child: Text(
+                          label(g),
+                          style: g == 0
+                              ? null
+                              : TextStyle(
+                                  color: tint(g),
+                                  fontWeight: FontWeight.w600,
+                                ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -430,16 +442,17 @@ extension _Rankings on _InsightsPageState {
 
   Widget _preferences() {
     final kind = o.preference;
-    final numeric = preferenceKinds.indexOf(kind) >= 4;
+    final numeric = profileKinds.contains(kind);
     final distribution = numeric ? r.distribution(kind) : null;
     final list = numeric ? <Rank>[] : r.preference(kind);
-    final options = distribution?.scores.keys.toList() ?? [];
+    final counts = distribution?.counts ?? const <String, int>{};
+    final options = counts.keys.toList();
     int order(String key) => key == 'unknown'
         ? 9999
         : int.tryParse(key.split('–').first) ?? key.codeUnitAt(0);
     options.sort((a, b) => order(a).compareTo(order(b)));
-    final scores = distribution?.scores ?? {};
-    final maximum = scores.values.fold(1, math.max);
+    String band(String key) => s.profileBand(kind, key);
+    final maximum = counts.values.fold(1, math.max);
     final known = r.knownSamples(kind);
     return card(
       title: t('preferences'),
@@ -454,31 +467,36 @@ extension _Rankings on _InsightsPageState {
         key: const Key('preference-mode'),
       ),
       children: [
-        Wrap(
-          spacing: 8,
-          children: [
-            for (final weight in [false, true])
-              ChoiceChip(
-                label: Text(t(weight ? 'score' : 'liked')),
-                selected: weight == o.weighted,
-                onSelected: (_) => change(() => o.weighted = weight),
-              ),
-          ],
-        ),
-        if (o.weighted) hint(t('weight')),
         if (distribution != null) ...[
           hint(t(kind == 'age' ? 'sampleAge' : 'sampleActors')),
           hint('${t("valid")}  ${distribution.valid} / ${distribution.total}'),
           for (final key in options)
-            meter(t(key), '${scores[key]}', scores[key]! / maximum, () {
-              if (kind == 'age') {
-                browse(distribution.films[key]!, '${t(kind)} · ${t(key)}');
-              } else {
-                people(distribution.people[key]!, '${t(kind)} · ${t(key)}');
-              }
-            }),
+            meter(
+              band(key),
+              s.sampleCount(counts[key]!, credits: kind == 'age'),
+              counts[key]! / maximum,
+              () {
+                if (kind == 'age') {
+                  browse(distribution.films[key]!, '${t(kind)} ${band(key)}');
+                } else {
+                  people(distribution.people[key]!, '${t(kind)} ${band(key)}');
+                }
+              },
+            ),
           if (options.isEmpty) hint(t('noData')),
         ] else ...[
+          Wrap(
+            spacing: 8,
+            children: [
+              for (final weight in [false, true])
+                ChoiceChip(
+                  label: Text(t(weight ? 'score' : 'liked')),
+                  selected: weight == o.weighted,
+                  onSelected: (_) => change(() => o.weighted = weight),
+                ),
+            ],
+          ),
+          if (o.weighted) hint(t('weight')),
           hint(t('sampleWorks')),
           hint('${t("valid")}  $known / ${r.liked}'),
           for (final (i, e) in list.take(10).indexed)
@@ -632,7 +650,7 @@ class _TimelineState extends State<_Timeline> {
                                           ? null
                                           : () => view.browse(
                                               group,
-                                              '${e.label} · $y',
+                                              '${e.label} ($y)',
                                             ),
                                       child: SizedBox(
                                         height: 40,
@@ -642,7 +660,7 @@ class _TimelineState extends State<_Timeline> {
                                                 ? '–'
                                                 : '${group.length}',
                                             semanticsLabel:
-                                                '${e.label} $y · ${group.length}',
+                                                '${e.label} $y (${view.s.videosUnit(group.length)})',
                                             style: TextStyle(
                                               color:
                                                   ThemeData.estimateBrightnessForColor(

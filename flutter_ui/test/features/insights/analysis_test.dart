@@ -5,6 +5,112 @@ import 'package:flutter_ui/features/insights/analysis.dart';
 
 void main() {
   test(
+    'file size bands follow byte thresholds, omit empty bands and put unknown last',
+    () {
+      const gb = 1 << 30;
+      Map<String, List<InsightsRecord>> groups(List<int> sizes) {
+        final report = computeInsights((
+          response: <String, dynamic>{
+            'revision': 'fixture',
+            'records': [
+              for (var i = 0; i < sizes.length; i++)
+                {'id': i + 1, 'bytes': sizes[i]},
+            ],
+          },
+          options: InsightOptions.restore({'media': 'size'}),
+          previous: null,
+          inspected: <int, InspectedWork>{},
+          now: DateTime(2026, 8, 6),
+          skipped: <String>{},
+        ));
+        return report.mediaGroups('size');
+      }
+
+      final result = groups([
+        0,
+        8 * gb,
+        2 * gb,
+        1,
+        4 * gb,
+        gb,
+        8 * gb - 1,
+        gb - 1,
+        4 * gb - 1,
+        2 * gb - 1,
+        -1,
+      ]);
+      expect(result.keys, [
+        '< 1 GB',
+        '1–2 GB',
+        '2–4 GB',
+        '4–8 GB',
+        '≥ 8 GB',
+        'unknown',
+      ]);
+      expect(result.values.map((rows) => rows.map((v) => v.id).toList()), [
+        [4, 8],
+        [6, 10],
+        [3, 9],
+        [5, 7],
+        [2],
+        [1, 11],
+      ]);
+      expect(groups([9 * gb, 0, gb]).keys, ['1–2 GB', '≥ 8 GB', 'unknown']);
+      expect(groups([gb, 8 * gb]).keys, ['1–2 GB', '≥ 8 GB']);
+      expect(groups([]), isEmpty);
+    },
+  );
+
+  test('cast breakdown leads with solo and keeps unknown credits separate', () {
+    expect(mediaKinds, [
+      'quality',
+      'length',
+      'size',
+      'castType',
+      'codec',
+      'format',
+      'subtitle',
+    ]);
+    expect(InsightOptions().media, 'castType');
+    expect(InsightOptions.restore({}).media, 'castType');
+    expect(InsightOptions.restore({'media': 'removed'}).media, 'castType');
+    for (final key in mediaKinds) {
+      expect(InsightOptions.restore({'media': key}).media, key);
+    }
+    for (final includeSolo in [true, false]) {
+      final report = computeInsights((
+        response: <String, dynamic>{
+          'revision': 'fixture',
+          'records': [
+            {'id': 1, 'actresses': <String>[]},
+            for (var i = 2; i <= 4; i++)
+              {
+                'id': i,
+                'actresses': ['A', 'B'],
+              },
+            if (includeSolo)
+              {
+                'id': 5,
+                'actresses': ['A'],
+              },
+          ],
+        },
+        options: InsightOptions(),
+        previous: null,
+        inspected: <int, InspectedWork>{},
+        now: DateTime(2026, 8, 6),
+        skipped: <String>{},
+      ));
+      final groups = report.mediaGroups('castType');
+      expect(groups.keys, ['solo', 'ensemble', 'unknown']);
+      expect(groups['solo']!.length, includeSolo ? 1 : 0);
+      expect(groups['ensemble']!.map((e) => e.id), [2, 3, 4]);
+      expect(groups['unknown']!.single.id, 1);
+      expect(groups.values.expand((rows) => rows).length, report.rows.length);
+    }
+  });
+
+  test(
     'large collaboration ranking is isolate-safe, stable and ignores anthology-size casts',
     () async {
       final input = (
@@ -158,6 +264,93 @@ void main() {
     expect(report().preference('tag').first.score, 2);
     expect(r.ranking('actorBytes').first.bytes, 250);
   });
+  test(
+    'body measurements count each saved actress once and film preferences use only film grades',
+    () {
+      final snapshot = InsightsSnapshot.fromJson({
+        'revision': 'body',
+        'records': [
+          {
+            'id': 1,
+            'grade': 2,
+            'year': 2023,
+            'actresses': ['A', 'D'],
+          },
+          {
+            'id': 2,
+            'grade': 3,
+            'year': 2024,
+            'actresses': ['A', 'A'],
+          },
+          {
+            'id': 3,
+            'grade': 0,
+            'year': 2024,
+            'actresses': ['B'],
+          },
+          {
+            'id': 4,
+            'grade': 1,
+            'year': 2023,
+            'actresses': ['C'],
+          },
+        ],
+        'actors': {
+          'A': {'grade': 1, 'bust': '88', 'waist': '60', 'hip': '89'},
+          'B': {'grade': 2, 'bust': '86cm', 'waist': '65', 'hip': '90'},
+          'C': {'grade': 3, 'bust': '90', 'waist': '', 'hip': '84'},
+          'D': {'grade': 0, 'bust': '87'},
+          'E': {'grade': 1, 'bust': '89'},
+        },
+      });
+      InsightReport sample(bool weighted, {int? year}) => InsightReport.build(
+        snapshot,
+        InsightOptions()
+          ..weighted = weighted
+          ..year = year,
+        now,
+      );
+      final weighted = sample(true);
+      expect(
+        weighted
+            .preference('actor')
+            .firstWhere((row) => row.label == 'A')
+            .score,
+        3,
+      );
+      for (final kind in ['age', 'height', 'cup', 'bust', 'waist', 'hip']) {
+        final values = weighted.distribution(kind);
+        expect(
+          values.counts,
+          sample(false).distribution(kind).counts,
+          reason: kind,
+        );
+        expect(
+          values.counts.values.reduce((a, b) => a + b),
+          values.total,
+          reason: kind,
+        );
+      }
+      expect(weighted.distribution('bust').counts, {'85–89': 2, '90–94': 1});
+      expect(weighted.distribution('bust').people['85–89'], ['A', 'B']);
+      expect(weighted.distribution('waist').counts, {
+        '60–64': 1,
+        '65–69': 1,
+        'unknown': 1,
+      });
+      expect(weighted.distribution('waist').valid, 2);
+      expect(weighted.distribution('hip').counts, {
+        '85–89': 1,
+        '90–94': 1,
+        '80–84': 1,
+      });
+      expect(sample(true, year: 2023).distribution('bust').counts, {
+        '85–89': 1,
+        '90–94': 1,
+      });
+    },
+  );
+
   test('full valid dates, missing values and birthday boundaries', () {
     expect(ageAtRelease('1996-06-02', '2020-06-01'), 23);
     expect(ageAtRelease('1996-06-02', '2020-06-02'), 24);
@@ -166,6 +359,16 @@ void main() {
     expect(ageAtRelease('1996-06-02', '2021-02'), null);
     expect(report().distribution('age').valid, 4);
     expect(report().distribution('age').total, 5);
+    final weighted = report({'weighted': true});
+    expect(
+      weighted.distribution('age').counts,
+      report().distribution('age').counts,
+    );
+    expect(weighted.distribution('height').counts, {
+      '160–164': 1,
+      'unknown': 1,
+    });
+    expect(weighted.distribution('cup').counts, {'F': 1, 'unknown': 1});
     expect(report().distribution('height').valid, 1);
     expect(report().distribution('height').total, 2);
     expect(report().distribution('cup').valid, 1);

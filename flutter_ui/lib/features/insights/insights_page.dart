@@ -706,6 +706,7 @@ class _InsightsPageState extends ConsumerState<InsightsPage>
               t('history'),
               t('mediaHint'),
               t('weight'),
+              t('profileCounts'),
             ].join('\n\n'),
           ),
         ),
@@ -1108,6 +1109,22 @@ String prettyBytes(int bytes) {
   return '${size.toStringAsFixed(unit == 0 || size >= 100 ? 0 : 1)} ${labels[unit]}';
 }
 
-String percent(int count, int total) => total <= 0
-    ? '—'
-    : '${(100 * count / total).toStringAsFixed(count > 0 && count * 100 < total ? 1 : 0)}%';
+String percent(int count, int total) {
+  if (total <= 0) return '—';
+  final tenths = (1000 * count / total).round();
+  if (count > 0 && tenths == 0) return '<0.1%';
+  if (count < total && tenths == 1000) return '>99.9%';
+  if (tenths % 10 == 0) return '${tenths ~/ 10}%';
+  return '${tenths ~/ 10}.${tenths % 10}%';
+}
+
+String _withShare(
+  int count,
+  int total, {
+  String? label,
+  bool shareFirst = false,
+}) {
+  final amount = label ?? '$count';
+  final share = percent(count, total);
+  return shareFirst ? '$share ($amount)' : '$amount ($share)';
+}

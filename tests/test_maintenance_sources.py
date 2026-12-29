@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from core.element_sources import element_sources
 from web.routers import scanner
 
 
@@ -56,8 +57,7 @@ state.config = {sources: [], gallery: {directories: ['keep']}};
 state.state = 'idle';
 state.statTotal = 5;
 let called = [];
-state.openTagSourceUpdateConfirm = () => called.push('obsoleteConfirmation');
-for (const fn of ['openNfoUpdateConfirm', 'previewRenamePlan', 'startTagSourceUpdate', 'runMissingEnrich', 'resumeMissingEnrich']) {
+for (const fn of ['openNfoUpdateConfirm', 'previewRenamePlan', 'runMissingEnrich', 'resumeMissingEnrich']) {
     state[fn] = () => called.push(fn);
 }
 (async () => {
@@ -74,18 +74,18 @@ for (const fn of ['openNfoUpdateConfirm', 'previewRenamePlan', 'startTagSourceUp
     await state.chooseMaintenanceSource('dmm');
     assert.equal(called.length, 1);
     sources = [{id: 'javdb', enabled: true}];
-    for (const action of ['nfo', 'tag-update', 'enrich', 'resume']) {
+    for (const action of ['nfo', 'enrich', 'resume']) {
         await state.openMaintenanceSourcePicker(action);
-        assert.deepEqual(state.tagSourceOptions.map(x => x.id), ['javdb', 'javlibrary', 'fc-javten', 'jable']);
+        assert.deepEqual(state.renameSourceOptions.map(x => x.id), ['javdb', 'javlibrary', 'fc-javten', 'jable']);
         await state.chooseMaintenanceSource('javdb');
     }
-    for (const prop of ['nfoUpdateSource', 'tagSourceUpdateSource', 'missingEnrichSource']) assert.equal(state[prop], 'javdb');
-    assert.deepEqual(called.slice(1), ['openNfoUpdateConfirm', 'startTagSourceUpdate', 'runMissingEnrich', 'resumeMissingEnrich']);
+    for (const prop of ['nfoUpdateSource', 'missingEnrichSource']) assert.equal(state[prop], 'javdb');
+    assert.deepEqual(called.slice(1), ['openNfoUpdateConfirm', 'runMissingEnrich', 'resumeMissingEnrich']);
     sources = [];
     await state.openMaintenanceSourcePicker('rename');
-    assert.equal(state.tagSourceOptions.length, 3);
+    assert.equal(state.renameSourceOptions.length, 3);
     await state.chooseMaintenanceSource('jable');
-    assert.equal(called.length, 6);
+    assert.deepEqual(called.slice(4), ['previewRenamePlan']);
     called=[];
     for (const id of ['javlibrary', 'fc-javten', 'jable']) {
         await state.openMaintenanceSourcePicker('rename');
@@ -104,4 +104,5 @@ for (const fn of ['openNfoUpdateConfirm', 'previewRenamePlan', 'startTagSourceUp
 def test_pinned_sources_are_selectable_without_scan_source_toggle(source, configured):
     config = {"sources": [{"id": source, "enabled": False, "manual_only": True}] if configured else []}
     assert scanner._validate_batch_source(source, config) is None
-    assert scanner._validate_batch_tag_source(source, config) is None
+    shell = {"available": True, "sites": None}
+    assert source in {row["id"] for row in element_sources(config, shell)["tags"]}

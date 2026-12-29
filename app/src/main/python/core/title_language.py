@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from unicodedata import normalize
 
 from core.i18n import normalize_locale
 from core.title_language_data import (
@@ -109,40 +110,53 @@ def _looks_japanese(text: str) -> bool:
     )
 
 
-def _is_refusal_text(text: str) -> bool:
-    """Detect common model refusal/explanatory responses without matching titles."""
-    folded = text.casefold()
-    if TRANSLATION_REFUSAL_MARKER.casefold() in folded:
-        return True
+_POLICY_RE = re.compile(
+    r"安全(?:政策|策略|限制)|(?:使用|内容|內容)政策|(?:违反|違反|根据|根據|受到|基于|基於).{0,20}(?:政策|規範|规范|準則|准则)"
+    r"|(?:content|safety|usage) (?:polic\w+|guidelines?|restrictions?)|ポリシー|안전\s*정책",
+    re.IGNORECASE,
+)
+_DECLINE_RE = re.compile(
+    r"无法|無法|不能|不便|不予|不允许|不允許|拒绝|拒絕|不支持|不可提供|不符合|"
+    r"can(?:not|'t| not)|unable|decline|not allowed|won't|できません|できない|수\s*없|불가",
+    re.IGNORECASE,
+)
+_REFUSAL_RE = re.compile(
+    # Match a response to a request, not a story about someone failing at a task.
+    r"^(?:很|非常|十分)?(?:抱歉|对不起|對不起|不好意思|很遗憾).{0,140}"
+    r"(?:无法|無法|不能|不便|恕不|不支持).{0,45}"
+    r"(?:协助|協助|翻译|翻譯|提供|处理|處理|回答|回覆|回应|回應|请求|請求|要求|help|translate|process)"
+    r"|^(?:(?:作为|作為)?.{0,12}?(?:模型|人工智能|ai|本系统|本系統)[，, ]*)?"
+    r"(?:我(?:们|們)?)?(?:暂时|暫時)?(?:无法|無法|不能|不便|不支持|拒绝|拒絕)"
+    r"(?:(?:为|為|给|給)(?:您|你))?(?:协助|協助|翻[译譯](?:[。！.!]|$|这|這|此|该|該|您|你|所提供|相关|相關|内容|內容)"
+    r"|(?:提供|处理|處理|满足|滿足|完成|回答|回应|回應|执行|執行)"
+    r".{0,14}(?:请求|請求|要求|内容|內容|标题|標題|翻译|翻譯|帮助|幫助|译文|譯文|问题|問題))"
+    r"|^(?:(?:i am sorry|i'm sorry|sorry|as an ai(?: language model)?)[,!. ]+(?:but )?)?"
+    r"(?:i |we |i'm |we're |i am |we are )?"
+    r"(?:cannot|can't|can not|unable to|not able to|must decline|won't|am unable to) "
+    r"(?:translate(?:[.!]|$| (?:this|that|your|such)\b)|comply with (?:this|that)\b"
+    r"|(?:help|assist)(?: you)? (?:with |in )(?:this|that|the |your )|"
+    r"(?:translate|process|fulfill|comply with|respond to|provide|complete|this|your|the).{0,60}"
+    r"(?:request|content|translation|text|title))"
+    r"|^(?:申し訳|すみません|aiとして|私はai|ご依頼|(?:この|その).{0,24}(?:内容|リクエスト|翻訳|依頼))"
+    r".{0,90}(?:できません|できかねます)"
+    r"|^(?:죄송|미안|해당|이 |저는|ai|인공지능).{0,100}(?:번역|처리|제공|도와).{0,40}(?:수 없|불가|어렵)",
+    re.IGNORECASE,
+)
 
-    prefix = folded[:280]
-    checks = (
-        r"(?:抱歉|对不起|對不起|不好意思).{0,60}(?:无法|無法|不能|不便|恕不)"
-        r".{0,40}(?:协助|協助|翻译|翻譯|提供)",
-        r"^(?:抱歉|对不起|對不起|不好意思)[^。！？\n]{0,120}"
-        r"(?:标题|標題|内容|內容|请求|請求|title|request).{0,100}"
-        r"(?:无法|無法|不能|不便).{0,40}"
-        r"(?:处理|處理|翻译|翻譯|协助|協助|提供|回答|回覆|回应|回應"
-        r"|help|translate|process)",
-        r"^(?:抱歉|对不起|對不起|不好意思)[^。！？\n]{0,100}"
-        r"(?:无法|無法|不能|不便).{0,40}"
-        r"(?:处理|處理|翻译|翻譯|协助|協助|提供|回答|回覆|回应|回應)"
-        r".{0,80}(?:其他|other).{0,40}"
-        r"(?:标题|標題|title|询问|詢問|问|問)",
-        r"(?:我|本模型|人工智能|ai).{0,30}(?:无法|無法|不能)"
-        r".{0,30}(?:协助|協助|翻译|翻譯|完成)",
-        r"(?:i am sorry|i'm sorry|sorry).{0,100}"
-        r"(?:cannot|can't|can not|unable|not able)",
-        r"(?:as an ai|i am an ai|i'm an ai).{0,120}",
-        r"(?:申し訳|すみません).{0,80}(?:できません|対応できません|お答えできません)",
-        r"(?:aiとして|私はai).{0,100}(?:できません|対応できません)",
-        r"(?:죄송|미안).{0,100}(?:번역|처리|제공|도와).{0,50}"
-        r"(?:수 없|불가|어렵)",
-        r"(?:해당|이).{0,30}(?:제목|요청|내용).{0,100}"
-        r"(?:번역|처리|제공).{0,50}(?:수 없|불가|어렵)",
-        r"(?:ai|인공지능).{0,80}(?:수 없|불가|어렵)",
-    )
-    return any(re.search(pattern, prefix, re.IGNORECASE | re.DOTALL) for pattern in checks)
+
+def is_explicit_translation_block(text: str) -> bool:
+    """Do not retry an explicit provider marker or policy refusal."""
+    if TRANSLATION_REFUSAL_MARKER.casefold() in text.casefold():
+        return True
+    return any(_POLICY_RE.search(line) and _DECLINE_RE.search(line)
+               for line in text.replace("’", "'").splitlines())
+
+
+def _is_refusal_text(text: str) -> bool:
+    if is_explicit_translation_block(text):
+        return True
+    lines = text.replace("’", "'").splitlines()
+    return any(_REFUSAL_RE.search(line.lstrip(" \t#*\"'")[:280]) for line in lines)
 
 
 def _comparison_key(text: str) -> str:
@@ -222,7 +236,7 @@ def title_matches_target_language(
         )
     if _has_hangul(script_text):
         return False
-    if not han_count or _looks_japanese(script_text):
+    if not han_count or _looks_japanese(script_text) or (latin_count >= 20 and latin_count > 9 * han_count):
         return False
 
     simplified_count = sum(
@@ -258,11 +272,107 @@ def title_needs_translation(
     )
 
 
+_EXPLANATION_RE = re.compile(
+    r"^(?:\s{0,8}(?:\x60{3}|</?(?:think|thought|analysis)\b|\{\s*['\"](?:translation|result|title|plot)['\"]"
+    r"|(?:以下是|这是|這是|以下為|以下为).{0,24}(?:译文|譯文|翻译|翻譯).{0,12}[:：]"
+    r"|(?:译者注|譯者註|译注|譯註|翻译说明|翻譯說明|翻译备注|翻訳メモ|訳注|역자 주|"
+    r"translator['’]s note|translation notes?|here(?:'s| is) (?:the |your )?translation)\s*[:：]))",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NUM = r"\d{1,6}|[零〇一二三四五六七八九十百两兩]{1,8}"
+_EPISODE_RE = re.compile(
+    rf"第\s*({_NUM})\s*[集話话巻卷回章节節部季彈弾]"
+    rf"|(?:\b(?:episode|ep|part|vol(?:ume)?|chapter|season)\.?\s*#?\s*)({_NUM})(?!\d)"
+    rf"|(?<!\d)(\d{{1,6}})\s*(?:話|화|회)",
+    re.IGNORECASE,
+)
+_CODE_RE = re.compile(r"(?<![a-z0-9])([a-z]{2,10})[-_](\d{2,7})(?![a-z0-9])", re.IGNORECASE)
+_FORMATTED_CODE_RE = re.compile(
+    r"(?<![a-z0-9])([a-z]{2,10})\s*[-_]?\s*(\d{2,7})(?![a-z0-9])", re.IGNORECASE
+)
+_CHINESE_DIGITS = str.maketrans("零〇一二三四五六七八九两兩", "0012345678922")
+
+
+def _ordinal(value: str) -> int:
+    digits = value.translate(_CHINESE_DIGITS)
+    # A title can use e.g. 第十三話, 第十一集 or 第〇三集.
+    total, pending = 0, 0
+    for char in digits:
+        if char in "十百":
+            total += (pending or 1) * (100 if char == "百" else 10)
+            pending = 0
+        else:
+            pending = 10 * pending + int(char)
+    return total + pending
+
+
+def _episodes(value: str) -> list[int]:
+    return sorted(_ordinal(match[1] or match[2] or match[3]) for match in _EPISODE_RE.finditer(value))
+
+
+def _number_mismatch(source: str, result: str, number: str = "") -> bool:
+    """Protect explicit episode/catalogue IDs and unambiguous digit substitutions."""
+    before = normalize("NFKC", source)
+    after = normalize("NFKC", result)
+    ids = set(_CODE_RE.findall(before.casefold()))
+    if ids and not ids.issubset(_FORMATTED_CODE_RE.findall(after.casefold())):
+        return True
+    # A model may invent a bracketed catalogue ID even when the input was
+    # just the title body. Only compare well-formed IDs at the start.
+    if number and after.startswith(("[", "【", "(")):
+        expected = _FORMATTED_CODE_RE.fullmatch(normalize("NFKC", number).strip().casefold())
+        prefix = _FORMATTED_CODE_RE.match(after.casefold(), 1)
+        if (expected and prefix and after[prefix.end():].startswith(("]", "】", ")"))
+                and prefix.groups() != expected.groups() and prefix.groups() not in ids):
+            return True
+    episodes = _episodes(before)
+    if episodes:
+        new_episodes = _episodes(after)
+        if new_episodes:
+            if episodes != new_episodes:
+                return True
+            before, after = _EPISODE_RE.sub("", before), _EPISODE_RE.sub("", after)
+        elif not set(episodes).issubset({_ordinal(x) for x in re.findall(_NUM, after)}):
+            return True
+    # Arabic numbers can be reordered or written out in the target language.
+    # Do not require quantities to keep their written form.
+    original = re.findall(r"\d+", before)
+    translated = re.findall(r"\d+", after)
+    if original and len(original) == len(translated):
+        return sorted(n.lstrip("0") for n in original) != sorted(n.lstrip("0") for n in translated)
+    return False
+
+
+def _incomplete(source: str, result: str, *, plot: bool) -> bool:
+    """Catch clear omissions without requiring matching wraps or a fixed length."""
+    def size(text):
+        # Compare CJK glyphs and Latin text approximately, not raw UTF-8 bytes.
+        return sum(3 if _is_han(c) or _is_kana(c) or _is_hangul(c) else 1
+                   for c in text if c.isalnum())
+
+    source_size = size(source)
+    if source_size < 90:
+        return False
+    ratio = size(result) / source_size
+    if ratio < 0.20:
+        return True
+    # Two very short paragraphs can legitimately become one compact sentence.
+    if not plot or ratio >= 0.75 or (source_size < 120 and ratio >= 0.30):
+        return False
+    paragraphs = lambda text: len([line for line in text.splitlines() if line.strip()])
+    sentences = lambda text: len(re.findall(r"[。！？!?]+|\.(?=\s|$)", text))
+    before, after = paragraphs(source), paragraphs(result)
+    source_sentences, result_sentences = sentences(source), sentences(result)
+    return ((before > after and (source_sentences > result_sentences or ratio < 0.40))
+            or (source_sentences >= 4 and result_sentences * 2 < source_sentences and ratio < 0.50))
+
+
 def translation_result_issue(
     source: str,
     translated: str,
     locale: str | None,
     proper_terms: Iterable[str] | None = None,
+    *, number: str = "",
 ) -> str | None:
     """Return a stable failure code when a model result is not a usable title."""
     source_text = normalize_translation_text(source)
@@ -271,14 +381,18 @@ def translation_result_issue(
         return "empty_response"
     if _is_refusal_text(result):
         return "refusal"
-    if "\n\n" in result:
+    if "\n\n" in result or _EXPLANATION_RE.search(result):
         return "explanatory_response"
     if len(result) > max(400, len(source_text) * 3):
         return "explanatory_response"
-    if _comparison_key(result) == _comparison_key(source_text):
+    if _comparison_key(normalize("NFKC", result)) == _comparison_key(normalize("NFKC", source_text)):
         return "source_echo"
     if not title_matches_target_language(result, locale, proper_terms):
         return "wrong_target_language"
+    if _incomplete(source_text, result, plot=False):
+        return "incomplete"
+    if _number_mismatch(source_text, result, number):
+        return "number_mismatch"
     return None
 
 
@@ -304,6 +418,7 @@ def plot_translation_result_issue(
     translated: str,
     locale: str | None,
     proper_terms: Iterable[str] | None = None,
+    *, number: str = "",
 ) -> str | None:
     """Validate a full synopsis translation without rejecting paragraphs.
 
@@ -317,9 +432,9 @@ def plot_translation_result_issue(
         return "empty_response"
     if _is_refusal_text(result):
         return "refusal"
-    if len(result) > max(1200, len(source_text) * 5):
+    if len(result) > max(1200, len(source_text) * 5) or _EXPLANATION_RE.search(result):
         return "explanatory_response"
-    if _comparison_key(result) == _comparison_key(source_text):
+    if _comparison_key(normalize("NFKC", result)) == _comparison_key(normalize("NFKC", source_text)):
         return "source_echo"
     language_sample = re.sub(r"\s+", " ", result).strip()
     if not title_matches_target_language(
@@ -328,4 +443,11 @@ def plot_translation_result_issue(
         proper_terms,
     ):
         return "wrong_target_language"
+    if any(len(part) >= 24 and not title_matches_target_language(part, locale, proper_terms)
+           for part in result.splitlines() if part.strip()):
+        return "wrong_target_language"
+    if _incomplete(source_text, result, plot=True):
+        return "incomplete"
+    if _number_mismatch(source_text, result, number):
+        return "number_mismatch"
     return None

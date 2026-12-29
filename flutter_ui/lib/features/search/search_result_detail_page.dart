@@ -43,8 +43,8 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
   late final PageController _pageController;
   late int _index;
   late Set<String> _wishlisted;
-  final Map<String, String> _translatedTitles = {};
-  bool _translating = false;
+  final _translatedTitles = <SearchResultItem, String>{};
+  final _translating = <SearchResultItem>{};
 
   @override
   void initState() {
@@ -79,37 +79,41 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
   Future<void> _translateTitle(SearchResultItem item) async {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-    setState(() => _translating = true);
+    if (_translating.contains(item)) return;
+    setState(() => _translating.add(item));
+    void notice(String message) {
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      final id = item.number.trim();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(id.isEmpty ? message : '$id · $message')),
+      );
+    }
+
     try {
       final resp = await api.postJson('/api/translate', data: {
+        'kind': 'title',
         'text': item.title,
         'mode': 'translate',
         'actors': item.actors,
         'number': item.number,
         'force': true,
       });
-      if (!mounted) return;
-      final res = (resp['result'] as String?) ?? '';
-      if (resp['success'] == true && res.isNotEmpty) {
-        setState(() => _translatedTitles[item.number] = res);
-      } else if (resp['skipped'] == true) {
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      final res = (resp['result'] as String?)?.trim() ?? '';
+      if (resp['skipped'] == true) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(strings.alreadyTargetLanguage)),
         );
+      } else if (resp['success'] == true && res.isNotEmpty) {
+        setState(() => _translatedTitles[item] = res);
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text((resp['error'] ?? strings.translateFailed).toString())),
-        );
+        notice((resp['message'] ?? resp['error'] ?? strings.translateFailed).toString());
       }
     } catch (e) {
-      debugPrint('search detail translateTitle error: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(strings.requestFailed('$e'))),
-        );
-      }
+      debugPrint('search detail translation error: ${e.runtimeType}');
+      notice(strings.requestFailed('${e.runtimeType}'));
     } finally {
-      if (mounted) setState(() => _translating = false);
+      if (mounted) setState(() => _translating.remove(item));
     }
   }
 
@@ -202,7 +206,8 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
           final number = item.number.trim().toUpperCase();
           final local = widget.localStatus[number];
           final saved = _wishlisted.contains(item.number.toUpperCase());
-          final translated = _translatedTitles[item.number] ?? item.translatedTitle;
+          final translated = _translatedTitles[item] ?? item.translatedTitle;
+          final translating = _translating.contains(item);
           final coverUrl = proxySearchImage(item.cover);
           final sampleProxies = item.sampleImages.map(proxySearchImage).where((u) => u.isNotEmpty).toList();
           final gallery = [if (coverUrl.isNotEmpty) coverUrl, ...sampleProxies];
@@ -334,11 +339,11 @@ class _SearchResultDetailPageState extends ConsumerState<SearchResultDetailPage>
                     ),
                   ],
                   OutlinedButton.icon(
-                    icon: _translating
+                    icon: translating
                         ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.translate_rounded, size: 16),
                     label: Text(strings.translateAi),
-                    onPressed: _translating ? null : () => _translateTitle(item),
+                    onPressed: translating ? null : () => _translateTitle(item),
                   ),
                   if (item.url.isNotEmpty)
                     OutlinedButton.icon(

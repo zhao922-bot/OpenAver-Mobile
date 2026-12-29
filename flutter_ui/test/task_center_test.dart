@@ -10,6 +10,7 @@ import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/core/l10n.dart';
 import 'package:flutter_ui/core/native_bridge.dart';
 import 'package:flutter_ui/features/scanner/scanner_page.dart';
+import 'package:flutter_ui/features/scanner/title_review.dart';
 import 'package:flutter_ui/features/settings/ai_backfill_bar.dart';
 import 'package:flutter_ui/features/task_center/task_center.dart';
 import 'package:flutter_ui/features/task_center/task_center_page.dart';
@@ -27,6 +28,7 @@ class _FakeApi extends ApiClient {
   final reads = <String, int>{};
   final posts = <String>[];
   final titleSaves = <Object?>[];
+  List<Map<String, dynamic>> pendingPlots = [];
   final streamRequests = <(String, Object?)>[];
   Map<String, dynamic> sourceCatalog = {
     'success': false,
@@ -44,6 +46,9 @@ class _FakeApi extends ApiClient {
     CancelToken? cancelToken,
   }) async {
     reads.update(path, (value) => value + 1, ifAbsent: () => 1);
+    if (path == '/api/gallery/missing-check') {
+      return {'success': true, 'data': {'pending_plot_translations': pendingPlots}};
+    }
     if (path == '/api/gallery/backfill-elements/sources') return sourceCatalog;
     if (path == _similarStatus) {
       await delaySimilarStatus?.future;
@@ -488,97 +493,121 @@ void main() {
     },
   );
 
-  testWidgets(
-    'batch tags preserve partial failures and retry only failed numbers',
-    (tester) async {
-      final api = _FakeApi()
-        ..sourceCatalog = {
-          'success': true,
-          'sources': {
-            'tags': [
-              {'id': 'javbus', 'label': 'JavBus'},
-            ],
-          },
-        };
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(800, 900);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      addTearDown(tester.view.resetPhysicalSize);
-      final page = ValueNotifier(0);
-      await tester.pumpWidget(
-        ProviderScope(
-          overrides: [
-            apiClientProvider.overrideWithValue(api),
-            stringsProvider.overrideWithValue(_strings),
-          ],
-          child: MaterialApp(
-            home: ValueListenableBuilder<int>(
-              valueListenable: page,
-              builder: (_, value, _) => IndexedStack(
-                index: value,
-                children: const [ScannerPage(), TaskCenterPage()],
-              ),
-            ),
-          ),
-        ),
-      );
+  for (final plot in [false, true]) {
+    testWidgets('translation failures keep catalogue IDs for ${plot ? "plots" : "titles"} after log eviction', (tester) async {
+      final api = _FakeApi()..pendingPlots = [{'batch_id': 'abc'}];
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(api),
+          stringsProvider.overrideWithValue(_strings),
+        ],
+        child: const MaterialApp(home: ScannerPage()),
+      ));
       await tester.pumpAndSettle();
-      final maintenance = find.text(_strings.advancedMaintenance);
-      await tester.ensureVisible(maintenance);
-      await tester.tap(maintenance);
-      await tester.pumpAndSettle();
-      final batch = find.text(_strings.batchTagSourceTitle);
-      await tester.ensureVisible(batch);
-      await tester.tap(batch);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(_strings.batchTagSourceRunBtn));
+      final tile = find.text(plot ? _strings.translatePendingPlots : _strings.backfillTitles);
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
       await tester.pump();
-
-      final (path, query, events) = api.streams.single;
-      expect(path, '/api/gallery/tag-source-update');
-      expect(query, {'source': 'javbus'});
-      events.add(
-        const SseEvent({'type': 'progress', 'current': 3, 'total': 4}),
-      );
-      _finish(events, {
-        'type': 'done',
-        'summary': {
-          'total': 4,
-          'failed': 2,
+      final stream = api.streams.single.$3;
+      stream.add(const SseEvent({
+        'type': 'result-item', 'file_path': 'file:///private/SYN-105.mp4',
+        'number': 'SYN-105', 'success': false, 'error': 'Translation declined',
+      }));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('SYN-105 · Translation declined'), findsOneWidget);
+      stream.add(const SseEvent({
+        'type': 'result-item', 'file_path': 'file:///private/ignored.mp4',
+        'number': 'IGNORE-123', 'success': false, 'skipped': true, 'error': 'Edited',
+      }));
+      for (var i = 0; i < 205; i++) {
+        stream.add(SseEvent({'type': 'log', 'message': 'progress $i'}));
+      }
+      _finish(stream, {
+        'type': 'done', 'summary': {
+          'success': 205, 'failed': 2, 'skipped': 1,
           'failed_items': [
-            {'number': 'A-01', 'error': 'First failure'},
-            {'number': 'B-02', 'error': 'Second failure'},
+            {'path': 'file:///private/SYN-105.mp4', 'number': 'SYN-105', 'error': 'Translation declined'},
+            {'path': 'file:///private/SYN-109.mp4', 'number': 'SYN-109', 'error': 'Timed out'},
           ],
         },
       });
-      page.value = 1;
       await tester.pumpAndSettle();
-      expect(
-        find.text(_strings.taskCenterCompletedWithFailures),
-        findsOneWidget,
-      );
-      expect(find.text(_strings.taskCenterFailureCount(2)), findsOneWidget);
-      expect(find.text(_strings.taskCenterProgress(4, 4)), findsOneWidget);
-      await tester.tap(find.text(_strings.taskCenterDetails));
+      final review = find.byKey(const Key('translation-failures'));
+      await tester.ensureVisible(review);
+      await tester.tap(review);
       await tester.pumpAndSettle();
-      expect(find.text('A-01 · First failure'), findsOneWidget);
-      expect(find.text(_strings.cancel), findsNothing);
+      expect(find.textContaining('SYN-105'), findsOneWidget);
+      expect(find.textContaining('SYN-109'), findsOneWidget);
+      expect(find.textContaining('Translation declined'), findsOneWidget);
+      expect(find.textContaining('Timed out'), findsOneWidget);
+      expect(find.textContaining('IGNORE-123'), findsNothing);
+      expect(find.textContaining('private'), findsNothing);
+    });
+  }
 
-      await tester.tap(find.text(_strings.retry));
-      await tester.pump();
-      final (retryPath, retryQuery, retryEvents) = api.streams.last;
-      expect(retryPath, path);
-      expect(retryQuery, {'source': 'javbus', 'numbers': 'A-01,B-02'});
-      _finish(retryEvents, {
-        'type': 'done',
-        'summary': {'total': 2},
-      });
-      await tester.pumpAndSettle();
-      expect(TaskCenter.forApi(api).jobs, hasLength(2));
-      await tester.pumpWidget(const SizedBox.shrink());
-      page.dispose();
-    },
-  );
+  testWidgets('translation can choose an older pending synopsis batch', (tester) async {
+    final api = _FakeApi()..pendingPlots = [
+      {'batch_id': 'new', 'count': 1, 'numbers': 'RECENT-101'},
+      {'batch_id': 'previous', 'count': 2, 'numbers': 'OLD-102, OLD-103'},
+    ];
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final tile = find.text(_strings.translatePendingPlots);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(api.streams, isEmpty);
+    await tester.tap(find.textContaining('OLD-102'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(api.streamRequests.single.$2, {'batch_id': 'previous'});
+    _finish(api.streams.single.$3, {'type': 'done', 'summary': {'success': 2}});
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('batch translation retires only successful title review paths', (tester) async {
+    final api = _FakeApi();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final scope = ProviderScope.containerOf(tester.element(find.byType(ScannerPage)));
+    scope.read(batchTitleReviewsProvider.notifier).replace(TitleCandidate.read([
+      for (final path in ['p1', 'p2', 'other'])
+        {'key': path, 'number': 'ABC-001', 'file_path': path, 'suggested_title': 'A title'},
+    ]));
+    await tester.pumpAndSettle();
+    final tile = find.text(_strings.backfillTitles);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pump();
+    final (path, _, stream) = api.streams.single;
+    expect(path, '/api/gallery/backfill-titles');
+    stream.add(const SseEvent({
+      'type': 'result-item', 'file_path': 'p1', 'success': true,
+      'member_paths': ['p1', 'p2'],
+    }));
+    stream.add(const SseEvent({
+      'type': 'result-item', 'file_path': 'other', 'success': false,
+    }));
+    _finish(stream, {'type': 'done', 'summary': {'success': 1, 'failed': 1}});
+    await tester.pumpAndSettle();
+    expect(scope.read(batchTitleReviewsProvider).map((item) => item.path), ['other']);
+    expect(find.text('Review title suggestions (1)'), findsOneWidget);
+  });
 
   testWidgets(
     'AI task and settings share polling, stop and retry, and the task lease',

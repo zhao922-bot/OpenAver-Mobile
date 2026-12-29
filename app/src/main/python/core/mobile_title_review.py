@@ -5,11 +5,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, RLock
 from time import monotonic
+from unicodedata import normalize
 from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 from core.database import VideoRepository
 from core.gallery_scanner import VideoScanner
+from core.i18n import get_config_locale
 from core.mobile_name_check import CheckError, _title, gallery_scope, remote_title
 from core.multipart_group import VideoGroup
 from core.nfo_read import nfo_first_text, nfo_text
@@ -18,6 +20,7 @@ from core.nfo_updater import parse_nfo, set_element_text
 from core.path_utils import uri_to_local_fs_path
 from core.plot_backfill import candidate_number
 from core.scraper import normalize_number, source_display_name
+from core.title_language import title_matches_target_language
 from core.user_tags_write import hold_nfo_write
 
 _LOCK = RLock()
@@ -100,13 +103,40 @@ def needs_review(movie, row):
                for value in (row.title, row.original_title) if value)
 
 
-def _suggest(raw, old, number):
+def _comparison(value):
+    # Ignore source-specific typography without changing what is eventually saved.
+    return ''.join(c for c in normalize('NFKC', value).casefold() if c.isalnum())
+
+
+def _extends(current, proposal):
+    before = _comparison(current)
+    after = _comparison(proposal)
+    return bool(before and len(after) > len(before) and after.startswith(before))
+
+
+def _suggest(raw, current, number):
     candidate = _title(raw, number)
-    current = _title(old, number)
-    if (not candidate or candidate.endswith(('…', '...')) or not any(c.isalnum() for c in candidate)
-            or current.startswith(candidate)):
+    if not candidate or candidate.endswith(('…', '...')):
+        return ''
+    if _comparison(current).startswith(_comparison(candidate)):
         return ''
     return candidate
+
+
+def _keep_display(movie, row, current, saved_original, original, proposed):
+    """A matching original verifies the movie, even when its display name differs."""
+    if not current or not proposed:
+        return False
+    same_original = original and _comparison(saved_original) == _comparison(original)
+    if _extends(current, proposed) and (_clip(current) or not same_original):
+        return False
+    if same_original:
+        return True
+    # Older translations may have no original, or only a clipped one. In that
+    # case repair the original separately, without reverting the localized title.
+    locale = get_config_locale(movie.config)
+    return bool(original and title_matches_target_language(current, locale, row.actresses)
+                and not title_matches_target_language(original, locale, row.actresses))
 
 
 def offer(movie, row, card, nfo, root):
@@ -126,8 +156,11 @@ def offer(movie, row, card, nfo, root):
               if isinstance((value := card.get(key)), str) and not value.rstrip().endswith(('…', '...'))}
     original = remote_title(dict(titles, number=number), number)
     display = titles.get('title', '')
-    new_title = _suggest(display or original, row.title, number)
-    new_original = _suggest(original, row.original_title, number)
+    old = (_title(row.title, number), _title(row.original_title, number))
+    new_title = _suggest(display or original, old[0], number)
+    new_original = _suggest(original, old[1], number)
+    if _keep_display(movie, row, old[0], old[1], original, new_title):
+        new_title = ''
     if not new_title and not new_original:
         return
     path = Path(uri_to_local_fs_path(row.path, movie.mappings))
@@ -138,9 +171,7 @@ def offer(movie, row, card, nfo, root):
         return
     if disk and disk[2] and normalize_number(disk[2]) != number:
         return
-    old = (_title(row.title, number), _title(row.original_title, number))
-    clipped = any(before and proposed.startswith(before) for before, proposed in
-                  zip(old, (new_title, new_original)))
+    clipped = _extends(old[0], new_title) or _extends(old[1], new_original)
     key = uuid4().hex
     data = dict(key=key, number=number, file=path.name, file_path=row.path,
                 title=row.title or '', original=row.original_title or '',

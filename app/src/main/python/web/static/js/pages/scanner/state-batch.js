@@ -115,7 +115,6 @@ export function stateBatch() {
             const keys = {
                 nfo: 'scanner.stats.nfo_update_title',
                 rename: 'scanner.rename.source_row_title',
-                'tag-update': 'scanner.stats.tag_source_label',
                 enrich: 'scanner.elements.create_nfos',
                 resume: 'scanner.stats.missing_resume_btn',
             };
@@ -160,10 +159,6 @@ export function stateBatch() {
                 case 'rename':
                     this.renameSource = sourceId;
                     await this.previewRenamePlan();
-                    break;
-                case 'tag-update':
-                    this.tagSourceUpdateSource = sourceId;
-                    await this.startTagSourceUpdate();
                     break;
                 case 'enrich':
                 case 'resume':
@@ -355,7 +350,7 @@ export function stateBatch() {
         },
 
         get renameSourceLabel() {
-            const selected = (this.tagSourceOptions || []).find(
+            const selected = (this.renameSourceOptions || []).find(
                 (source) => source.id === this.renamePlan?.source
             );
             return selected ? selected.display_name : (this.renamePlan?.source || '');
@@ -400,7 +395,7 @@ export function stateBatch() {
         async previewRenamePlan() {
             if (this.renamePreviewLoading || this.isBusy) return;
             const sourceId = this.renameSource;
-            if (!this.tagSourceOptions.some(source => source.id === sourceId)) return;
+            if (!this.renameSourceOptions.some(source => source.id === sourceId)) return;
             this.renamePreviewMode = 'combined';
             this.renamePreviewLoading = true;
             try {

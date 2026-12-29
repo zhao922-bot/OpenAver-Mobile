@@ -114,6 +114,9 @@ export function stateLightboxTranslate() {
             const video = this.currentLightboxVideo;
             if (!video || !video.path) return;
             const path = video.path;
+            const report = (message) => this.showToast(
+                video.number ? video.number + ' · ' + message : message, 'error',
+            );
             if (this._lbTrInFlight[path]) return;
             this._lbTrInFlight[path] = true;
             const snapshot = { title: video.title || '', original_title: video.original_title || '' };
@@ -126,6 +129,7 @@ export function stateLightboxTranslate() {
                         body: JSON.stringify({
                             text: video.original_title || video.title || '',
                             mode: 'translate',
+                            kind: 'title',
                             force: true,
                             actors: (video.actresses || '').split(',').map((a) => a.trim()).filter(Boolean),
                             number: video.number || '',
@@ -134,7 +138,7 @@ export function stateLightboxTranslate() {
                     if (!trResp.ok) throw new Error(`HTTP ${trResp.status}`);
                     trData = await trResp.json();
                 } catch (e) {
-                    this.showToast(window.t(translateFailureToastKey(undefined)), 'error');
+                    report(window.t(translateFailureToastKey(undefined)));
                     return;
                 }
                 if (trData.skipped === true) {
@@ -142,7 +146,7 @@ export function stateLightboxTranslate() {
                     return;
                 }
                 if (trData.success !== true || typeof trData.result !== 'string' || !trData.result) {
-                    this.showToast(window.t(translateFailureToastKey(trData.reason)), 'error');
+                    report(trData.message || trData.error || window.t(translateFailureToastKey(trData.reason)));
                     return;
                 }
                 const translated = trData.result;
@@ -151,7 +155,10 @@ export function stateLightboxTranslate() {
                     const resp = await fetch('/api/showcase/video/title', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ file_path: path, title: translated }),
+                        body: JSON.stringify({
+                            file_path: path, title: translated,
+                            expected_title: snapshot.title, expected_original_title: snapshot.original_title,
+                        }),
                     });
                     try {
                         data = await resp.json();
@@ -163,7 +170,7 @@ export function stateLightboxTranslate() {
                     }
                 } catch (e) {
                     console.error('[title-writeback] request failed', { path, error: e });
-                    this.showToast(e.message || window.t('showcase.lightbox.translate_write_failed'), 'error');
+                    report(e.message || window.t('showcase.lightbox.translate_write_failed'));
                     return;
                 }
                 if (data.success === true) {
@@ -181,7 +188,7 @@ export function stateLightboxTranslate() {
                     const message = data.error === 'no_nfo'
                         ? window.t(`showcase.lightbox.${key}`)
                         : (data.message || window.t(`showcase.lightbox.${key}`));
-                    this.showToast(message, 'error');
+                    report(message);
                 }
             } finally {
                 delete this._lbTrInFlight[path];

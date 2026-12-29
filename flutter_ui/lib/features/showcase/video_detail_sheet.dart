@@ -91,6 +91,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
   VoidCallback? _releaseCover;
   int _direction = 1;
   bool _lowMemory = false;
+  final _translationNotices = <String, Set<String>>{};
 
   @override
   void initState() {
@@ -277,6 +278,21 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
             _direction = direction;
           }
           setState(() => _currentIndex = index);
+          final path = _videos[index].path;
+          if (_translationNotices.containsKey(path)) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || _videos.isEmpty || _videos[_currentIndex].path != path ||
+                  ref.read(apiClientProvider) != _api) {
+                return;
+              }
+              final notices = _translationNotices.remove(path);
+              if (notices != null) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(notices.join('\n'))),
+                );
+              }
+            });
+          }
           _scheduleCover();
           _prefetchVideos();
         },
@@ -290,6 +306,9 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
             readLatestVideo: () {
               if (!mounted || ref.read(apiClientProvider) != _api) return null;
               return _videos.where((video) => video.path == item.path).firstOrNull;
+            },
+            onDeferredNotice: (message) {
+              (_translationNotices[item.path] ??= <String>{}).add(message);
             },
             onEdition: (edition) {
               if (!mounted || _currentIndex != index || _videos[index].path != item.path) return;
@@ -348,6 +367,7 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
     required this.video,
     required this.isCurrentVideo,
     required this.readLatestVideo,
+    required this.onDeferredNotice,
     required this.onEdition,
     required this.onUpdated,
     required this.onDeleted,
@@ -359,6 +379,7 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
   final VideoItem video;
   final bool Function() isCurrentVideo;
   final VideoItem? Function() readLatestVideo;
+  final ValueChanged<String> onDeferredNotice;
   final ValueChanged<VideoItem> onEdition;
   final ValueChanged<VideoItem> onUpdated;
   final ValueChanged<String> onDeleted;
@@ -379,7 +400,9 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   int _plotRequest = 0;
 
   @override
-  bool get wantKeepAlive => _rescraping || _refetchingPlot || _savingFavorite || _savingUserTags;
+  bool get wantKeepAlive =>
+      _rescraping || _refetchingPlot || _savingFavorite || _savingUserTags ||
+      _translatingTitle || _translatingPlot;
 
   // Dedicated ScrollController per video keeps sample scrolling reset to 0.0
   // on video transitions and prevents nested gesture leaks into the outer PageView.
@@ -573,31 +596,21 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     }
   }
 
-  Future<void> _chooseFavorite() async {
-    final video = widget.readLatestVideo();
-    if (_savingFavorite || video == null) return;
-    final api = ref.read(apiClientProvider);
-    final next = await chooseGrade(context, ref.read(stringsProvider), current: video.userRating);
-    if (next == null || !mounted || api != ref.read(apiClientProvider) ||
-        !widget.isCurrentVideo() || widget.readLatestVideo()?.path != video.path ||
-        next.grade == video.userRating) {
-      return;
-    }
-    await _toggleFavorite(next.grade);
-  }
-
-  Future<void> _toggleFavorite([int? grade]) async {
+  Future<void> _toggleFavorite({bool editGrade = false}) async {
     final readLatest = widget.readLatestVideo;
     final video = readLatest();
     if (_savingFavorite || video == null) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
+    final nextGrade = await chooseVideoGrade(context, strings, video, editGrade: editGrade);
+    if (nextGrade == null || !mounted || ref.read(apiClientProvider) != api ||
+        !widget.isCurrentVideo() || readLatest()?.userRating != video.userRating) {
+      return;
+    }
     final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     final notifyUpdated = widget.onUpdated;
     final notifyDeleted = widget.onDeleted;
     final path = video.path;
-    if (grade == null && !video.isFavorite) return _chooseFavorite();
-    final nextGrade = grade ?? 0;
     setState(() => _savingFavorite = true);
     updateKeepAlive();
 
@@ -606,7 +619,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         widget.isCurrentVideo() && ModalRoute.of(context)?.isCurrent == true;
 
     try {
-      final result = await saveVideoGrade(api, path, grade);
+      final result = await saveVideoGrade(api, path, nextGrade);
       if (result.ok) {
         final latest = readLatest();
         if (latest == null) {
@@ -726,47 +739,115 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     }
   }
 
-  Future<void> _translatePlot() async {
+  void _translationNotice(String message) {
+    if (!mounted || widget.readLatestVideo() == null) return;
+    final number = widget.video.number.trim();
+    final id = number.isEmpty ? widget.video.filename : number;
+    final notice = id.isEmpty ? message : '$id · $message';
+    if (widget.isCurrentVideo()) {
+      _showToast(notice);
+    } else {
+      widget.onDeferredNotice(notice);
+    }
+  }
+
+  Future<void> _translate({required bool isPlot}) async {
+    final video = widget.readLatestVideo();
+    if (video == null) return;
+    if (isPlot
+        ? _translatingPlot || _savingPlot || _editingPlot || _refetchingPlot
+        : _translatingTitle || _savingTitle || _editingTitle) {
+      return;
+    }
     final strings = ref.read(stringsProvider);
-    final source = (_plotText ?? '').trim();
-    if (source.isEmpty) return;
     final api = ref.read(apiClientProvider);
-    setState(() => _translatingPlot = true);
+    final displayed = isPlot ? (_plotText ?? '').trim() : video.title;
+    final original = isPlot ? (_originalPlot ?? '') : video.originalTitle;
+    // A repeat title translation always starts from the saved source. The
+    // currently displayed translation is still the value guarded at save time.
+    final useOriginal = isPlot
+        ? _showOriginalPlot && original.isNotEmpty
+        : video.hasDistinctOriginalTitle;
+    final source = useOriginal ? original : displayed;
+    if (source.trim().isEmpty) return;
+
+    void busy(bool value) {
+      setState(() {
+        if (isPlot) {
+          _translatingPlot = value;
+        } else {
+          _translatingTitle = value;
+        }
+      });
+      // Only the original page owns the two-step translate + save operation.
+      updateKeepAlive();
+    }
+
+    busy(true);
     try {
       final resp = await api.postJson('/api/translate', data: {
+        'kind': isPlot ? 'plot' : 'title',
         'text': source,
         'mode': 'translate',
-        'actors': widget.video.actresses,
-        'number': widget.video.number,
+        'actors': video.actresses,
+        'number': video.number,
         'force': true,
       });
-      if (!mounted) return;
-      final translated = (resp['result'] as String?) ?? '';
-      if (resp['success'] == true && translated.isNotEmpty) {
-        final saveResp = await api.postJson('/api/showcase/video/plot', data: {
-          'file_path': widget.video.path,
-          'plot': translated,
-          'original_plot': (_originalPlot ?? '').isNotEmpty ? _originalPlot : source,
-          'allow_empty_existing': true,
-        });
-        if (!mounted) return;
-        if (saveResp['success'] == true) {
-          setState(() {
-            _plotText = (saveResp['plot'] as String?) ?? translated;
-            _originalPlot = (saveResp['original_plot'] as String?) ?? source;
-            _plotCtrl.text = _plotText ?? '';
-            _showOriginalPlot = false;
-          });
-        }
-      } else {
-        final message = resp['reason'] == 'truncated' ? resp['message'] : null;
-        _showToast((message ?? resp['error'] ?? strings.translateFailed).toString());
+      if (!mounted || ref.read(apiClientProvider) != api) return;
+      final current = widget.readLatestVideo();
+      if (current == null || current.path != video.path) return;
+      final translated = (resp['result'] as String?)?.trim() ?? '';
+      if (resp['skipped'] == true) {
+        _translationNotice(strings.alreadyTargetLanguage);
+        return;
       }
+      if (resp['success'] != true || translated.isEmpty) {
+        _translationNotice((resp['message'] ?? resp['error'] ?? strings.translateFailed).toString());
+        return;
+      }
+      if (isPlot
+          ? _plotText?.trim() != displayed || (_originalPlot ?? '') != original
+          : current.title != displayed || current.originalTitle != original) {
+        _translationNotice(strings.translationSourceChanged);
+        return;
+      }
+      if (!isPlot) {
+        if (translated == displayed.trim()) {
+          if (widget.isCurrentVideo()) _showToast(strings.titleTranslationUnchanged);
+          return;
+        }
+        await _saveTitle(translated, expected: video);
+        return;
+      }
+      final saved = await api.postJson('/api/showcase/video/plot', data: {
+        'file_path': video.path,
+        'plot': translated,
+        'original_plot': original.isEmpty ? source : original,
+        'expected_plot': displayed,
+        'expected_original_plot': original,
+      });
+      if (!mounted || ref.read(apiClientProvider) != api ||
+          widget.readLatestVideo()?.path != video.path) {
+        return;
+      }
+      if (saved['success'] != true) {
+        _translationNotice((saved['message'] ?? saved['error'] ?? strings.saveFailed).toString());
+        return;
+      }
+      setState(() {
+        ++_plotRequest;
+        _plotLoading = false;
+        _plotError = null;
+        _plotText = (saved['plot'] as String?) ?? translated;
+        _originalPlot = (saved['original_plot'] as String?) ?? (original.isEmpty ? source : original);
+        _plotCtrl.text = _plotText!;
+        _showOriginalPlot = false;
+      });
     } catch (e) {
-      debugPrint('translatePlot error: $e');
-      _showToast(strings.requestFailed('$e'));
+      debugPrint('translation error: ${e.runtimeType}');
+      _translationNotice(strings.requestFailed('${e.runtimeType}'));
     } finally {
-      if (mounted) setState(() => _translatingPlot = false);
+      if (mounted) busy(false);
     }
   }
 
@@ -805,24 +886,31 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     }
   }
 
-  Future<void> _saveTitle(String newTitle, {String? original}) async {
+  Future<void> _saveTitle(String newTitle, {String? original, VideoItem? expected}) async {
     final strings = ref.read(stringsProvider);
     final trimmed = newTitle.trim();
     if (trimmed.isEmpty || _savingTitle) return;
     final api = ref.read(apiClientProvider);
-    final path = widget.video.path;
+    final path = expected?.path ?? widget.video.path;
+    final notice = expected == null ? _showToast : _translationNotice;
     setState(() => _savingTitle = true);
     try {
       final resp = await api.postJson('/api/showcase/video/title', data: {
         'file_path': path,
         'title': trimmed,
         if (original != null) 'original_title': original.trim(),
+        if (expected != null) ...{
+          'expected_title': expected.title,
+          'expected_original_title': expected.originalTitle,
+        },
       });
       if (!mounted || widget.video.path != path || ref.read(apiClientProvider) != api) return;
       if (resp['success'] == true) {
-        final updated = widget.video.copyWith(
+        final latest = widget.readLatestVideo();
+        if (latest == null || latest.path != path) return;
+        final updated = latest.copyWith(
           title: (resp['title'] as String?) ?? trimmed,
-          originalTitle: (resp['original_title'] as String?) ?? original?.trim() ?? widget.video.originalTitle,
+          originalTitle: (resp['original_title'] as String?) ?? original?.trim() ?? latest.originalTitle,
           needsTranslate: resp['needs_translate'] == true,
           canTranslate: resp['can_translate'] == true,
           hasNfo: true,
@@ -835,42 +923,15 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           _editingTitle = false;
         });
       } else {
-        _showToast((resp['message'] ?? resp['error'] ?? strings.saveFailed).toString());
+        notice((resp['message'] ?? resp['error'] ?? strings.saveFailed).toString());
       }
     } catch (e) {
-      debugPrint('saveTitle error: $e');
-      _showToast(strings.requestFailed('$e'));
+      debugPrint('saveTitle error: ${e.runtimeType}');
+      if (mounted && ref.read(apiClientProvider) == api) {
+        notice(strings.requestFailed('${e.runtimeType}'));
+      }
     } finally {
       if (mounted) setState(() => _savingTitle = false);
-    }
-  }
-
-  Future<void> _translateTitle() async {
-    final strings = ref.read(stringsProvider);
-    final api = ref.read(apiClientProvider);
-    setState(() => _translatingTitle = true);
-    try {
-      final resp = await api.postJson('/api/translate', data: {
-        'text': widget.video.title,
-        'mode': 'translate',
-        'actors': widget.video.actresses,
-        'number': widget.video.number,
-        'force': true,
-      });
-      if (!mounted) return;
-      final translated = (resp['result'] as String?) ?? '';
-      if (resp['success'] == true && translated.isNotEmpty) {
-        await _saveTitle(translated);
-      } else if (resp['skipped'] == true) {
-        _showToast(strings.alreadyTargetLanguage);
-      } else {
-        _showToast((resp['error'] ?? strings.translateFailed).toString());
-      }
-    } catch (e) {
-      debugPrint('translateTitle error: $e');
-      _showToast(strings.requestFailed('$e'));
-    } finally {
-      if (mounted) setState(() => _translatingTitle = false);
     }
   }
 
@@ -1416,7 +1477,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                         color: v.isFavorite ? gradeColor(v.userRating) : null,
                         semanticLabel: v.isFavorite ? gradeName(strings, v.userRating) : strings.gradeChoose),
                       onPressed: canEdit && !_savingFavorite ? _toggleFavorite : null,
-                      onLongPress: canEdit && !_savingFavorite ? _chooseFavorite : null,
+                      onLongPress: canEdit && !_savingFavorite && v.isFavorite
+                          ? () => _toggleFavorite(editGrade: true) : null,
                     ),
                   ),
                 ],
@@ -1552,9 +1614,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                       !_translatingTitle && !_savingPlot && !_savingFavorite && !_fetchingSamples &&
                       !_autoTagging && !_refetchingPlot && !_translatingPlot ? _editFilename : null,
                   key: const Key('edit-video-filename')),
-              if (v.canTranslate)
-                tool(strings.translateAi, Icons.translate_rounded,
-                    _translatingTitle ? null : _translateTitle, busy: _translatingTitle),
+              if (v.canTranslate || v.hasDistinctOriginalTitle)
+                tool(v.hasDistinctOriginalTitle ? strings.retranslateTitleAi : strings.translateAi,
+                    Icons.translate_rounded,
+                    _translatingTitle || !canEdit || _savingTitle ? null : () => _translate(isPlot: false),
+                    busy: _translatingTitle),
             ],
           ),
           const SizedBox(height: 4),
@@ -1760,7 +1824,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                         ActionChip(
                           avatar: const Icon(Icons.edit_outlined, size: 15),
                           label: Text(strings.edit),
-                          onPressed: () {
+                          onPressed: _translatingPlot ? null : () {
                             _plotCtrl.text = _plotText ?? '';
                             setState(() => _editingPlot = true);
                           },
@@ -1770,7 +1834,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                               ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                               : const Icon(Icons.translate_rounded, size: 15),
                           label: Text(strings.translateAi),
-                          onPressed: _translatingPlot ? null : _translatePlot,
+                          onPressed: _translatingPlot || !canEdit || _savingPlot || _refetchingPlot
+                              ? null : () => _translate(isPlot: true),
                         ),
                       ],
                     ),

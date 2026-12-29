@@ -16,27 +16,27 @@ const rankKinds = [
   'actorTime',
   'makerTime',
 ];
-const preferenceKinds = [
-  'actor',
-  'tag',
-  'maker',
-  'series',
-  'age',
-  'height',
-  'cup',
-  'bust',
-  'waist',
-  'hip',
-];
+const profileKinds = ['age', 'height', 'cup', 'bust', 'waist', 'hip'];
+const preferenceKinds = ['actor', 'tag', 'maker', 'series', ...profileKinds];
 const mediaKinds = [
   'quality',
-  'codec',
-  'format',
-  'subtitle',
   'length',
   'size',
   'castType',
+  'codec',
+  'format',
+  'subtitle',
 ];
+
+const _gb = 1024 * 1024 * 1024;
+const _sizeBands = [
+  (from: 1, label: '< 1 GB'),
+  (from: _gb, label: '1–2 GB'),
+  (from: 2 * _gb, label: '2–4 GB'),
+  (from: 4 * _gb, label: '4–8 GB'),
+  (from: 8 * _gb, label: '≥ 8 GB'),
+];
+
 const periods = ['all', 'week', 'month', 'year', 'custom'];
 const grades = [1, 2, 3, 0];
 const topLimits = [10, 20, 50, 0];
@@ -57,7 +57,7 @@ class InsightOptions {
   int page = 0, minimum = 3, limit = 10;
   String rank = 'actor',
       preference = 'actor',
-      media = 'quality',
+      media = 'castType',
       period = 'all',
       trend = 'release',
       order = 'count';
@@ -85,7 +85,8 @@ class InsightOptions {
     o.rank = pick('rank', rankKinds);
     o.order = pick('order', ['count', 'liked', 'score']);
     o.preference = pick('preference', preferenceKinds);
-    o.media = pick('media', mediaKinds);
+    final media = saved['media'];
+    if (media is String && mediaKinds.contains(media)) o.media = media;
     o.trend = pick('trend', ['release', 'added']);
     o.period = pick('period', periods);
     o.start = calendarDate(saved['start']);
@@ -164,7 +165,7 @@ typedef Sample = ({
   int total,
   Map<String, List<String>> people,
   Map<String, List<InsightsRecord>> films,
-  Map<String, int> scores,
+  Map<String, int> counts,
 });
 
 class _Period {
@@ -476,13 +477,15 @@ class InsightReport {
   Sample distribution(String kind) => _distributions.putIfAbsent(kind, () {
     final people = <String, List<String>>{},
         films = <String, List<InsightsRecord>>{},
-        scores = <String, int>{};
+        counts = <String, int>{};
     var valid = 0, total = 0;
-    void add(String? bucket, String name, InsightsRecord? row, int weight) {
+    // Each age sample is a credit at release. Other attributes count one
+    // saved performer each. The title ranking mode never changes either.
+    void add(String? bucket, String name, InsightsRecord? row) {
       total++;
       if (bucket != null) valid++;
       final k = bucket ?? 'unknown';
-      scores[k] = (scores[k] ?? 0) + (options.weighted ? weight : 1);
+      counts[k] = (counts[k] ?? 0) + 1;
       if (row != null) {
         final group = films[k] ??= [];
         if (group.isEmpty || group.last.id != row.id) group.add(row);
@@ -501,7 +504,7 @@ class InsightReport {
       for (final v in saved) {
         for (final name in v.actresses) {
           final age = ageAtRelease(snapshot.actors[name]?.birth, v.date);
-          add(band(age, 5), name, v, v.weight);
+          add(band(age, 5), name, v);
         }
       }
     } else {
@@ -518,7 +521,7 @@ class InsightReport {
           'hip' => band(ActressProfile.centimeters(p.hip, 50, 150), 5),
           _ => null,
         };
-        add(bucket, name, null, 4 - p.grade);
+        add(bucket, name, null);
       }
     }
     return (
@@ -526,13 +529,19 @@ class InsightReport {
       total: total,
       people: people,
       films: films,
-      scores: scores,
+      counts: counts,
     );
   });
 
   Map<String, List<InsightsRecord>> mediaGroups(String kind) =>
       _media.putIfAbsent(kind, () {
-        final map = <String, List<InsightsRecord>>{};
+        // Use the same ordered bands for classification and display. Unknowns
+        // are added last, irrespective of which record was scanned first.
+        final map = <String, List<InsightsRecord>>{
+          if (kind == 'castType') ...{'solo': [], 'ensemble': []},
+          if (kind == 'size')
+            for (final band in _sizeBands) band.label: [],
+        };
         for (final v in rows) {
           final ext = inspections[v.id]?.external, sub = v.embedded;
           final value = switch (kind) {
@@ -560,18 +569,13 @@ class InsightReport {
               < 180 => '120–179',
               _ => '≥ 180',
             },
-            'size' => switch (v.bytes) {
-              <= 0 => 'unknown',
-              < 1073741824 => '< 1 GB',
-              < 2147483648 => '1–2 GB',
-              < 4294967296 => '2–4 GB',
-              < 8589934592 => '4–8 GB',
-              _ => '≥ 8 GB',
-            },
+            'size' when v.bytes > 0 =>
+              _sizeBands.lastWhere((band) => v.bytes >= band.from).label,
             _ => 'unknown',
           };
           (map[value.isEmpty ? 'unknown' : value] ??= []).add(v);
         }
+        if (kind == 'size') map.removeWhere((_, group) => group.isEmpty);
         return map;
       });
 
@@ -582,7 +586,7 @@ class InsightReport {
         mediaGroups(options.media);
       case 1:
         ranking('rate');
-        if (preferenceKinds.indexOf(options.preference) < 4) {
+        if (!profileKinds.contains(options.preference)) {
           preference(options.preference);
         } else {
           distribution(options.preference);

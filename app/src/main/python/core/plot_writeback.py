@@ -49,6 +49,7 @@ def rewrite_nfo_plot(
     new_plot: str,
     new_original: Optional[str],
     expected_source: Optional[str] = None,
+    expected_plots: Optional[Tuple[str, str]] = None,
     allow_empty_existing: bool = False,
 ) -> bytes:
     """Rewrite plot fields and return the serialized XML.
@@ -71,9 +72,11 @@ def rewrite_nfo_plot(
         raise NfoParseError(str(exc)) from exc
 
     plot_elem = root.find("plot")
-    if expected_source is not None and (
-        (root.findtext('plot') or '').strip() != expected_source
-        or (root.findtext('originalplot') or '').strip() != expected_source
+    if expected_source is not None:
+        expected_plots = (expected_source, expected_source)
+    if expected_plots is not None and expected_plots != (
+        (root.findtext("plot") or "").strip(),
+        (root.findtext("originalplot") or "").strip(),
     ):
         raise PlotChangedError(str(nfo_path))
     if not allow_empty_existing and (plot_elem is None or not (plot_elem.text or "").strip()):

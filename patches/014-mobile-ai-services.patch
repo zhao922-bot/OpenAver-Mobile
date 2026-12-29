@@ -140,7 +140,20 @@
      }
  
  
-@@ -77,7 +118,8 @@
+@@ -65,8 +106,10 @@
+     """從 Messages 回應取出 text；refusal／max_tokens／空文字拋 AnthropicError。"""
+     if data.get("stop_reason") == "refusal":
+         raise _log_and_build_error("refused", None, "refusal", "stop_reason=refusal")
+-    if data.get("stop_reason") == "max_tokens":
+-        raise _log_and_build_error("truncated", None, "max_tokens", "stop_reason=max_tokens")
++    stop = data.get("stop_reason")
++    if stop not in (None, "", "end_turn", "stop_sequence"):
++        reason = stop if stop in ("max_tokens", "model_context_window_exceeded") else "unfinished"
++        raise _log_and_build_error("truncated", None, reason, "incomplete response")
+ 
+     content = data.get("content")
+     if not isinstance(content, list):
+@@ -77,7 +120,8 @@
              "response missing content list",
          )
  
@@ -150,7 +163,7 @@
      text = "".join(parts).strip()
      if not text:
          raise _log_and_build_error("empty_response", None, "", "empty text content")
-@@ -146,14 +188,20 @@
+@@ -146,14 +190,20 @@
      prompt: str,
      *,
      timeout: float,
@@ -175,7 +188,7 @@
                  headers=headers,
                  json=payload,
              )
-@@ -164,7 +212,7 @@
+@@ -164,7 +214,7 @@
              "",
              str(e),
          ) from e
@@ -184,7 +197,7 @@
          # 金鑰含空白／換行 → h11 拒送；str(e) 內含金鑰，絕不可進 message／log
          raise _log_and_build_error(
              "auth_failed",
-@@ -204,13 +252,64 @@
+@@ -204,13 +254,64 @@
      return extract_text(data)
  
  
@@ -252,7 +265,7 @@
                  headers=headers,
                  params={"limit": 1000},
              )
-@@ -221,7 +320,7 @@
+@@ -221,7 +322,7 @@
              "",
              str(e),
          ) from e

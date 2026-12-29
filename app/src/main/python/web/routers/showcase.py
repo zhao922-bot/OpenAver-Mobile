@@ -87,6 +87,8 @@ class TitleWritebackRequest(BaseModel):
     file_path: str
     title: str
     original_title: Optional[str] = None
+    expected_title: Optional[str] = None
+    expected_original_title: Optional[str] = None
 
 
 def _needs_translate(
@@ -1213,6 +1215,7 @@ def set_manual_focal(req: ManualFocalRequest):
 _TITLE_ERROR_KEYS = {
     "not_found": "error_not_found",
     "title_empty": "error_title_empty",
+    "source_changed": "error_source_changed",
     "no_nfo": "error_no_nfo",
     "nfo_ambiguous": "error_nfo_ambiguous",
     "nfo_unreadable": "error_nfo_unreadable",
@@ -1280,6 +1283,8 @@ def _apply_title_writeback(
     result = apply_title_writeback(
         repo, video, req.title, req.original_title, config, path_mappings,
         create_nfo=_create_title_nfo,
+        expected_title=req.expected_title,
+        expected_original_title=req.expected_original_title,
     )
     if not result["success"]:
         return _title_fail(result["error"], locale)

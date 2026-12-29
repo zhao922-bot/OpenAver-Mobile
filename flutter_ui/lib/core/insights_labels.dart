@@ -1,6 +1,41 @@
 import 'l10n.dart';
 
 extension InsightLabels on AppStrings {
+  String favoriteTotal(int count) => locale == 'en'
+      ? (count == 1 ? '1 favorite' : '$count favorites')
+      : '${ix("favorites")} ${videosUnit(count)}';
+
+  String scoreUnit(num score) => tr(
+    zhCn: '$score 分',
+    en: score == 1 ? '1 pt' : '$score pts',
+    ja: '$score点',
+    ko: '$score점',
+  );
+
+  String profileBand(String kind, String key) {
+    if (key == 'unknown') return ix(key);
+    return switch (kind) {
+      'age' => tr(
+        zhCn: '$key 岁',
+        zhTw: '$key 歲',
+        en: '$key years',
+        ja: '$key歳',
+        ko: '$key세',
+      ),
+      'bust' || 'hip' || 'waist' || 'height' => '$key cm',
+      _ => key,
+    };
+  }
+
+  String sampleCount(int count, {required bool credits}) => tr(
+    zhCn: credits ? '$count 人次' : '$count 人',
+    en: credits
+        ? (count == 1 ? '1 credit' : '$count credits')
+        : (count == 1 ? '1 person' : '$count people'),
+    ja: credits ? '延べ$count人' : '$count人',
+    ko: credits ? '$count회 출연' : '$count명',
+  );
+
   String ix(String key) {
     final i = switch (locale) {
       'zh-TW' => 1,
@@ -137,11 +172,18 @@ const _labels = <String, List<String>>{
   'filmGrades': ["影片收藏等级", "影片收藏等級", "Title grades", "作品のランク", "작품 등급"],
   'preferences': ["收藏偏好", "收藏偏好", "Preferences", "好み", "선호도"],
   'weight': [
-    "金 3 分 · 银 2 分 · 铜 1 分",
-    "金 3 分 · 銀 2 分 · 銅 1 分",
-    "Gold 3 · Silver 2 · Bronze 1",
-    "金 3点 · 銀 2点 · 銅 1点",
-    "금 3점 · 은 2점 · 동 1점",
+    "选择加权分时，按收藏影片累计，金 3 分、银 2 分、铜 1 分。",
+    "選擇加權分時，依收藏影片累計，金 3 分、銀 2 分、銅 1 分。",
+    "Points use saved title grades. Gold adds 3, silver 2 and bronze 1.",
+    "ポイントはお気に入り作品の金を3点、銀を2点、銅を1点として集計します。",
+    "가중 점수는 즐겨찾기 작품의 등급별로 금 3점, 은 2점, 동 1점을 합산합니다.",
+  ],
+  'profileCounts': [
+    "发行时年龄按收藏影片中的演员出场人次统计。身高、罩杯和三围按有作品的收藏女优统计，每人一次。以上均不加权。",
+    "發行時年齡依收藏影片中的演員出場人次統計。身高、罩杯與三圍依有作品的收藏女優統計，每人一次。以上均不加權。",
+    "Age at release counts each credit on saved titles. Height, cup and measurements count each saved actress with a title once. Grades do not affect these counts.",
+    "発売時の年齢はお気に入り作品の出演ごとに集計します。身長・カップ・スリーサイズは対象作品のあるお気に入り女優を1人1回数えます。いずれも加重しません。",
+    "발매 당시 나이는 즐겨찾기 작품별 출연 횟수를 셉니다. 키, 컵, 신체 치수는 작품이 있는 즐겨찾기 배우당 한 번씩만 셉니다. 모두 가중치 없이 집계합니다.",
   ],
   'valid': ["有效样本", "有效樣本", "Valid samples", "有効データ", "유효 표본"],
   'suggest': ["值得关注的女优", "值得關注的女優", "You may like", "注目の女優", "추천 배우"],
@@ -203,12 +245,26 @@ const _labels = <String, List<String>>{
   'embedded': ["内嵌字幕", "內嵌字幕", "Embedded", "内蔵字幕", "내장 자막"],
   'external': ["外挂字幕", "外掛字幕", "External", "外部字幕", "외부 자막"],
   'noSubs': ["未检出字幕", "未檢出字幕", "None detected", "字幕未検出", "자막 미감지"],
+  'castShareHint': [
+    "按演员名单统计，每部作品计一次。缺少名单的作品计入总数，单列为「资料不足」。",
+    "依演員名單統計，每部作品計一次。缺少名單的作品計入總數，另列為「資料不足」。",
+    "Each title counts once. Titles without a cast list count toward the total and appear under Unknown.",
+    "出演者リストに基づき、1作品を1回数えます。リストがない作品も合計に含め、「不明」に表示します。",
+    "출연자 명단을 기준으로 작품당 한 번씩 셉니다. 명단이 없는 작품도 전체에 포함하고 ‘정보 없음’으로 표시합니다.",
+  ],
+  'sizeHint': [
+    "按作品合计所有可见版本和分段的文件大小。只显示有作品的区间，合计为零时归入「资料不足」。",
+    "依作品加總所有可見版本和分段的檔案大小。只顯示有作品的區間，合計為零時歸入「資料不足」。",
+    "Sizes include all visible editions and parts of each title. Empty ranges are hidden. Zero totals appear under Unknown.",
+    "各作品の表示対象の全バージョンと分割ファイルの容量を合計します。空の区間は非表示で、合計がゼロの場合は「不明」です。",
+    "작품별로 표시되는 모든 버전과 분할 파일의 크기를 합산합니다. 빈 구간은 숨기며 합계가 0이면 ‘정보 없음’으로 표시합니다.",
+  ],
   'mediaHint': [
-    "媒体按首选版本统计，格式按扩展名归类。检测只读本地文件，字幕不含画面中压制的文字。",
-    "媒體依首選版本統計，格式依副檔名分類。檢測唯讀，字幕不含畫面中壓製的文字。",
-    "Preferred edition, format by extension. Local read-only checks cannot detect burned-in text.",
-    "優先版を集計。形式は拡張子別。読み取り専用で、焼き込み字幕は検出できません。",
-    "기본 버전 및 확장자 기준입니다. 읽기 전용 검사로 화면에 입힌 자막은 인식할 수 없습니다.",
+    "分辨率、编码、格式、片长和字幕按首选版本统计，格式按扩展名归类。检测只读本地文件，无法识别画面中压制的字幕。",
+    "解析度、編碼、格式、片長和字幕依首選版本統計，格式依副檔名分類。檢測僅讀取本機檔案，無法辨識畫面中壓製的字幕。",
+    "Resolution, codec, format, runtime and subtitles use the preferred edition. Format uses the extension. Local read-only checks cannot detect burned-in subtitles.",
+    "解像度・コーデック・形式・再生時間・字幕は優先版、形式は拡張子で集計します。ローカルファイルは読み取り専用で、焼き込み字幕は検出できません。",
+    "해상도, 코덱, 형식, 재생 시간, 자막은 기본 버전을 기준으로 하며 형식은 확장자로 분류합니다. 로컬 파일을 읽기만 하며 영상에 삽입된 자막은 감지할 수 없습니다.",
   ],
   'probeNow': ["检测媒体信息", "檢測媒體資訊", "Inspect media", "メディア情報を確認", "미디어 검사"],
   'probeStatus': ["已检测", "已檢測", "Inspected", "確認済み", "검사 완료"],

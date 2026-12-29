@@ -49,15 +49,12 @@ from core.gallery_scanner import (
 )
 from core.gallery_scanner import _run_sample_images_cleanup_pass  # noqa: PLC2701 — same cleanup used by the core scan
 from core.cover_layout import cover_base_stem
-from core.cover_attributes import effective_tags
 from core.video_extensions import get_video_extensions
 from core.gallery_generator import HTMLGenerator
 from core.path_utils import to_file_uri, is_path_under_dir, uri_to_fs_path, coerce_to_file_uri, uri_to_local_fs_path
 from core.nfo_updater import (
     check_cache_needs_update,
     get_nfo_path_from_video,
-    read_nfo_tags,
-    replace_nfo_tags,
     update_videos_generator,
 )
 from core.plot_backfill import (
@@ -72,7 +69,6 @@ from core.database import VideoRepository, Video, init_db, get_db_path, migrate_
 from core.focal import requires_face_detection
 from core.focal_trigger import maybe_submit_video_focal
 from core.organizer import (
-    find_subtitle_files,
     generate_jellyfin_images,
     HEADERS as _EMBED_HEADERS,
 )
@@ -112,22 +108,16 @@ from core.scraper import (
     get_javbus_lang,
     search_jav,
     smart_search,
-    source_display_name,
-)
-from core import cf_handoff
-from core.cf_transport import (
-    CfChallengeRequired,
-    CfTransportUnavailable,
-    get_cf_transport,
 )
 from core.source_settings import is_uncensored_mode_effective
-from core.scrapers.utils import check_subtitle, extract_number
-from core.cloud_translate import TranslateError, build_error
+from core.scrapers.utils import extract_number
+from core.cloud_translate import TranslateError, translation_error_key
+from core.translate_service import OllamaTranslateService, validated_translation
+from core.user_tags_write import hold_nfo_write
 from core.title_language import (
     normalize_translation_text,
     plot_needs_translation,
     title_needs_translation,
-    translation_result_issue,
 )
 from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
 from core.source_config import get_manual_only_sources, validate_source_id
@@ -152,8 +142,6 @@ _rename_plan_cache_lock = threading.Lock()
 _rename_plan_cache: dict[str, tuple[float, dict]] = {}
 _RENAME_PLAN_TTL_SECONDS = 30 * 60
 _MAINTENANCE_MANUAL_SOURCES = frozenset({'javlibrary', 'fc-javten', 'jable'})
-_TAG_SOURCE_CF_WAIT_SECONDS = 300.0
-_TAG_SOURCE_CF_POLL_SECONDS = 0.5
 
 
 def _schedule_ai_incremental() -> None:
@@ -1881,83 +1869,6 @@ def _logical_nfo_summary(update_stats, groups) -> dict:
     }
 
 
-_TAG_RESULT_PRIORITY = {"skipped": 0, "unchanged": 1, "changed": 2, "failed": 3}
-
-
-def _normalize_tag_source_summary(summary: dict, groups: list) -> dict:
-    """Collapse physical tag-source results into logical-video results."""
-    path_to_group = {}
-    group_members = {
-        index: member_paths
-        for index, (_group, member_paths) in enumerate(groups)
-    }
-    for index, member_paths in group_members.items():
-        for path in member_paths:
-            path_to_group[path] = index
-
-    items_by_group = {}
-    for item in summary.get("items", []):
-        group_index = path_to_group.get(item.get("path"))
-        if group_index is not None:
-            items_by_group.setdefault(group_index, []).append(item)
-
-    failed_by_group = {}
-    for item in summary.get("failed_items", []):
-        group_index = path_to_group.get(item.get("path"))
-        if group_index is not None:
-            failed_by_group.setdefault(group_index, []).append(item)
-
-    logical_items = []
-    failed_items = []
-    changed_numbers = []
-    changed_count = 0
-    unchanged_count = 0
-    skipped_count = 0
-    no_nfo_count = 0
-    for group_index in range(len(groups)):
-        member_paths = group_members[group_index]
-        failed_members = failed_by_group.get(group_index, [])
-        member_items = items_by_group.get(group_index, [])
-        if failed_members:
-            representative = {
-                **failed_members[0],
-                "member_paths": member_paths,
-            }
-            failed_items.append(representative)
-            continue
-        if not member_items:
-            continue
-
-        # Keep the diff and NFO path from the member that determined the result.
-        best = max(member_items, key=lambda item: _TAG_RESULT_PRIORITY.get(item.get("status"), 0))
-        representative = {**best, "member_paths": member_paths}
-        if best.get("status") == "changed":
-            changed_count += 1
-            if representative.get("number"):
-                changed_numbers.append(representative["number"])
-        elif best.get("status") == "unchanged":
-            unchanged_count += 1
-        else:
-            skipped_count += 1
-        if any(item.get("status") in ("changed", "unchanged") and not item.get("nfo_path") for item in member_items):
-            no_nfo_count += 1
-        logical_items.append(representative)
-
-    summary.update({
-        "total": len(groups),
-        "success": changed_count + unchanged_count,
-        "changed": changed_count,
-        "unchanged": unchanged_count,
-        "skipped": skipped_count,
-        "failed": len(failed_items),
-        "no_nfo": no_nfo_count,
-        "items": logical_items,
-        "failed_items": failed_items,
-        "changed_numbers": list(dict.fromkeys(changed_numbers)),
-    })
-    return summary
-
-
 def _validate_batch_source(
     source: str,
     config: dict,
@@ -2013,621 +1924,6 @@ def _validate_batch_source(
     if not source_row or not source_row.get("enabled"):
         return _runtime_text("scanner", "batch_source_disabled", locale)
     return None
-
-
-def _validate_batch_tag_source(
-    source: str,
-    config: dict,
-    *,
-    locale: str | None = None,
-    shell: dict | None = None,
-) -> Optional[str]:
-    from core.element_sources import element_sources
-
-    # HTTP callers supply the requesting shell's snapshot. Direct callers
-    # retain explicit manual selection and check the transport at lookup.
-    if shell is None:
-        shell = {"available": True, "sites": None}
-    if any(item["id"] == source for item in element_sources(config, shell)["tags"]):
-        return None
-    locale = _active_locale(config) if locale is None else locale
-    if source.startswith("custom:"):
-        return _runtime_text("scanner", "tag_custom_unavailable", locale)
-    if source in _MAINTENANCE_MANUAL_SOURCES:
-        return _runtime_text("scanner", "tag_source_cf_unavailable", locale, source=source_display_name(source))
-    if source.startswith("metatube:"):
-        return _runtime_text("scanner", "tag_metatube_unavailable", locale)
-    if source == "auto" or not validate_source_id(source):
-        return _runtime_text("scanner", "batch_unknown_source", locale)
-    return _runtime_text("scanner", "batch_source_disabled", locale)
-
-
-def _resolve_tag_update_nfo_path(
-    video: Video,
-    path_mappings: dict,
-    readonly: bool,
-) -> Optional[str]:
-    """Resolve the NFO to rewrite, including readonly output directories."""
-    if not readonly:
-        writable_nfo = get_nfo_path_from_video(video.path, path_mappings)
-        if writable_nfo:
-            return writable_nfo
-
-    if not video.output_dir:
-        return None
-
-    output_dir = Path(uri_to_local_fs_path(video.output_dir, path_mappings))
-    if video.cover_path:
-        cover_fs = uri_to_local_fs_path(video.cover_path, path_mappings)
-        cover_nfo = Path(cover_base_stem(cover_fs) + ".nfo")
-        if cover_nfo.is_file():
-            return str(cover_nfo)
-
-    try:
-        candidates = sorted(
-            path
-            for path in output_dir.iterdir()
-            if path.is_file() and path.suffix.casefold() == ".nfo"
-        )
-    except OSError:
-        candidates = []
-    if len(candidates) == 1:
-        return str(candidates[0])
-    return None
-
-
-def _tag_diff(current_tags: list[str], proposed_tags: list[str]) -> dict:
-    """Return a stable, case-insensitive tag diff for preview and task logs."""
-    current_map = {str(tag).strip().casefold(): str(tag).strip() for tag in current_tags if str(tag).strip()}
-    proposed_map = {str(tag).strip().casefold(): str(tag).strip() for tag in proposed_tags if str(tag).strip()}
-    return {
-        "added": [tag for key, tag in proposed_map.items() if key not in current_map],
-        "removed": [tag for key, tag in current_map.items() if key not in proposed_map],
-        "unchanged": len(current_map.keys() & proposed_map.keys()),
-    }
-
-
-def generate_tag_source_update(
-    source: str,
-    cancel_event: Optional[threading.Event] = None,
-    *,
-    dry_run: bool = False,
-    numbers: Optional[set[str]] = None,
-    shell: dict | None = None,
-) -> Generator[str, None, None]:
-    """Preview or replace only ordinary NFO/DB tags from one selected source."""
-    locale = _active_locale()
-    summary = {
-        "mode": "preview" if dry_run else "update",
-        "total": 0,
-        "success": 0,
-        "failed": 0,
-        "skipped": 0,
-        "changed": 0,
-        "unchanged": 0,
-        "no_nfo": 0,
-        "cancelled": False,
-        "failed_items": [],
-        "items": [],
-        "changed_numbers": [],
-    }
-    try:
-        config = load_config()
-        locale = _active_locale(config)
-        source_error = _validate_batch_tag_source(source, config, locale=locale, shell=shell)
-        if source_error:
-            yield _sse_event({"type": "error", "message": source_error})
-            return
-
-        db_path = get_db_path()
-        if not db_path.exists():
-            yield _sse_event({
-                "type": "error",
-                "message": _runtime_text(
-                    "scanner", "db_missing", locale
-                ),
-            })
-            return
-
-        repo = VideoRepository(db_path)
-        all_videos = repo.get_all()
-        videos = [
-            video for video in all_videos
-            if video.number and (numbers is None or video.number in numbers)
-        ]
-        gallery_config = config.get("gallery", {})
-        path_mappings = gallery_config.get("path_mappings", {})
-        logical_groups = _logical_groups_for_paths(
-            all_videos,
-            [video.path for video in videos],
-            path_mappings,
-        )
-        path_to_group = {
-            path: index
-            for index, (_group, member_paths) in enumerate(logical_groups)
-            for path in member_paths
-        }
-        summary["total"] = len(logical_groups)
-        if not videos:
-            yield _sse_event({
-                "type": "done",
-                "message": _runtime_text(
-                    "scanner", "tag_source_none", locale
-                ),
-                "summary": summary,
-            })
-            return
-
-        readonly_prefixes = readonly_source_prefixes(gallery_config, path_mappings)
-        writable_prefixes = writable_source_prefixes(gallery_config, path_mappings)
-        javbus_lang = get_javbus_lang()
-        started_at = time.monotonic()
-        seen_group_progress = set()
-        group_status = {}
-
-        def record_group(group_index, status):
-            # SSE progress has the same logical-video denominator as the final summary.
-            previous = group_status.get(group_index)
-            if previous is not None:
-                if _TAG_RESULT_PRIORITY[previous] >= _TAG_RESULT_PRIORITY[status]:
-                    return
-                summary[previous] -= 1
-            group_status[group_index] = status
-            summary[status] += 1
-            summary["success"] = summary["changed"] + summary["unchanged"]
-
-        for index, video in enumerate(videos, start=1):
-            if cancel_event is not None and cancel_event.is_set():
-                summary["cancelled"] = True
-                break
-
-            elapsed = max(time.monotonic() - started_at, 0.001)
-            eta_seconds = round((elapsed / max(index - 1, 1)) * max(len(videos) - index + 1, 0))
-            group_index = path_to_group.get(video.path)
-            if group_index not in seen_group_progress:
-                seen_group_progress.add(group_index)
-                yield _sse_event({
-                    "type": "progress",
-                    "current": len(seen_group_progress),
-                    "total": len(logical_groups),
-                    "number": video.number,
-                    "status": _runtime_text(
-                        "scanner",
-                        "tag_preview" if dry_run else "tag_update",
-                        locale,
-                        number=video.number,
-                    ),
-                    "success": summary["success"],
-                    "failed": summary["failed"],
-                    "skipped": summary["skipped"],
-                    "changed": summary["changed"],
-                    "eta_seconds": eta_seconds,
-                })
-
-            fetch_failed = False
-            retried_after_cf = False
-            while True:
-                try:
-                    metadata = search_jav(
-                        video.number,
-                        source=source,
-                        javbus_lang=javbus_lang,
-                        surface_access_errors=True,
-                    )
-                    break
-                except CfChallengeRequired:
-                    if retried_after_cf:
-                        yield _sse_event({
-                            "type": "error",
-                            "message": _runtime_text(
-                                "scanner",
-                                "tag_source_cf_rejected",
-                                locale,
-                                source=source_display_name(source),
-                            ),
-                        })
-                        return
-
-                    transport = get_cf_transport()
-                    origin = cf_handoff.CF_SITE_ORIGINS.get(source)
-                    if transport is None or origin is None:
-                        yield _sse_event({
-                            "type": "error",
-                            "message": _runtime_text(
-                                "scanner",
-                                "tag_source_cf_unavailable",
-                                locale,
-                                source=source_display_name(source),
-                            ),
-                        })
-                        return
-                    try:
-                        transport.begin_solve(origin, source)
-                    except Exception:
-                        logger.exception(
-                            "tag source CF begin_solve failed: source=%s",
-                            source,
-                        )
-                        yield _sse_event({
-                            "type": "error",
-                            "message": _runtime_text(
-                                "scanner",
-                                "tag_source_cf_unavailable",
-                                locale,
-                                source=source_display_name(source),
-                            ),
-                        })
-                        return
-
-                    retried_after_cf = True
-                    cf_status = _runtime_text(
-                        "scanner",
-                        "tag_source_cf_required",
-                        locale,
-                        source=source_display_name(source),
-                    )
-                    yield _sse_event({
-                        "type": "progress",
-                        "current": len(seen_group_progress),
-                        "total": len(logical_groups),
-                        "number": video.number,
-                        "status": cf_status,
-                        "success": summary["success"],
-                        "failed": summary["failed"],
-                        "skipped": summary["skipped"],
-                        "changed": summary["changed"],
-                    })
-                    yield _sse_event({
-                        "type": "log",
-                        "level": "info",
-                        "message": cf_status,
-                    })
-
-                    deadline = time.monotonic() + _TAG_SOURCE_CF_WAIT_SECONDS
-                    ready = False
-                    cf_error = ""
-                    while time.monotonic() < deadline:
-                        if cancel_event is not None and cancel_event.is_set():
-                            summary["cancelled"] = True
-                            break
-                        try:
-                            ready = bool(transport.is_ready(source))
-                        except CfTransportUnavailable:
-                            cf_error = "unavailable"
-                            break
-                        except Exception:
-                            logger.warning(
-                                "tag source CF readiness check failed: source=%s",
-                                source,
-                                exc_info=True,
-                            )
-                        if ready:
-                            break
-                        time.sleep(_TAG_SOURCE_CF_POLL_SECONDS)
-
-                    if summary["cancelled"]:
-                        break
-                    if not ready:
-                        key = (
-                            "tag_source_cf_unavailable"
-                            if cf_error == "unavailable"
-                            else "tag_source_cf_timeout"
-                        )
-                        yield _sse_event({
-                            "type": "error",
-                            "message": _runtime_text(
-                                "scanner",
-                                key,
-                                locale,
-                                source=source_display_name(source),
-                            ),
-                        })
-                        return
-
-                    cf_ready_message = _runtime_text(
-                        "scanner",
-                        "tag_source_cf_ready",
-                        locale,
-                        source=source_display_name(source),
-                    )
-                    yield _sse_event({
-                        "type": "log",
-                        "level": "info",
-                        "message": cf_ready_message,
-                    })
-                    continue
-                except CfTransportUnavailable:
-                    yield _sse_event({
-                        "type": "error",
-                        "message": _runtime_text(
-                            "scanner",
-                            "tag_source_cf_unavailable",
-                            locale,
-                            source=source_display_name(source),
-                        ),
-                    })
-                    return
-                except Exception as exc:
-                    record_group(group_index, "failed")
-                    summary["failed_items"].append({
-                        "path": video.path,
-                        "number": video.number,
-                        "error": "source_lookup_failed",
-                    })
-                    logger.warning(
-                        "tag source update failed: source=%s number=%s error=%s",
-                        source,
-                        video.number,
-                        type(exc).__name__,
-                    )
-                    yield _sse_event({
-                        "type": "log",
-                        "level": "error",
-                        "message": _runtime_text(
-                            "scanner",
-                            "tag_source_fetch_failed",
-                            locale,
-                            number=video.number,
-                            error="source_lookup_failed",
-                        ),
-                    })
-                    fetch_failed = True
-                    break
-
-            if summary["cancelled"]:
-                break
-            if fetch_failed:
-                continue
-
-            if not metadata or any(
-                metadata.get(key) and metadata[key] != source for key in ("source", "_source")
-            ):
-                record_group(group_index, "failed")
-                summary["failed_items"].append({
-                    "path": video.path,
-                    "number": video.number,
-                    "error": _runtime_text(
-                        "scanner",
-                        "tag_source_no_result",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                yield _sse_event({
-                    "type": "log",
-                    "level": "warn",
-                    "message": _runtime_text(
-                        "scanner",
-                        "tag_source_no_result",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                continue
-
-            raw_tags = metadata.get("tags") or []
-            if isinstance(raw_tags, str):
-                raw_tags = [raw_tags]
-            source_tags = [
-                str(tag).strip()
-                for tag in raw_tags
-                if tag is not None and str(tag).strip()
-            ]
-            if not source_tags:
-                record_group(group_index, "skipped")
-                summary["items"].append({
-                    "path": video.path,
-                    "number": video.number,
-                    "status": "no_tags",
-                    "current_tags": list(video.tags or []),
-                    "proposed_tags": [],
-                    "added": [],
-                    "removed": [],
-                })
-                yield _sse_event({
-                    "type": "log",
-                    "level": "warn",
-                    "message": _runtime_text(
-                        "scanner",
-                        "tag_source_no_tags",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                continue
-
-            video_fs_path = uri_to_local_fs_path(video.path, path_mappings)
-            filename = os.path.basename(video_fs_path)
-            has_subtitle = check_subtitle(filename) or bool(
-                find_subtitle_files(video_fs_path)
-            )
-            tag_basis = list(source_tags)
-            if has_subtitle:
-                tag_basis.append("中文字幕")
-            merged_tags = effective_tags(filename, tag_basis)
-            readonly = bool(
-                readonly_prefixes
-                and is_path_readonly(
-                    coerce_to_file_uri(video.path, path_mappings),
-                    readonly_prefixes,
-                    writable_prefixes,
-                )
-            )
-            nfo_path = _resolve_tag_update_nfo_path(video, path_mappings, readonly)
-            current_tags = read_nfo_tags(nfo_path) if nfo_path else list(video.tags or [])
-            diff = _tag_diff(current_tags, merged_tags)
-            changed = bool(diff["added"] or diff["removed"])
-            item = {
-                "path": video.path,
-                "number": video.number,
-                "nfo_path": nfo_path or "",
-                "current_tags": current_tags,
-                "proposed_tags": merged_tags,
-                "added": diff["added"],
-                "removed": diff["removed"],
-                "status": "changed" if changed else "unchanged",
-            }
-
-            if dry_run:
-                record_group(group_index, item["status"])
-                if changed:
-                    summary["changed_numbers"].append(video.number)
-                if not nfo_path:
-                    summary["no_nfo"] += 1
-                summary["items"].append(item)
-                yield _sse_event({
-                    "type": "log",
-                    "level": "info",
-                    "message": _runtime_text(
-                        "scanner",
-                        "tag_source_changed" if changed else "tag_source_unchanged",
-                        locale,
-                        number=video.number,
-                        added=len(diff['added']),
-                        removed=len(diff['removed']),
-                    ),
-                })
-                continue
-
-            if nfo_path and not replace_nfo_tags(nfo_path, merged_tags):
-                record_group(group_index, "failed")
-                summary["failed_items"].append({
-                    "path": video.path,
-                    "number": video.number,
-                    "error": _runtime_text(
-                        "scanner",
-                        "tag_source_nfo_failed",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                yield _sse_event({
-                    "type": "log",
-                    "level": "error",
-                    "message": _runtime_text(
-                        "scanner",
-                        "tag_source_nfo_failed",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                continue
-
-            try:
-                db_changed = repo.update_tags_if_changed(video.path, merged_tags)
-            except Exception as exc:
-                record_group(group_index, "failed")
-                summary["failed_items"].append({
-                    "path": video.path,
-                    "number": video.number,
-                    "error": _runtime_text(
-                        "scanner",
-                        "tag_source_db_failed",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                logger.warning(
-                    "tag source update: database update failed for %s: %s",
-                    video.path,
-                    exc,
-                )
-                yield _sse_event({
-                    "type": "log",
-                    "level": "error",
-                    "message": _runtime_text(
-                        "scanner",
-                        "tag_source_db_failed",
-                        locale,
-                        number=video.number,
-                    ),
-                })
-                continue
-
-            if nfo_path:
-                try:
-                    repo.update_titles(
-                        video.path,
-                        video.title,
-                        video.original_title,
-                        Path(nfo_path).stat().st_mtime,
-                    )
-                except Exception:
-                    logger.warning(
-                        "tag source update: failed to refresh nfo mtime for %s",
-                        video.path,
-                        exc_info=True,
-                    )
-            else:
-                summary["no_nfo"] += 1
-
-            record_group(group_index, item["status"])
-            if changed:
-                summary["changed_numbers"].append(video.number)
-            summary["items"].append(item)
-            yield _sse_event({
-                "type": "log",
-                "level": "info",
-                "message": _runtime_text(
-                    "scanner",
-                    (
-                        "tag_updated_db_only"
-                        if not nfo_path
-                        else "tag_updated_unchanged"
-                        if not db_changed
-                        else "tag_updated"
-                    ),
-                    locale,
-                    number=video.number,
-                    count=len(merged_tags),
-                ),
-            })
-
-        _normalize_tag_source_summary(summary, logical_groups)
-
-        if summary["cancelled"]:
-            message = _runtime_text(
-                "scanner",
-                "tag_preview_cancelled" if dry_run else "tag_update_cancelled",
-                locale,
-            )
-        elif dry_run:
-            message = _runtime_text(
-                "scanner",
-                "tag_preview_done",
-                locale,
-                changed=summary['changed'],
-                unchanged=summary['unchanged'],
-                failed=summary['failed'],
-                skipped=summary['skipped'],
-            )
-        else:
-            message = _runtime_text(
-                "scanner",
-                "tag_update_done",
-                locale,
-                success=summary['success'],
-                failed=summary['failed'],
-                skipped=summary['skipped'],
-                no_nfo=summary['no_nfo'],
-            )
-        yield _sse_event({
-            "type": "done",
-            "message": message,
-            "summary": summary,
-            "preview": dry_run,
-        })
-    except Exception:
-        logger.exception("批量更换标签来源失败: source=%s", source)
-        yield _sse_event({
-            "type": "error",
-            "message": _runtime_text(
-                "scanner", "tag_source_failed", locale
-            ),
-        })
-    finally:
-        if cancel_event is not None:
-            mark_generate_done(cancel_event)
 
 
 @router.get("/update-check")
@@ -2960,12 +2256,15 @@ def check_missing():
         }
 
 
-_TITLE_BACKFILL_CONCURRENCY = 4
+_TITLE_BACKFILL_CONCURRENCY = 3
+_PLOT_TRANSLATION_CONCURRENCY = 2
+_TRANSLATION_BACKOFF_SECONDS = 2.0
 _SAMPLE_BACKFILL_CONCURRENCY = 3
 _PLOT_BACKFILL_CONCURRENCY = 3
 _TITLE_ERROR_KEYS = {
     "not_found": "error_not_found",
     "title_empty": "error_title_empty",
+    "source_changed": "error_source_changed",
     "no_nfo": "error_no_nfo",
     "nfo_ambiguous": "error_nfo_ambiguous",
     "nfo_unreadable": "error_nfo_unreadable",
@@ -3021,16 +2320,17 @@ def _localized_title_error(
     key = _TITLE_ERROR_KEYS.get(error_code)
     if key:
         return _runtime_text("title", key, locale)
+    if error_code.startswith("translation_"):
+        return _runtime_text("translate", error_code.removeprefix("translation_"), locale)
     return fallback or _runtime_text("title", "write_failed", locale)
 
 
-def _title_translation_error_code(exc: TranslateError) -> str:
+def _translation_error_code(exc: TranslateError) -> str:
     """Keep refusal and malformed output distinct from transport failures."""
-    return {
-        "refused": "translation_refused",
-        "invalid_response": "translation_invalid",
-        "empty_response": "translation_empty",
-    }.get(exc.kind, "translate_failed")
+    key = translation_error_key(exc)
+    if key == "failed":
+        return "translate_failed"
+    return "translation_empty" if key == "empty_result" else f"translation_{key}"
 
 
 def _localized_sample_error(
@@ -3058,8 +2358,6 @@ def _localized_plot_error(
     *,
     number: str = "",
 ) -> str:
-    if error_code == "translation_truncated":
-        return _runtime_text("translate", "truncated", locale)
     key = _PLOT_ERROR_KEYS.get(error_code)
     if key:
         return _runtime_text(
@@ -3068,7 +2366,38 @@ def _localized_plot_error(
             locale,
             number=number,
         )
+    if error_code.startswith("translation_"):
+        return _runtime_text("translate", error_code.removeprefix("translation_"), locale)
     return fallback or _runtime_text("plots", "error_internal", locale)
+
+
+class _BatchWindow:
+    """Submit only as much work as the current service can accept."""
+
+    def __init__(self, items, limit, service, cancel):
+        self.items = iter(enumerate(items))
+        self.remaining = len(items)
+        self.limit = 1 if isinstance(service, OllamaTranslateService) else max(1, limit)
+        self.cancel = cancel
+        self.resume_at = 0.0
+
+    def rate_limited(self):
+        # A single provider may be shared with foreground requests. Stop feeding
+        # this batch, drain in-flight requests, and continue one at a time.
+        self.limit = 1
+        self.resume_at = time.monotonic() + _TRANSLATION_BACKOFF_SECONDS
+
+    def take(self, active):
+        if not self.remaining or active >= self.limit:
+            return
+        delay = self.resume_at - time.monotonic()
+        if delay > 0 and self.cancel.wait(delay):
+            return
+        for _ in range(min(self.remaining, self.limit - active)):
+            if self.cancel.is_set():
+                return
+            self.remaining -= 1
+            yield next(self.items)
 
 
 def _iter_title_translations(
@@ -3080,53 +2409,26 @@ def _iter_title_translations(
 ) -> Generator[tuple[Video, Optional[str], Optional[Exception]], None, None]:
     """Translate candidates concurrently and yield results as they finish."""
     loop = asyncio.new_event_loop()
-    semaphore = asyncio.Semaphore(max(1, concurrency))
+    window = _BatchWindow(candidates, concurrency, translate_service, cancel_event)
     pending: dict[asyncio.Task[str], tuple[int, Video]] = {}
 
     async def translate_one(video: Video) -> str:
-        async with semaphore:
-            if cancel_event.is_set():
-                raise asyncio.CancelledError()
-            result = await translate_service.translate_or_raise(
-                video.title,
-                {
-                    "actors": video.actresses or [],
-                    "number": _candidate_number(video),
-                },
-            )
-            cleaned = normalize_translation_text(result)
-            issue = translation_result_issue(
-                video.title,
-                cleaned,
-                locale or _active_locale(),
-                proper_terms=video.actresses or (),
-            )
-            if issue is not None:
-                kind = "refused" if issue == "refusal" else "invalid_response"
-                raise build_error(
-                    "TitleBackfill",
-                    kind,
-                    None,
-                    issue,
-                    issue,
-                )
-            return cleaned
+        if cancel_event.is_set():
+            raise asyncio.CancelledError()
+        context = {"actors": video.actresses or [], "number": _candidate_number(video)}
+        result = await translate_service.translate_or_raise(video.title, context)
+        return validated_translation(video.title, result, locale or _active_locale(), context)
 
     async def drain_pending() -> None:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
     try:
-        for order, video in enumerate(candidates):
-            task = loop.create_task(translate_one(video))
-            pending[task] = (order, video)
-
-        while pending:
-            if cancel_event.is_set():
-                for task in pending:
-                    task.cancel()
-                loop.run_until_complete(drain_pending())
-                pending.clear()
+        while window.remaining or pending:
+            for order, video in window.take(len(pending)):
+                task = loop.create_task(translate_one(video))
+                pending[task] = (order, video)
+            if cancel_event.is_set() or not pending:
                 return
 
             done, _ = loop.run_until_complete(
@@ -3143,6 +2445,8 @@ def _iter_title_translations(
                 except asyncio.CancelledError:
                     yield video, None, RuntimeError("translation task cancelled")
                 except Exception as exc:
+                    if isinstance(exc, TranslateError) and exc.kind == "rate_limited":
+                        window.rate_limited()
                     yield video, None, exc
                 else:
                     yield video, str(translated or "").strip(), None
@@ -3246,7 +2550,6 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
                 "start",
                 locale,
                 total=total,
-                concurrency=_TITLE_BACKFILL_CONCURRENCY,
             ),
         })
 
@@ -3259,7 +2562,6 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
                 "title",
                 "status",
                 locale,
-                concurrency=_TITLE_BACKFILL_CONCURRENCY,
             ),
             "success": success_count,
             "failed": failed_count,
@@ -3292,6 +2594,8 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
                         TitleWritebackRequest(
                             file_path=member.path,
                             title=translated,
+                            expected_title=member.title or "",
+                            expected_original_title=member.original_title or "",
                         ),
                         config,
                         path_mappings,
@@ -3313,19 +2617,15 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
             except TranslateError as exc:
                 logger.warning(
                     "批次補齊標題翻譯失敗: %s kind=%s status=%s",
-                    video.path,
+                    number or "-",
                     exc.kind,
                     exc.status,
                 )
-                error_code = _title_translation_error_code(exc)
+                error_code = _translation_error_code(exc)
                 result = {
                     "success": False,
                     "error": error_code,
-                    "message": _runtime_text(
-                        "title",
-                        _TITLE_ERROR_KEYS[error_code],
-                        locale,
-                    ),
+                    "message": _localized_title_error(locale, error_code),
                 }
             except Exception:
                 logger.exception("批次補齊標題失敗: %s", video.path)
@@ -3344,7 +2644,6 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
                 locale,
                 current=processed_count,
                 total=total,
-                concurrency=_TITLE_BACKFILL_CONCURRENCY,
             )
             if result.get("success"):
                 success_count += 1
@@ -3538,7 +2837,6 @@ def _sample_backfill_generator(
                 "start",
                 locale,
                 total=total,
-                concurrency=_SAMPLE_BACKFILL_CONCURRENCY,
             ),
         })
 
@@ -3551,7 +2849,6 @@ def _sample_backfill_generator(
                 "samples",
                 "status",
                 locale,
-                concurrency=_SAMPLE_BACKFILL_CONCURRENCY,
             ),
             "success": success_count,
             "failed": failed_count,
@@ -3649,7 +2946,6 @@ def _sample_backfill_generator(
                         locale,
                         current=processed_count,
                         total=total,
-                        concurrency=_SAMPLE_BACKFILL_CONCURRENCY,
                     )
 
                     if result.get("success"):
@@ -3951,11 +3247,11 @@ def _plot_backfill_generator(
                             },
                         )
                     )
-                except TranslateError as exc:
-                    error_code = (
-                        "translation_truncated" if exc.kind == "truncated"
-                        else _title_translation_error_code(exc)
+                    translated_plot = validated_translation(
+                        source_plot, translated_plot, locale, {"actors": candidate.actors}, plot=True,
                     )
+                except TranslateError as exc:
+                    error_code = _translation_error_code(exc)
                     return {
                         "success": False,
                         "skipped": False,
@@ -3988,27 +3284,28 @@ def _plot_backfill_generator(
                 if cancel_event.is_set():
                     break
                 try:
-                    if translating:
-                        rewrite_nfo_plot(nfo_path, new_plot=translated_plot,
-                            new_original=source_plot, expected_source=source_plot)
-                        changed = True
-                    else:
-                        changed = fill_empty_nfo_plot(
-                            nfo_path,
-                            new_plot=translated_plot,
-                            new_original=source_plot,
-                        )
-                    if not changed:
-                        continue
-                    updated_nfos.append(nfo_path)
-                    updated_targets.append((nfo_path, owner_paths))
-                    nfo_mtime = os.stat(nfo_path).st_mtime
-                    for owner_path in owner_paths:
-                        if not repo.update_nfo_mtime(
-                            owner_path,
-                            nfo_mtime,
-                        ):
-                            write_error = "db_write_failed"
+                    with hold_nfo_write():
+                        if translating:
+                            rewrite_nfo_plot(nfo_path, new_plot=translated_plot,
+                                new_original=source_plot, expected_source=source_plot)
+                            changed = True
+                        else:
+                            changed = fill_empty_nfo_plot(
+                                nfo_path,
+                                new_plot=translated_plot,
+                                new_original=source_plot,
+                            )
+                        if not changed:
+                            continue
+                        updated_nfos.append(nfo_path)
+                        updated_targets.append((nfo_path, owner_paths))
+                        nfo_mtime = os.stat(nfo_path).st_mtime
+                        for owner_path in owner_paths:
+                            if not repo.update_nfo_mtime(
+                                owner_path,
+                                nfo_mtime,
+                            ):
+                                write_error = "db_write_failed"
                 except PlotChangedError:
                     continue
                 except AndroidStoragePermissionError:
@@ -4052,7 +3349,6 @@ def _plot_backfill_generator(
                 "start",
                 locale,
                 total=total,
-                concurrency=_PLOT_BACKFILL_CONCURRENCY,
             ),
         })
         yield _sse_event({
@@ -4064,29 +3360,30 @@ def _plot_backfill_generator(
                 section,
                 "status",
                 locale,
-                concurrency=_PLOT_BACKFILL_CONCURRENCY,
             ),
             "success": success_count,
             "failed": failed_count,
             "skipped": skipped_count,
         })
 
+        limit = _PLOT_TRANSLATION_CONCURRENCY if translating else _PLOT_BACKFILL_CONCURRENCY
+        window = _BatchWindow(candidates, limit, translate_service, cancel_event)
         executor = ThreadPoolExecutor(
-            max_workers=_PLOT_BACKFILL_CONCURRENCY,
+            max_workers=window.limit,
             thread_name_prefix="plot-backfill",
         )
         base_ctx = contextvars.copy_context()
-        futures = {
-            executor.submit(base_ctx.copy().run, process_one, candidate): (index, candidate)
-            for index, candidate in enumerate(candidates)
-        }
+        futures = {}
         processed_count = 0
         cancelled = False
 
         try:
-            while futures:
-                if cancel_event.is_set():
-                    cancelled = True
+            while window.remaining or futures:
+                for index, candidate in window.take(len(futures)):
+                    future = executor.submit(base_ctx.copy().run, process_one, candidate)
+                    futures[future] = (index, candidate)
+                if cancel_event.is_set() or not futures:
+                    cancelled = cancel_event.is_set()
                     break
                 done, _ = futures_wait(
                     tuple(futures),
@@ -4115,6 +3412,8 @@ def _plot_backfill_generator(
                             "error_code": "internal_error",
                         }
 
+                    if result.get("error_code") == "translation_rate_limited":
+                        window.rate_limited()
                     if result.get("error_code") == "cancelled":
                         cancelled = True
                         break
@@ -4127,7 +3426,6 @@ def _plot_backfill_generator(
                         locale,
                         current=processed_count,
                         total=total,
-                        concurrency=_PLOT_BACKFILL_CONCURRENCY,
                     )
                     if result.get("success"):
                         success_count += 1
@@ -4853,7 +4151,6 @@ def name_check(action: str, body: NameCheckRequest):
 
 def _repair_name_nfos(snapshot, selection):
     from core import mobile_name_check as names, mobile_name_online, mobile_nfo_repair
-    from core.user_tags_write import hold_nfo_write
 
     if not _rename_execute_lock.acquire(blocking=False):
         return {"success": False, "error": "busy"}
@@ -5358,58 +4655,6 @@ async def run_update(
             cancel_event,
             selected_paths=path,
             source=source,
-        ),
-    )
-
-
-def _tag_number_filter(numbers: Optional[str]) -> Optional[set[str]]:
-    # Only omission requests the full library. An empty retry must do no work.
-    if numbers is None:
-        return None
-    return {value.strip() for value in numbers.split(",") if value.strip()}
-
-
-@router.get("/tag-source-update")
-async def run_tag_source_update(
-    request: Request,
-    source: str = Query(..., min_length=1),
-    numbers: Optional[str] = Query(default=None),
-):
-    """Batch replace ordinary tags using one explicitly selected source."""
-    selected_numbers = _tag_number_filter(numbers)
-    from web.shell_identity import cf_availability_here
-
-    shell = cf_availability_here(request)
-    return await _cancelable_sse_response(
-        request,
-        lambda cancel_event: generate_tag_source_update(
-            source,
-            cancel_event,
-            shell=shell,
-            numbers=selected_numbers,
-        ),
-    )
-
-
-@router.get("/tag-source-preview")
-async def preview_tag_source_update(
-    request: Request,
-    source: str = Query(..., min_length=1),
-    numbers: Optional[str] = Query(default=None),
-):
-    """Preview tag changes without writing the database or NFO files."""
-    selected_numbers = _tag_number_filter(numbers)
-    from web.shell_identity import cf_availability_here
-
-    shell = cf_availability_here(request)
-    return await _cancelable_sse_response(
-        request,
-        lambda cancel_event: generate_tag_source_update(
-            source,
-            cancel_event,
-            shell=shell,
-            dry_run=True,
-            numbers=selected_numbers,
         ),
     )
 

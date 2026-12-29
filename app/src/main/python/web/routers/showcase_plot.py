@@ -22,6 +22,7 @@ from core.nfo_locator import locate_nfo_for_video
 from core.path_utils import is_path_under_dir
 from core.plot_backfill import candidate_number, clean_summary_text
 from core.plot_writeback import (
+    PlotChangedError,
     PlotEmptyError,
     read_nfo_plots,
     rewrite_nfo_plot,
@@ -39,6 +40,7 @@ from core.scrapers.errors import (
     SourceUnreachable,
 )
 from core.source_config import validate_source_id
+from core.user_tags_write import hold_nfo_write
 from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
 
 logger = get_logger(__name__)
@@ -50,6 +52,8 @@ class PlotWritebackRequest(BaseModel):
     file_path: str
     plot: str
     original_plot: Optional[str] = None
+    expected_plot: Optional[str] = None
+    expected_original_plot: Optional[str] = None
     allow_empty_existing: bool = False
 
 
@@ -62,6 +66,7 @@ class PlotRefetchRequest(BaseModel):
 _ERROR_KEYS = {
     "not_found": "not_found",
     "plot_empty": "title_empty",
+    "source_changed": "source_changed",
     "no_nfo": "no_nfo",
     "nfo_ambiguous": "nfo_ambiguous",
     "nfo_unreadable": "nfo_unreadable",
@@ -98,6 +103,7 @@ def _refetch_fail(code: str, msg_key: str, locale: str | None = None) -> dict:
     }
 
 
+@hold_nfo_write()
 def _persist_nfo_plot(
     repo,
     video,
@@ -129,7 +135,10 @@ def _persist_nfo_plot(
             new_plot=new_plot,
             new_original=new_original,
             allow_empty_existing=allow_empty_existing,
+            expected_plots=(current_plot, current_original),
         )
+    except PlotChangedError:
+        return None, _fail("source_changed", locale)
     except (NfoNotFoundError, FileNotFoundError):
         return None, _fail("no_nfo", locale)
     except PlotEmptyError:
@@ -259,6 +268,10 @@ def write_video_plot(req: PlotWritebackRequest):
         current_plot, current_original, error = _read_plots(nfo_path, locale)
         if error is not None:
             return error
+        if ((req.expected_plot is not None and current_plot != req.expected_plot)
+                or (req.expected_original_plot is not None
+                    and current_original != req.expected_original_plot)):
+            return _fail("source_changed", locale)
         if not current_plot and not req.allow_empty_existing:
             return _fail("plot_empty", locale)
 

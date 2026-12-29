@@ -106,8 +106,10 @@ def extract_text(data: dict) -> str:
     """從 Messages 回應取出 text；refusal／max_tokens／空文字拋 AnthropicError。"""
     if data.get("stop_reason") == "refusal":
         raise _log_and_build_error("refused", None, "refusal", "stop_reason=refusal")
-    if data.get("stop_reason") == "max_tokens":
-        raise _log_and_build_error("truncated", None, "max_tokens", "stop_reason=max_tokens")
+    stop = data.get("stop_reason")
+    if stop not in (None, "", "end_turn", "stop_sequence"):
+        reason = stop if stop in ("max_tokens", "model_context_window_exceeded") else "unfinished"
+        raise _log_and_build_error("truncated", None, reason, "incomplete response")
 
     content = data.get("content")
     if not isinstance(content, list):

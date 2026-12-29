@@ -10,36 +10,41 @@ extension _Overview on _InsightsPageState {
     final entries = [
       (t('used'), prettyBytes(r.bytes)),
       (t('lengthTotal'), length),
-      (t('favorites'), '${r.liked} · ${percent(r.liked, r.rows.length)}'),
+      (s.favoriteTotal(r.liked), percent(r.liked, r.rows.length)),
     ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Divider(height: 24, color: p.stroke),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        Table(
+          border: TableBorder(verticalInside: BorderSide(color: p.stroke)),
+          defaultVerticalAlignment: TableCellVerticalAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
           children: [
-            for (final (i, entry) in entries.indexed) ...[
-              if (i > 0)
-                Container(
-                  height: 38,
-                  width: 1,
-                  color: p.stroke,
-                  margin: const EdgeInsets.symmetric(horizontal: 10),
-                ),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
+            TableRow(
+              children: [
+                for (final (i, entry) in entries.indexed)
+                  Padding(
+                    padding: EdgeInsets.only(left: i == 0 ? 0 : 10, right: 4),
+                    child: Text(
                       entry.$1,
                       style: TextStyle(fontSize: 12, color: p.textSecondary),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
                     ),
-                    const SizedBox(height: 4),
-                    FittedBox(
+                  ),
+              ],
+            ),
+            TableRow(
+              children: [
+                for (final (i, entry) in entries.indexed)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      left: i == 0 ? 0 : 10,
+                      right: 4,
+                      top: 4,
+                    ),
+                    child: FittedBox(
                       fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
                       child: Text(
                         entry.$2,
                         style: const TextStyle(
@@ -48,10 +53,9 @@ extension _Overview on _InsightsPageState {
                         ),
                       ),
                     ),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+              ],
+            ),
           ],
         ),
       ],
@@ -114,10 +118,7 @@ extension _Overview on _InsightsPageState {
     final fields = [
       (t('files'), '${r.files}'),
       (s.insightsActresses, '${r.actors.length}'),
-      (
-        t('actorGrade'),
-        '${r.favoriteActors} · ${percent(r.favoriteActors, r.actors.length)}',
-      ),
+      (t('actorGrade'), _withShare(r.favoriteActors, r.actors.length)),
       (s.insightsMakers, '$makerCount'),
       (t('average'), r.withSize > 0 ? prettyBytes(r.bytes ~/ r.withSize) : '—'),
       (t('new'), '${r.thisMonth}'),
@@ -459,7 +460,7 @@ extension _Overview on _InsightsPageState {
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    '${e.$2}  ${percent(e.$2, r.makerTotal)}',
+                    _withShare(e.$2, r.makerTotal),
                     style: TextStyle(color: p.textSecondary, fontSize: 12),
                   ),
                 ],
@@ -512,11 +513,22 @@ extension _Overview on _InsightsPageState {
         for (final e in groups.entries)
           meter(
             label(e.key),
-            '${e.value.length} · ${percent(e.value.length, r.rows.length)}',
-            e.value.length / r.rows.length,
-            () => browse(e.value, label(e.key)),
+            _withShare(
+              e.value.length,
+              r.rows.length,
+              label: s.videosUnit(e.value.length),
+              shareFirst: o.media == 'castType',
+            ),
+            r.rows.isEmpty ? 0 : e.value.length / r.rows.length,
+            e.value.isEmpty ? null : () => browse(e.value, label(e.key)),
           ),
-        hint(t('mediaHint')),
+        hint(
+          t(switch (o.media) {
+            'castType' => 'castShareHint',
+            'size' => 'sizeHint',
+            _ => 'mediaHint',
+          }),
+        ),
         const SizedBox(height: 7),
         if (o.media == 'subtitle') auditButton(),
         probeButton(),

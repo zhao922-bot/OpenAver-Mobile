@@ -758,22 +758,22 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   final _choosingGrade = <String>{};
   final _savingVideos = <String>{};
 
-  Future<void> _chooseVideoGrade(VideoItem video) async {
+  Future<void> _chooseVideoGrade(VideoItem video, {bool editGrade = false}) async {
     final path = video.path;
     if (_savingVideos.contains(path) || !_choosingGrade.add(path)) return;
     final api = ref.read(apiClientProvider);
     final strings = ref.read(stringsProvider);
     final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
     try {
-      final choice = await chooseGrade(context, strings, current: video.userRating);
-      if (choice == null || choice.grade == video.userRating || !mounted ||
+      final choice = await chooseVideoGrade(context, strings, video, editGrade: editGrade);
+      if (choice == null || !mounted ||
           ref.read(apiClientProvider) != api ||
           !_videos.any((v) => v.path == path && v.userRating == video.userRating)) {
         return;
       }
       _choosingGrade.remove(path);
       setState(() => _savingVideos.add(path));
-      final result = await saveVideoGrade(api, path, choice.grade);
+      final result = await saveVideoGrade(api, path, choice);
       if (!mounted || ref.read(apiClientProvider) != api) {
         if (result.ok) refresh();
         return;
@@ -788,7 +788,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       if (idx >= 0) {
         setState(() {
           final updated = List<VideoItem>.of(_videos);
-          updated[idx] = withVideoGrade(updated[idx], choice.grade);
+          updated[idx] = withVideoGrade(updated[idx], choice);
           _videos = updated;
         });
       }
@@ -812,15 +812,16 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final icon = busy
         ? SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2, color: color))
         : Icon(video.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-            color: color, size: onCover ? 17 : 21);
+            color: onCover ? color.withValues(alpha: previewHeartAlpha) : color, size: onCover ? 17 : 21);
     return IconButton(
       key: ValueKey('video-favorite:${video.path}'),
-      tooltip: video.isFavorite ? '${s.gradeChoose} · ${gradeName(s,video.userRating)}' : s.gradeChoose,
+      tooltip: video.isFavorite ? '${s.gradeRemove} · ${gradeName(s,video.userRating)}' : s.gradeChoose,
       padding: EdgeInsets.zero,
       constraints: const BoxConstraints.tightFor(width:44,height:44),
       onPressed: action,
+      onLongPress: !busy && video.isFavorite ? () => _chooseVideoGrade(video, editGrade: true) : null,
       icon: onCover ? DecoratedBox(
-        decoration: const BoxDecoration(color: Colors.black87, shape: BoxShape.circle),
+        decoration: const BoxDecoration(color: previewHeartBackdrop, shape: BoxShape.circle),
         child: Padding(padding: const EdgeInsets.all(5), child: icon),
       ) : icon,
     );
@@ -1695,13 +1696,14 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                           child: Container(
                             padding: const EdgeInsets.all(4),
                             decoration: const BoxDecoration(
-                              color: Colors.black87,
+                              color: previewHeartBackdrop,
                               shape: BoxShape.circle,
                             ),
                             child: Icon(
                               a.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                               size: 15,
-                              color: a.isFavorite ? gradeColor(a.grade) : palette.overVideo,
+                              color: (a.isFavorite ? gradeColor(a.grade) : palette.overVideo)
+                                  .withValues(alpha: previewHeartAlpha),
                             ),
                           ),
                         ),

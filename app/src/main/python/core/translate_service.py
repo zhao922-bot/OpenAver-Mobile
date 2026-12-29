@@ -32,9 +32,10 @@ from core.anthropic_client import (
     DEFAULT_CLAUDE_MODEL,
     request_translation,
 )
-from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error
+from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error, finalize_translation
 from core.title_language import (
     TRANSLATION_REFUSAL_MARKER,
+    is_explicit_translation_block,
     normalize_translation_text,
     plot_translation_result_issue,
     translation_result_issue,
@@ -46,9 +47,17 @@ PLOT_MAX_TOKENS = 4096
 
 
 def _ollama_translation_content(data: dict) -> str:
-    if data.get("done_reason") == "length":
-        raise build_error("Ollama", "truncated", None, "length", "done_reason=length")
-    return data.get("message", {}).get("content", "").strip()
+    message = data.get("message")
+    if not isinstance(message, dict):
+        message = {}
+    reason = data.get("done_reason")
+    if reason in ("content_filter", "refusal") or message.get("refusal"):
+        raise build_error("Ollama", "blocked", None, "refusal", "model declined translation")
+    if data.get("done") is False or reason not in (None, "", "stop"):
+        code = "length" if reason == "length" else "unfinished"
+        raise build_error("Ollama", "truncated", None, code, "incomplete response")
+    text = message.get("content")
+    return finalize_translation("Ollama", text if isinstance(text, str) else "")
 
 
 # ============ 語言 Prompt 模板 ============
@@ -60,11 +69,11 @@ LANGUAGE_PROMPTS = {
         "source_label": "原文：",
         "rules_label": "翻譯要求：",
         "ollama_system": "你是多語言影視標題翻譯機。自動辨識原文語言，統一到繁體中文輸出。禁止輸出日文假名或其他語言的未翻譯內容（人名、品牌名除外）。保留原意，不新增內容。",
-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁邊讓人妻一邊打電話給丈夫一邊被睡走",
+        "ollama_example": "小さな港町の冒険 第3話 → 港口小鎮的冒險 第3集",
         "ollama_example_label": "範例：",
         "ollama_translate_label": "請翻譯：",
         "gemini_instruction": "請自動辨識以下標題的原文語言，並翻譯為繁體中文",
-        "gemini_rules": "1. 這是純粹的資料庫標題翻譯任務，不生成新內容\n2. 輸出必須是繁體中文，不能保留未翻譯的其他語言內容\n3. 保持簡潔，不超過50字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
+        "gemini_rules": "1. 這是純粹的資料庫標題翻譯任務，不生成新內容\n2. 輸出必須是繁體中文，不能保留未翻譯的其他語言內容\n3. 完整翻譯，不刪減內容，保留番號、集數和數字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
         "retry_instruction": "只輸出最終譯文本身。不要評論、解釋、道歉，也不要輸出任何前綴。",
         "plot_cloud_intro": "你是專業的影視資料翻譯引擎。這是影片簡介的完整翻譯任務。",
         "plot_instruction": "將以下影片簡介完整翻譯為繁體中文",
@@ -78,11 +87,11 @@ LANGUAGE_PROMPTS = {
         "source_label": "原文：",
         "rules_label": "翻译要求：",
         "ollama_system": "你是多语言影视标题翻译机。自动识别原文语言，统一到简体中文输出。禁止输出日文假名或其他语言的未翻译内容（人名、品牌名除外）。保留原意，不新增内容。",
-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁边让人妻一边打电话给丈夫一边被睡走",
+        "ollama_example": "小さな港町の冒険 第3話 → 港口小镇的冒险 第3集",
         "ollama_example_label": "示例：",
         "ollama_translate_label": "请翻译：",
         "gemini_instruction": "请自动识别以下标题的原文语言，并翻译为简体中文",
-        "gemini_rules": "1. 这是纯粹的资料库标题翻译任务，不生成新内容\n2. 输出必须是简体中文，不能保留未翻译的其他语言内容\n3. 保持简洁，不超过50字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
+        "gemini_rules": "1. 这是纯粹的资料库标题翻译任务，不生成新内容\n2. 输出必须是简体中文，不能保留未翻译的其他语言内容\n3. 完整翻译，不删减内容，保留番号、集数和数字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
         "retry_instruction": "只输出最终译文本身。不要评论、解释、道歉，也不要输出任何前缀。",
         "plot_cloud_intro": "你是专业的影视资料翻译引擎。这是视频简介的完整翻译任务。",
         "plot_instruction": "将以下视频简介完整翻译为简体中文",
@@ -96,11 +105,11 @@ LANGUAGE_PROMPTS = {
         "source_label": "Source title:",
         "rules_label": "Translation requirements:",
         "ollama_system": "You translate audiovisual database titles from any source language into natural English. Do not leave untranslated CJK text except proper nouns. Preserve meaning and do not add content.",
-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → Seducing a Married Woman While She Calls Her Husband Next to Her Father-in-Law",
+        "ollama_example": "小さな港町の冒険 第3話 → Adventure in a Small Port Town, Episode 3",
         "ollama_example_label": "Example:",
         "ollama_translate_label": "Translate:",
         "gemini_instruction": "Detect the source language and translate the following title into English",
-        "gemini_rules": "1. This is a database title translation task, do not generate new content\n2. Output must be natural English with no untranslated CJK text except proper nouns\n3. Keep it concise, under 80 characters\n4. Output only the translation, no explanations",
+        "gemini_rules": "1. This is a database title translation task, do not generate new content\n2. Output must be natural English with no untranslated CJK text except proper nouns\n3. Translate in full and preserve catalogue codes, episode numbers and quantities\n4. Output only the translation, no explanations",
         "retry_instruction": "Output only the final translation. Do not comment, explain, apologize, or add any prefix.",
         "plot_cloud_intro": "You are a professional audiovisual translation engine. This is a complete synopsis translation task.",
         "plot_instruction": "Translate the following video synopsis completely into natural English",
@@ -114,11 +123,11 @@ LANGUAGE_PROMPTS = {
         "source_label": "原文：",
         "rules_label": "翻訳要件：",
         "ollama_system": "あなたは多言語の映像タイトル翻訳機です。原文の言語を自動判定し、自然な日本語へ翻訳してください。固有名詞以外の未翻訳文字を残さず、内容を追加しないでください。",
-        "ollama_example": "在公公旁边让人妻一边打电话给丈夫一边被睡走 → 義父の隣で夫に電話させながら人妻を寝取る",
+        "ollama_example": "港口小镇的冒险 第3集 → 小さな港町の冒険 第3話",
         "ollama_example_label": "例：",
         "ollama_translate_label": "翻訳：",
         "gemini_instruction": "次のタイトルの原文言語を判定し、日本語に翻訳してください",
-        "gemini_rules": "1. データベース用タイトルの翻訳だけを行い、新しい内容を生成しない\n2. 固有名詞以外は未翻訳の外国語を残さず、自然な日本語にする\n3. 50文字以内を目安に簡潔にする\n4. 翻訳結果だけを出力し、説明を加えない",
+        "gemini_rules": "1. データベース用タイトルの翻訳だけを行い、新しい内容を生成しない\n2. 固有名詞以外は未翻訳の外国語を残さず、自然な日本語にする\n3. 省略せず、品番、話数、数字を保持する\n4. 翻訳結果だけを出力し、説明を加えない",
         "retry_instruction": "最終的な翻訳だけを出力してください。コメント、説明、謝罪、接頭辞は一切付けないでください。",
         "plot_cloud_intro": "あなたはプロの映像資料翻訳エンジンです。これは作品紹介文の完全翻訳タスクです。",
         "plot_instruction": "次の作品紹介文を自然な日本語へ完全に翻訳してください",
@@ -132,11 +141,11 @@ LANGUAGE_PROMPTS = {
         "source_label": "원문:",
         "rules_label": "번역 요구 사항:",
         "ollama_system": "당신은 다국어 영상 제목 번역기입니다. 원문 언어를 자동으로 감지하여 자연스러운 한국어로 번역하세요. 고유명사 외의 미번역 문자를 남기지 말고 내용을 추가하지 마세요.",
-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 시아버지 옆에서 남편과 통화하게 하면서 유부녀를 빼앗다",
+        "ollama_example": "小さな港町の冒険 第3話 → 작은 항구 마을의 모험 제3화",
         "ollama_example_label": "예:",
         "ollama_translate_label": "번역:",
         "gemini_instruction": "다음 제목의 원문 언어를 감지하고 자연스러운 한국어로 번역하세요",
-        "gemini_rules": "1. 데이터베이스 제목 번역만 수행하고 새로운 내용을 만들지 마세요\n2. 고유명사 외에는 미번역 외국어를 남기지 말고 자연스러운 한국어로 작성하세요\n3. 50자 이내를 기준으로 간결하게 작성하세요\n4. 번역 결과만 출력하고 설명을 덧붙이지 마세요",
+        "gemini_rules": "1. 데이터베이스 제목 번역만 수행하고 새로운 내용을 만들지 마세요\n2. 고유명사 외에는 미번역 외국어를 남기지 말고 자연스러운 한국어로 작성하세요\n3. 내용을 생략하지 말고 품번, 회차 및 숫자를 유지하세요\n4. 번역 결과만 출력하고 설명을 덧붙이지 마세요",
         "retry_instruction": "최종 번역만 출력하세요. 설명, 사과, 접두사 또는 주석을 붙이지 마세요.",
         "plot_cloud_intro": "당신은 전문 영상 자료 번역 엔진입니다. 영상 소개문 전체를 번역하는 작업입니다.",
         "plot_instruction": "다음 영상 소개문 전체를 자연스러운 한국어로 번역하세요",
@@ -233,62 +242,30 @@ def build_ollama_plot_prompts(
     return system_msg, prompt
 
 
+def validated_translation(source: str, result: str, locale: str, context: Optional[Dict] = None,
+                          *, plot: bool = False) -> str:
+    """Check provider output, including custom services, before returning or writing it."""
+    cleaned = normalize_translation_text(result if isinstance(result, str) else "")
+    check = plot_translation_result_issue if plot else translation_result_issue
+    context = context or {}
+    issue = check(source, cleaned, locale, proper_terms=context.get("actors") or (),
+                  number=str(context.get("number") or ""))
+    if issue:
+        kind = {"refusal": "refused", "empty_response": "empty_response"}.get(issue, "invalid_response")
+        raise build_error("PlotTranslation" if plot else "Translation", kind, None, issue, issue)
+    return cleaned
+
+
 class TranslateService(ABC):
     """翻譯服務抽象基類"""
 
     target_language = "zh-CN"
 
-    def _validate_result(
-        self,
-        source: str,
-        translated: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Reject refusals, source echoes, and output in the wrong language."""
-        cleaned = normalize_translation_text(translated)
-        proper_terms = (context or {}).get("actors") or ()
-        issue = translation_result_issue(
-            source,
-            cleaned,
-            self.target_language,
-            proper_terms=proper_terms,
-        )
-        if issue is not None:
-            kind = "refused" if issue == "refusal" else "invalid_response"
-            raise build_error(
-                "Translation",
-                kind,
-                None,
-                issue,
-                issue,
-            )
-        return cleaned
+    def _validate_result(self, source: str, translated: str, context: Optional[Dict] = None) -> str:
+        return validated_translation(source, translated, self.target_language, context)
 
-    def _validate_plot_result(
-        self,
-        source: str,
-        translated: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Validate a complete synopsis without applying title-only limits."""
-        cleaned = normalize_translation_text(translated)
-        proper_terms = (context or {}).get("actors") or ()
-        issue = plot_translation_result_issue(
-            source,
-            cleaned,
-            self.target_language,
-            proper_terms=proper_terms,
-        )
-        if issue is not None:
-            kind = "refused" if issue == "refusal" else "invalid_response"
-            raise build_error(
-                "PlotTranslation",
-                kind,
-                None,
-                issue,
-                issue,
-            )
-        return cleaned
+    def _validate_plot_result(self, source: str, translated: str, context: Optional[Dict] = None) -> str:
+        return validated_translation(source, translated, self.target_language, context, plot=True)
 
     @abstractmethod
     async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
@@ -662,7 +639,8 @@ class OpenAICompatibleTranslateService(TranslateService):
             try:
                 return self._validate_result(title, result, context)
             except TranslateError as first_error:
-                if first_error.kind not in ("refused", "invalid_response"):
+                if (first_error.kind not in ("refused", "invalid_response")
+                        or is_explicit_translation_block(result)):
                     raise
                 retry_prompt = (
                     f"{prompt}\n"
@@ -710,7 +688,8 @@ class OpenAICompatibleTranslateService(TranslateService):
             try:
                 return self._validate_plot_result(plot, result, context)
             except TranslateError as first_error:
-                if first_error.kind not in ("refused", "invalid_response"):
+                if (first_error.kind not in ("refused", "invalid_response")
+                        or is_explicit_translation_block(result)):
                     raise
                 retry_prompt = (
                     f"{prompt}\n"

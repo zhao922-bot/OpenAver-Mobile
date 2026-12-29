@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/core/api_client.dart';
 import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/core/l10n.dart';
+import 'package:flutter_ui/core/models/search_models.dart';
 import 'package:flutter_ui/core/models/video_item.dart';
 import 'package:flutter_ui/features/search/search_page.dart';
 import 'package:flutter_ui/features/search/search_result_detail_page.dart';
@@ -360,7 +361,11 @@ void main() {
         onRequest: (opts) {
           if (opts.path == '/api/user-rating') {
             ratingRequests++;
-            expect(opts.data, {'file_path': _first, 'picked': true, 'tier': 'gold'});
+            expect(opts.data, {
+              'file_path': _first,
+              'picked': true,
+              'tier': 'gold',
+            });
             return {
               'success': true,
               'picked': true,
@@ -505,6 +510,487 @@ void main() {
     );
   });
 
+  for (final alreadySaved in [false, true]) {
+    testWidgets(
+      'AI title retranslation keeps the original and previous result '
+      '(after reopening: $alreadySaved)',
+      (tester) async {
+        const source = '小さな港町の冒険 第1話';
+        const first = '小港镇的冒险 第1集';
+        const second = '港湾小镇历险记 第1集';
+        final replies = [
+          if (!alreadySaved) {'success': true, 'result': first},
+          {'success': true, 'result': second},
+          {'success': false, 'message': 'Translation declined'},
+          {'success': true, 'result': second},
+        ];
+        final requests = <Map<String, dynamic>>[];
+        final saves = <Map<String, dynamic>>[];
+        final updated = <VideoItem>[];
+        final api = _FixtureApi(
+          onRequest: (opts) {
+            if (opts.path == '/api/translate') {
+              requests.add(Map<String, dynamic>.from(opts.data));
+              return replies.removeAt(0);
+            }
+            if (opts.path == '/api/showcase/video/title') {
+              saves.add(Map<String, dynamic>.from(opts.data));
+              return {
+                'success': true,
+                'title': opts.data['title'],
+                'original_title': source,
+                'needs_translate': false,
+                'can_translate': false,
+              };
+            }
+            return _defaultResponse(opts);
+          },
+        );
+        final item = VideoItem.fromJson({
+          ..._video(_first),
+          'title': alreadySaved ? first : source,
+          'original_title': alreadySaved ? source : '',
+          'can_translate': !alreadySaved,
+        });
+        await _startApp(
+          tester,
+          [api],
+          _videoLauncher(
+            videos: [item],
+            onUpdated: updated.add,
+            onDeleted: (_) {},
+          ),
+        );
+        await _tapText(tester, 'Open video');
+        if (!alreadySaved) await _tapText(tester, _strings.translateAi);
+        expect(find.text(first), findsOneWidget);
+        expect(find.text(_strings.retranslateTitleAi), findsOneWidget);
+        await _tapText(tester, _strings.retranslateTitleAi);
+        expect(find.text(second), findsOneWidget);
+        expect(saves.last['expected_title'], first);
+        expect(saves.last['expected_original_title'], source);
+        expect(saves.last['file_path'], _first);
+        expect(saves.last, isNot(contains('original_title')));
+        expect(updated.last.originalTitle, source);
+        expect(updated.last.needsTranslate, isFalse);
+        await _tapText(tester, _strings.retranslateTitleAi);
+        expect(find.text('SYN-101 · Translation declined'), findsOneWidget);
+        expect(find.text(second), findsOneWidget);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        await _tapText(tester, _strings.retranslateTitleAi);
+        expect(find.text(_strings.titleTranslationUnchanged), findsOneWidget);
+        expect(requests, hasLength(alreadySaved ? 3 : 4));
+        expect(saves, hasLength(alreadySaved ? 1 : 2));
+        for (final data in requests) {
+          expect(data['text'], source);
+          expect(data['kind'], 'title');
+          expect(data['force'], isTrue);
+        }
+      },
+    );
+  }
+
+  for (final pages in [1, 3]) {
+    for (final isPlot in [false, true]) {
+      final kind = isPlot ? 'plot' : 'title';
+      testWidgets(
+        'AI $kind saves only the starting video after $pages swipe(s)',
+        (tester) async {
+          const title = '小さな港町の冒険 第3話';
+          const plot = '朝、兄妹は港に着いた。';
+          final result = isPlot ? '清晨，兄妹俩到达了港口。' : '小港镇的冒险 第3集';
+          final pending = Completer<Object>();
+          final requests = <Map<String, dynamic>>[];
+          final saves = <Map<String, dynamic>>[];
+          final updated = <VideoItem>[];
+          var savedPlot = plot;
+          final api = _FixtureApi(
+            onRequest: (opts) {
+              if (opts.path == '/api/translate') {
+                requests.add(Map<String, dynamic>.from(opts.data));
+                return pending.future;
+              }
+              if (opts.method == 'POST' &&
+                  opts.path == '/api/showcase/video/$kind') {
+                saves.add(Map<String, dynamic>.from(opts.data));
+                if (isPlot) savedPlot = opts.data['plot'];
+                return {
+                  'success': true,
+                  kind: result,
+                  'original_$kind': isPlot ? plot : title,
+                };
+              }
+              if (opts.path == '/api/showcase/video/plot') {
+                final first = opts.queryParameters['file_path'] == _first;
+                return {
+                  'success': true,
+                  'plot': first ? savedPlot : 'Other plot',
+                };
+              }
+              return _defaultResponse(opts);
+            },
+          );
+          final videos = List.generate(
+            4,
+            (i) => VideoItem.fromJson({
+              ..._video(i == 0 ? _first : 'file:///library/other$i.mp4'),
+              'number': 'SYN-${101 + i}',
+              'title': i == 0 ? title : 'Other title $i',
+              'can_translate': true,
+            }),
+          );
+          await _startApp(
+            tester,
+            [api],
+            _videoLauncher(
+              videos: videos,
+              onUpdated: updated.add,
+              onDeleted: (_) {},
+            ),
+          );
+          await _tapText(tester, 'Open video');
+          final chips = find.widgetWithText(ActionChip, _strings.translateAi);
+          expect(chips, findsNWidgets(2));
+          final chip = isPlot ? chips.last : chips.first;
+          await tester.ensureVisible(chip);
+          await tester.tap(chip);
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.pump();
+          expect(requests.single['text'], isPlot ? plot : title);
+          Future<void> swipe(double dx) async {
+            await tester.drag(find.byType(PageView), Offset(dx, 0));
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 750));
+            await tester.pump(const Duration(milliseconds: 150));
+          }
+
+          for (var i = 0; i < pages; i++) {
+            await swipe(-700);
+          }
+          expect(find.text('Other title $pages').hitTestable(), findsOneWidget);
+          expect(saves, isEmpty);
+          pending.complete({'success': true, 'result': result});
+          await tester.pumpAndSettle();
+          expect(saves, hasLength(1));
+          expect(saves.single['file_path'], _first);
+          expect(saves.single[kind], result);
+          expect(find.text('Other title $pages').hitTestable(), findsOneWidget);
+          if (!isPlot) {
+            expect(updated.single.path, _first);
+            expect(updated.single.title, result);
+          }
+          for (var i = 0; i < pages; i++) {
+            await swipe(700);
+          }
+          await tester.pumpAndSettle();
+          expect(find.text(result), findsOneWidget);
+          expect(requests, hasLength(1));
+          expect(requests.single['kind'], kind);
+          expect(saves.single['expected_$kind'], isPlot ? plot : title);
+          expect(saves.single['expected_original_$kind'], '');
+        },
+      );
+    }
+  }
+
+  for (final secondFails in [false, true]) {
+    testWidgets('AI adjacent titles complete independently in reverse order '
+        '(second fails: $secondFails)', (tester) async {
+      final pending = {
+        'SYN-101': Completer<Object>(),
+        'SYN-102': Completer<Object>(),
+      };
+      final requests = <String>[];
+      final saves = <String, String>{};
+      final updated = <VideoItem>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/translate') {
+            requests.add(opts.data['number']);
+            return pending[opts.data['number']]!.future;
+          }
+          if (opts.path == '/api/showcase/video/title') {
+            saves[opts.data['file_path']] = opts.data['title'];
+            return {'success': true, 'title': opts.data['title']};
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      final videos = [
+        VideoItem.fromJson({
+          ..._video(_first),
+          'can_translate': true,
+          'title': '出発の日',
+        }),
+        VideoItem.fromJson({
+          ..._video(_second),
+          'can_translate': true,
+          'title': '帰る日',
+          'number': 'SYN-102',
+        }),
+      ];
+      await _startApp(
+        tester,
+        [api],
+        _videoLauncher(
+          videos: videos,
+          onUpdated: updated.add,
+          onDeleted: (_) {},
+        ),
+      );
+      await _tapText(tester, 'Open video');
+      final chip = find.widgetWithText(ActionChip, _strings.translateAi).first;
+      Future<void> translate() async {
+        await tester.ensureVisible(chip);
+        await tester.tap(chip);
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump();
+      }
+
+      Future<void> swipe(double dx) async {
+        await tester.drag(find.byType(PageView), Offset(dx, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 750));
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+
+      await translate();
+      await swipe(-700);
+      await translate();
+      expect(requests, ['SYN-101', 'SYN-102']);
+      pending['SYN-102']!.complete(
+        secondFails
+            ? {'success': false, 'message': 'Translation declined'}
+            : {'success': true, 'result': '回家的日子'},
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      pending['SYN-101']!.complete({'success': true, 'result': '出发的日子'});
+      await tester.pumpAndSettle();
+      expect(saves, {_first: '出发的日子', if (!secondFails) _second: '回家的日子'});
+      expect(updated.map((item) => item.path), [
+        if (!secondFails) _second,
+        _first,
+      ]);
+      expect(
+        find.text(secondFails ? '帰る日' : '回家的日子').hitTestable(),
+        findsOneWidget,
+      );
+      await swipe(700);
+      expect(find.text('出发的日子').hitTestable(), findsOneWidget);
+      expect(requests, hasLength(2));
+    });
+  }
+
+  testWidgets('AI offscreen title and plot retain both failure reasons', (
+    tester,
+  ) async {
+    final pending = {'title': Completer<Object>(), 'plot': Completer<Object>()};
+    final api = _FixtureApi(
+      onRequest: (opts) {
+        if (opts.path == '/api/translate') {
+          return pending[opts.data['kind']]!.future;
+        }
+        if (opts.path == '/api/showcase/video/plot') {
+          return {'success': true, 'plot': '旅に出ました。'};
+        }
+        return _defaultResponse(opts);
+      },
+    );
+    final videos = [
+      VideoItem.fromJson({..._video(_first), 'can_translate': true}),
+      VideoItem.fromJson({..._video(_second), 'number': 'SYN-102'}),
+    ];
+    await _startApp(
+      tester,
+      [api],
+      _videoLauncher(
+        videos: videos,
+        onUpdated: (_) => fail('Failed responses must not be saved'),
+        onDeleted: (_) {},
+      ),
+    );
+    await _tapText(tester, 'Open video');
+    final chips = find.widgetWithText(ActionChip, _strings.translateAi);
+    for (final chip in [chips.first, chips.last]) {
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+    }
+    await tester.drag(find.byType(PageView), const Offset(-700, 0));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 750));
+    pending['title']!.complete({'success': false, 'message': 'Title declined'});
+    pending['plot']!.complete({'success': false, 'message': 'Plot timed out'});
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.drag(find.byType(PageView), const Offset(700, 0));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('SYN-101 · Plot timed out'), findsOneWidget);
+    expect(find.textContaining('SYN-101 · Title declined'), findsOneWidget);
+  });
+
+  testWidgets(
+    'AI title is still busy on return and reports the correct video when offscreen',
+    (tester) async {
+      final pending = Completer<Object>();
+      var calls = 0;
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/translate') {
+            calls++;
+            return pending.future;
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      final videos = [
+        VideoItem.fromJson({
+          ..._video(_first),
+          'can_translate': true,
+          'title': '出発の日',
+        }),
+        VideoItem.fromJson({
+          ..._video(_second),
+          'can_translate': true,
+          'title': '帰る日',
+          'number': 'SYN-102',
+        }),
+      ];
+      await _startApp(
+        tester,
+        [api],
+        _videoLauncher(
+          videos: videos,
+          onUpdated: (_) => fail('Refusal wrote to library'),
+          onDeleted: (_) {},
+        ),
+      );
+      await _tapText(tester, 'Open video');
+      final chip = find.widgetWithText(ActionChip, _strings.translateAi).first;
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+      Future<void> swipe(double dx) async {
+        await tester.drag(find.byType(PageView), Offset(dx, 0));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 750));
+        await tester.pump(const Duration(milliseconds: 150));
+      }
+
+      await swipe(-700);
+      expect(tester.widget<ActionChip>(chip).onPressed, isNotNull);
+      await swipe(700);
+      expect(tester.widget<ActionChip>(chip).onPressed, isNull);
+      await swipe(-700);
+      pending.complete({'success': false, 'message': 'Translation declined'});
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Translation declined'), findsNothing);
+      await swipe(700);
+      await tester.pumpAndSettle();
+      expect(find.text('SYN-101 · Translation declined'), findsOneWidget);
+      expect(tester.widget<ActionChip>(chip).onPressed, isNotNull);
+      expect(calls, 1);
+    },
+  );
+
+  testWidgets(
+    'AI retranslation uses the displayed original and reports plot write failure with ID',
+    (tester) async {
+      final requests = <Map<String, dynamic>>[];
+      final saves = <Map<String, dynamic>>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/translate') {
+            requests.add(Map<String, dynamic>.from(opts.data));
+            return {'success': true, 'result': 'A new translation'};
+          }
+          if (opts.path == '/api/showcase/video/plot') {
+            if (opts.method == 'POST') {
+              saves.add(Map<String, dynamic>.from(opts.data));
+              return {'success': false, 'message': 'File changed'};
+            }
+            return {
+              'success': true,
+              'plot': 'Edited synopsis',
+              'original_plot': '港へ行きます。',
+            };
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: (_) {}, onDeleted: (_) {}));
+      await _tapText(tester, 'Open video');
+      await _tapText(tester, _strings.showOriginal);
+      await _tapText(tester, _strings.translateAi);
+      expect(requests.single['text'], '港へ行きます。');
+      expect(saves.single['expected_plot'], 'Edited synopsis');
+      expect(saves.single['expected_original_plot'], '港へ行きます。');
+      expect(find.text('SYN-101 · File changed'), findsOneWidget);
+      expect(find.text('A new translation'), findsNothing);
+      expect(find.text('港へ行きます。'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'AI search titles run independently even for repeated catalogue IDs',
+    (tester) async {
+      final pending = Completer<Object>();
+      final requests = <String>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path != '/api/translate') return _defaultResponse(opts);
+          requests.add(opts.data['text']);
+          return requests.length == 1
+              ? pending.future
+              : {'success': true, 'result': 'Second result'};
+        },
+      );
+      await _startApp(
+        tester,
+        [api],
+        SearchResultDetailPage(
+          results: [
+            for (final title in ['A title', 'Another title'])
+              SearchResultItem.fromJson({'title': title, 'number': _number}),
+          ],
+          initialIndex: 0,
+          localStatus: const {},
+          wishlistedNumbers: const {},
+          onToggleWishlist: (_) async => null,
+          onSearchActor: (_) {},
+        ),
+      );
+      final chip = find.text(_strings.translateAi);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pump();
+      await tester.drag(find.byType(PageView), const Offset(-700, 0));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 750));
+      await tester.pump();
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pump();
+      pending.complete({'success': false, 'message': 'Provider declined'});
+      await tester.pumpAndSettle();
+      expect(requests, ['A title', 'Another title']);
+      expect(find.text('Second result'), findsOneWidget);
+      expect(find.text('SYN-101 · Provider declined'), findsOneWidget);
+      await tester.drag(find.byType(PageView), const Offset(700, 0));
+      await tester.pumpAndSettle();
+      expect(find.text('A title'), findsOneWidget);
+      expect(find.text('Second result'), findsNothing);
+    },
+  );
+
   testWidgets(
     'R3-M10 displays truncation guidance and keeps the original synopsis',
     (tester) async {
@@ -541,7 +1027,7 @@ void main() {
       await tester.tap(translate);
       await tester.pumpAndSettle();
 
-      expect(find.text(message), findsOneWidget);
+      expect(find.text('$_number · $message'), findsOneWidget);
       expect(find.text(plot), findsOneWidget);
       expect(saves, 0);
       await tester.tap(translate);

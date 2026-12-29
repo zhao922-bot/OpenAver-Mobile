@@ -292,7 +292,7 @@
             </div>
             <div class="task-control-actions">
                 <div class="task-metrics"
-                     x-show="['nfo-update', 'tag-update', 'jellyfin-update', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(taskKind)">
+                     x-show="['nfo-update', 'jellyfin-update', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(taskKind)">
                     <span class="task-metric is-success">
                         <i class="bi bi-check2"></i>
                         <span x-text="window.t('scanner.task.success_count', { count: taskSuccessDisplay })"></span>
@@ -518,28 +518,6 @@
                         ? 'scanner.rename.source_previewing'
                         : 'scanner.rename.source_preview_btn')"></span>
                 </button>
-            </div>
-        </div>
-
-        <div class="nfo-update-row maintenance-row maintenance-row-tool maintenance-row-tag">
-            <div class="maintenance-copy" :title="window.t('scanner.stats.tag_source_hint')">
-                <span class="maintenance-icon maintenance-icon--warn"><i class="bi bi-tags"></i></span>
-                <span class="maintenance-text">
-                    <strong>{{ t('scanner.stats.tag_source_label') }}</strong>
-                    <small x-show="!selectedTagSourceRequiresCf">{{ t('scanner.stats.tag_source_hint') }}</small>
-                    <small x-show="selectedTagSourceRequiresCf" x-cloak
-                           x-text="window.t('scanner.stats.tag_source_cf_hint')"></small>
-                </span>
-            </div>
-            <div class="maintenance-controls">
-                <div class="tag-source-actions">
-                    <button class="btn-nfo-update"
-                            @click="openMaintenanceSourcePicker('tag-update')"
-                            :disabled="isBusy || statTotal === 0"
-                            x-html="tagSourceUpdateButtonText"
-                            :title="window.t('scanner.stats.tag_source_hint')">
-                    </button>
-                </div>
             </div>
         </div>
 
@@ -1064,7 +1042,7 @@
                     </button>
                 </template>
             </div>
-            <p class="fluent-modal-body" x-show="!maintenanceSourceLoading && tagSourceOptions.length === 0">
+            <p class="fluent-modal-body" x-show="!maintenanceSourceLoading && renameSourceOptions.length === 0">
                 {{ t('scanner.sources.empty') }}
             </p>
             <div class="modal-action fluent-modal-actions">
@@ -1087,7 +1065,7 @@
             <div class="batch-confirm-summary">
                 <div class="batch-confirm-summary-item">
                     <span>{{ t('scanner.stats.nfo_confirm_scope_label') }}</span>
-                    <strong x-text="window.t('scanner.stats.tag_source_confirm_count_value', {
+                    <strong x-text="window.t('scanner.stats.nfo_confirm_count_value', {
                         count: nfoSelectedCount
                     })"></strong>
                 </div>
@@ -1141,7 +1119,7 @@
             </div>
             <div class="modal-action fluent-modal-actions">
                 <button type="button" class="btn btn-ghost" @click="cancelNfoUpdate()">
-                    {{ t('scanner.stats.tag_source_confirm_cancel') }}
+                    {{ t('scanner.stats.nfo_confirm_cancel') }}
                 </button>
                 <button type="button" class="btn btn-primary"
                         :disabled="nfoUpdateConfirmDisabled"

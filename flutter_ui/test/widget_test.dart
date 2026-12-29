@@ -790,7 +790,6 @@ void main() {
   testWidgets('ScannerPage, InsightsPage, and SettingsPage render populated and error states', (tester) async {
     var fixNumbersAppliedIds = <int>[];
     var aliasListRequested = false;
-    var tagSourceUpdatedSource = '';
     var similarBackfillStarted = false;
     var metatubeConnected = false;
     var sourcesProbed = false;
@@ -805,12 +804,6 @@ void main() {
         if (opts.path == '/api/gallery/generate') {
           return _sseResponse([
             'data: {"type":"done","video_count":42,"stats":{"inserted":3,"updated":2,"deleted":1}}\n\n',
-          ]);
-        }
-        if (opts.path == '/api/gallery/tag-source-update') {
-          tagSourceUpdatedSource = (opts.queryParameters['source'] ?? '').toString();
-          return _sseResponse([
-            'data: {"type":"done","message":"Tag source updated (42)"}\n\n',
           ]);
         }
         if (opts.path == '/api/gallery/backfill-elements/sources') {
@@ -992,31 +985,13 @@ void main() {
     expect(find.text('SSIS-001 skipped'), findsOneWidget);
     expect(find.text('2 filled, 1 failed, 3 skipped'), findsOneWidget);
 
-    // Existing tag replacement is a separate advanced maintenance action.
     await showScannerItem(find.text('Maintenance & Aliases'));
     await tester.tap(find.text('Maintenance & Aliases'));
     await tester.pumpAndSettle();
-    await showScannerItem(find.text('Batch Fetch / Replace Tags'));
-    await tester.tap(find.text('Batch Fetch / Replace Tags').first);
-    await tester.pumpAndSettle();
-    expect(find.text('Jable'), findsOneWidget);
-    await tester.tap(find.text('Jable'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Run Batch Update'));
-    await tester.pumpAndSettle();
-    expect(tagSourceUpdatedSource, 'jable');
     scannerScroll.jumpTo(0);
     await tester.pumpAndSettle();
-    expect(find.text('Tag source updated (42)'), findsOneWidget);
-    await showScannerItem(find.text('Batch Fetch / Replace Tags'));
-    await tester.tap(find.text('Batch Fetch / Replace Tags').first);
-    await tester.pumpAndSettle();
-    final savedTag = find.widgetWithText(ChoiceChip, 'Jable');
-    expect(tester.widget<ChoiceChip>(savedTag).selected, true);
-    await tester.tap(find.byType(CloseButton).last);
-    await tester.pumpAndSettle();
-    scannerScroll.jumpTo(0);
-    await tester.pumpAndSettle();
+
+    expect(find.text('Batch Fetch / Replace Tags'), findsNothing);
 
     // Scanner: Collection Analysis -> Fix Corrupted Numbers (uses real backend schema + affected + ids)
     await showScannerItem(find.text('Library Health & Number Fix'));

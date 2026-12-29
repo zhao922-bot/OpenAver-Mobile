@@ -973,13 +973,6 @@
     min-height: 2.4rem;
 }
 
-.tag-source-actions {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    flex: 0 0 auto;
-}
-
 .rename-source-controls {
     flex-wrap: wrap;
 }
@@ -1583,11 +1576,6 @@
         max-width: none;
     }
 
-    .tag-source-actions {
-        width: auto;
-    }
-
-    .tag-source-actions > button,
     .rename-source-controls > button {
         white-space: nowrap;
     }

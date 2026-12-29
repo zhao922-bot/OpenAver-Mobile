@@ -9,7 +9,6 @@ import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/metadata_labels.dart';
-import '../../core/ui_choices.dart';
 import '../../core/name_check_strings.dart';
 import '../../core/native_bridge.dart';
 import '../../core/rating_audit_page.dart';
@@ -47,6 +46,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   double? _progress;
   String _statusLine = '';
   final List<String> _logs = [];
+  final _translationFailures = <String, String>{};
 
   @override
   void dispose() {
@@ -80,7 +80,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     required String label,
     required String path,
     String method = 'GET',
-    Map<String, dynamic>? queryParameters,
     Object? data,
     String? taskSubject,
   }) async {
@@ -90,13 +89,13 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     final center = TaskCenter.forApi(api);
     final kind = switch (path) {
       '/api/gallery/generate' => TaskKind.scan,
-      '/api/gallery/tag-source-update' => TaskKind.batchTag,
-      '/api/gallery/tag-source-preview' => TaskKind.batchTagPreview,
       metadataBackfillPath => TaskKind.metadataBackfill,
       _ => null,
     };
-    final isBatchTag = kind == TaskKind.batchTag || kind == TaskKind.batchTagPreview;
     var partialFields = 0;
+    final translatedPaths = <String>{};
+    final isTranslation = path == '/api/gallery/backfill-titles' ||
+        path == '/api/gallery/translate-backfilled-plots';
     final progressClock = Stopwatch()..start();
     var lastProgressMs = -120;
     final cancel = CancelToken();
@@ -107,6 +106,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       _progress = null;
       _statusLine = strings.starting;
       _logs.clear();
+      _translationFailures.clear();
     });
     final keepAlive = NativeBridge.instance.acquireTaskKeepAlive();
     final job = kind == null ? null : center.begin(kind, subject: taskSubject);
@@ -117,63 +117,20 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       center.actionsChanged();
     }
 
-    void offerRetry({String? numbers}) {
-      if (job == null) return;
+    if (job != null) {
       job.setRetry(
         () async {
-          if (isBatchTag) {
-            // Availability can change during a MetaTube outage. Keep this
-            // job and its failed numbers until the original source returns.
-            _choosingSources = true;
-            center.actionsChanged();
-            try {
-              final sources = await loadMetadataSources(
-                api, strings, fields: const [MetadataField.tags],
-              );
-              if (!mounted || _runningTask || !identical(api, ref.read(apiClientProvider))) {
-                return;
-              }
-              final source = queryParameters?['source'];
-              if (!sources[MetadataField.tags]!.containsKey(source)) {
-                _toast('${taskSubject ?? source} · ${strings.metatubeUnavailable}');
-                return;
-              }
-            } catch (e) {
-              if (mounted && identical(api, ref.read(apiClientProvider))) {
-                _toast(strings.requestFailed('$e'));
-              }
-              return;
-            } finally {
-              _choosingSources = false;
-              center.actionsChanged();
-            }
-          }
           unawaited(_runSseTask(
             label: label,
             path: path,
             method: method,
             data: data,
-            queryParameters: numbers == null
-                ? queryParameters
-                : {...?queryParameters, 'numbers': numbers},
             taskSubject: taskSubject,
           ));
         },
         available: () => mounted && !_runningTask && !_choosingSources &&
             identical(api, ref.read(apiClientProvider)),
       );
-    }
-
-    void offerTargetedRetry() {
-      if (kind == TaskKind.batchTag && queryParameters?['numbers'] != null) {
-        offerRetry();
-      }
-    }
-
-    if (kind == TaskKind.scan ||
-        kind == TaskKind.batchTagPreview ||
-        kind == TaskKind.metadataBackfill) {
-      offerRetry();
     }
 
     final warmup = ref.read(thumbnailWarmupProvider);
@@ -184,7 +141,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       await for (final event in api.streamSse(
         path,
         method: method,
-        queryParameters: queryParameters,
         data: data,
         cancelToken: cancel,
       )) {
@@ -205,15 +161,9 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           final failedItems = summary['failed_items'];
           final items = failedItems is List ? failedItems.whereType<Map>() : null;
           final hasFailures = failed != null && failed > 0;
-          if (items != null && hasFailures && isBatchTag) {
-            final numbers = items
-                .map((item) => _taskText(item['number']))
-                .where((number) => number.isNotEmpty && !number.contains(','))
-                .toSet()
-                .join(',');
-            if (numbers.isNotEmpty &&
-                Uri.encodeQueryComponent(numbers).length <= 4096) {
-              offerRetry(numbers: numbers);
+          if (isTranslation && items != null) {
+            for (final item in items) {
+              _recordTranslationFailure(item, strings);
             }
           }
           var doneLine = msg;
@@ -258,10 +208,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               final tags = strings.tagSourceSummary(source, fetched, kept, tagFailures);
               doneLine = '$doneLine\n$tags';
             }
-          } else if (!cancelled && isBatchTag && hasFailures) {
-            // Older servers counted skipped items as successes.
-            allFailed = success == 0 || failed + skipped == total;
-            if (allFailed && (success ?? 0) > 0) doneLine = strings.taskFailed;
           }
           if (!cancelled && doneLine.isEmpty &&
               (event.data['video_count'] is num || event.data['stats'] is Map)) {
@@ -306,15 +252,24 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
             completed: status == TaskStatus.succeeded,
           );
         } else if (event.type == 'error') {
-          // The server can still reject a targeted update after the check.
-          offerTargetedRetry();
           final message = msg.isNotEmpty ? msg : strings.taskFailed;
           job?.report(status: TaskStatus.failed, message: message);
           _finishTask(message, marker: '✖');
         } else if (event.type == 'progress' || event.type == 'result-item') {
           final current = _taskInt(event.data['current']);
           final total = _taskInt(event.data['total']);
-          final errorText = _taskText(event.data['error']);
+          final failedTranslation = isTranslation && event.type == 'result-item' &&
+              event.data['success'] == false && event.data['skipped'] != true;
+          final errorText = failedTranslation
+              ? _recordTranslationFailure(event.data, strings)
+              : _taskText(event.data['error']);
+          if (path == '/api/gallery/backfill-titles' && event.type == 'result-item' &&
+              event.data['success'] == true) {
+            if (event.data['file_path'] case final String file) translatedPaths.add(file);
+            if (event.data['member_paths'] case final List files) {
+              translatedPaths.addAll(files.whereType<String>());
+            }
+          }
           if (kind == TaskKind.metadataBackfill && event.type == 'result-item' &&
               event.data['partial'] == true) {
             partialFields++;
@@ -364,14 +319,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         }
       }
       if (mounted && !cancel.isCancelled && !_taskFinished) {
-        offerTargetedRetry();
         job?.report(status: TaskStatus.interrupted, message: strings.taskStreamInterrupted);
         _finishTask(strings.taskStreamInterrupted, marker: '✖');
       }
     } catch (e) {
       if (mounted && !cancel.isCancelled && !_taskFinished) {
         debugPrint('Scanner SSE error: ${e.runtimeType}');
-        offerTargetedRetry();
         job?.report(status: TaskStatus.interrupted, message: strings.taskStreamInterrupted);
         _finishTask(strings.requestFailed('$e'), marker: '✖');
       }
@@ -390,6 +343,9 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           _taskCancel = null;
         });
         center.actionsChanged();
+        if (translatedPaths.isNotEmpty && ref.read(apiClientProvider) == api) {
+          ref.read(batchTitleReviewsProvider.notifier).discardPaths(translatedPaths);
+        }
         final scanned = kind == TaskKind.scan && job?.status == TaskStatus.succeeded;
         if ((scanned || artworkUpdated) && ref.read(apiClientProvider) == api) {
           final revision = OpenAverNetworkImage.refreshGallery(api);
@@ -409,6 +365,58 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     _finishTask(message);
     _centerJob?.report(status: TaskStatus.cancelling);
     cancel.cancel();
+  }
+
+  String _recordTranslationFailure(Map item, AppStrings strings) {
+    final path = _taskText(item['file_path'] ?? item['path']);
+    final number = _taskText(item['number']);
+    final file = path.replaceAll('\\', '/').split('/').last;
+    final id = number.isNotEmpty ? number : file;
+    final reason = _taskText(item['error']);
+    final detail = reason.isEmpty ? strings.translateFailed : reason;
+    final line = id.isEmpty ? detail : '$id · $detail';
+    _translationFailures[path.isNotEmpty ? path : line] = line;
+    return line;
+  }
+
+  Future<void> _showTranslationFailures(AppStrings strings) async {
+    final rows = _translationFailures.values.toList(growable: false);
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .7),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                title: Text(_taskLabel),
+                subtitle: Text(strings.taskCenterFailureCount(rows.length)),
+                trailing: IconButton(
+                  tooltip: strings.close,
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ),
+              const Divider(height: 1),
+              Flexible(
+                child: ListView.separated(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                  shrinkWrap: true,
+                  itemCount: rows.length,
+                  separatorBuilder: (_, _) => const Divider(height: 25),
+                  itemBuilder: (_, i) => SelectableText(rows[i]),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   static String _taskText(Object? value) => value?.toString().trim() ?? '';
@@ -472,50 +480,56 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         return;
       }
       final data = resp['data'] as Map? ?? resp;
-      final batches = data['pending_plot_translations'] as List? ?? const [];
-      for (final batch in batches) {
+      if (ref.read(apiClientProvider) != api || _runningTask) return;
+      final batches = <({String id, String numbers, int count})>[];
+      for (final batch in data['pending_plot_translations'] as List? ?? const []) {
         final id = batch is Map ? batch['batch_id'] : batch;
         if (id is! String || id.isEmpty) continue;
-        await _runSseTask(
-          label: strings.translatePendingPlots,
-          path: '/api/gallery/translate-backfilled-plots',
-          method: 'POST',
-          data: {'batch_id': id},
-        );
+        batches.add((
+          id: id,
+          numbers: batch is Map ? _taskText(batch['numbers']) : '',
+          count: batch is Map ? _taskInt(batch['count']) ?? 0 : 0,
+        ));
+      }
+      if (batches.isEmpty) {
+        _toast(strings.noPendingPlots);
         return;
       }
-      _toast(strings.noPendingPlots);
+      final id = batches.length == 1
+          ? batches.single.id
+          : await showModalBottomSheet<String>(
+              context: context,
+              showDragHandle: true,
+              useSafeArea: true,
+              builder: (ctx) => SafeArea(
+                top: false,
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: batches.length + 1,
+                  itemBuilder: (_, i) {
+                    if (i == 0) return ListTile(title: Text(strings.chooseTranslationBatch));
+                    final batch = batches[i - 1];
+                    return ListTile(
+                      leading: Text('#$i'),
+                      title: Text(batch.numbers.isEmpty ? strings.translatePendingPlots : batch.numbers),
+                      trailing: batch.count > 0 ? Text(strings.videosUnit(batch.count)) : null,
+                      onTap: () => Navigator.pop(ctx, batch.id),
+                    );
+                  },
+                ),
+              ),
+            );
+      if (id == null || !mounted || ref.read(apiClientProvider) != api || _runningTask) return;
+      await _runSseTask(
+        label: strings.translatePendingPlots,
+        path: '/api/gallery/translate-backfilled-plots',
+        method: 'POST',
+        data: {'batch_id': id},
+      );
     } catch (e) {
       _toast(strings.requestFailed('$e'));
     } finally {
       if (mounted) setState(() => _loadingTranslation = false);
-    }
-  }
-
-  Future<void> _openTagSourceSheet() async {
-    if (_runningTask || _choosingSources) return;
-    final strings = ref.read(stringsProvider);
-    final api = ref.read(apiClientProvider);
-    _choosingSources = true;
-    try {
-      final selection = await showModalBottomSheet<_TagSelection>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        builder: (_) => _TagSourceSheet(api: api, strings: strings),
-      );
-      if (selection == null || !mounted || !identical(api, ref.read(apiClientProvider))) {
-        return;
-      }
-      final title = selection.preview ? strings.batchTagSourcePreviewBtn : strings.batchTagSourceTitle;
-      unawaited(_runSseTask(
-        label: '$title (${selection.label})',
-        path: selection.preview ? '/api/gallery/tag-source-preview' : '/api/gallery/tag-source-update',
-        queryParameters: {'source': selection.id},
-        taskSubject: selection.label,
-      ));
-    } finally {
-      _choosingSources = false;
     }
   }
 
@@ -1003,6 +1017,16 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                     ),
                     const SizedBox(height: 6),
                     Text(_statusLine, style: TextStyle(fontSize: 12, color: palette.textSecondary)),
+                    if (_translationFailures.isNotEmpty)
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: TextButton.icon(
+                          key: const Key('translation-failures'),
+                          icon: const Icon(Icons.error_outline_rounded, size: 18),
+                          label: Text(strings.translationFailures(_translationFailures.length)),
+                          onPressed: () => _showTranslationFailures(strings),
+                        ),
+                      ),
                     if (_logs.isNotEmpty) ...[
                       const SizedBox(height: 8),
                       Container(
@@ -1092,12 +1116,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                   title: Text(strings.advancedMaintenance, style: const TextStyle(fontWeight: FontWeight.w700)),
                   children: [
                     _BackfillTile(
-                      icon: Icons.sell_outlined,
-                      title: strings.batchTagSourceTitle,
-                      subtitle: strings.batchTagSourceDesc,
-                      onTap: _runningTask ? null : _openTagSourceSheet,
-                    ),
-                    _BackfillTile(
                       icon: Icons.drive_file_rename_outline_rounded,
                       title: strings.renameNormalize,
                       subtitle: strings.renameNormalizeDesc,
@@ -1137,138 +1155,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                 ),
               ],
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-typedef _TagSelection = ({String id, String label, bool preview});
-
-class _TagSourceSheet extends ConsumerStatefulWidget {
-  const _TagSourceSheet({required this.api, required this.strings});
-
-  final ApiClient api;
-  final AppStrings strings;
-
-  @override
-  ConsumerState<_TagSourceSheet> createState() => _TagSourceSheetState();
-}
-
-class _TagSourceSheetState extends ConsumerState<_TagSourceSheet> {
-  Map<String, String>? _options;
-  String? _selectedId;
-  String? _error;
-  bool _loading = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    if (_loading) return;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      final sources = await loadMetadataSources(
-        widget.api, widget.strings, fields: const [MetadataField.tags],
-      );
-      if (!mounted) return;
-      _options = sources[MetadataField.tags]!;
-      final saved = ref.read(uiChoicesProvider).source(ChoiceGroup.tags);
-      _selectedId = saved == null ? _options!.keys.firstOrNull : (_options!.containsKey(saved) ? saved : null);
-    } catch (e) {
-      if (mounted) _error = widget.strings.requestFailed('$e');
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  void _submit(bool preview) {
-    final id = _selectedId;
-    final label = _options?[id];
-    if (!mounted || id == null || label == null || ModalRoute.of(context)?.isCurrent != true) {
-      return;
-    }
-    ref.read(uiChoicesProvider).setSource(ChoiceGroup.tags, id);
-    Navigator.pop(context, (id: id, label: label, preview: preview));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final strings = widget.strings;
-    final palette = OpenAverPalette.of(context);
-    final options = _options;
-    return SafeArea(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Icon(Icons.sell_outlined, color: palette.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    strings.batchTagSourceTitle,
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                  ),
-                ),
-                const CloseButton(),
-              ],
-            ),
-            const SizedBox(height: 6),
-            if (_loading)
-              const LinearProgressIndicator()
-            else if (options == null || options.isEmpty) ...[
-              Semantics(liveRegion: true, child: Text(_error ?? strings.noMetadataSources)),
-              TextButton(onPressed: _load, child: Text(strings.retry)),
-            ] else ...[
-              Text(
-                strings.batchTagSourceSelectHint,
-                style: TextStyle(fontSize: 12.5, color: palette.textMuted),
-              ),
-              const SizedBox(height: 14),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final option in options.entries)
-                    ChoiceChip(
-                      label: Text(option.value),
-                      selected: _selectedId == option.key,
-                      onSelected: (_) => setState(() => _selectedId = option.key),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: _selectedId == null ? null : () => _submit(true),
-                      icon: const Icon(Icons.visibility_outlined, size: 18),
-                      label: Text(strings.batchTagSourcePreviewBtn),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton.icon(
-                      onPressed: _selectedId == null ? null : () => _submit(false),
-                      icon: const Icon(Icons.sell_outlined, size: 18),
-                      label: Text(strings.batchTagSourceRunBtn),
-                    ),
-                  ),
-                ],
-              ),
-            ],
           ],
         ),
       ),

@@ -206,6 +206,9 @@ export function stateLightboxPlot() {
             const view = this._lbPlotView;
             if (!video?.path || view.loading || view.error || !view.plot) return;
             const path = video.path;
+            const report = (message) => this.showToast(
+                video.number ? video.number + ' · ' + message : message, 'error',
+            );
             const generation = this._lbPlotGen;
             if (this._lbPlotInFlight[path]) return;
 
@@ -224,6 +227,7 @@ export function stateLightboxPlot() {
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({
                             text: sourceText,
+                            kind: 'plot',
                             mode: 'translate',
                             actors: (video.actresses || '')
                                 .split(',')
@@ -235,10 +239,7 @@ export function stateLightboxPlot() {
                     if (!response.ok) throw new Error(`HTTP ${response.status}`);
                     translationData = await response.json();
                 } catch (error) {
-                    this.showToast(
-                        window.t(translateFailureToastKey(undefined)),
-                        'error',
-                    );
+                    report(window.t(translateFailureToastKey(undefined)));
                     return;
                 }
                 if (translationData.skipped === true) {
@@ -253,12 +254,8 @@ export function stateLightboxPlot() {
                     || typeof translationData.result !== 'string'
                     || !translationData.result
                 ) {
-                    const message = translationData.reason === 'truncated'
-                        && typeof translationData.message === 'string'
-                        && translationData.message
-                        ? translationData.message
-                        : window.t(translateFailureToastKey(translationData.reason));
-                    this.showToast(message, 'error');
+                    report(translationData.message || translationData.error
+                        || window.t(translateFailureToastKey(translationData.reason)));
                     return;
                 }
                 const translated = translationData.result;
@@ -270,7 +267,10 @@ export function stateLightboxPlot() {
                     return;
                 }
 
-                const body = { file_path: path, plot: translated };
+                const body = {
+                    file_path: path, plot: translated,
+                    expected_plot: snapshot.plot, expected_original_plot: snapshot.original,
+                };
                 if (isRetranslate) body.original_plot = snapshot.original;
                 let data;
                 try {
@@ -282,17 +282,14 @@ export function stateLightboxPlot() {
                     if (!response.ok) throw new Error(`HTTP ${response.status}`);
                     data = await response.json();
                 } catch (error) {
-                    this.showToast(
-                        window.t('showcase.lightbox.plot_write_failed'),
-                        'error',
-                    );
+                    report(window.t('showcase.lightbox.plot_write_failed'));
                     return;
                 }
                 if (data.success !== true) {
                     const key = data.error === 'no_nfo'
                         ? 'plot_no_nfo'
                         : 'plot_write_failed';
-                    this.showToast(window.t(`showcase.lightbox.${key}`), 'error');
+                    report(data.message || window.t('showcase.lightbox.' + key));
                     return;
                 }
 

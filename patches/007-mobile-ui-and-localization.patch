@@ -192,7 +192,37 @@
      "truncated": "translate_failed",
      "empty_response": "translate_failed",
      "api_error": "translate_failed",
-@@ -117,7 +118,7 @@
+@@ -69,6 +70,29 @@
+     msg = (message or "")[:_MESSAGE_LIMIT]
+     logger.warning("[%s] %s status=%s type=%s msg=%s", tag, kind, status, error_type, msg)
+     return TranslateError(kind, status, error_type, msg)
++
++
++def translation_error_key(error: TranslateError) -> str:
++    """A stable, localizable cause without echoing provider text or credentials."""
++    if error.kind == "invalid_response":
++        return {
++            "wrong_target_language": "wrong_language",
++            "source_echo": "source_echo",
++            "incomplete": "incomplete",
++            "number_mismatch": "number_mismatch",
++        }.get(error.error_type, "invalid")
++    return {
++        "blocked": "refused",
++        "refused": "refused",
++        "truncated": "truncated",
++        "empty_response": "empty_result",
++        "connection_timeout": "timeout",
++        "connection_failed": "connection_failed",
++        "rate_limited": "rate_limited",
++        "auth_failed": "config_invalid",
++        "not_found": "config_invalid",
++        "forbidden": "forbidden",
++    }.get(error.kind, "failed")
+ 
+ 
+ def failure_category(kind: str) -> str:
+@@ -117,7 +141,7 @@
      if verb not in ("post", "get"):
          raise ValueError(f"unsupported method: {method}")
      try:
@@ -2495,12 +2525,15 @@
  import httpx
  import re
  
-@@ -31,6 +33,22 @@
+@@ -30,7 +32,32 @@
+     DEFAULT_CLAUDE_MODEL,
      request_translation,
  )
- from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error
+-from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error
++from core.cloud_translate import CLOUD_TRANSLATE_TIMEOUT, TranslateError, build_error, finalize_translation
 +from core.title_language import (
 +    TRANSLATION_REFUSAL_MARKER,
++    is_explicit_translation_block,
 +    normalize_translation_text,
 +    plot_translation_result_issue,
 +    translation_result_issue,
@@ -2512,28 +2545,37 @@
 +
 +
 +def _ollama_translation_content(data: dict) -> str:
-+    if data.get("done_reason") == "length":
-+        raise build_error("Ollama", "truncated", None, "length", "done_reason=length")
-+    return data.get("message", {}).get("content", "").strip()
++    message = data.get("message")
++    if not isinstance(message, dict):
++        message = {}
++    reason = data.get("done_reason")
++    if reason in ("content_filter", "refusal") or message.get("refusal"):
++        raise build_error("Ollama", "blocked", None, "refusal", "model declined translation")
++    if data.get("done") is False or reason not in (None, "", "stop"):
++        code = "length" if reason == "length" else "unfinished"
++        raise build_error("Ollama", "truncated", None, code, "incomplete response")
++    text = message.get("content")
++    return finalize_translation("Ollama", text if isinstance(text, str) else "")
  
  
  # ============ 語言 Prompt 模板 ============
-@@ -38,30 +56,239 @@
+@@ -38,30 +65,207 @@
  LANGUAGE_PROMPTS = {
      "zh-TW": {
          "name": "繁體中文",
 -        "ollama_system": "你是日翻中翻譯機。輸入日文，輸出繁體中文。禁止輸出任何日文假名（の、は、が、で、に等；人名、品牌名除外）。人名、品牌名保留原文。",
+-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁邊讓人妻一邊打電話給丈夫一邊被睡走",
+-        "gemini_instruction": "請將以下標題翻譯為繁體中文",
+-        "gemini_rules": "1. 這是純粹的資料庫翻譯任務，不生成新內容\n2. 使用繁體中文\n3. 保持簡潔，不超過50字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
 +        "cloud_intro": "你是專業的影視資料庫管理員與翻譯引擎。這是既有標題文字的翻譯任務。",
 +        "source_label": "原文：",
 +        "rules_label": "翻譯要求：",
 +        "ollama_system": "你是多語言影視標題翻譯機。自動辨識原文語言，統一到繁體中文輸出。禁止輸出日文假名或其他語言的未翻譯內容（人名、品牌名除外）。保留原意，不新增內容。",
-         "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁邊讓人妻一邊打電話給丈夫一邊被睡走",
--        "gemini_instruction": "請將以下標題翻譯為繁體中文",
--        "gemini_rules": "1. 這是純粹的資料庫翻譯任務，不生成新內容\n2. 使用繁體中文\n3. 保持簡潔，不超過50字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
++        "ollama_example": "小さな港町の冒険 第3話 → 港口小鎮的冒險 第3集",
 +        "ollama_example_label": "範例：",
 +        "ollama_translate_label": "請翻譯：",
 +        "gemini_instruction": "請自動辨識以下標題的原文語言，並翻譯為繁體中文",
-+        "gemini_rules": "1. 這是純粹的資料庫標題翻譯任務，不生成新內容\n2. 輸出必須是繁體中文，不能保留未翻譯的其他語言內容\n3. 保持簡潔，不超過50字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
++        "gemini_rules": "1. 這是純粹的資料庫標題翻譯任務，不生成新內容\n2. 輸出必須是繁體中文，不能保留未翻譯的其他語言內容\n3. 完整翻譯，不刪減內容，保留番號、集數和數字\n4. 只輸出翻譯結果，不要額外說明\n5. 人名、品牌名保留原文",
 +        "retry_instruction": "只輸出最終譯文本身。不要評論、解釋、道歉，也不要輸出任何前綴。",
 +        "plot_cloud_intro": "你是專業的影視資料翻譯引擎。這是影片簡介的完整翻譯任務。",
 +        "plot_instruction": "將以下影片簡介完整翻譯為繁體中文",
@@ -2544,17 +2586,18 @@
      "zh-CN": {
          "name": "簡體中文",
 -        "ollama_system": "你是日翻中翻译机。输入日文，输出简体中文。禁止输出任何日文假名（の、は、が、で、に等；人名、品牌名除外）。人名、品牌名保留原文。",
+-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁边让人妻一边打电话给丈夫一边被睡走",
+-        "gemini_instruction": "请将以下标题翻译为简体中文",
+-        "gemini_rules": "1. 这是纯粹的资料库翻译任务，不生成新内容\n2. 使用简体中文\n3. 保持简洁，不超过50字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
 +        "cloud_intro": "你是专业的影视数据库管理员与翻译引擎。这是既有标题文字的翻译任务。",
 +        "source_label": "原文：",
 +        "rules_label": "翻译要求：",
 +        "ollama_system": "你是多语言影视标题翻译机。自动识别原文语言，统一到简体中文输出。禁止输出日文假名或其他语言的未翻译内容（人名、品牌名除外）。保留原意，不新增内容。",
-         "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 在公公旁边让人妻一边打电话给丈夫一边被睡走",
--        "gemini_instruction": "请将以下标题翻译为简体中文",
--        "gemini_rules": "1. 这是纯粹的资料库翻译任务，不生成新内容\n2. 使用简体中文\n3. 保持简洁，不超过50字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
++        "ollama_example": "小さな港町の冒険 第3話 → 港口小镇的冒险 第3集",
 +        "ollama_example_label": "示例：",
 +        "ollama_translate_label": "请翻译：",
 +        "gemini_instruction": "请自动识别以下标题的原文语言，并翻译为简体中文",
-+        "gemini_rules": "1. 这是纯粹的资料库标题翻译任务，不生成新内容\n2. 输出必须是简体中文，不能保留未翻译的其他语言内容\n3. 保持简洁，不超过50字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
++        "gemini_rules": "1. 这是纯粹的资料库标题翻译任务，不生成新内容\n2. 输出必须是简体中文，不能保留未翻译的其他语言内容\n3. 完整翻译，不删减内容，保留番号、集数和数字\n4. 只输出翻译结果，不要额外说明\n5. 人名、品牌名保留原文",
 +        "retry_instruction": "只输出最终译文本身。不要评论、解释、道歉，也不要输出任何前缀。",
 +        "plot_cloud_intro": "你是专业的影视资料翻译引擎。这是视频简介的完整翻译任务。",
 +        "plot_instruction": "将以下视频简介完整翻译为简体中文",
@@ -2565,17 +2608,18 @@
      "en": {
          "name": "English",
 -        "ollama_system": "You are a Japanese-to-English translator. Input Japanese, output English. Keep proper nouns. Be concise.",
+-        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → Seducing a Married Woman While She Calls Her Husband Next to Her Father-in-Law",
+-        "gemini_instruction": "Translate the following title to English",
+-        "gemini_rules": "1. This is a database translation task, do not generate new content\n2. Use natural English\n3. Keep it concise, under 80 characters\n4. Output only the translation, no explanations",
 +        "cloud_intro": "You are a professional audiovisual database administrator and translation engine. This is a translation task for an existing title.",
 +        "source_label": "Source title:",
 +        "rules_label": "Translation requirements:",
 +        "ollama_system": "You translate audiovisual database titles from any source language into natural English. Do not leave untranslated CJK text except proper nouns. Preserve meaning and do not add content.",
-         "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → Seducing a Married Woman While She Calls Her Husband Next to Her Father-in-Law",
--        "gemini_instruction": "Translate the following title to English",
--        "gemini_rules": "1. This is a database translation task, do not generate new content\n2. Use natural English\n3. Keep it concise, under 80 characters\n4. Output only the translation, no explanations",
++        "ollama_example": "小さな港町の冒険 第3話 → Adventure in a Small Port Town, Episode 3",
 +        "ollama_example_label": "Example:",
 +        "ollama_translate_label": "Translate:",
 +        "gemini_instruction": "Detect the source language and translate the following title into English",
-+        "gemini_rules": "1. This is a database title translation task, do not generate new content\n2. Output must be natural English with no untranslated CJK text except proper nouns\n3. Keep it concise, under 80 characters\n4. Output only the translation, no explanations",
++        "gemini_rules": "1. This is a database title translation task, do not generate new content\n2. Output must be natural English with no untranslated CJK text except proper nouns\n3. Translate in full and preserve catalogue codes, episode numbers and quantities\n4. Output only the translation, no explanations",
 +        "retry_instruction": "Output only the final translation. Do not comment, explain, apologize, or add any prefix.",
 +        "plot_cloud_intro": "You are a professional audiovisual translation engine. This is a complete synopsis translation task.",
 +        "plot_instruction": "Translate the following video synopsis completely into natural English",
@@ -2589,11 +2633,11 @@
 +        "source_label": "原文：",
 +        "rules_label": "翻訳要件：",
 +        "ollama_system": "あなたは多言語の映像タイトル翻訳機です。原文の言語を自動判定し、自然な日本語へ翻訳してください。固有名詞以外の未翻訳文字を残さず、内容を追加しないでください。",
-+        "ollama_example": "在公公旁边让人妻一边打电话给丈夫一边被睡走 → 義父の隣で夫に電話させながら人妻を寝取る",
++        "ollama_example": "港口小镇的冒险 第3集 → 小さな港町の冒険 第3話",
 +        "ollama_example_label": "例：",
 +        "ollama_translate_label": "翻訳：",
 +        "gemini_instruction": "次のタイトルの原文言語を判定し、日本語に翻訳してください",
-+        "gemini_rules": "1. データベース用タイトルの翻訳だけを行い、新しい内容を生成しない\n2. 固有名詞以外は未翻訳の外国語を残さず、自然な日本語にする\n3. 50文字以内を目安に簡潔にする\n4. 翻訳結果だけを出力し、説明を加えない",
++        "gemini_rules": "1. データベース用タイトルの翻訳だけを行い、新しい内容を生成しない\n2. 固有名詞以外は未翻訳の外国語を残さず、自然な日本語にする\n3. 省略せず、品番、話数、数字を保持する\n4. 翻訳結果だけを出力し、説明を加えない",
 +        "retry_instruction": "最終的な翻訳だけを出力してください。コメント、説明、謝罪、接頭辞は一切付けないでください。",
 +        "plot_cloud_intro": "あなたはプロの映像資料翻訳エンジンです。これは作品紹介文の完全翻訳タスクです。",
 +        "plot_instruction": "次の作品紹介文を自然な日本語へ完全に翻訳してください",
@@ -2607,11 +2651,11 @@
 +        "source_label": "원문:",
 +        "rules_label": "번역 요구 사항:",
 +        "ollama_system": "당신은 다국어 영상 제목 번역기입니다. 원문 언어를 자동으로 감지하여 자연스러운 한국어로 번역하세요. 고유명사 외의 미번역 문자를 남기지 말고 내용을 추가하지 마세요.",
-+        "ollama_example": "義父の隣で夫に電話させながら人妻を寝取る → 시아버지 옆에서 남편과 통화하게 하면서 유부녀를 빼앗다",
++        "ollama_example": "小さな港町の冒険 第3話 → 작은 항구 마을의 모험 제3화",
 +        "ollama_example_label": "예:",
 +        "ollama_translate_label": "번역:",
 +        "gemini_instruction": "다음 제목의 원문 언어를 감지하고 자연스러운 한국어로 번역하세요",
-+        "gemini_rules": "1. 데이터베이스 제목 번역만 수행하고 새로운 내용을 만들지 마세요\n2. 고유명사 외에는 미번역 외국어를 남기지 말고 자연스러운 한국어로 작성하세요\n3. 50자 이내를 기준으로 간결하게 작성하세요\n4. 번역 결과만 출력하고 설명을 덧붙이지 마세요",
++        "gemini_rules": "1. 데이터베이스 제목 번역만 수행하고 새로운 내용을 만들지 마세요\n2. 고유명사 외에는 미번역 외국어를 남기지 말고 자연스러운 한국어로 작성하세요\n3. 내용을 생략하지 말고 품번, 회차 및 숫자를 유지하세요\n4. 번역 결과만 출력하고 설명을 덧붙이지 마세요",
 +        "retry_instruction": "최종 번역만 출력하세요. 설명, 사과, 접두사 또는 주석을 붙이지 마세요.",
 +        "plot_cloud_intro": "당신은 전문 영상 자료 번역 엔진입니다. 영상 소개문 전체를 번역하는 작업입니다.",
 +        "plot_instruction": "다음 영상 소개문 전체를 자연스러운 한국어로 번역하세요",
@@ -2707,67 +2751,35 @@
 +    prompt = f"{lang_data['plot_label']}{plot}"
 +    return system_msg, prompt
 +
++
++def validated_translation(source: str, result: str, locale: str, context: Optional[Dict] = None,
++                          *, plot: bool = False) -> str:
++    """Check provider output, including custom services, before returning or writing it."""
++    cleaned = normalize_translation_text(result if isinstance(result, str) else "")
++    check = plot_translation_result_issue if plot else translation_result_issue
++    context = context or {}
++    issue = check(source, cleaned, locale, proper_terms=context.get("actors") or (),
++                  number=str(context.get("number") or ""))
++    if issue:
++        kind = {"refusal": "refused", "empty_response": "empty_response"}.get(issue, "invalid_response")
++        raise build_error("PlotTranslation" if plot else "Translation", kind, None, issue, issue)
++    return cleaned
++
  
  class TranslateService(ABC):
      """翻譯服務抽象基類"""
 +
 +    target_language = "zh-CN"
 +
-+    def _validate_result(
-+        self,
-+        source: str,
-+        translated: str,
-+        context: Optional[Dict] = None,
-+    ) -> str:
-+        """Reject refusals, source echoes, and output in the wrong language."""
-+        cleaned = normalize_translation_text(translated)
-+        proper_terms = (context or {}).get("actors") or ()
-+        issue = translation_result_issue(
-+            source,
-+            cleaned,
-+            self.target_language,
-+            proper_terms=proper_terms,
-+        )
-+        if issue is not None:
-+            kind = "refused" if issue == "refusal" else "invalid_response"
-+            raise build_error(
-+                "Translation",
-+                kind,
-+                None,
-+                issue,
-+                issue,
-+            )
-+        return cleaned
++    def _validate_result(self, source: str, translated: str, context: Optional[Dict] = None) -> str:
++        return validated_translation(source, translated, self.target_language, context)
 +
-+    def _validate_plot_result(
-+        self,
-+        source: str,
-+        translated: str,
-+        context: Optional[Dict] = None,
-+    ) -> str:
-+        """Validate a complete synopsis without applying title-only limits."""
-+        cleaned = normalize_translation_text(translated)
-+        proper_terms = (context or {}).get("actors") or ()
-+        issue = plot_translation_result_issue(
-+            source,
-+            cleaned,
-+            self.target_language,
-+            proper_terms=proper_terms,
-+        )
-+        if issue is not None:
-+            kind = "refused" if issue == "refusal" else "invalid_response"
-+            raise build_error(
-+                "PlotTranslation",
-+                kind,
-+                None,
-+                issue,
-+                issue,
-+            )
-+        return cleaned
++    def _validate_plot_result(self, source: str, translated: str, context: Optional[Dict] = None) -> str:
++        return validated_translation(source, translated, self.target_language, context, plot=True)
  
      @abstractmethod
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
-@@ -85,7 +312,72 @@
+@@ -85,7 +289,72 @@
          result = await self.translate_single(title, context)
          if not result:
              raise TranslateError("empty_response", None, "", "translation is empty")
@@ -2841,7 +2853,7 @@
  
      @abstractmethod
      async def translate_batch(self, titles: List[str], context: Optional[Dict] = None) -> List[str]:
-@@ -105,7 +397,7 @@
+@@ -105,7 +374,7 @@
  class OllamaTranslateService(TranslateService):
      """Ollama 翻譯服務實現"""
  
@@ -2850,7 +2862,7 @@
          """
          初始化 Ollama 服務
  
-@@ -117,27 +409,23 @@
+@@ -117,27 +386,23 @@
                  }
              target_language: 目標語言代碼（zh-TW / zh-CN / en / ja）
          """
@@ -2886,7 +2898,7 @@
                      json={
                          "model": self.model,
                          "messages": [
-@@ -155,13 +443,13 @@
+@@ -155,13 +420,13 @@
              if resp.status_code != 200:
                  raise Exception(f"Ollama API error: {resp.status_code}")
  
@@ -2905,7 +2917,7 @@
          except httpx.TimeoutException as e:
              raise build_error(
                  "Ollama", "connection_timeout", None, type(e).__name__, "request timed out"
-@@ -175,9 +463,7 @@
+@@ -175,9 +440,7 @@
                  "Ollama", "api_error", None, type(e).__name__, str(e)
              ) from None
  
@@ -2916,7 +2928,7 @@
  
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
          """
-@@ -210,8 +496,8 @@
+@@ -210,8 +473,8 @@
      def _clean_output(self, text: str) -> str:
          """清理翻譯輸出"""
          text = text.strip().strip('"').strip("'")
@@ -2927,7 +2939,7 @@
          text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
          return text.strip()
  
-@@ -236,7 +522,7 @@
+@@ -236,7 +499,7 @@
  class GeminiTranslateService(TranslateService):
      """Google Gemini API 翻譯服務實現"""
  
@@ -2936,7 +2948,7 @@
          """
          初始化 Gemini 服務
  
-@@ -249,33 +535,62 @@
+@@ -249,33 +512,62 @@
              target_language: 目標語言代碼（zh-TW / zh-CN / en / ja）
          """
          self.api_key = config.get("api_key", "")
@@ -3007,7 +3019,7 @@
              ) from None
  
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
-@@ -310,7 +625,7 @@
+@@ -310,7 +602,7 @@
  class OpenAICompatibleTranslateService(TranslateService):
      """OpenAI Compatible API 翻譯服務實現（支援 OpenAI、Perplexity、OpenRouter、本地 LLM 等）"""
  
@@ -3016,7 +3028,7 @@
          """
          初始化 OpenAI Compatible 服務
  
-@@ -329,27 +644,96 @@
+@@ -329,27 +621,98 @@
          self.target_language = target_language
  
      async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
@@ -3046,7 +3058,8 @@
 +            try:
 +                return self._validate_result(title, result, context)
 +            except TranslateError as first_error:
-+                if first_error.kind not in ("refused", "invalid_response"):
++                if (first_error.kind not in ("refused", "invalid_response")
++                        or is_explicit_translation_block(result)):
 +                    raise
 +                retry_prompt = (
 +                    f"{prompt}\n"
@@ -3094,7 +3107,8 @@
 +            try:
 +                return self._validate_plot_result(plot, result, context)
 +            except TranslateError as first_error:
-+                if first_error.kind not in ("refused", "invalid_response"):
++                if (first_error.kind not in ("refused", "invalid_response")
++                        or is_explicit_translation_block(result)):
 +                    raise
 +                retry_prompt = (
 +                    f"{prompt}\n"
@@ -3121,7 +3135,7 @@
              ) from None
  
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
-@@ -375,24 +759,25 @@
+@@ -375,24 +738,25 @@
  
  
  def build_cloud_translate_prompt(title: str, target_language: str) -> str:
@@ -3157,7 +3171,7 @@
          """
          Args:
              config: Claude 配置字典
-@@ -403,32 +788,63 @@
+@@ -403,32 +767,63 @@
              target_language: 目標語言代碼（zh-TW / zh-CN / en / ja）
          """
          self.api_key = config.get("api_key", "")
@@ -3227,7 +3241,7 @@
              ) from None
  
      async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
-@@ -451,7 +867,7 @@
+@@ -451,7 +846,7 @@
          return results
  
  
@@ -3236,7 +3250,7 @@
      """
      創建翻譯服務實例（工廠函數）
  
-@@ -464,7 +880,7 @@
+@@ -464,7 +859,7 @@
                  "claude": {...},
                  "openai": {...}
              }
@@ -3245,7 +3259,7 @@
  
      Returns:
          TranslateService 實例
-@@ -486,6 +902,17 @@
+@@ -486,6 +881,17 @@
          openai_config = config.get("openai", {})
          return OpenAICompatibleTranslateService(openai_config, target_language)
  
@@ -4015,7 +4029,7 @@
        "nfo_update_error": "NFO update failed. Check the log for details.",
        "jellyfin_update_error": "Jellyfin image update failed. Check the log for details.",
        "config_saved": "Settings saved",
-@@ -823,12 +1234,15 @@
+@@ -823,10 +1234,11 @@
        "partial_count": "{count} sources partially failed",
        "no_output_count": "{count} without output folder set",
        "done_with_warnings": "Completed {count}, but {parts}; see log for details",
@@ -4028,12 +4042,8 @@
 +      "nfo_update_done": "Update complete! Click \"Update Library\" to refresh",
        "no_jellyfin_update_needed": "No videos need updating",
        "jellyfin_update_done": "Update complete!",
-+      "tag_source_update_done": "Tag source update complete. Refresh Showcase to view it.",
-+      "tag_source_update_error": "Tag source update failed. Check the log for details.",
        "path_copied": "Copied: {path}",
-       "browse_dir_fallback": "Your browser can’t read the path of dropped files, so the folder picker has been opened for you"
-     },
-@@ -851,9 +1265,9 @@
+@@ -851,9 +1263,9 @@
        "readonly_label": "Read-only",
        "output_path_label": "Output to",
        "output_path_placeholder": "A writable output folder on this machine (for Emby / Jellyfin / Kodi to scan; can be on a NAS)...",
@@ -4045,7 +4055,7 @@
        "cross_machine_hint": "(Unrelated to the \"Output to\" folder above) The strm file contains the read-only source's video path as seen on this machine. If the Emby / Jellyfin / Kodi that plays it runs on another machine and sees a different path, set a path-mapping rule on the Settings page.",
        "cross_machine_settings_link": "Set path mapping"
      },
-@@ -868,20 +1282,85 @@
+@@ -868,20 +1280,56 @@
        "clear_display_title": "Clear display (restored on reload)",
        "clear_all_title": "Clear all (including history)"
      },
@@ -4079,37 +4089,8 @@
        "nfo_prefix": "Incomplete NFO fields:",
        "nfo_suffix": " videos",
        "nfo_update_title": "Fill incomplete NFO fields",
-+      "tag_source_label": "Batch tag source",
-+      "tag_source_hint": "Choose one source to replace ordinary tags and genres while preserving title, cover, plot, and user tags",
-+      "tag_source_cf_hint": "The first Jable run opens Cloudflare verification and continues automatically when complete",
-+      "tag_source_auto": "Auto (source order)",
-+      "tag_source_preview_btn": "Preview only",
-+      "tag_source_update_btn": "Replace tags",
-+      "tag_source_previewing": "Previewing tag changes...",
-+      "tag_source_retry_previewing": "Previewing failed items again...",
-+      "tag_source_preview_done": "Tag change preview complete",
-+      "tag_source_updating": "Updating tags...",
-+      "tag_source_preparing": "Preparing tag update...",
-+      "tag_source_done": "Tag source update complete",
-+      "tag_source_confirm_title": "Confirm batch tag source change",
-+      "tag_source_confirm_body": "Fetch tags for {count} videos from \"{source}\"?",
-+      "tag_source_confirm_note": "Only ordinary tags in the NFO and database will be replaced. Title, cover, plot, and user tags are preserved.",
-+      "tag_source_confirm_source_label": "Tag source",
-+      "tag_source_confirm_count_label": "Scope",
-+      "tag_source_confirm_count_value": "{count} videos",
-+      "tag_source_confirm_cancel": "Cancel",
-+      "tag_source_confirm_ok": "Replace Tags",
-+      "tag_source_preview_title": "Tag change preview",
-+      "tag_source_preview_body": "Compared tags from \"{source}\" for {count} videos. No database or NFO files were written.",
-+      "tag_source_preview_changed_label": "Tag changes",
-+      "tag_source_preview_changed_value": "{count} videos",
-+      "tag_source_selected_label": "Selected to update",
-+      "tag_source_preview_added": "Added: {tags}",
-+      "tag_source_preview_removed": "Removed: {tags}",
-+      "tag_source_preview_more": "{count} more changed videos not shown",
-+      "tag_source_preview_no_changes": "The selected source produced no tag changes",
-+      "tag_source_preview_failures": "{count} videos failed to preview. You can apply the remaining changes and retry the failures later.",
-+      "tag_source_preview_close": "Close",
++      "nfo_confirm_count_value": "{count} videos",
++      "nfo_confirm_cancel": "Cancel",
 +      "selection_all": "Select all",
 +      "selection_clear": "Clear selection",
 +      "selection_count": "Selected {selected}/{total}",
@@ -4133,7 +4114,7 @@
        "nfo_idle": "Fill Fields",
        "nfo_loading": "Filling...",
        "jellyfin_help_line1": "Jellyfin / Emby media servers require additional cover formats:",
-@@ -928,7 +1407,41 @@
+@@ -928,7 +1376,41 @@
        "missing_enrich_confirm_body_suffix": " minutes. Continue?",
        "missing_enrich_confirm_cancel": "Cancel",
        "missing_enrich_confirm_confirm": "Confirm",
@@ -4164,7 +4145,7 @@
 +      "plot_backfill_drilldown_note": "Only videos with an existing NFO whose plot is empty are included; videos without an NFO remain in the missing-NFO queue.",
 +      "plot_backfill_idle": "Find missing synopses",
 +      "plot_backfill_loading": "Find missing synopses",
-+      "plot_backfill_preparing": "Searching and saving original synopses ({concurrency} concurrent)…",
++      "plot_backfill_preparing": "Searching and saving original synopses…",
 +      "plot_backfill_disabled": "Translation disabled",
 +      "plot_backfill_hint": "Search and save only empty NFO synopses, then ask whether to translate.",
 +      "plot_backfill_toast_success": "Synopsis search finished: {success} saved, {failed} failed, {skipped} skipped",
@@ -4176,7 +4157,7 @@
        "status_preparing": "Preparing...",
        "status_done_count": "Done! {count} videos",
        "status_done": "Done",
-@@ -1019,7 +1532,7 @@
+@@ -1019,7 +1501,7 @@
      },
      "dirty_modal": {
        "title": "Unsaved Changes",
@@ -4185,7 +4166,7 @@
        "cancel": "Cancel",
        "discard": "Discard Changes",
        "save": "Save and Leave"
-@@ -1041,10 +1554,34 @@
+@@ -1041,10 +1523,34 @@
        "confirm": "Delete"
      },
      "leave_warning": {
@@ -4221,7 +4202,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1609,21 @@
+@@ -1072,16 +1578,21 @@
      "update_available": "A new version of OpenAver is available",
      "auto_organize_summary": "Scheduled Organize",
      "auto_organize_aborted": "Scheduled organize aborted",
@@ -4247,7 +4228,7 @@
    },
    "similar_mode": {
      "button_aria_label": "Explore similar videos",
-@@ -1092,14 +1634,22 @@
+@@ -1092,14 +1603,22 @@
      "page_title": "Browse",
      "state": {
        "loading": "Loading video list...",
@@ -4273,7 +4254,7 @@
      },
      "rescrape": {
        "modal_title": "Advanced Re-scrape",
-@@ -1197,6 +1747,7 @@
+@@ -1197,6 +1716,7 @@
        "mdate": "Modified",
        "random": "Random",
        "actress": {
@@ -4281,7 +4262,7 @@
          "video_count": "Film Count",
          "name": "Name",
          "added_at": "Date Added",
-@@ -1246,7 +1797,13 @@
+@@ -1246,7 +1766,13 @@
        "source_unreachable_list": "Unreachable: {list}",
        "source_unreachable_count": "{n} location(s) unreachable",
        "source_no_permission_list": "No permission to read: {list}",
@@ -4296,7 +4277,7 @@
      },
      "nav": {
        "prev_page": "Previous",
-@@ -1291,6 +1848,7 @@
+@@ -1291,6 +1817,7 @@
        "tag_nfo_write_blocked": "Tag saved, but there's no permission to write the NFO",
        "translate_tooltip": "Translate title",
        "translate_done": "Title translated",
@@ -4304,7 +4285,7 @@
        "translate_undo": "Undo",
        "translate_skipped": "Nothing in the title needs translating",
        "translate_undone": "Title restored",
-@@ -1298,7 +1856,7 @@
+@@ -1298,7 +1825,7 @@
        "translate_no_nfo": "This title has no NFO yet. Enrich it first, then translate the title",
        "user_tags_label": "Custom Tags",
        "alias_label": "Aliases",
@@ -4313,7 +4294,7 @@
        "mask_toggle": "Cover crop preview",
        "mask_detect_failed": "Focal detection failed. Please try again later.",
        "mask_focal_too_slow_auto_disabled": "Detecting the face on this cover took longer than 5 seconds, so we've turned off Auto Face Focus for you. Just drag to adjust the position directly — you can turn it back on anytime in Settings.",
-@@ -1307,9 +1865,58 @@
+@@ -1307,9 +1834,58 @@
        "mask_save_failed": "Failed to save crop settings. Please try again later.",
        "mask_cover_changed": "Cover has changed. Please reopen the crop tool and try again.",
        "cover_unavailable": "This cover can’t be loaded right now — the file location may be unreachable, or the cover file may be missing",
@@ -4374,7 +4355,7 @@
      },
      "pick": {
        "add_aria": "Add to picks",
-@@ -1410,10 +2017,107 @@
+@@ -1410,10 +1986,107 @@
        "fetching": "Fetching...",
        "success": "Stills fetched successfully",
        "fetch_failed": "Failed to fetch stills, please try again",
@@ -4451,8 +4432,8 @@
 +      "task_scan_desc": "Return to Library Manager and update the library after adding videos.",
 +      "task_meta_title": "Rescrape metadata",
 +      "task_meta_desc": "Use advanced rescrape from the video details or menu to choose a source.",
-+      "task_tag_title": "Change the tag source in bulk",
-+      "task_tag_desc": "Preview the change in Library Manager's batch maintenance section before running it.",
++      "task_tag_title": "Fill missing tags",
++      "task_tag_desc": "Choose a tag source in Metadata Backfill. Existing NFO tags are kept. To replace them, rescrape the individual video from its details page.",
 +      "task_samples_title": "Fetch samples",
 +      "task_samples_desc": "Run it from the details menu. The app clearly reports when a source has no samples.",
 +      "task_translate_title": "Translate a title",
@@ -4482,7 +4463,7 @@
      "hero": {
        "copy_curl": "Copy Command",
        "page_title": "Help Guide",
-@@ -1434,7 +2138,8 @@
+@@ -1434,7 +2107,8 @@
        "this_computer_unavailable": "Cannot read this computer's update info right now. Please reopen the Help page and try again",
        "client_up_to_date": "OpenAver on this computer is up to date",
        "client_update_available_prefix": "This computer has a new version",
@@ -4492,7 +4473,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2152,7 @@
+@@ -1447,7 +2121,7 @@
        "title": "First time? Follow these 3 steps",
        "subtitle": "From adding your folder to filling metadata — three steps to get started",
        "step1_title": "Add Your Library Folder",
@@ -4501,7 +4482,7 @@
        "step2_title": "Generate Page",
        "step2_desc": "Scan and build a browsable collection page in one click",
        "step3_title": "NFO Fill",
-@@ -1464,7 +2169,7 @@
+@@ -1464,7 +2138,7 @@
      "tag_alias": {
        "title": "Tag Alias Management",
        "intro": "Manage Chinese/Japanese/English synonyms in one place so the search box, chip filters, and fuzzy exploration all speak the same language.",
@@ -4510,7 +4491,7 @@
        "scanner_chipwall": "The chip wall lists all tag alias groups. Click \"+\" to add an alias; the primary name is shown in pink, aliases in grey.",
        "scanner_ai_hint": "Click \"?\" to open the AI suggestion panel: describe your tag needs to the AI and it returns suggested alias groups for direct import.",
        "h6_showcase": "Auto-expand in Showcase",
-@@ -1501,16 +2206,16 @@
+@@ -1501,16 +2175,16 @@
      "batch": {
        "title": "Batch File Search",
        "h6_add": "Add Multiple Files",
@@ -4531,7 +4512,7 @@
        "fav_auto": "Automatically begins searching the first 20 files",
        "fav_nfo_skip": "If a same-name .nfo already exists, the file is treated as organized and the scraper is skipped",
        "pause_pause": "Click the 'Pause' button during batch search",
-@@ -1563,17 +2268,17 @@
+@@ -1563,17 +2237,17 @@
        "h6_manage": "Favorites Management",
        "manage_add": "Add favorites from Search or Showcase; profile photo is downloaded locally automatically",
        "manage_library": "The <strong>+</strong> next to the search bar opens an \"Add from library\" list: actresses already in your library sorted by title count, with aliases merged into a single person — tap the heart on any row to favorite her",
@@ -4553,7 +4534,7 @@
        "feat_nfo": "Automatically reads NFO files and displays metadata",
        "feat_nfo_fill": "Supports 'NFO Fill': automatically searches for missing NFO files",
        "feat_terminal": "Built-in Mini Terminal shows real-time processing progress",
-@@ -1587,7 +2292,7 @@
+@@ -1587,7 +2261,7 @@
        "jellyfin_canonical": "With a media-manager mode selected, OpenAver <strong>no longer writes a same-name cover file</strong> — Jellyfin / Emby prefer that file, which is what puts landscape images on the poster wall. Existing titles keep whatever cover location they already have (so manual focal crops are not wiped); to fix one, delete its same-name cover yourself and regenerate.",
        "jellyfin_showcase": "After scanning, browse results on the <code>/showcase</code> page",
        "h6_strm_deploy": "Read-only source + letting Emby / Jellyfin / Kodi find your titles (cross-machine setup)",
@@ -4562,7 +4543,7 @@
        "strm_deploy_step2": "Under \"Output to,\" specify a folder <strong>this machine can write to</strong> (which can be a writable NAS share mounted on this machine) — the generated <code>.strm</code> + NFO + covers go here, and you point Emby / Jellyfin / Kodi at it to build the library. This output folder is not the read-only source itself.",
        "strm_deploy_step4": "If you later change the mapping rules, the existing <code>.strm</code> files are rewritten automatically in one pass — no need to rebuild the whole library.",
        "h6_multiversion": "Multi-version manual merge (native Emby / Jellyfin feature)",
-@@ -1601,7 +2306,7 @@
+@@ -1601,7 +2275,7 @@
        "h6_modes": "Display Modes",
        "h6_sort": "Sort & Search",
        "h6_other": "Other Features",
@@ -4571,7 +4552,7 @@
        "mode_grid": "<strong>Full Cover</strong>: cover wall showing the whole cover image; click to open the Lightbox (default)",
        "mode_poster": "<strong>Poster</strong>: shows only the right half of the cover (the front), so cards are narrower and more fit per row; phones and narrow windows always use this layout",
        "mode_list": "<strong>List Mode</strong>: Compact list, ideal for quick browsing",
-@@ -1632,7 +2337,7 @@
+@@ -1632,7 +2306,7 @@
        "beta_compilation": "More complete tags (series / maker / cast) means better accuracy; videos with few tags should have their NFO filled in first",
        "h6_manage": "Tips",
        "manage_enable": "No configuration needed — works out of the box",
@@ -4580,7 +4561,7 @@
      },
      "shortcuts": {
        "title": "Keyboard Shortcuts",
-@@ -1688,11 +2393,11 @@
+@@ -1688,11 +2362,11 @@
        "proxy_scope_excludes": "These never use the proxy: metatube (including images fetched through it), AI translation, and update checks",
        "proxy_scope_verifier": "JavLibrary / FC2-javten rely on the verification window: on the Windows desktop version with \"All sources\" and an address set, the window also uses this proxy (restart OpenAver after changing the proxy; the Settings page will remind you; socks5 proxies with a username and password cannot be used by the window); the macOS desktop version follows the macOS system proxy; the NAS / Docker version has no verification window",
        "probe_where": "Use \"Test Connections\" at the top right of the \"Scan Sources\" card on the Settings page. It tests all enabled sources at once using the proxy address and scope currently shown on screen; no need to save first. Disabled sources are not tested",
@@ -4597,7 +4578,7 @@
        "probe_skipped_mac": "Not tested: JavLibrary, FC2-javten (the macOS version follows the system proxy) and metatube (self-hosted, does not use this proxy); for JavDB only the App data channel is tested, not the web fallback",
        "probe_skipped_windows": "Not tested: metatube (self-hosted, does not use this proxy); for JavDB only the App data channel is tested, not the web fallback",
        "h6_custom": "Custom Sources (AI can add them for you)",
-@@ -1809,6 +2514,66 @@
+@@ -1809,6 +2483,66 @@
        "client_title": "About to update OpenAver on this computer",
        "client_case_a_body": "This updates OpenAver on this computer, not the server. After you confirm, a terminal opens on this computer to run the installation. Please close OpenAver first, and reopen it yourself once the installation finishes.",
        "client_case_b_body": "OpenAver on this computer is not installed in the default location.\nThe installer will first install the new version to the default directory; you do not need to close the current OpenAver during installation.\n\nWhen the installation finishes, do the following in order:\n1. Close OpenAver\n2. Delete the python folder in the old installation directory\n3. Copy all files of the new version over your original installation location on this computer\n\nNo reinstall or reconfiguration is needed; just overwrite the files and use it."
@@ -4664,7 +4645,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2581,18 @@
+@@ -1816,20 +2550,18 @@
      "skip": "Skip",
      "next": "Next →",
      "done": "Done 🎉",
@@ -4697,7 +4678,7 @@
    },
    "updater": {
      "page_title": "Updater",
-@@ -1845,6 +2608,12 @@
+@@ -1845,6 +2577,12 @@
      "unit": "videos",
      "all_years": "All Years",
      "clear_year": "Clear Year",
@@ -4710,7 +4691,7 @@
      "row": {
        "years": "Year",
        "makers": "Makers",
-@@ -1860,16 +2629,24 @@
+@@ -1860,16 +2598,24 @@
        "actress_top_rest": "Ranks {from}–{to}"
      },
      "donut": {
@@ -4738,7 +4719,7 @@
      },
      "age": {
        "median": "Median {age}"
-@@ -1878,11 +2655,15 @@
+@@ -1878,11 +2624,15 @@
        "age_label": "{age}y",
        "tooltip_main": "{label} · {total} videos in your collection, {count} from {maker}",
        "tooltip_dot": "{label} · {total} videos in your collection",
@@ -4756,7 +4737,7 @@
      },
      "costar": {
        "count_label": "{n} videos"
-@@ -1892,7 +2673,17 @@
+@@ -1892,7 +2642,17 @@
      "all_maker": "All studios",
      "clear_actress": "Clear actress",
      "clear_maker": "Clear studio",
@@ -4775,7 +4756,7 @@
    },
    "connect": {
      "nobridge": "Please open this in the desktop version",
-@@ -1957,7 +2748,7 @@
+@@ -1957,7 +2717,7 @@
        "intro": "The left column is the folder on the server; in the right column enter the path as seen from this computer. You can leave it empty and fill it in later.",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -4784,7 +4765,7 @@
        "readonly": "Read-only",
        "test_btn": "Test",
        "found": "Found",
-@@ -1968,7 +2759,7 @@
+@@ -1968,7 +2728,7 @@
        "loading": "Loading the server's scan sources...",
        "load_failed": "Could not read the server's scan sources",
        "reload_btn": "Reload",
@@ -4793,7 +4774,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2767,458 @@
+@@ -1976,5 +2736,451 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -4854,12 +4835,6 @@
 +      "jellyfin_fanart_failed": "{number}: fanart copy failed",
 +      "jellyfin_poster_ok": "✓ {number} poster + fanart",
 +      "jellyfin_poster_failed": "{number}: poster crop failed",
-+      "tag_preview": "Previewing tags for {number}",
-+      "tag_update": "Updating tags for {number}",
-+      "tag_updated": "{number}: updated {count} tags",
-+      "tag_updated_db_only": "{number}: updated {count} tags (database only; NFO not found)",
-+      "tag_updated_unchanged": "{number}: updated {count} tags (database values unchanged)",
-+      "tag_source_failed": "Failed to change the tag source",
 +      "tag_source_cf_required": "Complete {source} verification in the window; the task will continue automatically",
 +      "tag_source_cf_ready": "{source} verification is complete; continuing with tag lookup",
 +      "tag_source_cf_timeout": "{source} verification timed out. Try again.",
@@ -4869,31 +4844,19 @@
 +      "source_temporarily_unavailable": "{source} is temporarily unavailable (HTTP 503). Try again later.",
 +      "source_verification_closed": "The {source} verification window was closed. You can start verification again.",
 +      "tag_source_cf_rejected": "{source} still returned a verification page after verification. Try again.",
-+      "tag_source_no_result": "{number}: the selected source returned no results",
 +      "tag_source_no_tags": "{number}: the selected source has no tags; existing tags kept",
-+      "tag_source_changed": "{number}: tags changed; {added} added, {removed} removed",
-+      "tag_source_unchanged": "{number}: tags unchanged",
 +      "tag_source_nfo_failed": "{number}: failed to write tags to NFO",
 +      "tag_source_db_failed": "{number}: failed to update tags in the database",
-+      "tag_source_fetch_failed": "{number}: failed to fetch from source ({error})",
 +      "db_missing": "Database not found; generate the list first",
-+      "tag_source_none": "No videos have tags to update",
 +      "no_video_data": "No video data",
 +      "readonly_videos_skipped": "Skipped {count} read-only source videos (source folders are not written)",
 +      "nfo_no_retry": "No NFO files need retrying",
 +      "nfo_rows_synced": "Synced database data for {count} videos",
-+      "tag_preview_cancelled": "Tag preview cancelled",
-+      "tag_update_cancelled": "Tag update cancelled",
-+      "tag_preview_done": "Tag preview complete: {changed} changed, {unchanged} unchanged, {failed} failed, {skipped} skipped",
-+      "tag_update_done": "Tag-source update complete: {success} succeeded, {failed} failed, {skipped} skipped, {no_nfo} without NFO",
 +      "config_switching": "Settings are being switched. Generate the list again in a moment.",
 +      "stats_failed": "Failed to retrieve statistics",
 +      "cache_clear_failed": "Failed to clear the cache",
 +      "update_check_failed": "Failed to check for updates",
 +      "missing_check_failed": "Failed to check maintenance gaps",
-+      "batch_action_tag": "batch tag replacement",
-+      "tag_custom_unavailable": "This custom source is unavailable or does not provide tags. Check its verification and settings.",
-+      "tag_metatube_unavailable": "This MetaTube source is unavailable. Check the connection and refresh the source list.",
 +      "batch_action_rename": "rename by source",
 +      "batch_custom_unsupported": "Custom sources do not support {action}; use single-item rescrape instead",
 +      "batch_unknown_source": "Unknown source",
@@ -4927,9 +4890,9 @@
 +      "japanese_no_backfill": "The UI language is Japanese; title backfill is not needed",
 +      "none": "No titles need translation",
 +      "config_invalid": "Translation settings are invalid; check Settings",
-+      "start": "Titles to translate: {total} (concurrency {concurrency})",
-+      "status": "Translating titles in parallel ({concurrency} workers)...",
-+      "status_count": "Translating titles ({current}/{total}, {concurrency} workers)...",
++      "start": "Titles to translate: {total}",
++      "status": "Translating titles...",
++      "status_count": "Translating titles ({current}/{total})...",
 +      "translation_failed": "Title translation failed",
 +      "translation_refused": "The model refused to translate this title (content or safety limit)",
 +      "translation_invalid": "The model returned an invalid translation",
@@ -4940,6 +4903,7 @@
 +      "done": "Title backfill complete: {success} succeeded, {failed} failed",
 +      "unexpected_error": "Title backfill failed; check the log",
 +      "error_not_found": "Video not found",
++      "error_source_changed": "The text changed during translation. Your changes were kept.",
 +      "error_title_empty": "Title cannot be empty",
 +      "error_no_nfo": "NFO not found",
 +      "error_nfo_ambiguous": "Multiple NFO files found in the output folder",
@@ -4951,9 +4915,9 @@
 +    },
 +    "samples": {
 +      "none": "No videos are missing sample images",
-+      "start": "Starting sample-image backfill: {total} videos ({concurrency} workers)",
-+      "status": "Backfilling sample images in parallel ({concurrency} workers)...",
-+      "status_count": "Backfilling sample images ({current}/{total}, {concurrency} workers)...",
++      "start": "Starting sample-image backfill: {total} videos",
++      "status": "Backfilling sample images...",
++      "status_count": "Backfilling sample images ({current}/{total})...",
 +      "missing_number": "Could not detect the video number; skipped",
 +      "internal_error": "Sample-image backfill failed",
 +      "result_log": "[{current}/{total}] {number}: downloaded {downloaded}, existing {existing}, total {total_images}",
@@ -4973,9 +4937,9 @@
 +    },
 +    "plots": {
 +      "none": "No videos are missing a synopsis",
-+      "start": "Searching and saving synopses: {total} videos ({concurrency} concurrent)",
-+      "status": "Searching and saving original synopses ({concurrency} concurrent)…",
-+      "status_count": "Searching and saving synopses ({current}/{total}, {concurrency} concurrent)…",
++      "start": "Searching and saving synopses: {total} videos",
++      "status": "Searching and saving original synopses…",
++      "status_count": "Searching and saving synopses ({current}/{total})…",
 +      "missing_number": "Could not detect the video number; skipped",
 +      "already_filled": "The synopsis was filled by another task; skipped",
 +      "log": "[{current}/{total}] {number}: {preview}",
@@ -5212,6 +5176,16 @@
 +    },
 +    "translate": {
 +      "disabled": "Translation is not enabled",
++      "refused": "The model declined to translate. The original was kept.",
++      "wrong_language": "The reply was in the wrong language. The original was kept.",
++      "source_echo": "The model repeated the source text. No translation was saved.",
++      "incomplete": "The translation appears incomplete. The original was kept.",
++      "number_mismatch": "Numbers, episode or catalogue ID changed. No translation was saved.",
++      "invalid": "The reply was not a usable translation. The original was kept.",
++      "timeout": "Translation timed out. Try again later.",
++      "connection_failed": "Could not connect to the translation service. Check the network and service URL.",
++      "rate_limited": "The translation service is rate limiting requests. Try again later.",
++      "forbidden": "Access denied by the translation service. Check your permissions.",
 +      "empty_result": "The translation result is empty",
 +      "truncated": "The translation was cut short. Please try again.",
 +      "config_invalid": "Translation settings are invalid. Check the API key configuration.",
@@ -5223,9 +5197,9 @@
 +    },
 +    "plot_translation": {
 +      "none": "No synopses from this batch need translation",
-+      "start": "Translating this batch: {total} videos ({concurrency} concurrent)",
-+      "status": "Translating synopses from this search ({concurrency} concurrent)…",
-+      "status_count": "Translating synopses ({current}/{total}, {concurrency} concurrent)…",
++      "start": "Translating this batch: {total} videos",
++      "status": "Translating synopses from this search…",
++      "status_count": "Translating synopses ({current}/{total})…",
 +      "missing_number": "Could not detect the video number; skipped",
 +      "already_filled": "The synopsis was filled by another task; skipped",
 +      "log": "[{current}/{total}] {number}: {preview}",
@@ -5973,7 +5947,7 @@
        "nfo_update_error": "NFO 補完に失敗しました。ログを確認してください",
        "jellyfin_update_error": "Jellyfin 画像補完に失敗しました。ログを確認してください",
        "config_saved": "設定を保存しました",
-@@ -823,12 +1234,15 @@
+@@ -823,10 +1234,11 @@
        "partial_count": "{count} 件のソースが部分的に読み取り失敗",
        "no_output_count": "{count} 件が出力フォルダ未設定",
        "done_with_warnings": "{count} 本完了、ただし {parts}。詳細はログを参照",
@@ -5986,12 +5960,8 @@
 +      "nfo_update_done": "補完が完了しました。「ライブラリを更新」を押して反映してください",
        "no_jellyfin_update_needed": "補完が必要な動画はありません",
        "jellyfin_update_done": "補完が完了しました！",
-+      "tag_source_update_done": "タグ取得元の更新が完了しました。Showcase を再読み込みしてください",
-+      "tag_source_update_error": "タグ取得元の更新に失敗しました。ログを確認してください",
        "path_copied": "コピーしました: {path}",
-       "browse_dir_fallback": "ブラウザではドロップしたファイルのパスを直接読み取れないため、フォルダ選択画面を開きました"
-     },
-@@ -851,9 +1265,9 @@
+@@ -851,9 +1263,9 @@
        "readonly_label": "読み取り専用",
        "output_path_label": "出力先",
        "output_path_placeholder": "このマシンで書き込める出力フォルダー（Emby／Jellyfin／Kodi のスキャン用、NAS でも可）...",
@@ -6003,7 +5973,7 @@
        "cross_machine_hint": "（上の「出力先」フォルダーとは無関係）strm ファイルには、このマシンから見た読み取り専用ソースの動画パスが書き込まれます。再生する Emby／Jellyfin／Kodi が別のマシンにあり、見えるパスが異なる場合は、設定ページでパス置換ルールを設定してください。",
        "cross_machine_settings_link": "パス置換を設定"
      },
-@@ -868,20 +1282,85 @@
+@@ -868,20 +1280,56 @@
        "clear_display_title": "画面をクリア（リロード後に復元）",
        "clear_all_title": "すべてクリア（履歴含む）"
      },
@@ -6037,37 +6007,8 @@
        "nfo_prefix": "NFO項目不完全:",
        "nfo_suffix": "本",
        "nfo_update_title": "NFO項目を補完",
-+      "tag_source_label": "タグ取得元を一括変更",
-+      "tag_source_hint": "1つの取得元を選び、通常タグとジャンルだけを置換します。タイトル、カバー、あらすじ、ユーザータグは保持します",
-+      "tag_source_cf_hint": "Jable の初回実行時は Cloudflare 認証が開き、完了後は自動的に続行します",
-+      "tag_source_auto": "自動（取得元の順序）",
-+      "tag_source_preview_btn": "プレビューのみ",
-+      "tag_source_update_btn": "一括変更",
-+      "tag_source_previewing": "タグ差分をプレビュー中...",
-+      "tag_source_retry_previewing": "失敗項目を再プレビュー中...",
-+      "tag_source_preview_done": "タグ差分のプレビューが完了しました",
-+      "tag_source_updating": "タグを更新中...",
-+      "tag_source_preparing": "タグ更新を準備中...",
-+      "tag_source_done": "タグ取得元の更新が完了しました",
-+      "tag_source_confirm_title": "タグ取得元の一括変更を確認",
-+      "tag_source_confirm_body": "「{source}」から {count} 本の動画タグを再取得します。",
-+      "tag_source_confirm_note": "NFO とデータベース内の通常タグだけを置換します。タイトル、カバー、あらすじ、ユーザータグは変更しません。",
-+      "tag_source_confirm_source_label": "タグ取得元",
-+      "tag_source_confirm_count_label": "対象範囲",
-+      "tag_source_confirm_count_value": "{count} 本の動画",
-+      "tag_source_confirm_cancel": "キャンセル",
-+      "tag_source_confirm_ok": "変更する",
-+      "tag_source_preview_title": "タグ差分プレビュー",
-+      "tag_source_preview_body": "「{source}」と {count} 本の動画タグを比較しました。プレビュー中はデータベースや NFO に書き込んでいません。",
-+      "tag_source_preview_changed_label": "タグ変更",
-+      "tag_source_preview_changed_value": "{count} 本",
-+      "tag_source_selected_label": "今回の更新対象",
-+      "tag_source_preview_added": "追加：{tags}",
-+      "tag_source_preview_removed": "削除：{tags}",
-+      "tag_source_preview_more": "ほかに {count} 本の変更があります",
-+      "tag_source_preview_no_changes": "選択した取得元によるタグ変更はありません",
-+      "tag_source_preview_failures": "{count} 本のプレビューに失敗しました。残りを実行し、後で失敗項目だけ再試行できます。",
-+      "tag_source_preview_close": "閉じる",
++      "nfo_confirm_count_value": "{count} 本の動画",
++      "nfo_confirm_cancel": "キャンセル",
 +      "selection_all": "すべて選択",
 +      "selection_clear": "選択を解除",
 +      "selection_count": "{selected}/{total} 件選択",
@@ -6091,7 +6032,7 @@
        "nfo_idle": "項目補完",
        "nfo_loading": "補完中...",
        "jellyfin_help_line1": "Jellyfin / Emby などのメディアサーバーには追加のカバー形式が必要です：",
-@@ -928,7 +1407,41 @@
+@@ -928,7 +1376,41 @@
        "missing_enrich_confirm_body_suffix": " 分です。続行しますか？",
        "missing_enrich_confirm_cancel": "キャンセル",
        "missing_enrich_confirm_confirm": "補完を確認",
@@ -6122,7 +6063,7 @@
 +      "plot_backfill_drilldown_note": "既存 NFO のあらすじが空の動画だけを対象にします。NFO がない動画は「NFO 不足」の補完対象です。",
 +      "plot_backfill_idle": "不足あらすじを検索",
 +      "plot_backfill_loading": "不足あらすじを検索",
-+      "plot_backfill_preparing": "あらすじ原文を検索・保存中（並列 {concurrency} 件）…",
++      "plot_backfill_preparing": "あらすじ原文を検索・保存中…",
 +      "plot_backfill_disabled": "翻訳が無効です",
 +      "plot_backfill_hint": "空の NFO あらすじのみ検索・保存し、完了後に翻訳するか確認します。",
 +      "plot_backfill_toast_success": "あらすじ検索完了：保存 {success}、失敗 {failed}、スキップ {skipped}",
@@ -6134,7 +6075,7 @@
        "status_preparing": "準備中...",
        "status_done_count": "完了！{count} 本の動画",
        "status_done": "完了",
-@@ -1019,7 +1532,7 @@
+@@ -1019,7 +1501,7 @@
      },
      "dirty_modal": {
        "title": "未保存の変更",
@@ -6143,7 +6084,7 @@
        "cancel": "キャンセル",
        "discard": "変更を破棄",
        "save": "保存して終了"
-@@ -1041,10 +1554,34 @@
+@@ -1041,10 +1523,34 @@
        "confirm": "削除する"
      },
      "leave_warning": {
@@ -6179,7 +6120,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1609,21 @@
+@@ -1072,16 +1578,21 @@
      "update_available": "OpenAver の新しいバージョンがあります",
      "auto_organize_summary": "定期整理",
      "auto_organize_aborted": "定期整理を中止しました",
@@ -6205,7 +6146,7 @@
    },
    "similar_mode": {
      "button_aria_label": "類似動画を探索",
-@@ -1092,14 +1634,22 @@
+@@ -1092,14 +1603,22 @@
      "page_title": "動画ブラウズ",
      "state": {
        "loading": "動画リストを読み込み中...",
@@ -6231,7 +6172,7 @@
      },
      "rescrape": {
        "modal_title": "高度な再スクレイプ",
-@@ -1197,6 +1747,7 @@
+@@ -1197,6 +1716,7 @@
        "mdate": "更新日時",
        "random": "ランダム",
        "actress": {
@@ -6239,7 +6180,7 @@
          "video_count": "作品数",
          "name": "名前",
          "added_at": "追加日時",
-@@ -1246,7 +1797,13 @@
+@@ -1246,7 +1766,13 @@
        "source_unreachable_list": "アクセスできません：{list}",
        "source_unreachable_count": "{n} 件の場所にアクセスできません",
        "source_no_permission_list": "読み取り権限がありません：{list}",
@@ -6254,7 +6195,7 @@
      },
      "nav": {
        "prev_page": "前のページ",
-@@ -1291,6 +1848,7 @@
+@@ -1291,6 +1817,7 @@
        "tag_nfo_write_blocked": "タグは保存されましたが、NFO への書き込み権限がありません",
        "translate_tooltip": "タイトルを翻訳",
        "translate_done": "タイトルを翻訳しました",
@@ -6262,7 +6203,7 @@
        "translate_undo": "元に戻す",
        "translate_skipped": "翻訳が必要な内容はありません",
        "translate_undone": "タイトルを元に戻しました",
-@@ -1298,7 +1856,7 @@
+@@ -1298,7 +1825,7 @@
        "translate_no_nfo": "この作品にはまだ NFO がありません。先に補完してから翻訳してください",
        "user_tags_label": "カスタムタグ",
        "alias_label": "別名",
@@ -6271,7 +6212,7 @@
        "mask_toggle": "カバーの切り抜きプレビュー",
        "mask_detect_failed": "焦点の検出に失敗しました。しばらくしてからもう一度お試しください。",
        "mask_focal_too_slow_auto_disabled": "このカバーの顔検出に5秒以上かかったため、自動フォーカスを先にオフにしました。位置を調整したい場合は直接ドラッグしてください。いつでも設定から再度オンにできます。",
-@@ -1307,9 +1865,58 @@
+@@ -1307,9 +1834,58 @@
        "mask_save_failed": "切り抜き設定の保存に失敗しました。しばらくしてからもう一度お試しください。",
        "mask_cover_changed": "カバーが変更されました。切り抜きツールを開き直してもう一度お試しください。",
        "cover_unavailable": "このカバー画像を読み込めません。ファイルの場所にアクセスできないか、カバー画像自体が失われている可能性があります",
@@ -6332,7 +6273,7 @@
      },
      "pick": {
        "add_aria": "★を付ける",
-@@ -1410,10 +2017,107 @@
+@@ -1410,10 +1986,107 @@
        "fetching": "取得中...",
        "success": "サンプル画像を取得しました",
        "fetch_failed": "画像の取得に失敗しました。後でもう一度お試しください",
@@ -6409,8 +6350,8 @@
 +      "task_scan_desc": "動画を追加したら「ライブラリ管理」に戻ってライブラリを更新します。",
 +      "task_meta_title": "メタデータを再取得",
 +      "task_meta_desc": "動画の詳細またはメニューから高度な再取得を選び、ソースを指定できます。",
-+      "task_tag_title": "タグソースを一括変更",
-+      "task_tag_desc": "「ライブラリ管理」の一括メンテナンスでプレビューしてから実行します。",
++      "task_tag_title": "不足しているタグを補完",
++      "task_tag_desc": "メタデータの補完でタグの取得元を選びます。NFO にあるタグは保持されます。置き換えるには、動画の詳細画面でメタデータを再取得してください。",
 +      "task_samples_title": "サンプル画像を取得",
 +      "task_samples_desc": "詳細メニューから実行します。ソースにサンプルがない場合も明確に表示されます。",
 +      "task_translate_title": "タイトルを翻訳",
@@ -6440,7 +6381,7 @@
      "hero": {
        "copy_curl": "コマンドをコピー",
        "page_title": "使い方",
-@@ -1434,7 +2138,8 @@
+@@ -1434,7 +2107,8 @@
        "this_computer_unavailable": "このPCの更新情報を一時的に読み取れません。ヘルプページを開き直してもう一度お試しください",
        "client_up_to_date": "このPCの OpenAver は最新です",
        "client_update_available_prefix": "このPCに新バージョン",
@@ -6450,7 +6391,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2152,7 @@
+@@ -1447,7 +2121,7 @@
        "title": "初めてですか？3ステップで始めましょう",
        "subtitle": "フォルダ追加からメタデータ補完まで、3ステップで始める",
        "step1_title": "ライブラリフォルダを追加",
@@ -6459,7 +6400,7 @@
        "step2_title": "ページを生成",
        "step2_desc": "ワンクリックでスキャンして閲覧可能なコレクションページを作成",
        "step3_title": "NFO 補完",
-@@ -1464,7 +2169,7 @@
+@@ -1464,7 +2138,7 @@
      "tag_alias": {
        "title": "Tag エイリアス管理",
        "intro": "中日英の同義語を一元管理することで、検索ボックス・chip フィルター・あいまい探索がすべて同じ言語で動きます。",
@@ -6468,7 +6409,7 @@
        "scanner_chipwall": "chip ウォールにすべての Tag エイリアスグループが表示されます。「+」をクリックして alias を追加。プライマリ名はピンク、エイリアスはグレーで表示されます。",
        "scanner_ai_hint": "「?」をクリックすると AI 提案パネルが開きます。tag の要件を AI に説明すると、提案エイリアスグループをそのままインポートできます。",
        "h6_showcase": "Showcase で自動展開",
-@@ -1501,16 +2206,16 @@
+@@ -1501,16 +2175,16 @@
      "batch": {
        "title": "バッチファイル検索",
        "h6_add": "複数ファイルの追加",
@@ -6489,7 +6430,7 @@
        "fav_auto": "自動的に最初の 20 ファイルの検索を開始",
        "fav_nfo_skip": "同名の .nfo が存在する場合は整理済みとみなし、scraper を再実行しません",
        "pause_pause": "バッチ検索中に「一時停止」ボタンをクリック",
-@@ -1563,17 +2268,17 @@
+@@ -1563,17 +2237,17 @@
        "h6_manage": "お気に入り管理",
        "manage_add": "検索ページまたはショーケースページからお気に入りに追加。プロフィール写真は自動でローカルに保存",
        "manage_library": "検索バー横の <strong>+</strong> で「ライブラリから女優を追加」一覧を開けます。ライブラリ内の女優が作品数の多い順に並び、別名は同一人物としてまとめられます。行のハートをタップすればお気に入りに追加されます",
@@ -6511,7 +6452,7 @@
        "feat_nfo": "NFO ファイルを自動で読み込みメタデータを表示",
        "feat_nfo_fill": "「NFO 補完」に対応：欠損した NFO ファイルを自動検索",
        "feat_terminal": "内蔵 Mini Terminal でリアルタイム処理進捗を表示",
-@@ -1587,7 +2292,7 @@
+@@ -1587,7 +2261,7 @@
        "jellyfin_canonical": "メディアマネージャーモードを選ぶと<strong>同名のカバー画像は生成されなくなります</strong>——そのファイルは Jellyfin／Emby が優先的に読み込むため、ポスターウォールに横長画像が並ぶ原因になります。既存の作品はカバーの場所をそのまま維持します（手動で調整したフォーカス位置を消さないため）。修正したい場合は該当作品の同名カバーを削除してから再生成してください。",
        "jellyfin_showcase": "スキャン完了後、<code>/showcase</code> ページで生成結果を閲覧可能",
        "h6_strm_deploy": "読み取り専用ソース + Emby／Jellyfin／Kodi に作品をスキャンさせる（マシンをまたぐ配置）",
@@ -6520,7 +6461,7 @@
        "strm_deploy_step2": "「出力先」に<strong>このマシンで書き込める</strong>フォルダー（このマシンにマウントした NAS の書き込み可能な共有でも可）を指定します——生成される <code>.strm</code>＋NFO＋表紙がここに置かれ、それを Emby／Jellyfin／Kodi に指定してライブラリを作らせます。この出力フォルダーは読み取り専用ソースそのものではありません。",
        "strm_deploy_step4": "その後マッピングルールを変更すると、既存の <code>.strm</code> が一括で自動的に書き換えられ、ライブラリ全体を作り直す必要はありません。",
        "h6_multiversion": "同一作品の複数版（流出 / 4K / 字幕）を Emby/Jellyfin で結合するには？",
-@@ -1601,7 +2306,7 @@
+@@ -1601,7 +2275,7 @@
        "h6_modes": "表示モード",
        "h6_sort": "ソートと検索",
        "h6_other": "その他の機能",
@@ -6529,7 +6470,7 @@
        "mode_grid": "<strong>カバー全体</strong>：ジャケット全体を並べるカバーウォール。クリックで Lightbox を開きます（既定）",
        "mode_poster": "<strong>縦型ポスター</strong>：ジャケットの右半分（表面）だけを表示。カードが細くなり 1 行に多く並びます。スマホ／狭いウィンドウでは常にこのレイアウトです",
        "mode_list": "<strong>リストモード</strong>：コンパクトなリスト、素早い閲覧に最適",
-@@ -1632,7 +2337,7 @@
+@@ -1632,7 +2306,7 @@
        "beta_compilation": "tag が多いほど（シリーズ / メーカー / cast）精度が上がる；tag が少ない動画は先に NFO を補完することを推奨",
        "h6_manage": "使用ヒント",
        "manage_enable": "設定不要、すぐ使える",
@@ -6538,7 +6479,7 @@
      },
      "shortcuts": {
        "title": "キーボードショートカット",
-@@ -1688,11 +2393,11 @@
+@@ -1688,11 +2362,11 @@
        "proxy_scope_excludes": "プロキシを経由しないのは、metatube（経由して取得する画像を含む）、AI翻訳、アップデート確認です",
        "proxy_scope_verifier": "JavLibrary／FC2-javten は認証ウィンドウが必要です。Windows デスクトップ版で「すべてのソース」を選び、欄にアドレスがある場合、ウィンドウもこのプロキシを経由します（プロキシを変更した場合は OpenAver の再起動が必要で、設定ページに案内が表示されます。ID・パスワード付きの socks5 プロキシは認証ウィンドウでは使えません）。macOS デスクトップ版は macOS のシステムプロキシに従います。NAS／Docker 版には認証ウィンドウがありません",
        "probe_where": "設定ページの「スキャンソース」カード右上の「接続テスト」は、画面上の現在のプロキシアドレスと適用範囲を使って、オンになっているソースをまとめてテストします。先に保存する必要はなく、オフのソースはテストされません",
@@ -6555,7 +6496,7 @@
        "probe_skipped_mac": "未テストになるのは、JavLibrary、FC2-javten（macOS 版はシステムプロキシに従う）と metatube（自前のため、このプロキシを経由しない）です。JavDB は App のデータチャネルのみテストし、Web のフォールバックはテストしません",
        "probe_skipped_windows": "未テストになるのは、metatube（自前のため、このプロキシを経由しない）です。JavDB は App のデータチャネルのみテストし、Web のフォールバックはテストしません",
        "h6_custom": "カスタムソース（AI が自分で追加できます）",
-@@ -1809,6 +2514,66 @@
+@@ -1809,6 +2483,66 @@
        "client_title": "このPCの OpenAver を更新します",
        "client_case_a_body": "更新するのはこのPCの OpenAver で、サーバーではありません。確認を押すとこのPCでターミナルが開いてインストールが実行されます。先に OpenAver を閉じ、インストール完了後に手動で開き直してください。",
        "client_case_b_body": "このPCの OpenAver は既定の場所にインストールされていません。\nインストーラーはまず新バージョンを既定のディレクトリにインストールします。インストール中に現在の OpenAver を閉じる必要はありません。\n\nインストール完了後、次の順に操作してください：\n1. OpenAver を閉じる\n2. 旧インストールディレクトリの python フォルダを削除する\n3. 新バージョンのすべてのファイルを、このPCの元のインストール場所にコピーして上書きする\n\n再インストールや再設定は不要で、ファイルを上書きするだけで使えます。"
@@ -6622,7 +6563,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2581,18 @@
+@@ -1816,20 +2550,18 @@
      "skip": "スキップ",
      "next": "次へ →",
      "done": "完了 🎉",
@@ -6655,7 +6596,7 @@
    },
    "updater": {
      "page_title": "アップデーター",
-@@ -1845,6 +2608,12 @@
+@@ -1845,6 +2577,12 @@
      "unit": "本",
      "all_years": "すべての年",
      "clear_year": "年をクリア",
@@ -6668,7 +6609,7 @@
      "row": {
        "years": "年別",
        "makers": "メーカー",
-@@ -1860,16 +2629,24 @@
+@@ -1860,16 +2598,24 @@
        "actress_top_rest": "{from}–{to} 位"
      },
      "donut": {
@@ -6696,7 +6637,7 @@
      },
      "age": {
        "median": "中央値 {age}"
-@@ -1878,11 +2655,15 @@
+@@ -1878,11 +2624,15 @@
        "age_label": "{age}歳",
        "tooltip_main": "{label} ・ コレクション {total} 本、うち {maker} {count} 本",
        "tooltip_dot": "{label} ・ コレクション {total} 本",
@@ -6714,7 +6655,7 @@
      },
      "costar": {
        "count_label": "{n} 本"
-@@ -1892,7 +2673,17 @@
+@@ -1892,7 +2642,17 @@
      "all_maker": "すべてのメーカー",
      "clear_actress": "女優をクリア",
      "clear_maker": "メーカーをクリア",
@@ -6733,7 +6674,7 @@
    },
    "connect": {
      "nobridge": "デスクトップ版で開いてください",
-@@ -1957,7 +2748,7 @@
+@@ -1957,7 +2717,7 @@
        "intro": "左の欄はサーバー上のフォルダ、右の欄はこのPCから見えるパスです。後で入力することもできるので、空欄のままでも構いません。",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -6742,7 +6683,7 @@
        "readonly": "読み取り専用",
        "test_btn": "テスト",
        "found": "見つかりました",
-@@ -1968,7 +2759,7 @@
+@@ -1968,7 +2728,7 @@
        "loading": "サーバーのスキャンソースを読み込み中…",
        "load_failed": "サーバーのスキャンソースを読み込めません",
        "reload_btn": "再読み込み",
@@ -6751,7 +6692,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2767,458 @@
+@@ -1976,5 +2736,451 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -6812,12 +6753,6 @@
 +      "jellyfin_fanart_failed": "{number}：fanart のコピーに失敗しました",
 +      "jellyfin_poster_ok": "✓ {number} poster + fanart",
 +      "jellyfin_poster_failed": "{number}：poster の切り抜きに失敗しました",
-+      "tag_preview": "{number} のタグをプレビュー中",
-+      "tag_update": "{number} のタグを更新中",
-+      "tag_updated": "{number}：{count} 個のタグを更新しました",
-+      "tag_updated_db_only": "{number}：{count} 個のタグを更新しました（データベースのみ、NFO なし）",
-+      "tag_updated_unchanged": "{number}：{count} 個のタグを更新しました（データベース値は変更なし）",
-+      "tag_source_failed": "タグソースの一括変更に失敗しました",
 +      "tag_source_cf_required": "表示されたウィンドウで {source} の認証を完了してください。完了後は自動的に続行します",
 +      "tag_source_cf_ready": "{source} の認証が完了しました。タグ取得を続行します",
 +      "tag_source_cf_timeout": "{source} の認証がタイムアウトしました。もう一度お試しください",
@@ -6827,31 +6762,19 @@
 +      "source_temporarily_unavailable": "{source} は一時的に利用できません（HTTP 503）。後でもう一度お試しください。",
 +      "source_verification_closed": "{source} の認証画面を閉じました。再度認証できます。",
 +      "tag_source_cf_rejected": "{source} の認証後も確認ページが返されました。もう一度お試しください",
-+      "tag_source_no_result": "{number}：選択したソースに結果がありません",
 +      "tag_source_no_tags": "{number}：選択したソースにタグがないため、元のタグを保持しました",
-+      "tag_source_changed": "{number}：タグが変更されました（追加 {added}、削除 {removed}）",
-+      "tag_source_unchanged": "{number}：タグは変更されていません",
 +      "tag_source_nfo_failed": "{number}：NFO へのタグ書き込みに失敗しました",
 +      "tag_source_db_failed": "{number}：データベースのタグ更新に失敗しました",
-+      "tag_source_fetch_failed": "{number}：ソースの取得に失敗しました（{error}）",
 +      "db_missing": "データベースがありません。先にリストを生成してください",
-+      "tag_source_none": "更新できるタグを持つ動画がありません",
 +      "no_video_data": "動画データがありません",
 +      "readonly_videos_skipped": "読み取り専用ソースの動画を {count} 本スキップしました（ソースフォルダーには書き込みません）",
 +      "nfo_no_retry": "再試行が必要な NFO はありません",
 +      "nfo_rows_synced": "{count} 本のデータベース情報を同期しました",
-+      "tag_preview_cancelled": "タグプレビューをキャンセルしました",
-+      "tag_update_cancelled": "タグ更新をキャンセルしました",
-+      "tag_preview_done": "タグプレビュー完了：変更 {changed}、変更なし {unchanged}、失敗 {failed}、スキップ {skipped}",
-+      "tag_update_done": "タグソース更新完了：成功 {success}、失敗 {failed}、スキップ {skipped}、NFO なし {no_nfo}",
 +      "config_switching": "設定を切り替え中です。後でもう一度リストを生成してください。",
 +      "stats_failed": "統計情報の取得に失敗しました",
 +      "cache_clear_failed": "キャッシュのクリアに失敗しました",
 +      "update_check_failed": "更新数を確認できませんでした",
 +      "missing_check_failed": "メンテナンスの不足を確認できませんでした",
-+      "batch_action_tag": "タグの一括変更",
-+      "tag_custom_unavailable": "このカスタムソースは利用できないかタグに対応していません。設定と検証状況を確認してください。",
-+      "tag_metatube_unavailable": "この MetaTube ソースは利用できません。接続を確認し一覧を更新してください。",
 +      "batch_action_rename": "ソース名で統一",
 +      "batch_custom_unsupported": "カスタムソースは{action}に対応していません。単体の再スクレイプを使用してください",
 +      "batch_unknown_source": "不明なソースです",
@@ -6885,9 +6808,9 @@
 +      "japanese_no_backfill": "表示言語が日本語のため、タイトルの補完翻訳は不要です",
 +      "none": "翻訳が必要なタイトルはありません",
 +      "config_invalid": "翻訳設定が無効です。設定を確認してください",
-+      "start": "翻訳対象タイトル：{total} 本（並列 {concurrency}）",
-+      "status": "タイトルを並列翻訳しています（{concurrency} 並列）...",
-+      "status_count": "タイトルを翻訳中（{current}/{total}、{concurrency} 並列）...",
++      "start": "翻訳対象タイトル：{total} 本",
++      "status": "タイトルを翻訳しています...",
++      "status_count": "タイトルを翻訳中（{current}/{total}）...",
 +      "translation_failed": "タイトル翻訳に失敗しました",
 +      "translation_refused": "モデルがこのタイトルの翻訳を拒否しました（内容または安全上の制限）",
 +      "translation_invalid": "モデルから無効な翻訳結果が返されました",
@@ -6898,6 +6821,7 @@
 +      "done": "タイトル補完完了：成功 {success}、失敗 {failed}",
 +      "unexpected_error": "タイトル補完に失敗しました。ログを確認してください",
 +      "error_not_found": "動画が見つかりません",
++      "error_source_changed": "翻訳中に原文が変更されたため、新しい内容を保持しました。",
 +      "error_title_empty": "タイトルを空にはできません",
 +      "error_no_nfo": "NFO が見つかりません",
 +      "error_nfo_ambiguous": "出力フォルダーに複数の NFO があり、対象を特定できません",
@@ -6909,9 +6833,9 @@
 +    },
 +    "samples": {
 +      "none": "サンプル画像が不足している動画はありません",
-+      "start": "サンプル画像の補完を開始：{total} 本（{concurrency} 並列）",
-+      "status": "サンプル画像を並列補完しています（{concurrency} 並列）...",
-+      "status_count": "サンプル画像を補完中（{current}/{total}、{concurrency} 並列）...",
++      "start": "サンプル画像の補完を開始：{total} 本",
++      "status": "サンプル画像を補完しています...",
++      "status_count": "サンプル画像を補完中（{current}/{total}）...",
 +      "missing_number": "品番を判別できないためスキップしました",
 +      "internal_error": "サンプル画像の補完処理に失敗しました",
 +      "result_log": "[{current}/{total}] {number}：ダウンロード {downloaded}、既存 {existing}、合計 {total_images}",
@@ -6931,9 +6855,9 @@
 +    },
 +    "plots": {
 +      "none": "あらすじが未登録の動画はありません",
-+      "start": "あらすじを検索・保存開始：{total} 本（並列 {concurrency} 件）",
-+      "status": "あらすじ原文を検索・保存中（並列 {concurrency} 件）…",
-+      "status_count": "あらすじを検索・保存中（{current}/{total}、並列 {concurrency} 件）…",
++      "start": "あらすじを検索・保存開始：{total} 本",
++      "status": "あらすじ原文を検索・保存中…",
++      "status_count": "あらすじを検索・保存中（{current}/{total}）…",
 +      "missing_number": "品番を判別できないためスキップしました",
 +      "already_filled": "別の処理であらすじが入力済みのためスキップしました",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -7170,6 +7094,16 @@
 +    },
 +    "translate": {
 +      "disabled": "翻訳機能が有効になっていません",
++      "refused": "モデルが翻訳を拒否しました。原文を保持しました。",
++      "wrong_language": "指定した言語と異なるため原文を保持しました。",
++      "source_echo": "原文がそのまま返されたため、保存しませんでした。",
++      "incomplete": "訳文に抜けがある可能性があります。原文を保持しました。",
++      "number_mismatch": "数字、話数または品番が原文と異なるため、保存しませんでした。",
++      "invalid": "有効な訳文が得られませんでした。原文を保持しました。",
++      "timeout": "翻訳がタイムアウトしました。しばらくしてから再試行してください。",
++      "connection_failed": "翻訳サービスに接続できません。ネットワークと接続先を確認してください。",
++      "rate_limited": "翻訳リクエストの上限に達しました。しばらくしてから再試行してください。",
++      "forbidden": "翻訳サービスへのアクセスが拒否されました。権限を確認してください。",
 +      "empty_result": "翻訳結果が空です",
 +      "truncated": "翻訳が途中で打ち切られました。もう一度お試しください。",
 +      "config_invalid": "翻訳設定が無効です。API キーを確認してください",
@@ -7181,9 +7115,9 @@
 +    },
 +    "plot_translation": {
 +      "none": "今回のあらすじに翻訳対象はありません",
-+      "start": "今回のあらすじを翻訳開始：{total} 本（並列 {concurrency} 件）",
-+      "status": "今回取得したあらすじを翻訳中（並列 {concurrency} 件）…",
-+      "status_count": "あらすじを翻訳中（{current}/{total}、並列 {concurrency} 件）…",
++      "start": "今回のあらすじを翻訳開始：{total} 本",
++      "status": "今回取得したあらすじを翻訳中…",
++      "status_count": "あらすじを翻訳中（{current}/{total}）…",
 +      "missing_number": "品番を判別できないためスキップしました",
 +      "already_filled": "別の処理であらすじが入力済みのためスキップしました",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -7212,7 +7146,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3224 @@
+@@ -0,0 +1,3186 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -8456,8 +8390,6 @@
 +      "nfo_update_done": "완료되었습니다! '미디어 라이브러리 업데이트'를 눌러 다시 정리하세요",
 +      "no_jellyfin_update_needed": "보충할 동영상이 없습니다",
 +      "jellyfin_update_done": "보완 완료!",
-+      "tag_source_update_done": "태그 소스 업데이트가 완료되었습니다. 쇼케이스를 새로고침하여 확인하세요.",
-+      "tag_source_update_error": "태그 소스 업데이트에 실패했습니다. 자세한 내용은 로그를 확인하세요.",
 +      "path_copied": "복사됨: {path}",
 +      "browse_dir_fallback": "브라우저에서 드래그 앤 드롭된 파일 경로를 직접 읽을 수 없습니다. 폴더 선택기를 열었습니다."
 +    },
@@ -8527,37 +8459,8 @@
 +      "nfo_prefix": "NFO 필드 누락:",
 +      "nfo_suffix": "부",
 +      "nfo_update_title": "NFO 필드 보완",
-+      "tag_source_label": "일괄 태그 소스",
-+      "tag_source_hint": "제목, 표지, 줄거리, 사용자 태그를 유지하면서 일반 태그와 장르를 대체할 하나의 소스를 선택하세요.",
-+      "tag_source_cf_hint": "첫 번째 Jable 실행은 Cloudflare 확인을 열고 완료되면 자동으로 계속됩니다.",
-+      "tag_source_auto": "자동(소스 순서)",
-+      "tag_source_preview_btn": "미리보기만 가능",
-+      "tag_source_update_btn": "일괄 변경",
-+      "tag_source_previewing": "태그 변경사항 미리보기 중...",
-+      "tag_source_retry_previewing": "실패한 항목을 다시 미리보는 중...",
-+      "tag_source_preview_done": "태그 변경 미리보기 완료",
-+      "tag_source_updating": "태그 업데이트 중...",
-+      "tag_source_preparing": "태그 업데이트 준비 중...",
-+      "tag_source_done": "태그 소스 업데이트 완료",
-+      "tag_source_confirm_title": "일괄 태그 소스 변경 확인",
-+      "tag_source_confirm_body": "\"{source}\"에서 {count} 동영상의 태그를 가져오시겠습니까?",
-+      "tag_source_confirm_note": "NFO 및 데이터베이스의 일반 태그만 교체됩니다. 제목, 표지, 줄거리 및 사용자 태그는 유지됩니다.",
-+      "tag_source_confirm_source_label": "태그 소스",
-+      "tag_source_confirm_count_label": "범위",
-+      "tag_source_confirm_count_value": "{count} 동영상",
-+      "tag_source_confirm_cancel": "취소",
-+      "tag_source_confirm_ok": "태그 교체",
-+      "tag_source_preview_title": "태그 변경 미리보기",
-+      "tag_source_preview_body": "{count} 동영상에 대한 \"{source}\"의 태그를 비교했습니다. 데이터베이스나 NFO 파일이 기록되지 않았습니다.",
-+      "tag_source_preview_changed_label": "태그 변경",
-+      "tag_source_preview_changed_value": "{count} 동영상",
-+      "tag_source_selected_label": "업데이트하도록 선택됨",
-+      "tag_source_preview_added": "추가됨: {tags}",
-+      "tag_source_preview_removed": "제거됨: {tags}",
-+      "tag_source_preview_more": "{count} 더 많은 변경된 동영상이 표시되지 않음",
-+      "tag_source_preview_no_changes": "선택한 소스에서 태그가 변경되지 않았습니다.",
-+      "tag_source_preview_failures": "{count} 비디오를 미리 볼 수 없습니다. 나머지 변경 사항을 적용하고 나중에 실패를 다시 시도할 수 있습니다.",
-+      "tag_source_preview_close": "닫다",
++      "nfo_confirm_count_value": "{count} 동영상",
++      "nfo_confirm_cancel": "취소",
 +      "selection_all": "모두 선택",
 +      "selection_clear": "선택 취소",
 +      "selection_count": "{selected}/{total}를 선택했습니다.",
@@ -8648,7 +8551,7 @@
 +      "plot_backfill_drilldown_note": "기존 NFO의 줄거리가 비어 있는 동영상만 포함됩니다. NFO가 없는 동영상은 NFO 누락 보완 대상입니다.",
 +      "plot_backfill_idle": "누락된 줄거리 검색",
 +      "plot_backfill_loading": "누락된 줄거리 검색",
-+      "plot_backfill_preparing": "줄거리 원문 검색 및 저장 중 (동시 {concurrency}개)…",
++      "plot_backfill_preparing": "줄거리 원문 검색 및 저장 중…",
 +      "plot_backfill_disabled": "번역이 비활성화됨",
 +      "plot_backfill_hint": "빈 NFO 줄거리만 검색하여 저장한 뒤 번역 여부를 묻습니다.",
 +      "plot_backfill_toast_success": "줄거리 검색 완료: 저장 {success}, 실패 {failed}, 건너뜀 {skipped}",
@@ -9305,8 +9208,8 @@
 +      "task_scan_desc": "비디오를 추가한 후 라이브러리 관리자로 돌아가서 라이브러리를 업데이트하세요.",
 +      "task_meta_title": "메타데이터 재스크랩",
 +      "task_meta_desc": "비디오 세부정보 또는 메뉴에서 고급 재스크랩을 사용하여 소스를 선택하세요.",
-+      "task_tag_title": "태그 소스 일괄 변경",
-+      "task_tag_desc": "실행하기 전에 라이브러리 관리자의 일괄 유지 관리 섹션에서 변경 사항을 미리 봅니다.",
++      "task_tag_title": "누락된 태그 채우기",
++      "task_tag_desc": "메타데이터 보완에서 태그 출처를 선택하세요. 기존 NFO 태그는 유지됩니다. 태그를 바꾸려면 개별 영상 상세 화면에서 메타데이터를 다시 가져오세요.",
 +      "task_samples_title": "샘플 가져오기",
 +      "task_samples_desc": "세부정보 메뉴에서 실행하세요. 앱은 소스에 샘플이 없는 경우 명확하게 보고합니다.",
 +      "task_translate_title": "제목 번역",
@@ -10039,12 +9942,6 @@
 +      "jellyfin_fanart_failed": "{number}: 팬아트 복사 실패",
 +      "jellyfin_poster_ok": "✓ {number} 포스터 + 팬아트",
 +      "jellyfin_poster_failed": "{number}: 포스터 자르기 실패",
-+      "tag_preview": "{number}에 대한 태그 미리보기",
-+      "tag_update": "{number}에 대한 태그 업데이트 중",
-+      "tag_updated": "{number}: {count} 태그 업데이트",
-+      "tag_updated_db_only": "{number}: 업데이트된 {count} 태그(데이터베이스만 해당, NFO를 찾을 수 없음)",
-+      "tag_updated_unchanged": "{number}: {count} 태그 업데이트(데이터베이스 값은 변경되지 않음)",
-+      "tag_source_failed": "태그 소스를 변경하지 못했습니다.",
 +      "tag_source_cf_required": "창에서 {source} 확인을 완료하세요. 작업이 자동으로 계속됩니다",
 +      "tag_source_cf_ready": "{source} 검증이 완료되었습니다. 태그 조회 계속",
 +      "tag_source_cf_timeout": "{source} 확인 시간이 초과되었습니다. 다시 시도해 보세요.",
@@ -10054,31 +9951,19 @@
 +      "source_temporarily_unavailable": "{source}을(를) 일시적으로 사용할 수 없습니다(HTTP 503). 나중에 다시 시도하세요.",
 +      "source_verification_closed": "{source} 인증 창이 닫혔습니다. 다시 인증할 수 있습니다.",
 +      "tag_source_cf_rejected": "{source}는 확인 후에도 여전히 확인 페이지를 반환했습니다. 다시 시도해 보세요.",
-+      "tag_source_no_result": "{number}: 선택한 소스에서 결과가 반환되지 않았습니다.",
 +      "tag_source_no_tags": "{number}: 선택한 소스에 태그가 없습니다. 기존 태그 유지",
-+      "tag_source_changed": "{number}: 태그가 변경되었습니다. {added}가 추가되고 {removed}가 제거되었습니다.",
-+      "tag_source_unchanged": "{number}: 태그는 변경되지 않았습니다.",
 +      "tag_source_nfo_failed": "{number}: NFO에 태그를 쓰지 못했습니다.",
 +      "tag_source_db_failed": "{number}: 데이터베이스의 태그를 업데이트하지 못했습니다.",
-+      "tag_source_fetch_failed": "{number}: 소스({error})에서 가져오지 못했습니다.",
 +      "db_missing": "데이터베이스를 찾을 수 없습니다. 먼저 목록을 생성하십시오",
-+      "tag_source_none": "업데이트할 태그가 있는 동영상이 없습니다.",
 +      "no_video_data": "동영상 데이터 없음",
 +      "readonly_videos_skipped": "건너뛴 {count} 읽기 전용 소스 비디오(소스 폴더는 기록되지 않음)",
 +      "nfo_no_retry": "NFO 파일을 다시 시도할 필요가 없습니다.",
 +      "nfo_rows_synced": "{count} 비디오에 대한 동기화된 데이터베이스 데이터",
-+      "tag_preview_cancelled": "태그 미리보기가 취소되었습니다.",
-+      "tag_update_cancelled": "태그 업데이트가 취소되었습니다.",
-+      "tag_preview_done": "태그 미리보기 완료: {changed} 변경됨, {unchanged} 변경되지 않음, {failed} 실패, {skipped} 건너뛰기",
-+      "tag_update_done": "태그 소스 업데이트 완료: {success} 성공, {failed} 실패, {skipped} 건너뛰기, NFO 없는 {no_nfo}",
 +      "config_switching": "설정을 전환하는 중입니다. 잠시 후 목록을 다시 생성해 보세요.",
 +      "stats_failed": "통계를 검색하지 못했습니다.",
 +      "cache_clear_failed": "캐시를 지우지 못했습니다.",
 +      "update_check_failed": "업데이트를 확인하지 못했습니다.",
 +      "missing_check_failed": "유지보수 공백을 확인하지 못했습니다.",
-+      "batch_action_tag": "일괄 태그 교체",
-+      "tag_custom_unavailable": "이 사용자 지정 소스는 사용할 수 없거나 태그를 제공하지 않습니다. 설정 및 검증 상태를 확인하세요.",
-+      "tag_metatube_unavailable": "이 MetaTube 소스는 사용할 수 없습니다. 연결을 확인한 후 목록을 새로 고치세요.",
 +      "batch_action_rename": "소스별로 이름 바꾸기",
 +      "batch_custom_unsupported": "사용자 정의 소스는 {action}를 지원하지 않습니다. 대신 단일 항목 재스크랩을 사용하세요.",
 +      "batch_unknown_source": "알 수 없는 출처",
@@ -10112,9 +9997,9 @@
 +      "japanese_no_backfill": "UI 언어는 일본어입니다. 제목 백필이 필요하지 않습니다",
 +      "none": "번역이 필요하지 않은 제목",
 +      "config_invalid": "번역 설정이 잘못되었습니다. 설정 확인",
-+      "start": "번역할 제목: {total}(동시성 {concurrency})",
-+      "status": "제목을 동시에 번역하는 중({concurrency} 작업자)...",
-+      "status_count": "제목 번역 중({current}/{total}, {concurrency} 작업자)...",
++      "start": "번역할 제목: {total}",
++      "status": "제목을 번역하는 중...",
++      "status_count": "제목 번역 중({current}/{total})...",
 +      "translation_failed": "제목 번역 실패",
 +      "translation_refused": "모델이 이 제목의 번역을 거부했습니다(내용 또는 안전 제한).",
 +      "translation_invalid": "모델이 잘못된 번역을 반환했습니다.",
@@ -10125,6 +10010,7 @@
 +      "done": "제목 채우기 완료: {success} 성공, {failed} 실패",
 +      "unexpected_error": "제목 채우기에 실패했습니다. 로그를 확인하세요",
 +      "error_not_found": "동영상을 찾을 수 없습니다",
++      "error_source_changed": "번역 중 원문이 변경되어 새 내용을 유지했습니다.",
 +      "error_title_empty": "제목은 비워둘 수 없습니다.",
 +      "error_no_nfo": "NFO를 찾을 수 없습니다",
 +      "error_nfo_ambiguous": "출력 폴더에서 여러 NFO 파일이 발견되었습니다.",
@@ -10136,9 +10022,9 @@
 +    },
 +    "samples": {
 +      "none": "샘플 이미지가 누락된 동영상이 없습니다.",
-+      "start": "샘플 이미지 백필 시작: {total} 동영상({concurrency} 작업자)",
-+      "status": "샘플 이미지를 병렬로 백필하는 중({concurrency} 작업자)...",
-+      "status_count": "샘플 이미지 백필({current}/{total}, {concurrency} 작업자)...",
++      "start": "샘플 이미지 백필 시작: {total} 동영상",
++      "status": "샘플 이미지를 병렬로 백필하는 중...",
++      "status_count": "샘플 이미지 백필({current}/{total})...",
 +      "missing_number": "비디오 번호를 감지할 수 없습니다. 건너뛰었습니다",
 +      "internal_error": "샘플 이미지 백필 실패",
 +      "result_log": "[{current}/{total}] {number}: 다운로드된 {downloaded}, 기존 {existing}, 총 {total_images}",
@@ -10158,9 +10044,9 @@
 +    },
 +    "plots": {
 +      "none": "줄거리가 누락된 동영상이 없습니다",
-+      "start": "줄거리 검색 및 저장 시작: {total}편 (동시 {concurrency}개)",
-+      "status": "줄거리 원문 검색 및 저장 중 (동시 {concurrency}개)…",
-+      "status_count": "줄거리 검색 및 저장 중 ({current}/{total}, 동시 {concurrency}개)…",
++      "start": "줄거리 검색 및 저장 시작: {total}편",
++      "status": "줄거리 원문 검색 및 저장 중…",
++      "status_count": "줄거리 검색 및 저장 중 ({current}/{total})…",
 +      "missing_number": "비디오 번호를 감지할 수 없습니다. 건너뛰었습니다",
 +      "already_filled": "다른 작업에서 줄거리를 이미 채웠으므로 건너뛰었습니다",
 +      "log": "[{current}/{total}] {number}: {preview}",
@@ -10397,6 +10283,16 @@
 +    },
 +    "translate": {
 +      "disabled": "번역이 활성화되지 않았습니다.",
++      "refused": "모델이 번역을 거절해 원문을 유지했습니다.",
++      "wrong_language": "요청한 언어와 달라 원문을 유지했습니다.",
++      "source_echo": "모델이 원문을 그대로 반환해 저장하지 않았습니다.",
++      "incomplete": "번역이 불완전해 보여 원문을 유지했습니다.",
++      "number_mismatch": "숫자, 회차 또는 품번이 달라 저장하지 않았습니다.",
++      "invalid": "올바른 번역이 없어 원문을 유지했습니다.",
++      "timeout": "번역 요청 시간이 초과됐습니다. 잠시 후 다시 시도하세요.",
++      "connection_failed": "번역 서비스에 연결할 수 없습니다. 네트워크와 서비스 주소를 확인하세요.",
++      "rate_limited": "번역 요청 횟수가 초과됐습니다. 잠시 후 다시 시도하세요.",
++      "forbidden": "번역 서비스에 대한 접근이 거부됐습니다. 권한을 확인하세요.",
 +      "empty_result": "번역 결과가 비어 있습니다.",
 +      "truncated": "번역이 중간에 잘렸습니다. 다시 시도해 주세요.",
 +      "config_invalid": "번역 설정이 잘못되었습니다. API 키 구성을 확인하세요.",
@@ -10408,9 +10304,9 @@
 +    },
 +    "plot_translation": {
 +      "none": "이번 줄거리 중 번역할 항목이 없습니다",
-+      "start": "이번 줄거리 번역 시작: {total}편 (동시 {concurrency}개)",
-+      "status": "이번에 찾은 줄거리 번역 중 (동시 {concurrency}개)…",
-+      "status_count": "줄거리 번역 중 ({current}/{total}, 동시 {concurrency}개)…",
++      "start": "이번 줄거리 번역 시작: {total}편",
++      "status": "이번에 찾은 줄거리 번역 중…",
++      "status_count": "줄거리 번역 중 ({current}/{total})…",
 +      "missing_number": "비디오 번호를 감지할 수 없습니다. 건너뛰었습니다",
 +      "already_filled": "다른 작업에서 줄거리를 이미 채웠으므로 건너뛰었습니다",
 +      "log": "[{current}/{total}] {number}: {preview}",
@@ -11158,7 +11054,7 @@
        "nfo_update_error": "NFO 补齐失败，请查看日志",
        "jellyfin_update_error": "Jellyfin 图片补齐失败，请查看日志",
        "config_saved": "设置已保存",
-@@ -823,12 +1234,15 @@
+@@ -823,10 +1234,11 @@
        "partial_count": "{count} 个来源部分读取失败",
        "no_output_count": "{count} 个未设输出文件夹",
        "done_with_warnings": "完成 {count} 部，但 {parts}，详细见日志",
@@ -11171,12 +11067,8 @@
 +      "nfo_update_done": "补全完成！请按「更新片库」刷新",
        "no_jellyfin_update_needed": "没有需要补齐的视频",
        "jellyfin_update_done": "补齐完成！",
-+      "tag_source_update_done": "标签来源更新完成！请刷新浏览页查看",
-+      "tag_source_update_error": "标签来源更新失败，请查看日志",
        "path_copied": "已复制: {path}",
-       "browse_dir_fallback": "浏览器无法直接读取拖放文件的路径，已为您打开文件夹选择器"
-     },
-@@ -851,9 +1265,9 @@
+@@ -851,9 +1263,9 @@
        "readonly_label": "只读",
        "output_path_label": "输出到",
        "output_path_placeholder": "这台能写入的输出夹（给 Emby／Jellyfin／Kodi 扫描，可放 NAS）...",
@@ -11188,7 +11080,7 @@
        "cross_machine_hint": "（与上面「输出到」文件夹无关）strm 文件里写的是这台看到的只读来源视频路径。若播放的 Emby／Jellyfin／Kodi 在别台机器、看到的路径不同，请到设置页设路径替换规则。",
        "cross_machine_settings_link": "设置路径替换"
      },
-@@ -868,20 +1282,85 @@
+@@ -868,20 +1280,56 @@
        "clear_display_title": "清除画面（刷新后恢复）",
        "clear_all_title": "清除全部（包含历史）"
      },
@@ -11222,37 +11114,8 @@
        "nfo_prefix": "NFO 字段不全:",
        "nfo_suffix": "部",
        "nfo_update_title": "补齐 NFO 字段",
-+      "tag_source_label": "批量更换标签来源",
-+      "tag_source_hint": "选择一个来源，仅替换普通标签与类型，保留标题、封面、简介和用户标签",
-+      "tag_source_cf_hint": "Jable 首次使用会打开 Cloudflare 验证；完成后会自动继续",
-+      "tag_source_auto": "自动（按来源顺序）",
-+      "tag_source_preview_btn": "仅预览",
-+      "tag_source_update_btn": "一键更换",
-+      "tag_source_previewing": "预览标签差异中...",
-+      "tag_source_retry_previewing": "重新预览失败项...",
-+      "tag_source_preview_done": "标签差异预览完成",
-+      "tag_source_updating": "更新标签中...",
-+      "tag_source_preparing": "准备更新标签...",
-+      "tag_source_done": "标签来源更新完成",
-+      "tag_source_confirm_title": "确认批量更换标签来源",
-+      "tag_source_confirm_body": "将使用「{source}」重新获取 {count} 部影片的标签。",
-+      "tag_source_confirm_note": "只替换 NFO 和数据库中的普通标签；不会修改标题、封面、简介或用户标签。",
-+      "tag_source_confirm_source_label": "标签来源",
-+      "tag_source_confirm_count_label": "处理范围",
-+      "tag_source_confirm_count_value": "{count} 部影片",
-+      "tag_source_confirm_cancel": "取消",
-+      "tag_source_confirm_ok": "确认更换",
-+      "tag_source_preview_title": "标签差异预览",
-+      "tag_source_preview_body": "已比较「{source}」与 {count} 部影片的标签；预览过程没有写入数据库或 NFO。",
-+      "tag_source_preview_changed_label": "标签有变化",
-+      "tag_source_preview_changed_value": "{count} 部",
-+      "tag_source_selected_label": "本次将更新",
-+      "tag_source_preview_added": "新增：{tags}",
-+      "tag_source_preview_removed": "移除：{tags}",
-+      "tag_source_preview_more": "另有 {count} 部有变化未展开",
-+      "tag_source_preview_no_changes": "所选来源没有产生标签变化",
-+      "tag_source_preview_failures": "有 {count} 部预览失败，可先执行其余项目，之后再重试失败项。",
-+      "tag_source_preview_close": "关闭",
++      "nfo_confirm_count_value": "{count} 部影片",
++      "nfo_confirm_cancel": "取消",
 +      "selection_all": "全选",
 +      "selection_clear": "清空选择",
 +      "selection_count": "已选 {selected}/{total}",
@@ -11276,7 +11139,7 @@
        "nfo_idle": "补齐字段",
        "nfo_loading": "补齐中...",
        "jellyfin_help_line1": "Jellyfin / Emby 等媒体服务器需要额外封面格式：",
-@@ -928,7 +1407,41 @@
+@@ -928,7 +1376,41 @@
        "missing_enrich_confirm_body_suffix": " 分钟，是否继续？",
        "missing_enrich_confirm_cancel": "取消",
        "missing_enrich_confirm_confirm": "确认补全",
@@ -11307,7 +11170,7 @@
 +      "plot_backfill_drilldown_note": "只处理已有 NFO 但简介为空的视频；没有 NFO 的视频仍由“缺 NFO/封面”补全处理。",
 +      "plot_backfill_idle": "搜索并补齐简介",
 +      "plot_backfill_loading": "搜索并补齐简介",
-+      "plot_backfill_preparing": "正在搜索并保存简介原文（{concurrency} 路）…",
++      "plot_backfill_preparing": "正在搜索并保存简介原文…",
 +      "plot_backfill_disabled": "翻译未启用",
 +      "plot_backfill_hint": "只搜索并保存空白 NFO 简介，完成后再询问是否翻译。",
 +      "plot_backfill_toast_success": "简介搜索完成：已保存 {success}，失败 {failed}，跳过 {skipped}",
@@ -11319,7 +11182,7 @@
        "status_preparing": "准备中...",
        "status_done_count": "完成！{count} 部视频",
        "status_done": "完成",
-@@ -1019,7 +1532,7 @@
+@@ -1019,7 +1501,7 @@
      },
      "dirty_modal": {
        "title": "尚未保存的更改",
@@ -11328,7 +11191,7 @@
        "cancel": "取消",
        "discard": "放弃更改",
        "save": "保存并离开"
-@@ -1041,10 +1554,34 @@
+@@ -1041,10 +1523,34 @@
        "confirm": "确认删除"
      },
      "leave_warning": {
@@ -11364,7 +11227,7 @@
      }
    },
    "scraper": {
-@@ -1072,16 +1609,21 @@
+@@ -1072,16 +1578,21 @@
      "update_available": "OpenAver 有新版本",
      "auto_organize_summary": "定时整理",
      "auto_organize_aborted": "定时整理已中止",
@@ -11390,7 +11253,7 @@
    },
    "similar_mode": {
      "button_aria_label": "探索相似视频",
-@@ -1092,14 +1634,22 @@
+@@ -1092,14 +1603,22 @@
      "page_title": "视频浏览",
      "state": {
        "loading": "加载视频列表中...",
@@ -11416,7 +11279,7 @@
      },
      "rescrape": {
        "modal_title": "高级重新刮削",
-@@ -1197,6 +1747,7 @@
+@@ -1197,6 +1716,7 @@
        "mdate": "修改时间",
        "random": "随机",
        "actress": {
@@ -11424,7 +11287,7 @@
          "video_count": "作品数",
          "name": "姓名",
          "added_at": "收藏时间",
-@@ -1246,7 +1797,13 @@
+@@ -1246,7 +1766,13 @@
        "source_unreachable_list": "无法访问：{list}",
        "source_unreachable_count": "{n} 个位置无法访问",
        "source_no_permission_list": "没有权限读取：{list}",
@@ -11439,7 +11302,7 @@
      },
      "nav": {
        "prev_page": "上一页",
-@@ -1291,6 +1848,7 @@
+@@ -1291,6 +1817,7 @@
        "tag_nfo_write_blocked": "标签已保存，但没有权限写入 NFO",
        "translate_tooltip": "翻译标题",
        "translate_done": "已翻译标题",
@@ -11447,7 +11310,7 @@
        "translate_undo": "复原",
        "translate_skipped": "标题没有需要翻译的内容",
        "translate_undone": "已复原标题",
-@@ -1298,7 +1856,7 @@
+@@ -1298,7 +1825,7 @@
        "translate_no_nfo": "这部影片还没有 NFO，请先补全再翻译标题",
        "user_tags_label": "自定义标签",
        "alias_label": "别名",
@@ -11456,7 +11319,7 @@
        "mask_toggle": "封面裁切预览",
        "mask_detect_failed": "焦点检测失败，请稍后再试",
        "mask_focal_too_slow_auto_disabled": "这张封面找脸花了超过 5 秒，已经先帮你关掉自动对焦。想调整位置直接拖就可以，随时能到设置开回来。",
-@@ -1307,9 +1865,58 @@
+@@ -1307,9 +1834,58 @@
        "mask_save_failed": "裁切设置保存失败，请稍后再试",
        "mask_cover_changed": "封面已变更，请重新打开裁切工具再试一次",
        "cover_unavailable": "这部视频的封面现在读不到——可能是文件位置目前无法访问，或者封面文件本身不见了",
@@ -11517,7 +11380,7 @@
      },
      "pick": {
        "add_aria": "加入精选",
-@@ -1410,10 +2017,107 @@
+@@ -1410,10 +1986,107 @@
        "fetching": "抓取中...",
        "success": "剧照补抓完成",
        "fetch_failed": "补抓剧照失败，请稍后再试",
@@ -11594,8 +11457,8 @@
 +      "task_scan_desc": "新增视频后回到“片库管理”更新片库。",
 +      "task_meta_title": "重新刮削元数据",
 +      "task_meta_desc": "在影片详情或菜单里选择高级重新刮削，可指定来源。",
-+      "task_tag_title": "批量更换标签来源",
-+      "task_tag_desc": "在“片库管理”的批量维护区预览后再执行。",
++      "task_tag_title": "补齐缺失标签",
++      "task_tag_desc": "在“元数据补全”中选择标签来源。已有的 NFO 标签会保留，需要更换时请打开影片详情，选择“重刮元数据”。",
 +      "task_samples_title": "补抓剧照",
 +      "task_samples_desc": "从详情菜单执行；来源没有剧照时会明确提示。",
 +      "task_translate_title": "翻译标题",
@@ -11625,7 +11488,7 @@
      "hero": {
        "copy_curl": "复制命令",
        "page_title": "使用说明",
-@@ -1434,7 +2138,8 @@
+@@ -1434,7 +2107,8 @@
        "this_computer_unavailable": "暂时读不到这台电脑的更新信息，请重新打开帮助页再试",
        "client_up_to_date": "这台电脑的 OpenAver 已是最新",
        "client_update_available_prefix": "这台电脑有新版",
@@ -11635,7 +11498,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2152,7 @@
+@@ -1447,7 +2121,7 @@
        "title": "第一次使用？先看这 3 步",
        "subtitle": "从加入文件夹到补全资料，三步上手",
        "step1_title": "加入片库文件夹",
@@ -11644,7 +11507,7 @@
        "step2_title": "生成网页",
        "step2_desc": "一键扫描并建立可浏览的收藏页",
        "step3_title": "NFO 补全",
-@@ -1464,7 +2169,7 @@
+@@ -1464,7 +2138,7 @@
      "tag_alias": {
        "title": "Tag 别名管理",
        "intro": "中日英同义词集中管理，让搜索框、chip 筛选、模糊探索全部说同一种语言。",
@@ -11653,7 +11516,7 @@
        "scanner_chipwall": "chip 墙列出所有 Tag 别名组。点「+」新增 alias，主名（primary）以粉红色显示，别名以灰色显示。",
        "scanner_ai_hint": "点「?」开启 AI 建议框：把你的 tag 需求描述给 AI，它会回传建议的别名组供你直接汇入。",
        "h6_showcase": "Showcase 自动展开",
-@@ -1501,16 +2206,16 @@
+@@ -1501,16 +2175,16 @@
      "batch": {
        "title": "批次文件搜索",
        "h6_add": "加入多个文件",
@@ -11674,7 +11537,7 @@
        "fav_auto": "自动开始搜索前 20 个文件",
        "fav_nfo_skip": "同名 .nfo 存在则视为已整理，不重打 scraper",
        "pause_pause": "批次搜索时可点击「暂停」按钮",
-@@ -1563,17 +2268,17 @@
+@@ -1563,17 +2237,17 @@
        "h6_manage": "收藏管理",
        "manage_add": "从搜索页或浏览页加入收藏，照片自动下载至本地",
        "manage_library": "搜索栏旁的 <strong>+</strong> 可打开「从片库加入女优」列表：库内女优按片数由多到少排序，别名自动合并成同一人，逐行点爱心即可加入收藏",
@@ -11696,7 +11559,7 @@
        "feat_nfo": "自动读取 NFO 文件并显示元数据",
        "feat_nfo_fill": "支持「NFO 补全」：自动搜索缺失的 NFO 文件",
        "feat_terminal": "内建 Mini Terminal 显示即时处理进度",
-@@ -1587,7 +2292,7 @@
+@@ -1587,7 +2261,7 @@
        "jellyfin_canonical": "选了媒体管理器模式后<strong>不再另外生成同名封面</strong>——那张图会被 Jellyfin／Emby 优先读取，导致封面墙出现横版图。既有的片维持原本的封面位置（以免清掉你已调整过的对焦），要修正请自行删掉该片的同名封面后重新生成。",
        "jellyfin_showcase": "扫描完成后可至 <code>/showcase</code> 页面浏览生成结果",
        "h6_strm_deploy": "只读来源 + 让 Emby／Jellyfin／Kodi 扫到片（跨机器部署）",
@@ -11705,7 +11568,7 @@
        "strm_deploy_step2": "在「输出到」指定一个<strong>这台能写入</strong>的文件夹（可以是挂载到这台的 NAS 可写共享）——生成的 <code>.strm</code>＋NFO＋封面会放这里，再让 Emby／Jellyfin／Kodi 指向它建媒体库。这个输出夹不是只读来源本身。",
        "strm_deploy_step4": "之后改了映射规则，既有的 <code>.strm</code> 会自动一次改写，不用重建整个媒体库。",
        "h6_multiversion": "同片多版本（流出 / 4K / 中文字幕）怎么在 Emby/Jellyfin 合并？",
-@@ -1601,7 +2306,7 @@
+@@ -1601,7 +2275,7 @@
        "h6_modes": "显示模式",
        "h6_sort": "排序与搜索",
        "h6_other": "其他功能",
@@ -11714,7 +11577,7 @@
        "mode_grid": "<strong>完整封面</strong>：整张封面的封面墙，点击开启 Lightbox（默认）",
        "mode_poster": "<strong>竖版海报</strong>：只显示封面右半（正面），卡片变窄、一行放得更多；手机／窄窗口一律使用此排版",
        "mode_list": "<strong>文字模式（List）</strong>：精简列表，适合快速浏览",
-@@ -1632,7 +2337,7 @@
+@@ -1632,7 +2306,7 @@
        "beta_compilation": "tag 越完整（系列 / 片商 / cast）相似度越准；tag 很少的视频建议先补完 NFO",
        "h6_manage": "使用提示",
        "manage_enable": "无需设置，开箱即用",
@@ -11723,7 +11586,7 @@
      },
      "shortcuts": {
        "title": "快捷键",
-@@ -1688,11 +2393,11 @@
+@@ -1688,11 +2362,11 @@
        "proxy_scope_excludes": "不走代理的有：metatube（含经它代取的图片）、AI 翻译、检查更新",
        "proxy_scope_verifier": "JavLibrary／FC2-javten 要靠验证窗口：Windows 桌面版选「所有来源」且栏里有地址时，窗口也走这个代理（改了代理要重新打开 OpenAver 才会生效，设置页会提示；带账号密码的 socks5 代理不能给验证窗口用）；macOS 桌面版按 macOS 系统代理；NAS／Docker 版没有验证窗口",
        "probe_where": "设置页「扫描来源」卡右上的「测试连接」，会用界面上当前的代理地址与范围，一次测完亮着的来源；不用先点保存，关掉的来源不测",
@@ -11740,7 +11603,7 @@
        "probe_skipped_mac": "未测的有：JavLibrary、FC2-javten（macOS 版按系统代理）与 metatube（自建，不经这个代理）；JavDB 只测 App 数据通道，网页备用不测",
        "probe_skipped_windows": "未测的有：metatube（自建，不经这个代理）；JavDB 只测 App 数据通道，网页备用不测",
        "h6_custom": "自定义来源（AI 可自行新增）",
-@@ -1809,6 +2514,66 @@
+@@ -1809,6 +2483,66 @@
        "client_title": "即将更新这台电脑的 OpenAver",
        "client_case_a_body": "更新的是这台电脑上的 OpenAver，不是服务器。点击确认后会在这台电脑打开终端运行安装，请先关闭 OpenAver，安装完成后再自行重新打开。",
        "client_case_b_body": "这台电脑的 OpenAver 不是安装在默认位置。\n安装程序会先把新版本安装到默认目录，安装期间不需要先关闭当前的 OpenAver。\n\n安装完成后，请依次操作：\n1. 关闭 OpenAver\n2. 删除旧安装目录中的 python 文件夹\n3. 将新版本的所有文件复制覆盖回这台电脑原本的安装位置\n\n不需要重新安装或重新设置，直接覆盖文件即可使用。"
@@ -11807,7 +11670,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2581,18 @@
+@@ -1816,20 +2550,18 @@
      "skip": "跳过",
      "next": "下一步 →",
      "done": "完成 🎉",
@@ -11840,7 +11703,7 @@
    },
    "updater": {
      "page_title": "更新器",
-@@ -1845,6 +2608,12 @@
+@@ -1845,6 +2577,12 @@
      "unit": "部",
      "all_years": "全部年份",
      "clear_year": "清除年份",
@@ -11853,7 +11716,7 @@
      "row": {
        "years": "年份",
        "makers": "片商",
-@@ -1860,16 +2629,24 @@
+@@ -1860,16 +2598,24 @@
        "actress_top_rest": "第 {from}–{to} 名"
      },
      "donut": {
@@ -11881,7 +11744,7 @@
      },
      "age": {
        "median": "中位数 {age}"
-@@ -1878,11 +2655,15 @@
+@@ -1878,11 +2624,15 @@
        "age_label": "{age}岁",
        "tooltip_main": "{label} · 收藏 {total} 部，其中 {maker} {count} 部",
        "tooltip_dot": "{label} · 收藏 {total} 部",
@@ -11899,7 +11762,7 @@
      },
      "costar": {
        "count_label": "{n} 部"
-@@ -1892,7 +2673,17 @@
+@@ -1892,7 +2642,17 @@
      "all_maker": "全部片商",
      "clear_actress": "清除女优",
      "clear_maker": "清除片商",
@@ -11918,7 +11781,7 @@
    },
    "connect": {
      "nobridge": "请在桌面版打开",
-@@ -1957,7 +2748,7 @@
+@@ -1957,7 +2717,7 @@
        "intro": "左栏是服务器上的文件夹，右栏填这台电脑看到的路径，可以先留空、之后再填。",
        "placeholder_windows": "\\\\192.168.1.190\\av",
        "placeholder_mac": "/Volumes/av",
@@ -11927,7 +11790,7 @@
        "readonly": "只读",
        "test_btn": "测试",
        "found": "找得到",
-@@ -1968,7 +2759,7 @@
+@@ -1968,7 +2728,7 @@
        "loading": "正在读取服务器的扫描来源…",
        "load_failed": "读不到服务器的扫描来源",
        "reload_btn": "重新读取",
@@ -11936,7 +11799,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2767,458 @@
+@@ -1976,5 +2736,451 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -11997,12 +11860,6 @@
 +      "jellyfin_fanart_failed": "{number} fanart 复制失败",
 +      "jellyfin_poster_ok": "✓ {number} poster + fanart",
 +      "jellyfin_poster_failed": "{number} poster 裁切失败",
-+      "tag_preview": "预览 {number} 的标签",
-+      "tag_update": "更新 {number} 的标签",
-+      "tag_updated": "{number}：已更新 {count} 个标签",
-+      "tag_updated_db_only": "{number}：已更新 {count} 个标签（仅更新数据库，NFO 不存在）",
-+      "tag_updated_unchanged": "{number}：已更新 {count} 个标签（数据库值未变化）",
-+      "tag_source_failed": "批量更换标签来源失败",
 +      "tag_source_cf_required": "请在验证窗口完成 {source} 验证；完成后会自动继续",
 +      "tag_source_cf_ready": "{source} 验证完成，正在继续获取标签",
 +      "tag_source_cf_timeout": "{source} 验证超时，请重试",
@@ -12012,31 +11869,19 @@
 +      "source_temporarily_unavailable": "{source} 暂时不可用（HTTP 503），请稍后重试",
 +      "source_verification_closed": "已关闭 {source} 验证窗口，可重新发起验证",
 +      "tag_source_cf_rejected": "{source} 验证完成后仍返回验证页面，请重试",
-+      "tag_source_no_result": "{number}：所选来源没有结果",
 +      "tag_source_no_tags": "{number}：所选来源没有标签，保留原标签",
-+      "tag_source_changed": "{number}：标签有变化，新增 {added}，移除 {removed}",
-+      "tag_source_unchanged": "{number}：标签无变化",
 +      "tag_source_nfo_failed": "{number}：NFO 标签写入失败",
 +      "tag_source_db_failed": "{number}：数据库标签更新失败",
-+      "tag_source_fetch_failed": "{number}：来源获取失败（{error}）",
 +      "db_missing": "数据库不存在，请先生成列表",
-+      "tag_source_none": "没有可更新标签的视频",
 +      "no_video_data": "没有影片数据",
 +      "readonly_videos_skipped": "跳过 {count} 部只读来源视频（不写回来源文件夹）",
 +      "nfo_no_retry": "没有需要重试的 NFO",
 +      "nfo_rows_synced": "已同步 {count} 部视频的数据库数据",
-+      "tag_preview_cancelled": "标签预览已取消",
-+      "tag_update_cancelled": "标签更新已取消",
-+      "tag_preview_done": "标签预览完成：{changed} 部有变化，{unchanged} 部无变化，失败 {failed}，跳过 {skipped}",
-+      "tag_update_done": "标签来源更新完成：成功 {success}，失败 {failed}，跳过 {skipped}，无 NFO {no_nfo}",
 +      "config_switching": "设置切换中，请稍后重新生成列表。",
 +      "stats_failed": "获取统计信息失败",
 +      "cache_clear_failed": "清除缓存失败",
 +      "update_check_failed": "检查更新数量失败",
 +      "missing_check_failed": "检查维护缺口失败",
-+      "batch_action_tag": "批量更换标签",
-+      "tag_custom_unavailable": "此自定义来源当前不可用或不提供标签，请检查启用和验证状态。",
-+      "tag_metatube_unavailable": "此 MetaTube 来源当前不可用，请检查连接并刷新来源列表。",
 +      "batch_action_rename": "按来源统一命名",
 +      "batch_custom_unsupported": "自定义来源不支持{action}，请改用单片重刮",
 +      "batch_unknown_source": "未知来源",
@@ -12070,9 +11915,9 @@
 +      "japanese_no_backfill": "当前界面语言为日语，无需补齐翻译标题",
 +      "none": "没有待补翻译的标题",
 +      "config_invalid": "翻译功能设置无效，请检查设置",
-+      "start": "待补翻译标题：{total} 部（并行 {concurrency} 路）",
-+      "status": "正在并行翻译标题（{concurrency} 路）...",
-+      "status_count": "正在翻译标题（{current}/{total}，并行 {concurrency} 路）...",
++      "start": "待补翻译标题：{total} 部",
++      "status": "正在翻译标题...",
++      "status_count": "正在翻译标题（{current}/{total}）...",
 +      "translation_failed": "标题翻译失败",
 +      "translation_refused": "模型拒绝翻译该标题（可能受内容或安全限制）",
 +      "translation_invalid": "模型返回了无效的翻译结果",
@@ -12083,6 +11928,7 @@
 +      "done": "标题补齐完成：成功 {success}，失败 {failed}",
 +      "unexpected_error": "标题补齐失败，请查看日志",
 +      "error_not_found": "找不到视频",
++      "error_source_changed": "翻译期间原文已更改，已保留新内容。",
 +      "error_title_empty": "标题不能为空",
 +      "error_no_nfo": "找不到 NFO",
 +      "error_nfo_ambiguous": "输出文件夹中有多个 NFO，无法确定要修改哪一个",
@@ -12094,9 +11940,9 @@
 +    },
 +    "samples": {
 +      "none": "没有缺失剧照的视频",
-+      "start": "开始补齐剧照：{total} 部（并行 {concurrency} 路）",
-+      "status": "正在并行补齐剧照（{concurrency} 路）...",
-+      "status_count": "正在补齐剧照（{current}/{total}，并行 {concurrency} 路）...",
++      "start": "开始补齐剧照：{total} 部",
++      "status": "正在补齐剧照...",
++      "status_count": "正在补齐剧照（{current}/{total}）...",
 +      "missing_number": "无法识别番号，已跳过",
 +      "internal_error": "剧照补齐处理失败",
 +      "result_log": "[{current}/{total}] {number}：下载 {downloaded} 张，已有 {existing} 张，共 {total_images} 张",
@@ -12116,9 +11962,9 @@
 +    },
 +    "plots": {
 +      "none": "没有缺失简介的视频",
-+      "start": "开始搜索并保存简介：{total} 部（并行 {concurrency} 路）",
-+      "status": "正在搜索并保存简介原文（{concurrency} 路）…",
-+      "status_count": "正在搜索并保存简介（{current}/{total}，并行 {concurrency} 路）…",
++      "start": "开始搜索并保存简介：{total} 部",
++      "status": "正在搜索并保存简介原文…",
++      "status_count": "正在搜索并保存简介（{current}/{total}）…",
 +      "missing_number": "无法识别番号，已跳过",
 +      "already_filled": "简介已被其他任务补齐，已跳过",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -12355,6 +12201,16 @@
 +    },
 +    "translate": {
 +      "disabled": "翻译功能未启用",
++      "refused": "模型拒绝了翻译请求，已保留原文。",
++      "wrong_language": "返回的内容不是目标语言，已保留原文。",
++      "source_echo": "模型重复了原文，未保存译文。",
++      "incomplete": "译文可能不完整，已保留原文。",
++      "number_mismatch": "译文中的数字、集数或番号与原文不符，未保存。",
++      "invalid": "模型返回的内容不是有效译文，已保留原文。",
++      "timeout": "翻译请求超时，请稍后重试。",
++      "connection_failed": "无法连接翻译服务，请检查网络和服务地址。",
++      "rate_limited": "翻译请求频率过高，请稍后重试。",
++      "forbidden": "翻译服务拒绝访问，请检查使用权限。",
 +      "empty_result": "翻译结果为空",
 +      "truncated": "翻译结果被截断，请重试。",
 +      "config_invalid": "翻译设置无效，请检查 API Key 设置",
@@ -12366,9 +12222,9 @@
 +    },
 +    "plot_translation": {
 +      "none": "没有需要翻译的本次简介",
-+      "start": "开始翻译本次简介：{total} 部（并行 {concurrency} 路）",
-+      "status": "正在翻译本次找到的简介（{concurrency} 路）…",
-+      "status_count": "正在翻译简介（{current}/{total}，并行 {concurrency} 路）…",
++      "start": "开始翻译本次简介：{total} 部",
++      "status": "正在翻译本次找到的简介…",
++      "status_count": "正在翻译简介（{current}/{total}）…",
 +      "missing_number": "无法识别番号，已跳过",
 +      "already_filled": "简介已被其他任务补齐，已跳过",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -13202,7 +13058,7 @@
        "nfo_update_error": "NFO 補齊失敗，請查看日誌",
        "jellyfin_update_error": "圖片補齊失敗，請查看日誌",
        "config_saved": "設定已儲存",
-@@ -823,12 +1234,15 @@
+@@ -823,10 +1234,11 @@
        "partial_count": "{count} 個來源部分讀取失敗",
        "no_output_count": "{count} 個未設輸出夾",
        "done_with_warnings": "完成 {count} 部，但 {parts}，詳細見日誌",
@@ -13215,12 +13071,8 @@
 +      "nfo_update_done": "補全完成！請按「更新片庫」重新整理",
        "no_jellyfin_update_needed": "沒有需要補齊的影片",
        "jellyfin_update_done": "補齊完成！",
-+      "tag_source_update_done": "標籤來源更新完成！請重新整理瀏覽頁查看",
-+      "tag_source_update_error": "標籤來源更新失敗，請查看日誌",
        "path_copied": "已複製: {path}",
-       "browse_dir_fallback": "瀏覽器無法直接讀取拖放檔案的路徑，已為您開啟資料夾選擇器"
-     },
-@@ -850,11 +1264,11 @@
+@@ -850,11 +1262,11 @@
        "remove_title": "移除",
        "readonly_label": "唯讀",
        "output_path_label": "輸出到",
@@ -13236,7 +13088,7 @@
        "cross_machine_settings_link": "設定路徑替換"
      },
      "terminal": {
-@@ -868,20 +1282,85 @@
+@@ -868,20 +1280,56 @@
        "clear_display_title": "清除畫面（重整後恢復）",
        "clear_all_title": "清除全部（包含歷史）"
      },
@@ -13270,37 +13122,8 @@
        "nfo_prefix": "NFO 欄位不全:",
        "nfo_suffix": "部",
        "nfo_update_title": "補齊 NFO 欄位",
-+      "tag_source_label": "批次更換標籤來源",
-+      "tag_source_hint": "選擇一個來源，只替換一般標籤與類型，保留標題、封面、簡介和自訂標籤",
-+      "tag_source_cf_hint": "Jable 首次使用會開啟 Cloudflare 驗證；完成後會自動繼續",
-+      "tag_source_auto": "自動（依來源順序）",
-+      "tag_source_preview_btn": "僅預覽",
-+      "tag_source_update_btn": "一鍵更換",
-+      "tag_source_previewing": "預覽標籤差異中...",
-+      "tag_source_retry_previewing": "重新預覽失敗項目...",
-+      "tag_source_preview_done": "標籤差異預覽完成",
-+      "tag_source_updating": "更新標籤中...",
-+      "tag_source_preparing": "準備更新標籤...",
-+      "tag_source_done": "標籤來源更新完成",
-+      "tag_source_confirm_title": "確認批次更換標籤來源",
-+      "tag_source_confirm_body": "將使用「{source}」重新取得 {count} 部影片的標籤。",
-+      "tag_source_confirm_note": "只替換 NFO 和資料庫中的一般標籤；不會修改標題、封面、簡介或自訂標籤。",
-+      "tag_source_confirm_source_label": "標籤來源",
-+      "tag_source_confirm_count_label": "處理範圍",
-+      "tag_source_confirm_count_value": "{count} 部影片",
-+      "tag_source_confirm_cancel": "取消",
-+      "tag_source_confirm_ok": "確認更換",
-+      "tag_source_preview_title": "標籤差異預覽",
-+      "tag_source_preview_body": "已比較「{source}」與 {count} 部影片的標籤；預覽過程沒有寫入資料庫或 NFO。",
-+      "tag_source_preview_changed_label": "標籤有變化",
-+      "tag_source_preview_changed_value": "{count} 部",
-+      "tag_source_selected_label": "本次將更新",
-+      "tag_source_preview_added": "新增：{tags}",
-+      "tag_source_preview_removed": "移除：{tags}",
-+      "tag_source_preview_more": "另有 {count} 部有變化未展開",
-+      "tag_source_preview_no_changes": "所選來源沒有產生標籤變化",
-+      "tag_source_preview_failures": "有 {count} 部預覽失敗，可先執行其餘項目，之後再重試失敗項目。",
-+      "tag_source_preview_close": "關閉",
++      "nfo_confirm_count_value": "{count} 部影片",
++      "nfo_confirm_cancel": "取消",
 +      "selection_all": "全選",
 +      "selection_clear": "清除選取",
 +      "selection_count": "已選 {selected}/{total}",
@@ -13324,7 +13147,7 @@
        "nfo_idle": "補齊欄位",
        "nfo_loading": "補齊中...",
        "jellyfin_help_line1": "Jellyfin / Emby / Kodi 等媒體伺服器需要額外封面格式：",
-@@ -928,7 +1407,41 @@
+@@ -928,7 +1376,41 @@
        "missing_enrich_confirm_body_suffix": " 分鐘，是否繼續？",
        "missing_enrich_confirm_cancel": "取消",
        "missing_enrich_confirm_confirm": "確認補完",
@@ -13355,7 +13178,7 @@
 +      "plot_backfill_drilldown_note": "只處理已有 NFO 但簡介為空的影片；沒有 NFO 的影片仍由「缺 NFO/封面」補全處理。",
 +      "plot_backfill_idle": "搜尋並補齊簡介",
 +      "plot_backfill_loading": "搜尋並補齊簡介",
-+      "plot_backfill_preparing": "正在搜尋並儲存簡介原文（{concurrency} 路）…",
++      "plot_backfill_preparing": "正在搜尋並儲存簡介原文…",
 +      "plot_backfill_disabled": "翻譯未啟用",
 +      "plot_backfill_hint": "只搜尋並儲存空白 NFO 簡介，完成後再詢問是否翻譯。",
 +      "plot_backfill_toast_success": "簡介搜尋完成：已儲存 {success}，失敗 {failed}，略過 {skipped}",
@@ -13367,7 +13190,7 @@
        "status_preparing": "準備中...",
        "status_done_count": "完成！{count} 部影片",
        "status_done": "完成",
-@@ -1019,7 +1532,7 @@
+@@ -1019,7 +1501,7 @@
      },
      "dirty_modal": {
        "title": "尚未儲存的變更",
@@ -13376,7 +13199,7 @@
        "cancel": "取消",
        "discard": "放棄變更",
        "save": "儲存並離開"
-@@ -1030,7 +1543,7 @@
+@@ -1030,7 +1512,7 @@
        "confirm": "確認設為唯讀",
        "intro": "唯讀來源代表 OpenAver 不會改動這個資料夾裡的任何檔案（不搬移、不改名、不寫入 NFO 或封面），改為在輸出夾另外生成一份本地媒體庫（每片一資料夾：NFO＋封面）供 OpenAver 自己瀏覽與播放。適合塞滿影片的唯讀網盤、NAS 分享、SMB 掛載等不可寫入的位置。若你只是本機一般收藏、資料夾可正常寫入，就不需要勾這個。",
        "output_hint_offline": "目前為預設模式，產物會自動落在 App 內建的固定本地夾，不需要另外指定輸出夾。",
@@ -13385,7 +13208,7 @@
        "nas_hint": "想餵給 NAS 上的 Emby／Jellyfin／Kodi？預設模式只生成 OpenAver 自己瀏覽用的本地庫、不會產生 .strm 捷徑檔。若你要讓媒體伺服器掃這批片，請先到「設定」把模式切到 Emby·Jellyfin·Kodi 模式。"
      },
      "clear_cache_modal": {
-@@ -1041,10 +1554,34 @@
+@@ -1041,10 +1523,34 @@
        "confirm": "確認刪除"
      },
      "leave_warning": {
@@ -13421,7 +13244,7 @@
      }
    },
    "scraper": {
-@@ -1073,15 +1610,20 @@
+@@ -1073,15 +1579,20 @@
      "update_available": "OpenAver 有新版本",
      "auto_organize_summary": "定時整理",
      "auto_organize_aborted": "定時整理已中止",
@@ -13446,7 +13269,7 @@
    },
    "similar_mode": {
      "button_aria_label": "探索相似影片",
-@@ -1093,13 +1635,21 @@
+@@ -1093,13 +1604,21 @@
      "state": {
        "loading": "載入影片列表中...",
        "empty": "尚未產生影片列表",
@@ -13470,7 +13293,7 @@
      },
      "rescrape": {
        "modal_title": "進階重新刮削",
-@@ -1123,7 +1673,7 @@
+@@ -1123,7 +1642,7 @@
        "fail": "重新刮削失敗，請稍後再試。",
        "jl_desktop_only": "僅限桌面應用程式（standalone）可用",
        "cf_window_restart": "這個來源的驗證視窗沒有啟動成功，請重新啟動 OpenAver 再試。若重啟仍不行，到「連線」頁看原因",
@@ -13479,7 +13302,7 @@
        "cf_window_preparing": "驗證視窗正在準備，請幾秒後再試",
        "jl_cf_solving": "Cloudflare 驗證中……通過後將自動繼續",
        "versions_found": "找到 {count} 部同番號作品",
-@@ -1197,6 +1747,7 @@
+@@ -1197,6 +1716,7 @@
        "mdate": "修改時間",
        "random": "隨機",
        "actress": {
@@ -13487,7 +13310,7 @@
          "video_count": "作品數",
          "name": "姓名",
          "added_at": "收藏時間",
-@@ -1246,7 +1797,13 @@
+@@ -1246,7 +1766,13 @@
        "source_unreachable_list": "無法存取：{list}",
        "source_unreachable_count": "{n} 個位置無法存取",
        "source_no_permission_list": "沒有權限讀取：{list}",
@@ -13502,7 +13325,7 @@
      },
      "nav": {
        "prev_page": "上一頁",
-@@ -1291,6 +1848,7 @@
+@@ -1291,6 +1817,7 @@
        "tag_nfo_write_blocked": "標籤已存，但沒有權限寫入 NFO",
        "translate_tooltip": "翻譯標題",
        "translate_done": "已翻譯標題",
@@ -13510,7 +13333,7 @@
        "translate_undo": "復原",
        "translate_skipped": "標題沒有需要翻譯的內容",
        "translate_undone": "已復原標題",
-@@ -1298,18 +1856,67 @@
+@@ -1298,18 +1825,67 @@
        "translate_no_nfo": "這部片還沒有 NFO，請先補完再翻譯標題",
        "user_tags_label": "自訂標籤",
        "alias_label": "別名",
@@ -13581,7 +13404,7 @@
      },
      "pick": {
        "add_aria": "加入精選",
-@@ -1410,12 +2017,109 @@
+@@ -1410,12 +1986,109 @@
        "fetching": "抓取中...",
        "success": "劇照補抓完成",
        "fetch_failed": "補抓劇照失敗，請稍後再試",
@@ -13658,8 +13481,8 @@
 +      "task_scan_desc": "新增影片後回到「片庫管理」更新片庫。",
 +      "task_meta_title": "重新刮削中繼資料",
 +      "task_meta_desc": "在影片詳細資料或選單裡選擇進階重新刮削，可指定來源。",
-+      "task_tag_title": "批次更換標籤來源",
-+      "task_tag_desc": "在「片庫管理」的批次維護區預覽後再執行。",
++      "task_tag_title": "補齊缺少的標籤",
++      "task_tag_desc": "在「中繼資料補全」選擇標籤來源。已有的 NFO 標籤會保留。需要更換時，請到影片詳情重新擷取中繼資料。",
 +      "task_samples_title": "補抓劇照",
 +      "task_samples_desc": "從詳細資料選單執行；來源沒有劇照時會明確提示。",
 +      "task_translate_title": "翻譯標題",
@@ -13692,7 +13515,7 @@
        "copy_curl": "複製指令",
        "page_title": "使用說明",
        "subtitle": "JAV 影片元數據管理工具",
-@@ -1426,15 +2130,16 @@
+@@ -1426,15 +2099,16 @@
        "update_available_prefix": "新版本",
        "update_available_suffix": "可用",
        "up_to_date": "已是最新版本",
@@ -13712,7 +13535,7 @@
      },
      "agent_auth": {
        "title": "Agent Token",
-@@ -1447,7 +2152,7 @@
+@@ -1447,7 +2121,7 @@
        "title": "第一次使用？先看這 3 步",
        "subtitle": "從加入資料夾到補全資料，三步上手",
        "step1_title": "加入片庫資料夾",
@@ -13721,7 +13544,7 @@
        "step2_title": "產生網頁",
        "step2_desc": "一鍵掃描並建立可瀏覽的收藏頁",
        "step3_title": "NFO 補全",
-@@ -1464,7 +2169,7 @@
+@@ -1464,7 +2138,7 @@
      "tag_alias": {
        "title": "Tag 別名管理",
        "intro": "中日英同義詞集中管理，讓搜尋框、chip 篩選、模糊探索全部說同一種語言。",
@@ -13730,7 +13553,7 @@
        "scanner_chipwall": "chip 牆列出所有 Tag 別名組。點「+」新增 alias，主名（primary）以粉紅色顯示，別名以灰色顯示。",
        "scanner_ai_hint": "點「?」開啟 AI 建議框：把你的 tag 需求描述給 AI，它會回傳建議的別名組供你直接匯入。",
        "h6_showcase": "Showcase 自動展開",
-@@ -1501,16 +2206,16 @@
+@@ -1501,16 +2175,16 @@
      "batch": {
        "title": "批次檔案搜尋",
        "h6_add": "加入多個檔案",
@@ -13751,7 +13574,7 @@
        "fav_auto": "自動開始搜尋前 20 個檔案",
        "fav_nfo_skip": "同名 .nfo 存在則視為已整理，不重打 scraper",
        "pause_pause": "批次搜尋時可點擊「暫停」按鈕",
-@@ -1563,17 +2268,17 @@
+@@ -1563,17 +2237,17 @@
        "h6_manage": "收藏管理",
        "manage_add": "從搜尋頁或瀏覽頁加入收藏，照片自動下載至本地",
        "manage_library": "搜尋列旁的 <strong>+</strong> 可開啟「從片庫加入女優」清單：庫內女優依片數由多到少排序，別名自動合併成同一人，逐列點愛心即可加入收藏",
@@ -13773,7 +13596,7 @@
        "feat_nfo": "自動讀取 NFO 檔案並顯示元數據",
        "feat_nfo_fill": "「就地補資料」：原地補缺失的 NFO + 封面，不改名、不搬位 — 適合唯讀網盤、已有自己的資料夾結構，或只想瀏覽不被改檔案",
        "feat_terminal": "內建 Mini Terminal 顯示即時處理進度",
-@@ -1587,9 +2292,9 @@
+@@ -1587,9 +2261,9 @@
        "jellyfin_canonical": "選了媒體管理器模式後<strong>不再另外產生同名封面</strong>——那張圖會被 Jellyfin／Emby 優先讀取，造成封面牆出現橫式圖。既有的片維持原本的封面位置（以免清掉你已調整過的對焦），要修正請自行刪掉該片的同名封面後重新產生。",
        "jellyfin_showcase": "掃描完成後可至 <code>/showcase</code> 頁面瀏覽生成結果",
        "h6_strm_deploy": "唯讀來源 + 讓 Emby／Jellyfin／Kodi 掃到片（跨機器部署）",
@@ -13785,7 +13608,7 @@
        "strm_deploy_step4": "之後改了映射規則，既有的 <code>.strm</code> 會自動一次改寫，不用重建整個媒體庫。",
        "h6_multiversion": "同片多版本（流出 / 4K / 中文字幕）怎麼在 Emby/Jellyfin 合併？",
        "multiversion_intro": "多版本合併是 Emby 與 Jellyfin 共同支援的原生功能（同一套「資料夾名 - 標籤」規則），不是哪一家獨有。把同一片各版本放進以番號命名的資料夾，檔名都以資料夾名開頭加「 - 標籤」：",
-@@ -1601,7 +2306,7 @@
+@@ -1601,7 +2275,7 @@
        "h6_modes": "顯示模式",
        "h6_sort": "排序與搜尋",
        "h6_other": "其他功能",
@@ -13794,7 +13617,7 @@
        "mode_grid": "<strong>完整封面</strong>：整張封面的封面牆，點擊開啟 Lightbox（預設）",
        "mode_poster": "<strong>直式海報</strong>：只顯示封面右半（正面），卡片變窄、一列放得更多；手機／窄視窗一律使用此排版",
        "mode_list": "<strong>文字模式（List）</strong>：精簡列表，適合快速瀏覽（預設不顯示；可至「設定」→「列表顯示預設」開啟「顯示表格與清單」）",
-@@ -1632,7 +2337,7 @@
+@@ -1632,7 +2306,7 @@
        "beta_compilation": "tag 越完整（系列 / 片商 / cast）相似度越準；tag 很少的影片建議先補完 NFO",
        "h6_manage": "使用提示",
        "manage_enable": "無需設定，開箱即用",
@@ -13803,7 +13626,7 @@
      },
      "shortcuts": {
        "title": "快捷鍵",
-@@ -1684,11 +2389,11 @@
+@@ -1684,11 +2358,11 @@
        "proxy_scope_excludes": "不走代理的有：metatube（含經它代取的圖片）、AI 翻譯、檢查更新",
        "proxy_scope_verifier": "JavLibrary／FC2-javten 要靠驗證視窗：Windows 桌面版選「所有來源」且欄位有位址時，視窗也走這個代理（改了代理要重開 OpenAver 才會換，設定頁會提示；帶帳號密碼的 socks5 代理不能給驗證視窗用）；macOS 桌面版照 macOS 系統代理；NAS／Docker 版沒有驗證視窗",
        "probe_where": "設定頁「掃描來源」卡右上的「測試連線」，會用畫面上目前的代理位址與範圍，一次測完亮著的來源；不用先按儲存，關掉的來源不測",
@@ -13820,7 +13643,7 @@
        "probe_skipped_mac": "未測的有：JavLibrary、FC2-javten（macOS 版照系統代理）與 metatube（自架，不經這個代理）；JavDB 只測 App 資料通道，網頁備援不測",
        "probe_skipped_windows": "未測的有：metatube（自架，不經這個代理）；JavDB 只測 App 資料通道，網頁備援不測",
        "toggle_uncensored": "在<strong>設定頁</strong>開啟「無碼模式」toggle，搜尋時將優先使用無碼來源",
-@@ -1736,26 +2441,26 @@
+@@ -1736,26 +2410,26 @@
      "server_mode": {
        "title": "伺服器模式 — 讓手機/平板連進來",
        "h6_what": "這是什麼",
@@ -13854,7 +13677,7 @@
        "h6_recover": "不小心按了「取消 / 拒絕」怎麼救回",
        "recover_win_intro": "Windows 救回步驟：",
        "recover_win_1": "按 <code>Win + R</code>，輸入 <code>wf.msc</code> 後 Enter，開啟「Windows Defender 防火牆 進階安全性」。",
-@@ -1800,15 +2505,75 @@
+@@ -1800,15 +2474,75 @@
      "update_modal": {
        "trigger_btn": "更新",
        "title": "即將開啟安裝視窗",
@@ -13933,7 +13756,7 @@
      }
    },
    "tutorial": {
-@@ -1816,20 +2581,18 @@
+@@ -1816,20 +2550,18 @@
      "skip": "跳過",
      "next": "下一步 →",
      "done": "完成 🎉",
@@ -13966,7 +13789,7 @@
    },
    "updater": {
      "page_title": "更新器",
-@@ -1850,6 +2613,12 @@
+@@ -1850,6 +2582,12 @@
      "clear_actress": "清除女優",
      "clear_maker": "清除片商",
      "count_open_browse": "在瀏覽頁查看",
@@ -13979,7 +13802,7 @@
      "row": {
        "years": "年份",
        "makers": "片商",
-@@ -1861,20 +2630,28 @@
+@@ -1861,20 +2599,28 @@
        "series": "系列",
        "deep_dive": "深入：女優與片商",
        "gantt": "主要片商年表",
@@ -14012,7 +13835,7 @@
      },
      "age": {
        "median": "中位數 {age}"
-@@ -1883,20 +2660,34 @@
+@@ -1883,20 +2629,34 @@
        "age_label": "{age} 歲",
        "tooltip_main": "{label} · 收藏 {total} 部，其中 {maker} {count} 部",
        "tooltip_dot": "{label} · 收藏 {total} 部",
@@ -14051,7 +13874,7 @@
      "status_connected": "已連線 {host}",
      "status_down": "連不到 {host}",
      "version_line": "版本 {version}（{kind}）",
-@@ -1906,69 +2697,69 @@
+@@ -1906,69 +2666,69 @@
      "kind_windows": "Windows 桌面版",
      "kind_mac": "Mac 桌面版",
      "last_ok": "上次成功連線：{time}",
@@ -14142,7 +13965,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2767,458 @@
+@@ -1976,5 +2736,451 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -14203,12 +14026,6 @@
 +      "jellyfin_fanart_failed": "{number} fanart 複製失敗",
 +      "jellyfin_poster_ok": "✓ {number} poster + fanart",
 +      "jellyfin_poster_failed": "{number} poster 裁切失敗",
-+      "tag_preview": "預覽 {number} 的標籤",
-+      "tag_update": "更新 {number} 的標籤",
-+      "tag_updated": "{number}：已更新 {count} 個標籤",
-+      "tag_updated_db_only": "{number}：已更新 {count} 個標籤（僅更新資料庫，NFO 不存在）",
-+      "tag_updated_unchanged": "{number}：已更新 {count} 個標籤（資料庫值未變化）",
-+      "tag_source_failed": "批次更換標籤來源失敗",
 +      "tag_source_cf_required": "請在驗證視窗完成 {source} 驗證；完成後會自動繼續",
 +      "tag_source_cf_ready": "{source} 驗證完成，正在繼續取得標籤",
 +      "tag_source_cf_timeout": "{source} 驗證逾時，請重試",
@@ -14218,31 +14035,19 @@
 +      "source_temporarily_unavailable": "{source} 暫時無法使用（HTTP 503），請稍後重試",
 +      "source_verification_closed": "已關閉 {source} 驗證視窗，可重新驗證",
 +      "tag_source_cf_rejected": "{source} 驗證完成後仍回傳驗證頁面，請重試",
-+      "tag_source_no_result": "{number}：所選來源沒有結果",
 +      "tag_source_no_tags": "{number}：所選來源沒有標籤，保留原標籤",
-+      "tag_source_changed": "{number}：標籤有變化，新增 {added}，移除 {removed}",
-+      "tag_source_unchanged": "{number}：標籤無變化",
 +      "tag_source_nfo_failed": "{number}：NFO 標籤寫入失敗",
 +      "tag_source_db_failed": "{number}：資料庫標籤更新失敗",
-+      "tag_source_fetch_failed": "{number}：來源取得失敗（{error}）",
 +      "db_missing": "資料庫不存在，請先產生列表",
-+      "tag_source_none": "沒有可更新標籤的影片",
 +      "no_video_data": "沒有影片資料",
 +      "readonly_videos_skipped": "略過 {count} 部唯讀來源影片（不寫回來源資料夾）",
 +      "nfo_no_retry": "沒有需要重試的 NFO",
 +      "nfo_rows_synced": "已同步 {count} 部影片的資料庫資料",
-+      "tag_preview_cancelled": "標籤預覽已取消",
-+      "tag_update_cancelled": "標籤更新已取消",
-+      "tag_preview_done": "標籤預覽完成：{changed} 部有變化，{unchanged} 部無變化，失敗 {failed}，跳過 {skipped}",
-+      "tag_update_done": "標籤來源更新完成：成功 {success}，失敗 {failed}，跳過 {skipped}，無 NFO {no_nfo}",
 +      "config_switching": "設定切換中，請稍後重新產生列表。",
 +      "stats_failed": "取得統計資訊失敗",
 +      "cache_clear_failed": "清除快取失敗",
 +      "update_check_failed": "檢查更新數量失敗",
 +      "missing_check_failed": "檢查維護缺口失敗",
-+      "batch_action_tag": "批次更換標籤",
-+      "tag_custom_unavailable": "此自訂來源目前無法使用或不提供標籤，請檢查啟用和驗證狀態。",
-+      "tag_metatube_unavailable": "此 MetaTube 來源目前無法使用，請檢查連線並重新整理來源清單。",
 +      "batch_action_rename": "依來源統一命名",
 +      "batch_custom_unsupported": "自訂來源不支援{action}，請改用單片重刮",
 +      "batch_unknown_source": "未知來源",
@@ -14276,9 +14081,9 @@
 +      "japanese_no_backfill": "目前介面語言為日文，無需補齊翻譯標題",
 +      "none": "沒有待補翻譯的標題",
 +      "config_invalid": "翻譯功能設定無效，請檢查設定",
-+      "start": "待補翻譯標題：{total} 部（並行 {concurrency} 路）",
-+      "status": "正在並行翻譯標題（{concurrency} 路）...",
-+      "status_count": "正在翻譯標題（{current}/{total}，並行 {concurrency} 路）...",
++      "start": "待補翻譯標題：{total} 部",
++      "status": "正在翻譯標題...",
++      "status_count": "正在翻譯標題（{current}/{total}）...",
 +      "translation_failed": "標題翻譯失敗",
 +      "translation_refused": "模型拒絕翻譯該標題（可能受內容或安全限制）",
 +      "translation_invalid": "模型傳回了無效的翻譯結果",
@@ -14289,6 +14094,7 @@
 +      "done": "標題補齊完成：成功 {success}，失敗 {failed}",
 +      "unexpected_error": "標題補齊失敗，請查閱日誌",
 +      "error_not_found": "找不到影片",
++      "error_source_changed": "翻譯期間原文已變更，已保留新內容。",
 +      "error_title_empty": "標題不可為空",
 +      "error_no_nfo": "找不到 NFO",
 +      "error_nfo_ambiguous": "輸出夾有多份 NFO，無法判斷要改哪一份",
@@ -14300,9 +14106,9 @@
 +    },
 +    "samples": {
 +      "none": "沒有缺失劇照的影片",
-+      "start": "開始補齊劇照：{total} 部（並行 {concurrency} 路）",
-+      "status": "正在並行補齊劇照（{concurrency} 路）...",
-+      "status_count": "正在補齊劇照（{current}/{total}，並行 {concurrency} 路）...",
++      "start": "開始補齊劇照：{total} 部",
++      "status": "正在補齊劇照...",
++      "status_count": "正在補齊劇照（{current}/{total}）...",
 +      "missing_number": "無法識別番號，已跳過",
 +      "internal_error": "劇照補齊處理失敗",
 +      "result_log": "[{current}/{total}] {number}：下載 {downloaded} 張，已有 {existing} 張，共 {total_images} 張",
@@ -14322,9 +14128,9 @@
 +    },
 +    "plots": {
 +      "none": "沒有缺少簡介的影片",
-+      "start": "開始搜尋並儲存簡介：{total} 部（並行 {concurrency} 路）",
-+      "status": "正在搜尋並儲存簡介原文（{concurrency} 路）…",
-+      "status_count": "正在搜尋並儲存簡介（{current}/{total}，並行 {concurrency} 路）…",
++      "start": "開始搜尋並儲存簡介：{total} 部",
++      "status": "正在搜尋並儲存簡介原文…",
++      "status_count": "正在搜尋並儲存簡介（{current}/{total}）…",
 +      "missing_number": "無法識別番號，已跳過",
 +      "already_filled": "簡介已被其他任務補齊，已跳過",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -14561,6 +14367,16 @@
 +    },
 +    "translate": {
 +      "disabled": "翻譯功能未啟用",
++      "refused": "模型拒絕了翻譯請求，已保留原文。",
++      "wrong_language": "回傳內容未使用目標語言，已保留原文。",
++      "source_echo": "模型重複了原文，未儲存譯文。",
++      "incomplete": "譯文可能不完整，已保留原文。",
++      "number_mismatch": "譯文中的數字、集數或番號與原文不符，未儲存。",
++      "invalid": "模型未回傳有效譯文，已保留原文。",
++      "timeout": "翻譯請求逾時，請稍後重試。",
++      "connection_failed": "無法連線到翻譯服務，請檢查網路和服務位址。",
++      "rate_limited": "翻譯請求頻率過高，請稍後重試。",
++      "forbidden": "翻譯服務拒絕存取，請檢查使用權限。",
 +      "empty_result": "翻譯結果為空",
 +      "truncated": "翻譯結果遭截斷，請重試。",
 +      "config_invalid": "翻譯設定無效，請檢查 API Key 設定",
@@ -14572,9 +14388,9 @@
 +    },
 +    "plot_translation": {
 +      "none": "沒有需要翻譯的本次簡介",
-+      "start": "開始翻譯本次簡介：{total} 部（並行 {concurrency} 路）",
-+      "status": "正在翻譯本次找到的簡介（{concurrency} 路）…",
-+      "status_count": "正在翻譯簡介（{current}/{total}，並行 {concurrency} 路）…",
++      "start": "開始翻譯本次簡介：{total} 部",
++      "status": "正在翻譯本次找到的簡介…",
++      "status_count": "正在翻譯簡介（{current}/{total}）…",
 +      "missing_number": "無法識別番號，已跳過",
 +      "already_filled": "簡介已被其他任務補齊，已跳過",
 +      "log": "[{current}/{total}] {number}：{preview}",
@@ -28204,7 +28020,7 @@ HcmV?d00001
      z-index: 9999;
      display: flex;
      align-items: center;
-@@ -365,3 +362,1275 @@
+@@ -365,3 +362,1263 @@
      border-radius: var(--fluent-radius-md);
      color: var(--text-default, currentColor);
  }
@@ -28819,13 +28635,6 @@ HcmV?d00001
 +    min-height: 2.4rem;
 +}
 +
-+.tag-source-actions {
-+    display: flex;
-+    align-items: center;
-+    gap: 0.45rem;
-+    flex: 0 0 auto;
-+}
-+
 +.rename-source-controls {
 +    flex-wrap: wrap;
 +}
@@ -29429,11 +29238,6 @@ HcmV?d00001
 +        max-width: none;
 +    }
 +
-+    .tag-source-actions {
-+        width: auto;
-+    }
-+
-+    .tag-source-actions > button,
 +    .rename-source-controls > button {
 +        white-space: nowrap;
 +    }
@@ -32512,7 +32316,7 @@ HcmV?d00001
  
          // ===== T7b: State Machine =====
 -        state: 'idle',  // 'idle' | 'generating' | 'nfoUpdating' | 'done' | 'error'
-+        state: 'idle',  // idle | generating | nfoUpdating | tagSourceUpdating | renamePreviewing | jellyfinUpdating | enriching | titleBackfilling | elementBackfilling | plotTranslating | done | error | cancelled
++        state: 'idle',  // idle | generating | nfoUpdating | renamePreviewing | jellyfinUpdating | enriching | titleBackfilling | elementBackfilling | plotTranslating | done | error | cancelled
  
          // ===== T7b: Progress =====
          progressStatus: '',
@@ -32542,23 +32346,19 @@ HcmV?d00001
  
          // ===== T7b: Done Actions =====
          outputPath: '',        // 輸出路徑（供複製）
-@@ -69,6 +89,15 @@
+@@ -69,6 +89,11 @@
          nfoUpdatePaths: [],
          nfoUpdateItems: [],
          nfoUpdateVisible: false,
 +        nfoSelectedPaths: [],
 +        nfoPreviewPage: 1,
 +
-+        // ===== r16: Batch tag source update =====
-+        tagSourceUpdateSource: '',
-+        tagSourceTaskSource: '',
-+
 +        // ===== r18: NFO confirmation =====
 +        nfoUpdateConfirmModalOpen: false,
  
          // ===== T6d: Jellyfin Image Update =====
          jellyfinImageCount: 0,
-@@ -102,9 +131,90 @@
+@@ -102,9 +127,89 @@
              return (this.progressCurrent / this.progressTotal) * 100;
          },
  
@@ -32588,7 +32388,7 @@ HcmV?d00001
 +        },
 +
 +        get taskEtaText() {
-+            if (!this.isGenerating || !['nfo-update', 'tag-update', 'rename-preview', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind)) {
++            if (!this.isGenerating || !['nfo-update', 'rename-preview', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind)) {
 +                return '';
 +            }
 +            let seconds = this.taskEtaSeconds;
@@ -32606,7 +32406,7 @@ HcmV?d00001
 +        get taskCanRetry() {
 +            return !this.isGenerating
 +                && this.taskFailedItems.length > 0
-+                && ['nfo-update', 'tag-update', 'jellyfin-update', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind);
++                && ['nfo-update', 'jellyfin-update', 'title-backfill', 'element-backfill', 'plot-translate'].includes(this.taskKind);
 +        },
 +
 +        get maintenanceSummaryText() {
@@ -32643,14 +32443,13 @@ HcmV?d00001
          get isGenerating() {
              return this.state === 'generating' || this.state === 'nfoUpdating'
 -                || this.state === 'jellyfinUpdating' || this.state === 'enriching';
-+                || this.state === 'tagSourceUpdating'
 +                || this.state === 'renamePreviewing'
 +                || this.state === 'jellyfinUpdating' || this.state === 'enriching'
 +                || this.state === 'titleBackfilling' || this.state === 'elementBackfilling' || this.state === 'plotTranslating';
          },
  
          get isBusy() {
-@@ -119,6 +229,68 @@
+@@ -119,6 +224,37 @@
  
          get doneActionsVisible() {
              return this.state === 'done' && this.outputPath !== '';
@@ -32658,10 +32457,6 @@ HcmV?d00001
 +
 +        get renameSourceOptions() {
 +            return this.maintenanceSourceOptions.filter(source => !source.disabled);
-+        },
-+
-+        get tagSourceOptions() {
-+            return this.renameSourceOptions;
 +        },
 +
 +        get maintenanceSourceOptions() {
@@ -32689,37 +32484,10 @@ HcmV?d00001
 +                options.push({ id, display_name, disabled: false, requires_cf: true });
 +            }
 +            return options;
-+        },
-+
-+        get selectedTagSourceLabel() {
-+            const selected = this.tagSourceOptions.find(
-+                (source) => source.id === this.tagSourceUpdateSource
-+            );
-+            return selected ? selected.display_name : this.tagSourceUpdateSource;
-+        },
-+
-+        get selectedTagSourceRequiresCf() {
-+            const selected = this.tagSourceOptions.find(
-+                (source) => source.id === this.tagSourceUpdateSource
-+            );
-+            return !!selected?.requires_cf;
-+        },
-+
-+        get tagSourceUpdateButtonDisabled() {
-+            return this.isBusy || !this.tagSourceUpdateSource || this.statTotal === 0;
-+        },
-+
-+        get tagSourceUpdateButtonText() {
-+            if (this.state === 'tagSourceUpdating') {
-+                return '<span class="loading loading-spinner loading-sm"></span> '
-+                    + window.t('scanner.stats.tag_source_updating');
-+            }
-+            return '<i class="bi bi-tags"></i> '
-+                + window.t('scanner.stats.tag_source_update_btn');
          },
  
          get generateButtonText() {
-@@ -173,14 +345,6 @@
+@@ -173,14 +309,6 @@
  
          // ===== Lifecycle =====
          async init() {
@@ -32734,7 +32502,7 @@ HcmV?d00001
              // T5.1: 接入統一 page lifecycle
              // 提前到所有 await 之前註冊：closure 讀的都是 this.* runtime state，
              // 提前註冊不改變行為；但避免 loadConfig fetch 卡住時離頁 dirty-guard /
-@@ -212,13 +376,18 @@
+@@ -212,13 +340,18 @@
                      },
                      onBeforeUnload: () => {
                          const guard = this.shouldWarnBeforeLeave();
@@ -32754,7 +32522,7 @@ HcmV?d00001
                          // T2(40c): abort jellyfin check fetch
                          if (this._jellyfinCheckController) {
                              this._jellyfinCheckController.abort();
-@@ -233,6 +402,10 @@
+@@ -233,6 +366,10 @@
                              this._enrichAbortController.abort();
                              this._enrichAbortController = null;
                          }
@@ -32765,7 +32533,7 @@ HcmV?d00001
                          // TASK-94 Codex P1：離頁時清最後一片 flush dwell timer，避免 timer 事後
                          // 觸發 finalize（checkMissing fetch / state 變更）clobber 已離頁狀態。
                          if (this._flushTimer) {
-@@ -246,6 +419,7 @@
+@@ -246,6 +383,7 @@
              // 初始載入
              await this.loadConfig();
              this.loadStats();
@@ -32773,7 +32541,7 @@ HcmV?d00001
  
              // T7b: 恢復日誌（logOutput 為 scanner.html 靜態 x-ref 元素，
              // init 時早已 mount，直接同步還原、無需等 $nextTick）
-@@ -260,7 +434,7 @@
+@@ -260,7 +398,7 @@
                  try {
                      const items = JSON.parse(pending);
                      if (Array.isArray(items) && items.length > 0) {
@@ -32782,14 +32550,10 @@ HcmV?d00001
                          this.resumePillVisible = true;
                      }
                  } catch { localStorage.removeItem('avlist_enrich_pending'); }
-@@ -305,6 +479,14 @@
+@@ -305,6 +443,10 @@
                  if (result.success) {
                      this.config = result.data;
                      this.directories = this.config.gallery?.directories || [];
-+                    const tagSources = this.tagSourceOptions;
-+                    if (!tagSources.some((source) => source.id === this.tagSourceUpdateSource)) {
-+                        this.tagSourceUpdateSource = tagSources[0]?.id || '';
-+                    }
 +                    const renameSources = this.renameSourceOptions;
 +                    if (!renameSources.some((source) => source.id === this.renameSource)) {
 +                        this.renameSource = renameSources[0]?.id || '';
@@ -32797,7 +32561,7 @@ HcmV?d00001
                      // response-only：後端解析出的實際輸出路徑，供「輸出到」顯示
                      this.resolvedGalleryOutputPath = result.resolved?.gallery_output_path || '';
  
-@@ -358,7 +540,8 @@
+@@ -358,7 +500,8 @@
  
                          if (stats.last_run) {
                              const lastRun = new Date(stats.last_run);
@@ -32807,7 +32571,7 @@ HcmV?d00001
                                  month: 'numeric',
                                  day: 'numeric',
                                  hour: '2-digit',
-@@ -377,6 +560,25 @@
+@@ -377,6 +520,25 @@
              }
          },
  
@@ -32833,7 +32597,7 @@ HcmV?d00001
          async clearCache() {
              this.clearCacheLoading = true;
              try {
-@@ -387,14 +589,32 @@
+@@ -387,14 +549,32 @@
                      this.statTotal = 0;
                      this.statsVisible = false;
                      this.nfoUpdateVisible = false;
@@ -32867,7 +32631,7 @@ HcmV?d00001
                  } else {
                      this.showToast(window.t('scanner.toast.clear_failed', { error: result.error || window.t('common.unknown_error') }), 'error');
                  }
-@@ -455,27 +675,7 @@
+@@ -455,27 +635,7 @@
  
          // ===== Folder Management =====
          async selectFolder() {
@@ -32896,7 +32660,7 @@ HcmV?d00001
          },
  
          addFolderPath(folderPath) {
-@@ -536,8 +736,6 @@
+@@ -536,8 +696,6 @@
              clearTimeout(_dragTimeoutHandle);
              _dragTimeoutHandle = null;
              if (this.showDragOverlay) this.showDragOverlay = false;
@@ -32905,7 +32669,7 @@ HcmV?d00001
              this.showToast(window.t('scanner.toast.browse_dir_fallback'), 'info');
              this.openBrowseDir('scanner', (path) => { this.addFolderPath(path); });
          },
-@@ -636,6 +834,9 @@
+@@ -636,6 +794,9 @@
          addLog(level, message) {
              // T7d: 加入結構化陣列
              this.logEntries.push({ level, message, timestamp: Date.now() });
@@ -32915,7 +32679,7 @@ HcmV?d00001
  
              const cls = level === 'error' ? 'log-error' :
                          level === 'warn' ? 'log-warn' : 'log-info';
-@@ -662,13 +863,30 @@
+@@ -662,13 +823,30 @@
  
              // 儲存到 localStorage
              localStorage.setItem('avlist_logs', this.logHtml);
@@ -32946,7 +32710,7 @@ HcmV?d00001
              const wasGenerating = localStorage.getItem('avlist_generating') === 'true';
  
              if (savedLogs) {
-@@ -709,14 +927,27 @@
+@@ -709,14 +887,27 @@
  
          clearLogs() {
              localStorage.removeItem('avlist_logs');
@@ -32974,7 +32738,7 @@ HcmV?d00001
          clearLogsDisplay() {
              this.logHtml = '';
              this.logEntries = [];
-@@ -758,7 +989,11 @@
+@@ -758,7 +949,11 @@
          },
  
          confirmClearAll() {
@@ -32987,7 +32751,7 @@ HcmV?d00001
              if (!hasLogs) {
                  this.showToast(window.t('scanner.toast.no_logs'), 'info');
                  return;
-@@ -768,6 +1003,155 @@
+@@ -768,6 +963,150 @@
              if (confirm(window.t('scanner.toast.confirm_clear_logs'))) {
                  this.clearLogs();
                  this.showToast(window.t('scanner.toast.logs_cleared'), 'success');
@@ -33112,15 +32876,10 @@ HcmV?d00001
 +
 +        retryFailedItems() {
 +            if (!this.taskCanRetry) return;
-+            const numbers = [...new Set(this.taskFailedItems.map(item => item.number).filter(Boolean))];
 +            const paths = [...new Set(this.taskFailedItems.map(item => item.path).filter(Boolean))];
 +
 +            if (this.taskKind === 'nfo-update' && paths.length > 0) {
 +                this.openNfoUpdateConfirm(paths);
-+                return;
-+            }
-+            if (this.taskKind === 'tag-update' && numbers.length > 0) {
-+                this.startTagSourceUpdate({ numbers, source: this.tagSourceTaskSource });
 +                return;
 +            }
 +            if (this.taskKind === 'jellyfin-update') {
@@ -33143,7 +32902,7 @@ HcmV?d00001
              }
          },
  
-@@ -792,9 +1176,7 @@
+@@ -792,9 +1131,7 @@
  
              // 重置狀態
              this.state = 'generating';
@@ -33154,7 +32913,7 @@ HcmV?d00001
              this.outputPath = '';
              this.nfoUpdateVisible = false;
              this.clearLogs();
-@@ -812,19 +1194,24 @@
+@@ -812,19 +1149,24 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -33182,7 +32941,7 @@ HcmV?d00001
                          localStorage.removeItem('avlist_state');  // 清除 viewer 狀態
  
                          // 處理 NFO 更新提示
-@@ -868,6 +1255,15 @@
+@@ -868,6 +1210,15 @@
                              this.showToast(window.t('scanner.toast.generate_success', { count: data.video_count }), 'success');
                          }
  
@@ -33198,7 +32957,7 @@ HcmV?d00001
                          // a5: Windows 長路徑警告
                          if (data.long_paths && data.long_paths.length > 0) {
                              this.showToast(
-@@ -890,24 +1286,24 @@
+@@ -890,24 +1241,24 @@
                      } else if (data.type === 'error') {
                          this.eventSource.close();
                          this.eventSource = null;
@@ -33227,7 +32986,7 @@ HcmV?d00001
                  localStorage.setItem('avlist_generating', 'false');
                  console.error('[Scanner] generate error:', e);
                  this.showToast(window.t('scanner.toast.generate_error'), 'error', 4000);
-@@ -915,26 +1311,64 @@
+@@ -915,26 +1266,64 @@
          },
  
          // ===== T7b: NFO Update Flow =====
@@ -33299,7 +33058,7 @@ HcmV?d00001
  
                  this.eventSource.onmessage = (event) => {
                      const data = JSON.parse(event.data);
-@@ -943,55 +1377,162 @@
+@@ -943,55 +1332,86 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -33395,86 +33154,10 @@ HcmV?d00001
 +            }
 +        },
 +
-+        // ===== r16: Batch tag source update =====
-+        async startTagSourceUpdate({ numbers = [], source = this.tagSourceUpdateSource } = {}) {
-+            if (this.isGenerating || !source) return;
-+            this.tagSourceTaskSource = source;
-+
-+            this.state = 'tagSourceUpdating';
-+            this._startTask(
-+                'tag-update',
-+                window.t('scanner.stats.tag_source_preparing'),
-+                numbers.length || this.statTotal
-+            );
-+            this.clearLogs();
-+            localStorage.setItem('avlist_generating', 'true');
-+
-+            const params = new URLSearchParams({
-+                source,
-+            });
-+            if (numbers.length > 0) params.set('numbers', numbers.join(','));
-+            this.eventSource = new EventSource(`/api/gallery/tag-source-update?${params.toString()}`);
-+
-+            this.eventSource.onmessage = (event) => {
-+                const data = JSON.parse(event.data);
-+
-+                if (data.type === 'progress') {
-+                    this.progressStatus = data.status || window.t('scanner.stats.tag_source_updating');
-+                    this.progressCurrent = data.current || 0;
-+                    this.progressTotal = data.total || this.statTotal;
-+                    this._applyTaskMetrics(data);
-+                    this._saveLastStatus(this.progressStatus);
-+                } else if (data.type === 'log') {
-+                    this.addLog(data.level || 'info', data.message || '');
-+                } else if (data.type === 'done') {
-+                    this.eventSource.close();
-+                    this.eventSource = null;
-+                    this.progressCurrent = this.progressTotal;
-+                    this._finishTask(
-+                        data.summary?.cancelled ? 'cancelled' : 'done',
-+                        data.message || window.t('scanner.stats.tag_source_done'),
-+                        data.summary || null
-+                    );
-+                    localStorage.setItem('avlist_generating', 'false');
-+                    const failed = data.summary?.failed || 0;
-+                    this.showToast(
-+                        failed > 0
-+                            ? window.t('scanner.task.done_with_failures', { failed })
-+                            : window.t('scanner.toast.tag_source_update_done'),
-+                        failed > 0 ? 'warn' : 'success',
-+                        4000
-+                    );
-+                    if (data.message) this.addLog('info', data.message);
-+                    this.flushLogs();
-+                } else if (data.type === 'error') {
-+                    this.eventSource.close();
-+                    this.eventSource = null;
-+                    this.addLog(
-+                        'error',
-+                        window.t('scanner.stats.log_error_prefix', { message: data.message || '' })
-+                    );
-+                    this._finishTask('error', data.message || window.t('scanner.task.failed'));
-+                    this.flushLogs();
-+                    localStorage.setItem('avlist_generating', 'false');
-+                }
-+            };
-+
-+            this.eventSource.onerror = () => {
-+                if (this.state === 'done' || this.state === 'error' || this.state === 'cancelled') return;
-+                this.eventSource.close();
-+                this.eventSource = null;
-+                this.addLog('error', window.t('scanner.stats.log_disconnected'));
-+                this._finishTask('error', window.t('scanner.task.failed'));
-+                this.flushLogs();
-+                localStorage.setItem('avlist_generating', 'false');
-+                this.showToast(window.t('scanner.toast.tag_source_update_error'), 'error', 4000);
-+            };
-+        },
-+
          // ===== T6d: Jellyfin Image Update Flow =====
          async runJellyfinImageUpdate() {
              if (this.isGenerating) return;
-@@ -1002,9 +1543,7 @@
+@@ -1002,9 +1422,7 @@
              }
  
              this.state = 'jellyfinUpdating';
@@ -33485,7 +33168,7 @@ HcmV?d00001
              this.clearLogs();
  
              localStorage.setItem('avlist_generating', 'true');
-@@ -1019,14 +1558,13 @@
+@@ -1019,14 +1437,13 @@
                          this.progressStatus = data.status;
                          this.progressCurrent = data.current;
                          this.progressTotal = data.total;
@@ -33502,7 +33185,7 @@ HcmV?d00001
                          // TASK-111 P2-b 後續（codex delta review）：done 不再必然代表「全數完成」——
                          // 批次跑到一半若把 external_manager 切成 off，後端會在下一部片 break 並送
                          // done(updated=已完成筆數)。這裡若無條件補滿 progressTotal，UI 會顯示 3/3
-@@ -1035,9 +1573,14 @@
+@@ -1035,9 +1452,14 @@
                          this.progressCurrent = (typeof data.updated === 'number')
                              ? data.updated
                              : this.progressTotal;
@@ -33518,7 +33201,7 @@ HcmV?d00001
  
                          // T3(40c) Codex fix: update 完成後重設 jellyfin check 狀態，讓觸發列重新出現
                          this.jellyfinImageVisible = false;
-@@ -1045,7 +1588,13 @@
+@@ -1045,7 +1467,13 @@
                          this.jellyfinItems = [];
                          this.jellyfinCheckState = 'idle';
  
@@ -33533,7 +33216,7 @@ HcmV?d00001
                          if (data.message) {
                              this.addLog('info', data.message);
                          }
-@@ -1053,24 +1602,24 @@
+@@ -1053,24 +1481,24 @@
                      } else if (data.type === 'error') {
                          this.eventSource.close();
                          this.eventSource = null;
@@ -33562,7 +33245,7 @@ HcmV?d00001
                  localStorage.setItem('avlist_generating', 'false');
                  console.error('[Scanner] runJellyfinImageUpdate error:', e);
                  this.showToast(window.t('scanner.toast.jellyfin_update_error'), 'error', 4000);
-@@ -1078,6 +1627,21 @@
+@@ -1078,6 +1506,21 @@
          },
  
          // ===== T7b: Utility =====
@@ -33584,7 +33267,7 @@ HcmV?d00001
          copyOutputPath() {
              if (!this.outputPath) return;
  
-@@ -1097,5 +1661,6 @@
+@@ -1097,5 +1540,6 @@
                  }
              });
          },
@@ -33599,7 +33282,7 @@ HcmV?d00001
  /** TASK-147b-T3 / CD-147b-5：四項判準——真的補到 NFO／封面／欄位／劇照才算成功。
   * 與 core/enrich_contract.py 的 did_enrich_something() 同一判準；改一邊必須改另一邊。
   *
-@@ -11,20 +13,166 @@
+@@ -11,20 +13,161 @@
          || (event.fields_filled?.length > 0) || event.extrafanart_written > 0);
  }
  
@@ -33705,7 +33388,6 @@ HcmV?d00001
 +            const keys = {
 +                nfo: 'scanner.stats.nfo_update_title',
 +                rename: 'scanner.rename.source_row_title',
-+                'tag-update': 'scanner.stats.tag_source_label',
 +                enrich: 'scanner.elements.create_nfos',
 +                resume: 'scanner.stats.missing_resume_btn',
 +            };
@@ -33751,10 +33433,6 @@ HcmV?d00001
 +                    this.renameSource = sourceId;
 +                    await this.previewRenamePlan();
 +                    break;
-+                case 'tag-update':
-+                    this.tagSourceUpdateSource = sourceId;
-+                    await this.startTagSourceUpdate();
-+                    break;
 +                case 'enrich':
 +                case 'resume':
 +                    this.missingEnrichSource = sourceId;
@@ -33766,7 +33444,7 @@ HcmV?d00001
  
          // ===== TASK-94-T3: Scanner Enrich Fly 進度卡 + badge =====
          currentCard: null,          // {number, status, source, reason, coverSrc} | null
-@@ -51,7 +199,7 @@
+@@ -51,7 +194,7 @@
                  }));
          },
          get missingCoverDrilldownItems() {
@@ -33775,7 +33453,7 @@ HcmV?d00001
                      number: i.number,
                      path: i.file_path,
                      note: window.t('scanner.stats.missing_cover_tag'),
-@@ -66,38 +214,659 @@
+@@ -66,38 +209,659 @@
          get missingCoverDrilldownPayload() {
              return { title: window.t('scanner.stats.missing_cover_prefix'), items: this.missingCoverDrilldownItems, footnote: window.t('scanner.stats.missing_list_footnote') };
          },
@@ -33921,7 +33599,7 @@ HcmV?d00001
 +        },
 +
 +        get renameSourceLabel() {
-+            const selected = (this.tagSourceOptions || []).find(
++            const selected = (this.renameSourceOptions || []).find(
 +                (source) => source.id === this.renamePlan?.source
 +            );
 +            return selected ? selected.display_name : (this.renamePlan?.source || '');
@@ -33966,7 +33644,7 @@ HcmV?d00001
 +        async previewRenamePlan() {
 +            if (this.renamePreviewLoading || this.isBusy) return;
 +            const sourceId = this.renameSource;
-+            if (!this.tagSourceOptions.some(source => source.id === sourceId)) return;
++            if (!this.renameSourceOptions.some(source => source.id === sourceId)) return;
 +            this.renamePreviewMode = 'combined';
 +            this.renamePreviewLoading = true;
 +            try {
@@ -34445,7 +34123,7 @@ HcmV?d00001
  
              // TASK-13: 大批量 confirm gate — > 500 筆彈 modal，等用戶按確認才繼續
              if (!skipConfirm && this.missingItems.length > 500) {
-@@ -109,14 +878,17 @@
+@@ -109,14 +873,17 @@
              this.missingEnrichOffset = 0;
              this.missingEnrichSuccess = 0;
              this.missingEnrichFailed = 0;
@@ -34466,7 +34144,7 @@ HcmV?d00001
              this.clearLogs();
  
              const controller = new AbortController();
-@@ -136,7 +908,10 @@
+@@ -136,7 +903,10 @@
                          resp = await fetch('/api/batch-enrich', {
                              method: 'POST',
                              headers: { 'Content-Type': 'application/json' },
@@ -34478,7 +34156,7 @@ HcmV?d00001
                              signal: controller.signal,
                          });
                      } catch (fetchErr) {
-@@ -146,7 +921,7 @@
+@@ -146,7 +916,7 @@
                          }
                          this.addLog('error', window.t('scanner.stats.missing_enrich_connection_failed', { message: fetchErr.message }));
                          this.flushLogs();
@@ -34487,7 +34165,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          // Save remaining
-@@ -159,7 +934,7 @@
+@@ -159,7 +929,7 @@
                          const errText = await resp.text().catch(() => '');
                          this.addLog('error', window.t('scanner.stats.missing_enrich_batch_fail', { status: resp.status, error: errText }));
                          this.flushLogs();
@@ -34496,7 +34174,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -200,6 +975,12 @@
+@@ -200,6 +970,12 @@
                                  this.progressCurrent = this.missingEnrichOffset + (event.current || 0);
                                  this.progressTotal = items.length;
                                  this.currentCard = { number: event.number, status: 'searching', source: '', reason: '', coverSrc: '' };
@@ -34509,7 +34187,7 @@ HcmV?d00001
                              } else if (event.type === 'result-item') {
                                  // badge 在 handler 本體算，與動畫（T5 playInboundFly）解耦（G-5）
                                  // pre-merge SA-pre-9 P3-4：改用與成功數同一個判準。147b-T3 把成功數
-@@ -234,7 +1015,18 @@
+@@ -234,7 +1010,18 @@
                                      this.missingEnrichSuccess++;
                                  } else {
                                      this.missingEnrichFailed++;
@@ -34528,7 +34206,7 @@ HcmV?d00001
                                  // log reason-gate（U-2）：only error 記詳情，not_found 安靜不記
                                  if (event.reason === 'error') {
                                      this.addLog('error', window.t('scanner.stats.missing_enrich_item_failed', { number: event.number || '', error: event.error || '' }));
-@@ -246,7 +1038,7 @@
+@@ -246,7 +1033,7 @@
                              } else if (event.type === 'error') {
                                  this.addLog('error', window.t('scanner.stats.missing_enrich_error_prefix', { message: event.message || '' }));
                                  this.flushLogs();
@@ -34537,7 +34215,7 @@ HcmV?d00001
                                  this.currentCard = null;
                                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -258,7 +1050,7 @@
+@@ -258,7 +1045,7 @@
  
                      // P1 fix: only advance offset if batch actually completed (got 'done' SSE event)
                      if (!batchDone) {
@@ -34546,7 +34224,7 @@ HcmV?d00001
                          this.currentCard = null;
                          this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                          localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -284,11 +1076,19 @@
+@@ -284,11 +1071,19 @@
                      if (lastCover) {
                          this._flyCover(lastCover);  // 待命格容器恆渲染（state 仍 'enriching'）→ rect 有效
                      }
@@ -34568,7 +34246,7 @@ HcmV?d00001
                      const summary = this.missingEnrichFailed > 0
                          ? window.t('scanner.stats.missing_enrich_toast_mixed', { success: this.missingEnrichSuccess, failed: this.missingEnrichFailed })
                          : window.t('scanner.stats.missing_enrich_toast_success', { success: this.missingEnrichSuccess });
-@@ -312,7 +1112,7 @@
+@@ -312,7 +1107,7 @@
                  if (e.name === 'AbortError') return;
                  console.error('runMissingEnrich error:', e);
                  this._clearFlushTimer();  // TASK-94 Codex P1：防禦性清 flush timer（正常路徑 timer 只在 try 尾排程）
@@ -34577,7 +34255,7 @@ HcmV?d00001
                  this.currentCard = null;
                  this.onDeckCard = null;  // TASK-94-T8：error 路徑不殘留待命封面
                  localStorage.setItem('avlist_enrich_pending', JSON.stringify(items.slice(this.missingEnrichOffset)));
-@@ -380,6 +1180,8 @@
+@@ -380,6 +1175,8 @@
              // TASK-13: 不在此清 localStorage；交由 runMissingEnrich 成功完成時統一清除。
              // 若補完途中失敗或用戶取消，pending 保留、下次 reload 仍可恢復。
              // skipConfirm:true — 用戶前一次已明確按過「一鍵補完」，resume 視為延續既有意圖。
@@ -34586,7 +34264,7 @@ HcmV?d00001
              this.resumePillVisible = false;
              this.runMissingEnrich({ skipConfirm: true });
          },
-@@ -396,6 +1198,7 @@
+@@ -396,6 +1193,7 @@
          },
  
          dismissResume() {
@@ -38196,7 +37874,7 @@ HcmV?d00001
 +}
 --- /dev/null
 +++ b/web/static/js/pages/showcase/state-lightbox-plot.js
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,525 @@
 +/**
 + * Lightbox plot panel: lazy NFO read, translation, writeback, and undo.
 + *
@@ -38405,6 +38083,9 @@ HcmV?d00001
 +            const view = this._lbPlotView;
 +            if (!video?.path || view.loading || view.error || !view.plot) return;
 +            const path = video.path;
++            const report = (message) => this.showToast(
++                video.number ? video.number + ' · ' + message : message, 'error',
++            );
 +            const generation = this._lbPlotGen;
 +            if (this._lbPlotInFlight[path]) return;
 +
@@ -38423,6 +38104,7 @@ HcmV?d00001
 +                        headers: { 'Content-Type': 'application/json' },
 +                        body: JSON.stringify({
 +                            text: sourceText,
++                            kind: 'plot',
 +                            mode: 'translate',
 +                            actors: (video.actresses || '')
 +                                .split(',')
@@ -38434,10 +38116,7 @@ HcmV?d00001
 +                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
 +                    translationData = await response.json();
 +                } catch (error) {
-+                    this.showToast(
-+                        window.t(translateFailureToastKey(undefined)),
-+                        'error',
-+                    );
++                    report(window.t(translateFailureToastKey(undefined)));
 +                    return;
 +                }
 +                if (translationData.skipped === true) {
@@ -38452,12 +38131,8 @@ HcmV?d00001
 +                    || typeof translationData.result !== 'string'
 +                    || !translationData.result
 +                ) {
-+                    const message = translationData.reason === 'truncated'
-+                        && typeof translationData.message === 'string'
-+                        && translationData.message
-+                        ? translationData.message
-+                        : window.t(translateFailureToastKey(translationData.reason));
-+                    this.showToast(message, 'error');
++                    report(translationData.message || translationData.error
++                        || window.t(translateFailureToastKey(translationData.reason)));
 +                    return;
 +                }
 +                const translated = translationData.result;
@@ -38469,7 +38144,10 @@ HcmV?d00001
 +                    return;
 +                }
 +
-+                const body = { file_path: path, plot: translated };
++                const body = {
++                    file_path: path, plot: translated,
++                    expected_plot: snapshot.plot, expected_original_plot: snapshot.original,
++                };
 +                if (isRetranslate) body.original_plot = snapshot.original;
 +                let data;
 +                try {
@@ -38481,17 +38159,14 @@ HcmV?d00001
 +                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
 +                    data = await response.json();
 +                } catch (error) {
-+                    this.showToast(
-+                        window.t('showcase.lightbox.plot_write_failed'),
-+                        'error',
-+                    );
++                    report(window.t('showcase.lightbox.plot_write_failed'));
 +                    return;
 +                }
 +                if (data.success !== true) {
 +                    const key = data.error === 'no_nfo'
 +                        ? 'plot_no_nfo'
 +                        : 'plot_write_failed';
-+                    this.showToast(window.t(`showcase.lightbox.${key}`), 'error');
++                    report(data.message || window.t('showcase.lightbox.' + key));
 +                    return;
 +                }
 +
@@ -39074,20 +38749,56 @@ HcmV?d00001
          },
  
          lbTrIsBusy() {
-@@ -51,6 +126,7 @@
+@@ -39,6 +114,9 @@
+             const video = this.currentLightboxVideo;
+             if (!video || !video.path) return;
+             const path = video.path;
++            const report = (message) => this.showToast(
++                video.number ? video.number + ' · ' + message : message, 'error',
++            );
+             if (this._lbTrInFlight[path]) return;
+             this._lbTrInFlight[path] = true;
+             const snapshot = { title: video.title || '', original_title: video.original_title || '' };
+@@ -51,6 +129,8 @@
                          body: JSON.stringify({
                              text: video.original_title || video.title || '',
                              mode: 'translate',
++                            kind: 'title',
 +                            force: true,
                              actors: (video.actresses || '').split(',').map((a) => a.trim()).filter(Boolean),
                              number: video.number || '',
                          }),
-@@ -77,21 +153,35 @@
+@@ -58,7 +138,7 @@
+                     if (!trResp.ok) throw new Error(`HTTP ${trResp.status}`);
+                     trData = await trResp.json();
+                 } catch (e) {
+-                    this.showToast(window.t(translateFailureToastKey(undefined)), 'error');
++                    report(window.t(translateFailureToastKey(undefined)));
+                     return;
+                 }
+                 if (trData.skipped === true) {
+@@ -66,7 +146,7 @@
+                     return;
+                 }
+                 if (trData.success !== true || typeof trData.result !== 'string' || !trData.result) {
+-                    this.showToast(window.t(translateFailureToastKey(trData.reason)), 'error');
++                    report(trData.message || trData.error || window.t(translateFailureToastKey(trData.reason)));
+                     return;
+                 }
+                 const translated = trData.result;
+@@ -75,23 +155,40 @@
+                     const resp = await fetch('/api/showcase/video/title', {
+                         method: 'POST',
                          headers: { 'Content-Type': 'application/json' },
-                         body: JSON.stringify({ file_path: path, title: translated }),
-                     });
+-                        body: JSON.stringify({ file_path: path, title: translated }),
+-                    });
 -                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 -                    data = await resp.json();
++                        body: JSON.stringify({
++                            file_path: path, title: translated,
++                            expected_title: snapshot.title, expected_original_title: snapshot.original_title,
++                        }),
++                    });
 +                    try {
 +                        data = await resp.json();
 +                    } catch (parseError) {
@@ -39099,7 +38810,7 @@ HcmV?d00001
                  } catch (e) {
 -                    this.showToast(window.t('showcase.lightbox.translate_write_failed'), 'error');
 +                    console.error('[title-writeback] request failed', { path, error: e });
-+                    this.showToast(e.message || window.t('showcase.lightbox.translate_write_failed'), 'error');
++                    report(e.message || window.t('showcase.lightbox.translate_write_failed'));
                      return;
                  }
                  if (data.success === true) {
@@ -39119,11 +38830,11 @@ HcmV?d00001
 +                    const message = data.error === 'no_nfo'
 +                        ? window.t(`showcase.lightbox.${key}`)
 +                        : (data.message || window.t(`showcase.lightbox.${key}`));
-+                    this.showToast(message, 'error');
++                    report(message);
                  }
              } finally {
                  delete this._lbTrInFlight[path];
-@@ -103,6 +193,7 @@
+@@ -103,6 +200,7 @@
              video.title = data.title;
              video.original_title = data.original_title;
              video.needs_translate = data.needs_translate;
@@ -42547,7 +42258,7 @@ HcmV?d00001
 +            </div>
 +            <div class="task-control-actions">
 +                <div class="task-metrics"
-+                     x-show="['nfo-update', 'tag-update', 'jellyfin-update', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(taskKind)">
++                     x-show="['nfo-update', 'jellyfin-update', 'enrich', 'title-backfill', 'element-backfill', 'plot-translate'].includes(taskKind)">
 +                    <span class="task-metric is-success">
 +                        <i class="bi bi-check2"></i>
 +                        <span x-text="window.t('scanner.task.success_count', { count: taskSuccessDisplay })"></span>
@@ -42702,7 +42413,7 @@ HcmV?d00001
              <span class="nfo-badge">
                  <i class="bi bi-file-earmark-x"></i>
                  <span x-show="missingBothCount > 0">
-@@ -274,46 +441,110 @@
+@@ -274,46 +441,88 @@
                      </span>
                      {{ t('scanner.stats.missing_suffix') }}
                  </span>
@@ -42813,28 +42524,6 @@ HcmV?d00001
 +                        : 'scanner.rename.source_preview_btn')"></span>
 +                </button>
 +            </div>
-+        </div>
-+
-+        <div class="nfo-update-row maintenance-row maintenance-row-tool maintenance-row-tag">
-+            <div class="maintenance-copy" :title="window.t('scanner.stats.tag_source_hint')">
-+                <span class="maintenance-icon maintenance-icon--warn"><i class="bi bi-tags"></i></span>
-+                <span class="maintenance-text">
-+                    <strong>{{ t('scanner.stats.tag_source_label') }}</strong>
-+                    <small x-show="!selectedTagSourceRequiresCf">{{ t('scanner.stats.tag_source_hint') }}</small>
-+                    <small x-show="selectedTagSourceRequiresCf" x-cloak
-+                           x-text="window.t('scanner.stats.tag_source_cf_hint')"></small>
-+                </span>
-+            </div>
-+            <div class="maintenance-controls">
-+                <div class="tag-source-actions">
-+                    <button class="btn-nfo-update"
-+                            @click="openMaintenanceSourcePicker('tag-update')"
-+                            :disabled="isBusy || statTotal === 0"
-+                            x-html="tagSourceUpdateButtonText"
-+                            :title="window.t('scanner.stats.tag_source_hint')">
-+                    </button>
-+                </div>
-+            </div>
          </div>
  
          <!-- T2(40c): Jellyfin 圖片檢查觸發列 -->
@@ -42844,7 +42533,7 @@ HcmV?d00001
               x-show="['jellyfin', 'emby', 'kodi'].includes(config?.scraper?.external_manager) && !jellyfinImageVisible">
              <span class="nfo-badge">
                  <i class="bi bi-image"></i>
-@@ -339,7 +570,7 @@
+@@ -339,7 +548,7 @@
                    class="loading loading-spinner loading-sm"></span>
          </div>
          <!-- 補圖結果列（jellyfinImageVisible 由檢查結果驅動：偵測到缺漏才顯示，與 external_manager 模式無關） -->
@@ -42853,7 +42542,7 @@ HcmV?d00001
              <span class="nfo-badge" x-data="helpPopover">
                  <i class="bi bi-image"></i>
                  {{ t('scanner.stats.jellyfin_prefix') }}
-@@ -374,6 +605,9 @@
+@@ -374,6 +583,9 @@
                      x-html="jellyfinImageButtonText"
                      title="{{ t('scanner.stats.jellyfin_update_title') }}">
              </button>
@@ -42863,7 +42552,7 @@ HcmV?d00001
          </div>
      </div>
  
-@@ -519,26 +753,6 @@
+@@ -519,26 +731,6 @@
               @keydown.space.prevent="toggleTagAliasCard()">
              <div class="title">
                  <i class="bi bi-tags"></i> <span>{{ t('scanner.tag_alias.section_title') }}</span>
@@ -42890,7 +42579,7 @@ HcmV?d00001
              </div>
              <span class="btn-collapse" aria-hidden="true">
                  <i class="bi" :class="tagAliasCardCollapsed ? 'bi-chevron-down' : 'bi-chevron-up'"></i>
-@@ -782,6 +996,163 @@
+@@ -782,6 +974,163 @@
          </div>
      </dialog>
  
@@ -42962,7 +42651,7 @@ HcmV?d00001
 +                    </button>
 +                </template>
 +            </div>
-+            <p class="fluent-modal-body" x-show="!maintenanceSourceLoading && tagSourceOptions.length === 0">
++            <p class="fluent-modal-body" x-show="!maintenanceSourceLoading && renameSourceOptions.length === 0">
 +                {{ t('scanner.sources.empty') }}
 +            </p>
 +            <div class="modal-action fluent-modal-actions">
@@ -42985,7 +42674,7 @@ HcmV?d00001
 +            <div class="batch-confirm-summary">
 +                <div class="batch-confirm-summary-item">
 +                    <span>{{ t('scanner.stats.nfo_confirm_scope_label') }}</span>
-+                    <strong x-text="window.t('scanner.stats.tag_source_confirm_count_value', {
++                    <strong x-text="window.t('scanner.stats.nfo_confirm_count_value', {
 +                        count: nfoSelectedCount
 +                    })"></strong>
 +                </div>
@@ -43039,7 +42728,7 @@ HcmV?d00001
 +            </div>
 +            <div class="modal-action fluent-modal-actions">
 +                <button type="button" class="btn btn-ghost" @click="cancelNfoUpdate()">
-+                    {{ t('scanner.stats.tag_source_confirm_cancel') }}
++                    {{ t('scanner.stats.nfo_confirm_cancel') }}
 +                </button>
 +                <button type="button" class="btn btn-primary"
 +                        :disabled="nfoUpdateConfirmDisabled"
@@ -43054,7 +42743,7 @@ HcmV?d00001
      <!-- TASK-13: Missing Enrich Confirm Modal (大批量 > 500 筆) -->
      <dialog class="modal fluent-modal"
              :class="{ 'modal-open': missingConfirmModalOpen }"
-@@ -792,7 +1163,7 @@
+@@ -792,7 +1141,7 @@
                  <span x-text="window.t('scanner.stats.missing_enrich_confirm_title')"></span>
              </h3>
              <p class="fluent-modal-body">
@@ -43063,7 +42752,7 @@ HcmV?d00001
              </p>
              <div class="modal-action fluent-modal-actions">
                  <button type="button" class="btn btn-ghost" @click="cancelLargeMissingEnrich()">
-@@ -805,26 +1176,164 @@
+@@ -805,26 +1154,164 @@
          </div>
      </dialog>
  

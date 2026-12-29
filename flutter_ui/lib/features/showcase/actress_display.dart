@@ -319,7 +319,11 @@ class _ActressDisplayPageState extends State<ActressDisplayPage> {
                               const SizedBox(width: 2),
                               Text(
                                 grade == 0 ? s.unstarred : gradeName(s, grade),
-                                style: theme.textTheme.labelLarge,
+                                style: theme.textTheme.labelLarge?.copyWith(
+                                  color: grade == 0
+                                      ? null
+                                      : gradeColor(grade, light: light),
+                                ),
                               ),
                             ],
                           ),

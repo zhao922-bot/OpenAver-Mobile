@@ -120,11 +120,9 @@ def test_metatube_retry_is_routable_without_claiming_success(monkeypatch):
     state.mark_failed(sid, generation)
     now = 299.99
     assert not catalog.element_sources(config, {})['tags']
-    assert scanner._validate_batch_tag_source(sid, config, shell={})
     now = 300
     rows = catalog.element_sources(config, {})
     assert all(options == [{'id': sid, 'label': 'Test (retry available, unverified)'}] for options in rows.values())
-    assert scanner._validate_batch_tag_source(sid, config, shell={}) is None
     status = state.status_dict()
     assert 'secret' not in str(status) and 'fixture.invalid' not in str(status)
     provider = status['providers'][0]
@@ -185,19 +183,28 @@ def test_tag_picker_and_validator_share_one_catalog(monkeypatch):
     tags = {row['id'] for row in options['tags']}
     assert tags == {*probe.BUILTIN_IDS, 'jable', 'fc-javten', 'custom:demo', 'custom:other'}
     assert 'jable' not in {row['id'] for row in options['samples']}
+    from core import element_backfill
+
+    # Use the live metadata validation path, intercepting before any disk or network I/O.
+    monkeypatch.setattr(scanner, 'get_db_path', lambda: None)
+    monkeypatch.setattr(element_backfill, 'backfill_events', lambda *a, **kw: [{'type': 'done'}])
+
+    def validate(sid):
+        events = scanner._element_backfill_generator(threading.Event(), {'tags': sid}, shell)
+        return [json.loads(event.removeprefix('data: '))['type'] for event in events]
+
     for sid in tags:
-        assert scanner._validate_batch_tag_source(sid, config, shell=shell) is None
+        assert validate(sid) == ['done']
     for sid in ['auto', 'unknown', 'javlibrary', 'custom:cover', 'custom:off', 'metatube:missing']:
-        assert scanner._validate_batch_tag_source(sid, config, shell=shell)
+        assert validate(sid) == ['error']
     shell['available'] = False
     config['sources'].clear()
     assert scanner.get_element_backfill_sources(None)['sources']['tags'] == [{'id': 'custom:demo', 'label': 'demo'}]
     for sid in tags - {'custom:demo'}:
-        assert scanner._validate_batch_tag_source(sid, config, shell=shell)
+        assert validate(sid) == ['error']
 
 
-@pytest.mark.parametrize('route', [scanner.run_tag_source_update, scanner.preview_tag_source_update])
-def test_request_shell_is_rechecked_before_tag_writes(monkeypatch, route):
+def test_request_shell_is_rechecked_before_tag_writes(monkeypatch):
     async def stream(request, generator):
         return [json.loads(s.removeprefix('data: ')) for s in generator(threading.Event())]
 
@@ -205,38 +212,9 @@ def test_request_shell_is_rechecked_before_tag_writes(monkeypatch, route):
     monkeypatch.setattr(scanner, 'load_config', lambda: {'sources': []})
     monkeypatch.setattr(shell_identity, 'cf_availability_here', lambda _: {'available': True, 'sites': []})
     monkeypatch.setattr(scanner, 'get_db_path', lambda: pytest.fail('invalid source opened the library'))
-    events = asyncio.run(route(None, 'jable', numbers=None))
+    body = scanner.ElementBackfillRequest(sources={'tags': 'jable'})
+    events = asyncio.run(scanner.backfill_elements(None, body))
     assert [event['type'] for event in events] == ['error']
-
-
-@pytest.mark.parametrize('dry_run', [False, True])
-def test_tag_summary_skipped_is_never_success(dry_run):
-    groups = [(None, ['a', 'b']), (None, ['c'])]
-    summary = {'mode': 'preview' if dry_run else 'update', 'success': 2,
-               'items': [{'path': 'a', 'status': 'no_tags'}, {'path': 'b', 'status': 'no_tags'}],
-               'failed_items': [{'path': 'c', 'error': 'source_lookup_failed'}]}
-    result = scanner._normalize_tag_source_summary(summary, groups)
-    assert result['total'] == 2
-    assert result['success'] == result['changed'] == result['unchanged'] == 0
-    assert result['skipped'] == result['failed'] == 1
-    assert result['no_nfo'] == 0
-
-
-def test_tag_summary_mixed_groups_use_actual_diff_and_count_once():
-    groups = [(None, ['a', 'b']), (None, ['c']), (None, ['d']), (None, ['e', 'f'])]
-    summary = {'items': [{'path': 'a', 'status': 'no_tags'},
-                         {'path': 'b', 'status': 'changed', 'number': 'MV-12', 'added': ['tag'], 'nfo_path': 'b.nfo'},
-                         {'path': 'c', 'status': 'unchanged', 'nfo_path': ''},
-                         {'path': 'd', 'status': 'no_tags'},
-                         {'path': 'e', 'status': 'changed'}],
-               'failed_items': [{'path': 'f', 'error': 'lost'}]}
-    result = scanner._normalize_tag_source_summary(summary, groups)
-    assert result['total'] == result['success'] + result['skipped'] + result['failed'] == 4
-    assert result['success'] == result['changed'] + result['unchanged'] == 2
-    assert result['no_nfo'] == 1
-    assert result['changed_numbers'] == ['MV-12']
-    assert result['items'][0]['added'] == ['tag']
-    assert result['items'][0]['member_paths'] == ['a', 'b']
 
 
 def test_connect_reserves_one_initial_probe_until_saved(monkeypatch):
@@ -382,24 +360,3 @@ def test_cancelling_http_request_does_not_leave_reserved_connection(monkeypatch)
         await asyncio.wait_for(exercise(), timeout=3)
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize('dry_run', [True, False])
-def test_tag_stream_counts_multifile_skips_once_and_refuses_misattributed_tags(tmp_path, monkeypatch, dry_run):
-    videos = [SimpleNamespace(path=key, number='MV-12' if key in 'ab' else 'MV-13', tags=[]) for key in 'abc']
-    repo = Mock()
-    repo.get_all.return_value = videos
-    monkeypatch.setattr(scanner, 'get_db_path', lambda: tmp_path)
-    monkeypatch.setattr(scanner, 'VideoRepository', lambda _: repo)
-    monkeypatch.setattr(scanner, 'load_config', lambda: {'sources': [{'id': 'javbus', 'enabled': True}]})
-    monkeypatch.setattr(scanner, '_logical_groups_for_paths', lambda *_: [(None, ['a', 'b']), (None, ['c'])])
-    monkeypatch.setattr(scanner, 'get_javbus_lang', lambda: 'ja')
-    monkeypatch.setattr(scanner, 'search_jav', lambda number, **kw: {'tags': []} if number == 'MV-12'
-                        else {'tags': ['foreign'], 'source': 'javbus', '_source': 'other'})
-    events = [json.loads(row.removeprefix('data: ')) for row in scanner.generate_tag_source_update('javbus', dry_run=dry_run)]
-    last_progress = [e for e in events if e['type'] == 'progress'][-1]
-    assert last_progress['total'] == 2 and last_progress['success'] == 0 and last_progress['skipped'] == 1
-    assert events[-1]['type'] == 'done'
-    summary = events[-1]['summary']
-    assert summary['success'] == 0 and summary['failed'] == 1 and summary['skipped'] == 1
-    repo.update_tags_if_changed.assert_not_called()

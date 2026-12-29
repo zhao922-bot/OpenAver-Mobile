@@ -150,8 +150,17 @@ void main() {
       }
       final heart = find.byKey(const ValueKey('video-favorite:file:///library/Q-123.mp4'));
       expect(heart, findsOneWidget);
-      Future<void> pick(String choice) async {
-        await tester.tap(heart);
+      if (!list) {
+        final button = tester.widget<IconButton>(heart);
+        final decoration = (button.icon as DecoratedBox).decoration as BoxDecoration;
+        expect(decoration.color!.a, lessThan(0.5));
+      }
+      Future<void> pick(String choice, {bool longPress = false}) async {
+        if (longPress) {
+          await tester.longPress(heart);
+        } else {
+          await tester.tap(heart);
+        }
         await tester.pumpAndSettle();
         expect(_detailHeading('Q-123'), findsNothing);
         await tester.tap(find.text(choice));
@@ -168,16 +177,62 @@ void main() {
       await tester.pumpAndSettle();
       await pick('Silver');
       expect(find.descendant(of:heart, matching:find.byIcon(Icons.favorite_rounded)),findsOneWidget);
-      await pick('Bronze');
+      await tester.tap(heart);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(find.text('Gold'), findsNothing);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(ratings, ['silver']);
+      await pick('Bronze', longPress: true);
       failed = true;
-      await pick('Gold');
+      await pick('Gold', longPress: true);
       expect(find.text('Unavailable'), findsOneWidget);
       failed = false;
-      await pick('Remove favorite');
+      await tester.tap(heart);
+      await tester.pumpAndSettle();
+      expect(ratings,['silver','bronze']);
+      await tester.tap(find.text('Confirm'));
+      await tester.pumpAndSettle();
       expect(ratings,['silver','bronze','none']);
       expect(find.descendant(of:heart,matching:find.byIcon(Icons.favorite_border_rounded)),findsOneWidget);
     });
   }
+
+  testWidgets('video detail confirms removal, preserves grade on cancel and supports long press', (tester) async {
+    final ratings = <String>[];
+    final adapter = _ShowcaseAdapter((o) {
+      if (o.path == '/api/user-rating') {
+        final body = o.data as Map;
+        ratings.add(body['tier'] as String);
+        return {'success': true, 'results': [{'path': body['file_path'], 'ok': true}]};
+      }
+      return {..._page(1, 1, 'Q-123'), 'videos': [{..._video('Q-123'), 'user_rating': 2}]};
+    });
+    await _pumpShowcase(tester, adapter);
+    await tester.tap(find.text('Q-123').first);
+    await tester.pumpAndSettle();
+    expect(_detailHeading('Q-123'), findsOneWidget);
+    final icon = find.byIcon(Icons.favorite_rounded).hitTestable();
+    expect(tester.widget<Icon>(icon).color, const Color(0xffd6d6d6));
+    await tester.tap(icon);
+    await tester.pumpAndSettle();
+    expect(ratings, isEmpty);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(ratings, isEmpty);
+    await tester.longPress(icon);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bronze'));
+    await tester.pumpAndSettle();
+    expect(ratings, ['bronze']);
+    await tester.tap(icon);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Confirm'));
+    await tester.pumpAndSettle();
+    expect(ratings, ['bronze', 'none']);
+  });
 
   testWidgets('duplicate review never chooses a primary name on its own', (tester) async {
     var merged = false;
@@ -312,8 +367,9 @@ void main() {
     await tester.tap(find.text('Silver'));
     await tester.pumpAndSettle();
     expect(writes.single.data, {'name':'Lia', 'tier':'silver'});
-    expect(tester.widget<Icon>(find.byIcon(Icons.favorite_rounded)).color,
-        const Color(0xffc4def7));
+    final selected = tester.widget<Icon>(find.byIcon(Icons.favorite_rounded)).color!;
+    expect(selected.withValues(alpha: 1), const Color(0xffd6d6d6));
+    expect(selected.a, lessThan(1));
   });
 
   testWidgets('portrait area stays tall on the wall and detail keeps the top of a new photo', (tester) async {

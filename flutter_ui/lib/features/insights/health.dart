@@ -250,14 +250,13 @@ extension _Health on _InsightsPageState {
           Text(
             temp == null
                 ? t('unchecked')
-                : [
-                    '${temp['count']}',
-                    if (temp['bytes'] != 0) prettyBytes(temp['bytes']),
-                    if (temp['untracked'] != null)
-                      '${t("untracked")} ${temp["untracked"]}',
-                  ].join(' · '),
+                : temp['bytes'] == 0
+                ? '${temp['count']}'
+                : '${temp['count']} (${prettyBytes(temp['bytes'])})',
             style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
           ),
+          if (temp?['untracked'] != null)
+            hint('${t("untracked")} ${temp!["untracked"]}'),
           hint(t('tempHint')),
           _action(
             Icons.download_outlined,
@@ -292,7 +291,9 @@ extension _Health on _InsightsPageState {
     final unknown = denominator == 0;
     return meter(
       t(key),
-      unknown ? t('unchecked') : '$n · ${percent(n, denominator)}',
+      unknown
+          ? t('unchecked')
+          : _withShare(n, denominator, label: s.videosUnit(n)),
       unknown ? 0 : n / denominator,
       n == 0 ? null : () => browse(items, t(key)),
       color: unknown || n == 0

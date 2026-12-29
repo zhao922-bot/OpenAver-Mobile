@@ -72,6 +72,29 @@ def build_error(
     return TranslateError(kind, status, error_type, msg)
 
 
+def translation_error_key(error: TranslateError) -> str:
+    """A stable, localizable cause without echoing provider text or credentials."""
+    if error.kind == "invalid_response":
+        return {
+            "wrong_target_language": "wrong_language",
+            "source_echo": "source_echo",
+            "incomplete": "incomplete",
+            "number_mismatch": "number_mismatch",
+        }.get(error.error_type, "invalid")
+    return {
+        "blocked": "refused",
+        "refused": "refused",
+        "truncated": "truncated",
+        "empty_response": "empty_result",
+        "connection_timeout": "timeout",
+        "connection_failed": "connection_failed",
+        "rate_limited": "rate_limited",
+        "auth_failed": "config_invalid",
+        "not_found": "config_invalid",
+        "forbidden": "forbidden",
+    }.get(error.kind, "failed")
+
+
 def failure_category(kind: str) -> str:
     """blocked／rate_limited／other 三類（供使用者提示分流）。"""
     if kind in ("blocked", "refused"):
