@@ -41,14 +41,28 @@ String cleanName(String name) {
         ' ',
       )
       .replaceAll(RegExp(r'^[ .]+|[ .]+$'), '');
-  var length = 0;
+  return safe;
+}
+
+// Keep room for artwork and the longest supported alternate NFO suffix.
+const downloadStemBytes = 242;
+
+bool _tooLong(String name) => utf8.encode(name).length > downloadStemBytes;
+
+String _suggestDiskName(String name) {
+  final end = RegExp(
+    r'(?:[ ._-](?:cd|disc|disk|part|pt)\s*\d{1,3})(?:[ ._-](?:c|uc|u|4k|hd))*$',
+    caseSensitive: false,
+  ).firstMatch(name);
+  final suffix = '…${end?.group(0) ?? ''}';
+  var room = downloadStemBytes - utf8.encode(suffix).length;
   final result = StringBuffer();
-  for (final rune in safe.runes) {
-    length += utf8.encode(String.fromCharCode(rune)).length;
-    if (length > 180) break;
-    result.writeCharCode(rune);
+  for (final char in name.characters) {
+    room -= utf8.encode(char).length;
+    if (room < 0) break;
+    result.write(char);
   }
-  return result.toString().replaceFirst(RegExp(r'[ .]+$'), '');
+  return '${result.toString().trimRight()}$suffix';
 }
 
 String movieName(SearchResultItem item) {
@@ -295,6 +309,24 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
         : movieName(widget.movie!),
   );
   late bool _manualName = widget.movie != null && _name.text.isNotEmpty;
+  final _diskName = TextEditingController();
+  bool _customDiskName = false;
+  String _title = '';
+  bool _needsDiskName = false;
+
+  void _nameChanged() {
+    _title = cleanName(_name.text);
+    _needsDiskName = _tooLong(_title);
+    if (!_needsDiskName) {
+      _customDiskName = false;
+      _diskName.clear();
+    } else if (!_customDiskName) {
+      _diskName.text = _suggestDiskName(_title);
+    }
+  }
+
+  String get _stem => _needsDiskName ? cleanName(_diskName.text) : _title;
+
   List<String> _roots = [];
   Map<String, String> _access = {};
   bool _busy = false, _loading = true;
@@ -326,6 +358,8 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
   @override
   void initState() {
     super.initState();
+    _name.addListener(_nameChanged);
+    _nameChanged();
     _load();
   }
 
@@ -333,6 +367,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
   void dispose() {
     _link.dispose();
     _name.dispose();
+    _diskName.dispose();
     super.dispose();
   }
 
@@ -394,7 +429,11 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
       setState(() => _failure = 'url');
       return;
     }
-    final name = cleanName(_name.text);
+    final name = _stem;
+    if (_tooLong(name)) {
+      setState(() => _failure = 'name_length');
+      return;
+    }
     if (name.isEmpty) {
       setState(() => _failure = 'name');
       return;
@@ -409,6 +448,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
       'root': _root,
       'url': url,
       if (_hls) 'hls_format': _format ?? ref.read(_defaultHlsFormat),
+      if (movie == null && _needsDiskName) 'meta': {'title': _title},
       if (movie != null)
         'meta': {
           'number': movie.number,
@@ -439,7 +479,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
   Widget build(BuildContext context) {
     final s = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
-    final stem = cleanName(_name.text);
+    final stem = _stem;
     final tags = widget.movie?.tags ?? const <String>[];
     final String format =
         _format ?? (_hls ? ref.watch<String>(_defaultHlsFormat) : 'auto');
@@ -501,6 +541,8 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
               TextField(
                 key: const Key('download-name'),
                 controller: _name,
+                minLines: 1,
+                maxLines: 4,
                 enabled: !_busy,
                 decoration: InputDecoration(
                   labelText: s.dl('name'),
@@ -511,6 +553,36 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
                   _failure = null;
                 }),
               ),
+              if (_needsDiskName) ...[
+                const SizedBox(height: 12),
+                Text(s.dl('diskHint'), style: TextStyle(color: palette.warning)),
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('download-disk-name'),
+                  controller: _diskName,
+                  minLines: 1,
+                  maxLines: 4,
+                  enabled: !_busy,
+                  decoration: InputDecoration(
+                    labelText: s.dl('diskName'),
+                    counterText: '${utf8.encode(stem).length}/$downloadStemBytes B',
+                    errorText: _tooLong(stem) ? s.dl('diskLong') : null,
+                    suffixIcon: IconButton(
+                      tooltip: s.dl('suggestName'),
+                      onPressed: _busy ? null : () => setState(() {
+                        _customDiskName = false;
+                        _nameChanged();
+                        _failure = null;
+                      }),
+                      icon: const Icon(Icons.refresh_rounded),
+                    ),
+                  ),
+                  onChanged: (_) => setState(() {
+                    _customDiskName = true;
+                    _failure = null;
+                  }),
+                ),
+              ],
               const SizedBox(height: 16),
               if (_loading)
                 const LinearProgressIndicator()
@@ -679,7 +751,7 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
               const SizedBox(height: 18),
               FilledButton.icon(
                 key: const Key('start-download'),
-                onPressed: _busy || _loading || !_writable ? null : _submit,
+                onPressed: _busy || _loading || !_writable || _tooLong(stem) ? null : _submit,
                 icon: _busy
                     ? const SizedBox.square(
                         dimension: 18,

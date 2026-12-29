@@ -104,8 +104,12 @@ DOUBLES = {
     "android.webkit.WebResourceResponse": """
         public class WebResourceResponse {
             public final int status;
-            public WebResourceResponse(String mime,String encoding,int code,String reason,java.util.Map headers,java.io.InputStream body){status=code;}
+            private final java.util.Map<String,String> headers;
+            public WebResourceResponse(String mime,String encoding,int code,String reason,java.util.Map<String,String> headers,java.io.InputStream body){
+                status=code;this.headers=headers;
+            }
             public int getStatusCode(){return status;}
+            public java.util.Map<String,String> getResponseHeaders(){return headers;}
         }""",
     "android.webkit.WebChromeClient": "public class WebChromeClient {}",
     "android.webkit.CookieManager": """
@@ -137,7 +141,13 @@ DOUBLES = {
             private final WebSettings settings=new WebSettings();
             public WebView(android.content.Context c){created.add(this); if(duringCreation!=null)duringCreation.run();}
             public WebSettings getSettings(){return settings;} public String getUrl(){return url;}
-            public void loadUrl(String s){throw new AssertionError("unexpected navigation");}
+            public boolean navigate; public Runnable duringNavigation;
+            public void loadUrl(String s){
+                if(!navigate)throw new AssertionError("unexpected navigation");
+                url=s;client.onPageStarted(this,s,null);
+                if(duringNavigation!=null)duringNavigation.run();
+                client.onPageFinished(this,s);
+            }
             public void evaluateJavascript(String s,ValueCallback<String> cb){evaluations++; if(cb!=null)cb.onReceiveValue(scriptResult);}
             public void stopLoading(){} public void destroy(){
                 if(Thread.currentThread()!=android.os.Looper.ui || getParent()!=null)throw new AssertionError("invalid disposal");
@@ -179,6 +189,8 @@ def java_command(tmp_path_factory):
     "queued-close", "creating-close", "interrupted-create", "navigation-policy", "wrong-start",
     "wrong-finish", "wrong-evaluation", "queued-cookie", "wrong-cookie-document", "isolated-teardown",
     "timed-out-create", "failed-main-document", "cloudflare-http-error",
+    "jable-fresh", "jable-cold", "jable-challenge", "jable-header", "jable-close",
+    "jable-forbidden", "jable-unavailable", "jable-missing",
 ])
 def test_transport_boundary(java_command, case):
     subprocess.run([*java_command, case], check=True, timeout=20)

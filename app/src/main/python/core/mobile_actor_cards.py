@@ -471,49 +471,66 @@ def _spelling(name):
 def duplicates():
     """Review only. No network or fuzzy substring matching, even on a large library."""
     with _session() as conn:
-        mapping = primary_names(conn)
+        return duplicate_pairs(conn)
+
+
+def duplicate_pairs(conn, scope=None):
+    mapping = primary_names(conn)
+    if scope is None:
         names = {row[0] for row in conn.execute('SELECT name FROM actresses')}
         names.update(row[0] for row in conn.execute(
             "SELECT DISTINCT j.value FROM videos v, json_each(v.actresses) j "
             "WHERE j.type='text' AND j.value != ''"))
         present = {mapping.get(n, n) for n in names}
-        lookup = {}
-        pairs = {}
+    else:
+        names = present = set(scope)
+    lookup = {}
+    pairs = {}
 
-        def offer(one, other, reason):
-            if one == other or one not in present or other not in present:
-                return
-            key = tuple(sorted((one, other)))
-            if reason == 'linked' or key not in pairs:
-                pairs[key] = reason
+    def offer(one, other, reason):
+        if one == other or one not in present or other not in present:
+            return
+        key = tuple(sorted((one, other)))
+        if reason == 'linked' or key not in pairs:
+            pairs[key] = reason
 
-        for n in names.union(mapping):
-            shown = mapping.get(n, n)
-            targets = lookup.setdefault(_spelling(n), set())
-            for target in targets:
-                offer(shown, target, 'spelling')
-            targets.add(shown)
-        verified = {}
-        for key, raw in conn.execute('SELECT key,value FROM app_meta WHERE key GLOB ?', (_PROFILE + '*',)):
-            name = key[len(_PROFILE):]
-            shown = mapping.get(name, name)
-            if shown not in present:
-                continue
+    for n in names.union(mapping):
+        shown = mapping.get(n, n)
+        targets = lookup.setdefault(_spelling(n), set())
+        for target in targets:
+            offer(shown, target, 'spelling')
+        targets.add(shown)
+    verified = {}
+    for key, raw in conn.execute('SELECT key,value FROM app_meta WHERE key GLOB ?', (_PROFILE + '*',)):
+        name = key[len(_PROFILE):]
+        shown = mapping.get(name, name)
+        if shown not in present:
+            continue
+        try:
             profile = json.loads(raw)
-            for target in profile.get('lookup_names', []):
-                token = _spelling(target)
-                for found in lookup.get(token, ()):
-                    offer(shown, found, 'linked')
-                # Two local translations may point to a third, Japanese title.
-                offer(shown, verified.setdefault(token, shown), 'linked')
-            for target in profile.get('text', {}).get('aliases', []):
-                if isinstance(target, str):
-                    for found in lookup.get(_spelling(target), ()):
-                        offer(shown, found, 'alias')
-        return dict(success=True, pairs=[
-            dict(name=a, other=b, reason=reason)
-            for (a, b), reason in sorted(pairs.items(), key=lambda row: (row[1] != 'linked', row[0]))
-        ])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(profile, dict):
+            continue
+        targets = profile.get('lookup_names')
+        for target in targets if isinstance(targets, list) else ():
+            if not isinstance(target, str) or not target.strip():
+                continue
+            token = _spelling(target)
+            for found in lookup.get(token, ()):
+                offer(shown, found, 'linked')
+            # Two local translations may point to a third, Japanese title.
+            offer(shown, verified.setdefault(token, shown), 'linked')
+        values = profile.get('text')
+        aliases = values.get('aliases') if isinstance(values, dict) else None
+        for target in aliases if isinstance(aliases, list) else ():
+            if isinstance(target, str) and target.strip():
+                for found in lookup.get(_spelling(target), ()):
+                    offer(shown, found, 'alias')
+    return dict(success=True, pairs=[
+        dict(name=a, other=b, reason=reason)
+        for (a, b), reason in sorted(pairs.items(), key=lambda row: (row[1] != 'linked', row[0]))
+    ])
 
 
 def choices():

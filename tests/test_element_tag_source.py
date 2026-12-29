@@ -1,4 +1,5 @@
 """Explicit tag sources fill missing NFO tags, regardless of the download cache."""
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -61,7 +62,7 @@ def test_jable_fetch_and_optional_challenge_with_db_only_tags(library, monkeypat
     monkeypatch.setattr('core.scrapers.jable.get_cf_transport', lambda: transport)
     monkeypatch.setattr('core.source_activity.record_detail', lambda source: None)
     events = library.run({'tags': 'jable'})
-    assert prompts == [(cf_handoff.CF_SITE_ORIGINS['jable'], 'jable')] * int(challenge)
+    assert prompts == [('https://jable.tv/videos/ssis-448/', 'jable')] * int(challenge)
     assert fetches == [('https://jable.tv/videos/ssis-448/', 'jable')] * (1 + int(challenge))
     assert events[-1]['summary']['success'] == 1
     assert library.repo.get_by_path(uri).tags == ['Tag A', 'Tag B']
@@ -148,3 +149,48 @@ def test_dmm_preflight_includes_cached_only_not_local_or_unselected(library, mon
         assert nfo_merged_tags(ET.parse(next(directory.glob('*.nfo'))).getroot()) == row.tags
     assert library.run({'tags': 'dmm'})[-1]['summary']['skipped'] == 2
     assert len(prefetches) == 1 and len(library.calls) == 2
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_first_detail_jable_tags_can_verify_without_another_movie(library, monkeypatch, explicit):
+    file, uri = library.add('SSIS-448', number='SSIS-448')
+    calls = []
+
+    class Transport:
+        def begin_solve(self, origin, source):
+            calls.append(('show', origin))
+
+        def is_ready(self, source):
+            calls.append(('ready', source))
+            return True
+
+        def fetch(self, url, cache_key):
+            calls.append(('fetch', url))
+            if len(calls) == 1:
+                return '<title>Waiting</title><form id="challenge-form"></form>'
+            return DETAIL_HTML
+
+    transport = Transport()
+    monkeypatch.setattr(fill, 'get_cf_transport', lambda: transport)
+    monkeypatch.setattr(fill, 'search_jav_single_source', scraper.search_jav_single_source)
+    monkeypatch.setattr('core.scrapers.jable.get_cf_transport', lambda: transport)
+    monkeypatch.setattr('core.source_activity.record_detail', lambda source: None)
+    events = list(fill.backfill_events(library.db, library.config, {'tags': 'jable'}, threading.Event(),
+                                       file_path=uri, verify_jable=explicit))
+    url = 'https://jable.tv/videos/ssis-448/'
+    assert calls == [('fetch', url)] * int(not explicit) + [('show', url), ('ready', 'jable'), ('fetch', url)]
+    assert events[-1]['summary']['success'] == 1
+    assert nfo_merged_tags(ET.parse(file.with_suffix('.nfo')).getroot()) == ['Tag A', 'Tag B']
+
+
+def test_jable_timeout_is_not_reported_as_missing_movie(library, monkeypatch):
+    file, uri = library.add('SSIS-448', number='SSIS-448', tags=['Keep'])
+    def timeout(*a, **kw):
+        raise TimeoutError('webview stalled')
+    monkeypatch.setattr(fill, 'search_jav_single_source', scraper.search_jav_single_source)
+    monkeypatch.setattr('core.scrapers.jable.JableScraper.search', timeout)
+    result = list(fill.backfill_events(library.db, library.config, {'tags': 'jable'}, threading.Event(),
+                                       file_path=uri))[-1]['summary']
+    assert '超时' in result['failed_items'][0]['error']
+    assert not file.with_suffix('.nfo').exists()
+    assert library.repo.get_by_path(uri).tags == ['Keep']

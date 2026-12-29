@@ -33,6 +33,11 @@ final class PlaybackStore {
                 save(prefs, call);
                 result.success(null);
                 break;
+            case "movePlaybackPositions": {
+                Map<String, String> paths = call.arguments();
+                result.success(movePositions(prefs, paths));
+                break;
+            }
             case "readLatestPlayback":
                 result.success(readLatest(prefs));
                 break;
@@ -50,6 +55,28 @@ final class PlaybackStore {
             default:
                 result.notImplemented();
         }
+    }
+
+    static boolean movePositions(SharedPreferences prefs, Map<String, String> paths) {
+        if (paths == null || paths.isEmpty()) return true;
+        String latest = prefs.getString(PATH, null);
+        SharedPreferences.Editor editor = prefs.edit();
+        for (Map.Entry<String, String> entry : paths.entrySet()) {
+            String before = entry.getKey();
+            String after = entry.getValue();
+            if (before == null || after == null || before.isEmpty() || after.isEmpty()
+                    || before.equals(after) || paths.containsKey(after)) return false;
+            String key = Uri.encode(before);
+            long position = prefs.getLong(key, 0L);
+            if (position <= 0L) continue;
+            editor.remove(key).putLong(Uri.encode(after), position);
+            if (before.equals(latest)) {
+                editor.putString(PATH, after);
+                editor.putLong(REVISION, prefs.getLong(REVISION, 0L) + 1L);
+            }
+        }
+        editor.apply();
+        return true;
     }
 
     private static void save(SharedPreferences prefs, MethodCall call) {

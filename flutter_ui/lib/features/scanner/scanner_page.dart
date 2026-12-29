@@ -8,6 +8,7 @@ import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/metadata_labels.dart';
 import '../../core/ui_choices.dart';
 import '../../core/name_check_strings.dart';
 import '../../core/native_bridge.dart';
@@ -21,6 +22,7 @@ import '../shared/prompt_dialog.dart';
 import '../task_center/task_center.dart';
 import 'metadata_source_sheet.dart';
 import 'name_check_page.dart';
+import 'title_review.dart';
 
 class ScannerPage extends ConsumerStatefulWidget {
   const ScannerPage({super.key});
@@ -31,6 +33,8 @@ class ScannerPage extends ConsumerStatefulWidget {
 
 class _ScannerPageState extends ConsumerState<ScannerPage> {
   int _totalVideos = 0;
+  (ApiClient, int)? _statsFor;
+  int _statsRequest = 0;
   bool _choosingSources = false;
   bool _loadingTranslation = false;
   String? _loadError;
@@ -45,15 +49,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   final List<String> _logs = [];
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _loadStats();
-    });
-  }
-
-  @override
   void dispose() {
     final cancel = _taskCancel;
     if (cancel != null && !cancel.isCancelled) cancel.cancel();
@@ -61,9 +56,13 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
   }
 
   Future<void> _loadStats() async {
+    final api = ref.read(apiClientProvider);
+    final request = ++_statsRequest;
+    _statsFor = (api, ref.read(libraryRevisionProvider));
+    bool current() => mounted && request == _statsRequest && identical(ref.read(apiClientProvider), api);
     try {
-      final resp = await ref.read(apiClientProvider).getJson('/api/gallery/stats');
-      if (!mounted) return;
+      final resp = await api.getJson('/api/gallery/stats');
+      if (!current()) return;
       final data = (resp['data'] as Map?) ?? const {};
       setState(() {
         _totalVideos = (data['total'] as num?)?.toInt() ?? 0;
@@ -71,7 +70,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       });
     } catch (e) {
       debugPrint('Scanner _loadStats error: $e');
-      if (mounted) {
+      if (current()) {
         setState(() => _loadError = e.toString());
       }
     }
@@ -98,6 +97,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     };
     final isBatchTag = kind == TaskKind.batchTag || kind == TaskKind.batchTagPreview;
     var partialFields = 0;
+    final progressClock = Stopwatch()..start();
+    var lastProgressMs = -120;
     final cancel = CancelToken();
     setState(() {
       _taskCancel = cancel;
@@ -239,6 +240,15 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
             } else if (success != null) {
               doneLine = strings.metadataSummary(success, failed ?? 0, skipped);
             }
+            if (summary.containsKey('title_candidates') && api == ref.read(apiClientProvider)) {
+              final suggestions = TitleCandidate.read(summary['title_candidates']);
+              ref.read(batchTitleReviewsProvider.notifier).replace(suggestions);
+              if (suggestions.isNotEmpty) {
+                doneLine = '$doneLine\n${strings.titleSuggestionCount(suggestions.length)}';
+              }
+            }
+            final details = _taskInt(summary['details_count']) ?? 0;
+            if (details > 0) doneLine = '$doneLine\n${strings.detailsFilled(details)}';
             if (summary['tag_results'] case {
               'source': final String source,
               'fetched': final int fetched,
@@ -309,6 +319,15 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               event.data['partial'] == true) {
             partialFields++;
           }
+          // One movie may emit multiple field events in the same frame. Count
+          // all writes, but limit ordinary redraws and notification updates.
+          if (kind == TaskKind.metadataBackfill && errorText.isEmpty &&
+              event.data['cf_wait'] != true && event.data['partial'] != true &&
+              total != null && total >= 10 && current != total) {
+            final now = progressClock.elapsedMilliseconds;
+            if (now - lastProgressMs < 120) continue;
+            lastProgressMs = now;
+          }
           if (current != null && total != null && total > 0) {
             keepAlive.updateProgress(current, total);
           }
@@ -371,7 +390,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           _taskCancel = null;
         });
         center.actionsChanged();
-        _loadStats();
         final scanned = kind == TaskKind.scan && job?.status == TaskStatus.succeeded;
         if ((scanned || artworkUpdated) && ref.read(apiClientProvider) == api) {
           final revision = OpenAverNetworkImage.refreshGallery(api);
@@ -431,9 +449,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         label: strings.metadataBackfill,
         path: metadataBackfillPath,
         method: 'POST',
-        data: {
-          'sources': {for (final entry in selection.entries) entry.key.name: entry.value.id},
-        },
+        data: selection.request,
         taskSubject: selection.entries
             .map((entry) => '${entry.key.label(strings)} · ${entry.value.label}')
             .join(', '),
@@ -792,7 +808,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                           final updated = rawUpdated.toInt();
                           final failed = (applied['failed'] as num?)?.toInt() ?? 0;
                           _toast(strings.fixNumbersApplied(updated, failed));
-                          _loadStats();
                           ref.read(libraryRevisionProvider.notifier).bump();
                         } catch (e) {
                           debugPrint('fixNumbers error: $e');
@@ -858,7 +873,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         _toast((resp['error'] ?? resp['detail'] ?? strings.taskFailed).toString());
         return;
       }
-      await _loadStats();
     } catch (e) {
       debugPrint('clearCache error: $e');
       _toast(strings.requestFailed('$e'));
@@ -872,6 +886,24 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
 
   @override
   Widget build(BuildContext context) {
+    // The tab stays mounted while downloads finish elsewhere. Coalesce those
+    // imports and count once when visible, without polling or loading per frame.
+    if (TickerMode.valuesOf(context).enabled && !_runningTask) {
+      final key = (ref.watch(apiClientProvider), ref.watch(libraryRevisionProvider));
+      if (_statsFor != key) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_runningTask && _statsFor != key) unawaited(_loadStats());
+        });
+      }
+    }
+    final titleCandidates = ref.watch(batchTitleReviewsProvider);
+    if (ref.watch(openMetadataChoicesProvider)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !ref.read(openMetadataChoicesProvider)) return;
+        ref.read(openMetadataChoicesProvider.notifier).clear();
+        if (ref.read(activeTabProvider) == 2 && !_runningTask) _openMetadataSources();
+      });
+    }
     final strings = ref.watch(stringsProvider);
     final palette = OpenAverPalette.of(context);
 
@@ -936,6 +968,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
               ),
             ),
 
+            if (titleCandidates.isNotEmpty)
+              TitleReviewButton(
+                items: titleCandidates,
+                enabled: !_runningTask,
+                onSaved: ref.read(batchTitleReviewsProvider.notifier).saved,
+              ),
             if (_taskLabel.isNotEmpty) ...[
               const SizedBox(height: 12),
               Container(

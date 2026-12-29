@@ -6,7 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_providers.dart';
 import 'native_bridge.dart';
 
-enum ChoiceGroup { browse, actressDisplay, backfill, rescrape, tags, originals, photos }
+enum ChoiceGroup { browse, actressDisplay, backfill, rescrape, tags, originals, photos, insights }
 
 final uiChoicesProvider = Provider<UiChoices>((ref) {
   final raw = ref.watch(bootstrapProvider.select((b) => b.uiChoices));
@@ -39,6 +39,8 @@ class UiChoices {
 
   static bool _scalar(Object? value) =>
       value is bool || value is int || (value is String && value.length <= 128);
+
+  bool has(ChoiceGroup group) => _values.containsKey(group.name);
 
   Map<String, Object> read(ChoiceGroup group) =>
       Map.unmodifiable(_values[group.name] ?? const <String, Object>{});

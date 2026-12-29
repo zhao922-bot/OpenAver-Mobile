@@ -322,7 +322,8 @@ void main() {
       expect(linkName('https://cdn.test/Coast.m3u8?sig=a'), 'Coast');
       expect(cleanName('Coast.m3u8'), 'Coast');
       expect(cleanName(r'../a\b:*|? 演示.mp4'), 'a b 演示');
-      expect(utf8.encode(cleanName('界' * 300)).length, lessThanOrEqualTo(180));
+      expect(cleanName('界' * 300), '界' * 300);
+      expect(cleanName('界' * 77 + ' 最後.mp4'), '界' * 77 + ' 最後');
       expect(cleanName('...'), isEmpty);
       final example = SearchResultItem.fromJson({
         'number': 'MV-011',
@@ -664,13 +665,25 @@ void main() {
       expect(find.text('/Movies/Sample/Coast/Coast.mkv'), findsOneWidget);
       expect(find.textContaining('可用 8.0 GB'), findsOneWidget);
       expect(find.textContaining('预计需要 2.0 GB'), findsOneWidget);
+      final title = 'ABC-123 ${'映画' * 80} 完結-CD1';
+      await tester.enterText(find.byKey(const Key('download-name')), title);
+      await tester.pumpAndSettle();
+      final short = find.byKey(const Key('download-disk-name'));
+      expect(short, findsOneWidget);
+      final suggested = tester.widget<TextField>(short).controller!.text;
+      expect(utf8.encode(suggested).length, lessThanOrEqualTo(242));
+      expect(suggested, endsWith('…-CD1'));
+      await tester.enterText(short, 'ABC-123 短い名前-CD1');
+      await tester.pumpAndSettle();
+      expect(find.text('/Movies/Sample/ABC-123 短い名前-CD1/ABC-123 短い名前-CD1.mkv'), findsOneWidget);
       final submit = find.byKey(const Key('start-download'));
       await tester.ensureVisible(submit);
       await tester.tap(submit);
       await tester.pumpAndSettle();
       expect(commands.map((r) => r['op']).toList(), ['probe', 'create']);
       expect(commands.last['hls_format'], 'mkv');
-      expect(commands.last['name'], 'Coast');
+      expect(commands.last['name'], 'ABC-123 短い名前-CD1');
+      expect(commands.last['meta']['title'], title);
       expect(tester.takeException(), isNull);
     },
   );

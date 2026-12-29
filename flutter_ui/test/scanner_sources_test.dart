@@ -33,6 +33,7 @@ class _ScannerApi extends ApiClient {
   _ScannerApi() : super(port: 8765, token: 'test');
 
   final reads = <String>[];
+  FutureOr<int> count = 2;
   final requests = <(String, Map<String, dynamic>?)>[];
   FutureOr<Map<String, dynamic>> catalog = _catalog([
     {'id': 'custom:test', 'label': 'Custom'},
@@ -50,7 +51,7 @@ class _ScannerApi extends ApiClient {
     if (path == _catalogPath) return catalog;
     if (path == '/api/gallery/stats') {
       return {
-        'data': {'total': 2},
+        'data': {'total': await count},
       };
     }
     throw StateError('Unexpected request $path');
@@ -104,6 +105,76 @@ void main() {
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   setUp(() => messenger.setMockMethodCallHandler(_channel, (_) async => null));
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
+
+  testWidgets(
+    'download imports refresh the count once when the library becomes visible',
+    (tester) async {
+      final api = _ScannerApi();
+      final enabled = ValueNotifier(true);
+      addTearDown(enabled.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            stringsProvider.overrideWithValue(_strings),
+          ],
+          child: MaterialApp(
+            home: ValueListenableBuilder<bool>(
+              valueListenable: enabled,
+              builder: (_, active, child) =>
+                  TickerMode(enabled: active, child: child!),
+              child: const ScannerPage(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final scope = ProviderScope.containerOf(
+        tester.element(find.byType(ScannerPage)),
+        listen: false,
+      );
+      final revision = scope.read(libraryRevisionProvider.notifier);
+      expect(find.text(_strings.libraryTotalHeader(2)), findsOneWidget);
+      enabled.value = false;
+      await tester.pumpAndSettle();
+      for (final count in [3, 4]) {
+        api.count = count;
+        revision.bump();
+        await tester.pumpAndSettle();
+      }
+      expect(api.reads, ['/api/gallery/stats']);
+      enabled.value = true;
+      await tester.pumpAndSettle();
+      expect(find.text(_strings.libraryTotalHeader(4)), findsOneWidget);
+      expect(api.reads, List.filled(2, '/api/gallery/stats'));
+      enabled.value = false;
+      await tester.pumpAndSettle();
+      enabled.value = true;
+      await tester.pumpAndSettle();
+      expect(api.reads, hasLength(2));
+    },
+  );
+
+  testWidgets('a slow previous library count cannot undo a new import', (
+    tester,
+  ) async {
+    final api = _ScannerApi();
+    final slow = Completer<int>();
+    api.count = slow.future;
+    await _mount(tester, api);
+    final scope = ProviderScope.containerOf(
+      tester.element(find.byType(ScannerPage)),
+      listen: false,
+    );
+    api.count = 3;
+    scope.read(libraryRevisionProvider.notifier).bump();
+    await tester.pumpAndSettle();
+    expect(find.text(_strings.libraryTotalHeader(3)), findsOneWidget);
+    slow.complete(2);
+    await tester.pumpAndSettle();
+    expect(find.text(_strings.libraryTotalHeader(3)), findsOneWidget);
+    expect(api.reads, hasLength(2));
+  });
 
   testWidgets(
     'catalog failure, malformed tags and empty tags block batch requests until retry',
@@ -258,12 +329,17 @@ void main() {
         await job.retry();
         expect(api.reads.where((p) => p == _catalogPath), hasLength(2));
         expect(api.requests, hasLength(1));
-        pending.complete(_catalog([
-          {'id': 'jable', 'label': 'MetaTube Example'},
-        ]));
+        pending.complete(
+          _catalog([
+            {'id': 'jable', 'label': 'MetaTube Example'},
+          ]),
+        );
         await retry;
         await tester.pumpAndSettle();
-        expect(find.textContaining(_strings.metatubeUnavailable), findsOneWidget);
+        expect(
+          find.textContaining(_strings.metatubeUnavailable),
+          findsOneWidget,
+        );
         expect(center.jobs.single, same(job));
         expect(job.failureExamples.single, contains('A-01'));
         expect(job.canRetry, isTrue);

@@ -265,6 +265,74 @@ public final class M3TransportRegression {
         drain();
     }
 
+    private void jable(String mode) throws Exception {
+        final String page = "https://jable.tv/videos/tst-001/";
+        final String sample = "<html><title>TST-001</title><div class='video-info'>Example</div></html>";
+        WebView view = create("jable");
+        view.navigate = true;
+        if ("jable-close".equals(mode)) {
+            transport.beginSolve(page, "jable");
+            drain();
+            transport.hideOverlay();
+            drain();
+            try {
+                transport.readyForJob("jable");
+                throw new AssertionError("verification still active after close");
+            } catch (AndroidCfTransport.TransportException expected) {
+                check(expected.getMessage().contains("closed"), "verification did not stop");
+            }
+            transport.destroy();
+            drain();
+            return;
+        }
+        int status = switch (mode) {
+            case "jable-header", "jable-forbidden" -> 403;
+            case "jable-missing" -> 404;
+            case "jable-unavailable" -> 503;
+            default -> 200;
+        };
+        if (status != 200) {
+            Map<String, String> headers = "jable-header".equals(mode) ? Map.of("CF-Mitigated", "challenge") : null;
+            view.duringNavigation = () -> view.client.onReceivedHttpError(view, request(page, true),
+                    new WebResourceResponse("text/html", "UTF-8", status, "HTTP error", headers, null));
+        }
+        if ("jable-fresh".equals(mode)) {
+            view.url = "https://jable.tv/";
+            view.client.onPageStarted(view, view.url, null);
+            view.client.onPageFinished(view, view.url);
+            transport.beginSolve(page, "jable");
+            var current = view.client.getClass().getDeclaredMethod("currentUrl");
+            check("".equals(invoke(current, view.client)), "old document was still ready while solve queued");
+            drain();
+            view.scriptResult = new org.json.JSONObject().put("url", page).put("title", "Test").put("html", sample).toString();
+            Worker<Boolean> ready = new Worker<>(() -> transport.isReady("jable"));
+            nextTask().run();
+            check(ready.result(), "verified page was not accepted");
+            drain();
+        }
+        boolean challenge = "jable-challenge".equals(mode) || "jable-header".equals(mode);
+        view.scriptResult = new org.json.JSONObject().put("url", page).put("title", "Test")
+                .put("html", "jable-challenge".equals(mode) ? "<html><script>window._cf_chl_opt = {};</script></html>" : sample).toString();
+        Worker<String> fetch = new Worker<>(() -> transport.fetch(page, "jable"));
+        if (!"jable-fresh".equals(mode)) nextTask().run();
+        nextTask().run();
+        try {
+            String text = fetch.result();
+            check(status == 404 ? "<title>404</title>".equals(text)
+                    : status == 200 && sample.equals(text) && !challenge, "wrong response for " + mode);
+        } catch (ExecutionException ex) {
+            if (challenge) {
+                check(ex.getCause() instanceof AndroidCfTransport.ChallengeRequiredException,
+                        "verification not surfaced");
+            } else {
+                check((status == 403 || status == 503) && ("HTTP " + status).equals(ex.getCause().getMessage()),
+                        "ordinary HTTP error triggered verification");
+            }
+        }
+        transport.destroy();
+        drain();
+    }
+
     private void isolatedTeardown() throws Exception {
         WebView first = create(SITE);
         WebView other = create("jable");
@@ -291,6 +359,9 @@ public final class M3TransportRegression {
             case "wrong-cookie-document": test.queuedCookie(true); break;
             case "failed-main-document": test.failedMainDocument(); break;
             case "cloudflare-http-error": test.cloudflareHttpError(); break;
+            case "jable-fresh": case "jable-cold": case "jable-challenge": case "jable-close":
+            case "jable-header": case "jable-missing": case "jable-forbidden": case "jable-unavailable":
+                test.jable(args[0]); break;
             case "isolated-teardown": test.isolatedTeardown(); break;
             default: throw new AssertionError(args[0]);
         }

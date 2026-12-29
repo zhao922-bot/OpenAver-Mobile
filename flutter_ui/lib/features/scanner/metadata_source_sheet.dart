@@ -1,9 +1,13 @@
+import 'dart:collection';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api_client.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/file_edit_strings.dart';
+import '../../core/metadata_labels.dart';
 import '../../core/ui_choices.dart';
 
 const metadataBackfillPath = '/api/gallery/backfill-elements';
@@ -22,7 +26,29 @@ enum MetadataField {
   };
 }
 
-typedef SourceSelection = Map<MetadataField, ({String id, String label})>;
+typedef MetadataSource = ({String id, String label});
+
+class SourceSelection extends UnmodifiableMapView<MetadataField, MetadataSource> {
+  SourceSelection(
+    Map<MetadataField, MetadataSource> fields,
+    this.includeDetails,
+    this.verifyJable, {
+    this.reviewAllTitles = false,
+  }) : super(Map.of(fields));
+
+  final bool includeDetails;
+  final bool verifyJable;
+  final bool reviewAllTitles;
+
+  Map<String, Object> get request => {
+    if (verifyJable && values.any((source) => source.id == 'jable')) 'verify_jable': true,
+    'sources': {for (final entry in entries) entry.key.name: entry.value.id},
+    if (containsKey(MetadataField.plot) && includeDetails) ...{
+      'include_details': true,
+      if (reviewAllTitles) 'review_all_titles': true,
+    },
+  };
+}
 
 Future<Map<MetadataField, Map<String, String>>> loadMetadataSources(
   ApiClient api,
@@ -73,7 +99,10 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
   ChoiceGroup get _group =>
       widget.videoLabel == null ? ChoiceGroup.backfill : ChoiceGroup.rescrape;
 
-  final _selected = SourceSelection();
+  final _selected = <MetadataField, MetadataSource>{};
+  bool _includeDetails = true;
+  bool _verifyJable = false;
+  bool _reviewAllTitles = false;
   Map<MetadataField, Map<String, String>>? _options;
   String? _error;
   bool _submitted = false;
@@ -90,6 +119,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
       final options = await loadMetadataSources(widget.api, widget.strings);
       if (!mounted) return;
       final saved = ref.read(uiChoicesProvider).read(_group);
+      _includeDetails = saved['excludeDetails'] != true;
       _selected.clear();
       for (final field in MetadataField.values) {
         final id = saved[field.name];
@@ -108,6 +138,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
     if (_submitted || (_selected.isEmpty && !saveOnly)) return;
     _submitted = true;
     ref.read(uiChoicesProvider).save(_group, {
+      if (!_includeDetails) 'excludeDetails': true,
       for (final entry in _selected.entries) entry.key.name: entry.value.id,
     });
     if (saveOnly) {
@@ -115,7 +146,10 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
       Navigator.pop(context);
       return;
     }
-    Navigator.pop(context, SourceSelection.unmodifiable(_selected));
+    Navigator.pop(context, SourceSelection(
+      _selected, _includeDetails, _verifyJable,
+      reviewAllTitles: widget.videoLabel == null && _reviewAllTitles,
+    ));
   }
 
   @override
@@ -179,6 +213,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
                       : (id) {
                           final label = options[field]![id];
                           setState(() {
+                            if (field == MetadataField.plot) _reviewAllTitles = false;
                             if (id == null || label == null) {
                               _selected.remove(field);
                             } else {
@@ -187,7 +222,41 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
                           });
                         },
                 ),
+                if (field == MetadataField.plot && _selected.containsKey(field))
+                  SwitchListTile(
+                    key: const Key('metadata-include-details'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(strings.includeFilmDetails),
+                    subtitle: Text('${strings.includeFilmDetailsHint} ${strings.fileEdit('reviewNote')}'),
+                    value: _includeDetails,
+                    onChanged: (value) => setState(() {
+                      _includeDetails = value;
+                      if (!value) _reviewAllTitles = false;
+                    }),
+                  ),
+                if (field == MetadataField.plot &&
+                    videoLabel == null && _includeDetails && _selected.containsKey(field))
+                  CheckboxListTile(
+                    key: const Key('metadata-review-all'),
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(strings.fileEdit('reviewAll')),
+                    subtitle: Text(strings.fileEdit('reviewAllHint')),
+                    value: _reviewAllTitles,
+                    onChanged: (value) => setState(() => _reviewAllTitles = value == true),
+                  ),
               ],
+              if (videoLabel != null && _selected.values.any((source) => source.id == 'jable'))
+                CheckboxListTile(
+                  key: const Key('metadata-verify-jable'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  value: _verifyJable,
+                  title: Text(strings.verifyJableFirst),
+                  subtitle: Text(strings.jableCheckHint),
+                  onChanged: (value) => setState(() => _verifyJable = value == true),
+                ),
               if (options.values.every((list) => list.isEmpty))
                 Text(strings.noMetadataSources),
               const SizedBox(height: 20),

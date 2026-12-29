@@ -1,6 +1,8 @@
 """Fill explicitly selected library fields from a single source per field."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import copy_context
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -10,7 +12,7 @@ from threading import RLock
 import time
 from typing import NamedTuple
 
-from core import cf_handoff, dmm_prefetched, enricher, thumbnail_cache
+from core import cf_handoff, dmm_prefetched, enricher, mobile_credits, thumbnail_cache
 from core.android_storage import AndroidStoragePermissionError
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable, get_cf_transport
 from core.config import get_configured_gallery_dirs
@@ -110,6 +112,8 @@ def _lookup(number, source):
         card = search_jav_single_source(number, source=source, surface_access_errors=True)
     except (CfChallengeRequired, CfTransportUnavailable):
         raise
+    except TimeoutError as exc:
+        raise _FieldError('scanner.source_request_timeout') from exc
     except Exception as exc:
         logger.warning('Element lookup failed for %s at %s (%s)', number, source, type(exc).__name__)
         raise _FieldError('plots.error_search_failed') from exc
@@ -166,7 +170,8 @@ def _order_samples(pairs, previous, occupied):
 
 
 class _Movie:
-    def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False):
+    def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False,
+                 plot_source='', checks=None, review_all_titles=False):
         self.repo = repo
         self.config = config
         self.group = group
@@ -185,6 +190,13 @@ class _Movie:
         self.updated_plot_nfos = set()
         self.updated_tag_nfos = set()
         self.source_plot = ''
+        self.plot_source = plot_source
+        self.checks = checks
+        self.review_all_titles = review_all_titles
+        self.details_filled = set()
+        self.title_candidates = {}
+        self.plot_changed = False
+        self.preflight = {}
 
     def _uri(self, file):
         return to_file_uri(str(file), self.mappings)
@@ -202,6 +214,11 @@ class _Movie:
             return []
         return tags if other else []
 
+    def _check_card(self, element, card):
+        if element == 'plot' and self.plot_source and card is not None:
+            return  # A synopsis card can supply credits even if its plot is empty.
+        _card_value(card, *_FIELD_VALUES[element])
+
     def paths(self, row, element, card, *, defer_output=False):
         video = Path(uri_to_local_fs_path(row.path, self.mappings))
         owning = resolve_owning_output_root(row.path, self.config)
@@ -215,7 +232,7 @@ class _Movie:
             if row.output_dir:
                 folder = Path(uri_to_local_fs_path(row.output_dir, self.mappings))
             else:
-                _card_value(card, *_FIELD_VALUES[element])
+                self._check_card(element, card)
                 meta = dict(number=self.number, title=row.title, actors=row.actresses,
                             maker=row.maker, date=row.release_date)
                 folder, _ = _resolve_movie_dir(
@@ -225,7 +242,7 @@ class _Movie:
             if not folder.resolve().is_relative_to(Path(output_root).resolve()):
                 raise _FieldError('samples.error_output_root_missing')
             if row.output_dir and not defer_output and not folder.is_dir():
-                _card_value(card, *_FIELD_VALUES[element])
+                self._check_card(element, card)
                 ensure_directory(folder)
         else:
             if not video.is_file():
@@ -536,8 +553,70 @@ class _Movie:
             changed |= self._sync_samples(row, images)
         return changed
 
+    def prepare(self, sources):
+        # The batch query has already loaded these rows. Only take a fresh row
+        # and re-read files under the write lock for fields that may change.
+        if len(self.group.members) != 1:
+            return  # Multipart editions may publish to one shared sidecar.
+        row = self.group.members[0]
+        try:
+            if 'cover' in sources and self._has_indexed_cover(row):
+                self.preflight['cover'] = 'skip'
+            selected = [key for key in ('plot', 'tags') if key in sources]
+            if not selected:
+                return
+            try:
+                nfo, _ = self.paths(row, selected[0], None, defer_output=True)
+            except _NeedCard:
+                self.preflight.update(dict.fromkeys(selected, 'fetch'))
+                return
+            _, root = self._read_text(nfo)
+            if 'plot' in selected:
+                if self.plot_source:
+                    state = mobile_credits.plan(self, row, root)
+                    self.preflight['plot'] = 'fetch' if state.requires_card else 'local' if state.changed else 'skip'
+                else:
+                    exists = root is not None and (root.findtext('plot') or '').strip()
+                    self.preflight['plot'] = 'skip' if exists else 'fetch'
+            if 'tags' in selected:
+                present = root is not None and self._content_tags(row, nfo_merged_tags(root))
+                self.preflight['tags'] = ('fetch' if not present else
+                                          'skip' if self._content_tags(row, row.tags) else 'local')
+        except (OSError, sqlite3.Error, _FieldError, ValueError):
+            pass  # Report diagnostics through the regular field handler.
+
+    def prefetch_pair(self, sources, pool):
+        """Overlap two different, already needed sites for this movie only.
+
+        DMM has its own batch path. Verification, custom providers, filesystem
+        checks and all writes stay on the request thread. No title look-ahead.
+        """
+        if not self.number or self.cancel.is_set():
+            return
+        allowed = {'javbus', 'jav321', 'javdb', 'fc2', 'd2pass', 'heyzo', 'avsox'}
+        ids = list(dict.fromkeys(sid for field, sid in sources.items()
+                                 if self.preflight.get(field) == 'fetch' and sid in allowed))
+        if len(ids) != 2:
+            return
+
+        def request(sid):
+            if self.cancel.is_set():
+                return None
+            try:
+                return _lookup(self.number, sid)
+            except (_FieldError, CfChallengeRequired, CfTransportUnavailable) as exc:
+                return exc
+
+        other = pool.submit(copy_context().run, request, ids[1])
+        self.cards[ids[0]] = request(ids[0])
+        self.cards[ids[1]] = other.result()
+
     def needs_dmm_card(self, element, path):
         """Read-only preflight. apply() will recheck the live state before any write."""
+        if self.preflight.get(element) in ('skip', 'local'):
+            return False
+        # Unlike a single lookup, DMM takes a window of IDs in advance.
+        # Revalidate missing rows before including them in the remote batch.
         with _WRITE_LOCK:
             row = self.repo.get_by_path(path)
             if not row:
@@ -557,6 +636,8 @@ class _Movie:
             if root is None:
                 return True
             if element == 'plot':
+                if self.plot_source:
+                    return mobile_credits.plan(self, row, root).requires_card
                 return not (root.findtext('plot') or '').strip()
             return not self._content_tags(row, nfo_merged_tags(root))
 
@@ -569,7 +650,11 @@ class _Movie:
                 raise _FieldError('samples.error_file_not_found')
             if element == 'cover' and self._has_indexed_cover(row):
                 return False
-            nfo, readonly = self.paths(row, element, card)
+            credits = element == 'plot' and self.plot_source
+            nfo, readonly = self.paths(row, element, card, defer_output=bool(credits))
+            if credits:
+                new_output = self._uri(nfo.parent) if readonly and not row.output_dir else None
+                return mobile_credits.publish(self, row, nfo, new_output, card)
             if readonly and not row.output_dir:
                 # The allocator selected an unused directory. Publish its first
                 # asset and the binding together, including partial sample sets.
@@ -586,11 +671,16 @@ class _Movie:
     def fill_member(self, element, source, path, *, allow_lookup=True):
         if element == 'samples':
             self.sample_source = source
-        try:
-            return self.apply(element, path, None)
-        except _NeedCard:
-            if not allow_lookup:
-                raise
+        mode = self.preflight.get(element)
+        if mode == 'skip':
+            return False
+        if mode != 'fetch':
+            try:
+                return self.apply(element, path, None)
+            except _NeedCard:
+                pass
+        if not allow_lookup:
+            raise _NeedCard
         if self.cancel.is_set():
             raise enricher.SampleBackfillCancelled()
         if source not in self.cards:
@@ -599,6 +689,9 @@ class _Movie:
             except _FieldError as exc:
                 self.cards[source] = exc
         card = self.cards[source]
+        if isinstance(card, (CfChallengeRequired, CfTransportUnavailable)):
+            del self.cards[source]
+            raise card
         if isinstance(card, _FieldError):
             raise card
         return self.apply(element, path, card)
@@ -617,6 +710,16 @@ class _PartialSamples(Exception):
     pass
 
 
+def _transport_failure_key(exc):
+    # Only translate the transport's own fixed codes. Never expose a URL or
+    # a WebView error containing request data to the event stream.
+    return {
+        'HTTP 403': 'source_access_denied',
+        'HTTP 503': 'source_temporarily_unavailable',
+        'Verification closed': 'source_verification_closed',
+    }.get(str(exc), 'tag_source_cf_unavailable')
+
+
 def _wait_for_cf(source, index, total, identity, cancel, locale):
     """Trigger the CF solve overlay and wait until ready, unavailable, timed out, or cancelled."""
     name = source_display_name(source)
@@ -624,6 +727,12 @@ def _wait_for_cf(source, index, total, identity, cancel, locale):
     origin = cf_handoff.CF_SITE_ORIGINS.get(source)
     if transport is None or origin is None:
         return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
+    if source == 'jable':
+        from core.scrapers.jable import detail_url_for
+        try:
+            origin = detail_url_for(identity['number'])
+        except ValueError:
+            return False, t('runtime.scanner.source_rename_missing_number', locale)
     try:
         transport.begin_solve(origin, source)
     except Exception:
@@ -631,19 +740,17 @@ def _wait_for_cf(source, index, total, identity, cancel, locale):
         return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
 
     cf_status = t('runtime.scanner.tag_source_cf_required', locale, source=name)
-    yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': cf_status}
+    yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': cf_status, 'cf_wait': True}
     yield {'type': 'log', 'level': 'info', 'message': cf_status}
     deadline = time.monotonic() + _CF_WAIT_SECONDS
     ready = False
-    cf_error = ''
     while time.monotonic() < deadline:
         if cancel.is_set():
             return False, ''
         try:
             ready = bool(transport.is_ready(source))
-        except CfTransportUnavailable:
-            cf_error = 'unavailable'
-            break
+        except CfTransportUnavailable as exc:
+            return False, t('runtime.scanner.' + _transport_failure_key(exc), locale, source=name)
         except Exception:
             logger.warning('Element backfill CF readiness check failed for %s', source, exc_info=True)
         if ready:
@@ -651,8 +758,7 @@ def _wait_for_cf(source, index, total, identity, cancel, locale):
             return True, ''
         if cancel.wait(timeout=min(_CF_POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
             return False, ''
-    key = 'scanner.tag_source_cf_unavailable' if cf_error == 'unavailable' else 'scanner.tag_source_cf_timeout'
-    return False, t('runtime.' + key, locale, source=name)
+    return False, t('runtime.scanner.tag_source_cf_timeout', locale, source=name)
 
 
 def _prefetch_dmm_fields(movies, elements, cancel):
@@ -667,9 +773,13 @@ def _prefetch_dmm_fields(movies, elements, cancel):
                     return {}
                 try:
                     if movie.needs_dmm_card(element, row.path):
-                        required.setdefault(normalize_number(movie.number), set()).add(element)
+                        needed = required.setdefault(normalize_number(movie.number), set())
+                        needed.add(element)
+                        if element == 'plot' and movie.plot_source == 'dmm':
+                            needed.add('details')
                         break
                 except (OSError, sqlite3.Error, _FieldError, ValueError):
+                    movie.preflight.pop(element, None)
                     continue  # Normal processing owns the per-field diagnostic.
     if len(required) < 2:
         return {}
@@ -683,11 +793,17 @@ def _prefetch_dmm_fields(movies, elements, cancel):
     attrs = {'cover': 'cover_url', 'samples': 'sample_images', 'plot': 'summary', 'tags': 'tags'}
     return {
         key: video for key, video in outcomes.items()
-        if not isinstance(video, Video) or all(getattr(video, attrs[f]) for f in required[key])
+        if not isinstance(video, Video) or all(getattr(video, attrs[f]) for f in required[key] if f in attrs)
     }
 
 
-def backfill_events(db_path, config, sources, cancel, *, file_path=None):
+def backfill_events(db_path, config, sources, cancel, *, file_path=None, include_details=False,
+                    verify_jable=False, review_all_titles=False):
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='metadata-site') as pool:
+        yield from _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles)
+
+
+def _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles):
     locale = get_config_locale(config)
     summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
                'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_batch': '', 'translation_count': 0}
@@ -714,6 +830,11 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
     folders = Counter(group.members[0].path.rsplit('/', 1)[0] for group in groups)
     total = len(groups)
     failed_cf_sources = {}
+    verified_jable = False
+    plot_source = sources.get('plot') if include_details else ''
+    checks = mobile_credits.RecentChecks(db_path) if plot_source and groups else None
+    if plot_source:
+        summary.update(details_filled={}, details_count=0, title_candidates=[])
     dmm_fields = [field for field, sid in sources.items() if sid == 'dmm'] if file_path is None else []
     outcomes = {}
     backfill_tags = file_path is None and 'tags' in sources
@@ -723,21 +844,35 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
     def make_movie(group):
         folder = group.members[0].path.rsplit('/', 1)[0]
         return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner,
-                          backfill_tags=backfill_tags)
+                          backfill_tags=backfill_tags, plot_source=plot_source, checks=checks,
+                          review_all_titles=bool(review_all_titles and plot_source and file_path is None))
 
+    prepared = {}
     for index, group in enumerate(groups, 1):
         if cancel.is_set():
             break
         path = group.members[0].path
-        movie = make_movie(group)
-        identity = {'number': movie.number, 'file_path': path}
-        label = movie.number or path.rsplit('/', 1)[-1]
+        number = next(filter(None, map(candidate_number, group.members)), '')
+        identity = {'number': number, 'file_path': path}
+        label = number or path.rsplit('/', 1)[-1]
         yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': label}
         if dmm_fields and total > 1 and (index - 1) % _MAX_DETAILS == 0:
             window = groups[index - 1:index - 1 + _MAX_DETAILS]
-            outcomes = _prefetch_dmm_fields(map(make_movie, window), dmm_fields, cancel)
+            for offset, selected_group in enumerate(window, index):
+                if cancel.is_set():
+                    break
+                prepared[offset] = make_movie(selected_group)
+                prepared[offset].prepare(sources)
+            outcomes = _prefetch_dmm_fields(prepared.values(), dmm_fields, cancel)
             if cancel.is_set():
                 break
+        movie = prepared.pop(index, None)
+        if movie is None:
+            movie = make_movie(group)
+            if file_path is None:
+                movie.prepare(sources)
+        if total > 1:
+            movie.prefetch_pair(sources, pool)
         for element, source in sources.items():
             changed = False
             failures = []
@@ -745,6 +880,16 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                 if cancel.is_set():
                     break
                 retried_after_cf = False
+                if (file_path is not None and verify_jable and source == 'jable' and
+                        not verified_jable and source not in failed_cf_sources):
+                    verified_jable = True
+                    ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
+                    if not ready:
+                        if cf_msg:
+                            failed_cf_sources[source] = cf_msg
+                            failures.append(cf_msg)
+                        break
+                    retried_after_cf = True
                 while True:
                     try:
                         with dmm_prefetched.bound(outcomes if source == 'dmm' else {}):
@@ -756,12 +901,17 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                         break
                     except enricher.SampleBackfillCancelled:
                         break
+                    except mobile_credits.MissingPlot:
+                        changed = True
+                        failures.append(t('runtime.plots.error_no_summary', locale))
+                        break
                     except _PartialSamples as exc:
                         changed = True
                         failures.append(f'{row.path}: {exc} × ' + t('runtime.samples.error_sample_write_failed', locale))
                         break
-                    except CfTransportUnavailable:
-                        msg = t('runtime.scanner.tag_source_cf_unavailable', locale, source=source_display_name(source))
+                    except CfTransportUnavailable as exc:
+                        key = _transport_failure_key(exc)
+                        msg = t('runtime.scanner.' + key, locale, source=source_display_name(source))
                         failed_cf_sources[source] = msg
                         failures.append(msg)
                         break
@@ -808,9 +958,16 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
                 result = 'failed' if error else 'fetched' if movie.updated_tag_nfos else 'kept'
                 item['tag_result'] = result
                 summary['tag_results'][result] += 1
+            if element == 'plot' and movie.details_filled:
+                item['details_filled'] = sorted(movie.details_filled)
+                summary['details_count'] += 1
+                counts = summary['details_filled']
+                for key in movie.details_filled:
+                    counts[key] = counts.get(key, 0) + 1
             if changed:
                 summary['success'] += int(not error)
-                summary['fields_filled'][element] += 1
+                if element != 'plot' or not plot_source or movie.plot_changed:
+                    summary['fields_filled'][element] += 1
             if error:
                 summary['failed'] += 1
                 summary['failed_items'].append({**item, 'error': error})
@@ -819,6 +976,10 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None):
             yield {'type': 'result-item', **item, 'current': index, 'total': total,
                    'success': changed and not error, 'partial': bool(changed and error),
                    'skipped': skipped, 'error': error, 'message': error or label}
+        if plot_source:
+            summary['title_candidates'].extend(movie.title_candidates.values())
+    if checks:
+        checks.flush()
     if backfill_tags:
         counts = summary['tag_results']
         logger.info('[Metadata] batch tags source=%s fetched=%s kept=%s failed=%s cancelled=%s',

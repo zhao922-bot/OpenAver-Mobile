@@ -734,3 +734,39 @@ def test_element_cf_wait_cancellation_exits_cleanly(library, monkeypatch):
     assert calls['begin'] == 1
     assert events[-1]['cancelled'] is True
     assert events[-1]['summary']['total'] == 0
+
+
+@pytest.mark.parametrize('single', [False, True], ids=['bulk', 'detail'])
+@pytest.mark.parametrize('entry', ['sd', 'direct', 'search'])
+def test_unsolicited_cast_is_not_imported_by_field_jobs(library, monkeypatch, single, entry):
+    from core import database, mobile_download
+    from core.gallery_scanner import VideoScanner
+
+    movie = library.media / 'ABC-123.mp4'
+    movie.write_bytes(b'fixture')
+    nfo = movie.with_suffix('.nfo')
+    monkeypatch.setattr(database, 'get_db_path', lambda: library.db)
+    monkeypatch.setattr(mobile_download, 'load_config', lambda: library.config)
+    if entry == 'sd':
+        row = Video.from_video_info(VideoScanner().scan_file(str(movie)))
+        library.repo.upsert(row)
+        uri = row.path
+    else:
+        data = dict(actor='Imported', actor_source='javbus') if entry == 'search' else {}
+        uri = mobile_download._index(movie, data)
+    expected = ['Imported'] if entry == 'search' else []
+    assert not nfo.exists() and library.repo.get_by_path(uri).actresses == expected
+
+    def with_cast(*args, **kwargs):
+        card = library.search(*args, **kwargs)
+        return dict(card, actors=['Unsolicited'], actresses=['Unsolicited'], actor='Unsolicited')
+
+    monkeypatch.setattr(fill, 'search_jav_single_source', with_cast)
+    selected = dict(plot='jav321', tags='dmm', cover='javbus', samples='fc2')
+    events = detail(library, uri, selected) if single else library.run(selected)
+    assert events[-1]['summary']['success'] == 4, events[-1]
+    assert len(library.calls) == 4
+    after = library.repo.get_by_path(uri)
+    assert after.actresses == expected
+    assert 'Unsolicited' not in nfo.read_text(encoding='utf-8')
+    assert VideoScanner().scan_file(str(movie)).actor == ','.join(expected)

@@ -55,8 +55,10 @@ CF_SITE_NETLOCS = {
 TIMEOUTS = {
     'is_ready': (10, 10),
     'begin_solve': (10, 15),
-    'navigate_and_settle': (10, 45),
-    'fetch': (10, 60),
+    # The mobile client can need view creation, navigation and a subsequent
+    # fetch. Let it report its actual error instead of expiring a live job.
+    'navigate_and_settle': (10, 75),
+    'fetch': (10, 130),
 }
 HOLD_S = 20
 LIVENESS_S = 45

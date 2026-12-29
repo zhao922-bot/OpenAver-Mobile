@@ -2527,17 +2527,18 @@
 +    return {"success": True, "source": "avscan", "clear_hit": clear_hit, "lead": lead, "candidates": candidates}
 --- a/web/routers/insights.py
 +++ b/web/routers/insights.py
-@@ -7,6 +7,9 @@
+@@ -7,6 +7,10 @@
  
  from __future__ import annotations
  
 +import threading
 +
 +from core.mobile_tags import hidden_tags, visible
++from pydantic import BaseModel
  from fastapi import APIRouter, Request
  from fastapi.responses import JSONResponse, Response
  
-@@ -18,9 +21,11 @@
+@@ -18,9 +22,11 @@
      get_db_path,
      init_db,
  )
@@ -2549,7 +2550,7 @@
      get_showcase_revision,
  )
  from core.library_titles import (
-@@ -41,11 +46,19 @@
+@@ -41,11 +47,19 @@
  
  router = APIRouter(prefix="/api/insights", tags=["insights"])
  
@@ -2574,7 +2575,7 @@
  
  
  def _build_alias_lookup(records) -> dict[str, tuple[str, list[str]]]:
-@@ -75,7 +88,7 @@
+@@ -75,7 +89,7 @@
  def _merge_badge_alias_manifest(
      tag_lookup: dict[str, tuple[str, list[str]]],
  ) -> dict[str, tuple[str, list[str]]]:
@@ -2583,7 +2584,7 @@
      user_tag_lookup = dict(tag_lookup)
      merged: dict[str, tuple[str, list[str]]] = dict(tag_lookup)
  
-@@ -149,7 +162,7 @@
+@@ -149,7 +163,7 @@
      return result
  
  
@@ -2592,7 +2593,7 @@
      year, month, date = _release_parts(v.release_date)
      return {
          "year": year,
-@@ -160,13 +173,14 @@
+@@ -160,13 +174,138 @@
          "maker": (str(v.maker).strip() or None) if v.maker else None,
          "director": (str(v.director).strip() or None) if v.director else None,
          "series": (str(v.series).strip() or None) if v.series else None,
@@ -2601,14 +2602,148 @@
      }
  
  
++# Classic web clients keep their original projection and cache. Mobile uses the
++# gallery's scan filters, editions, preferred versions and playable segments.
++_mobile_cache = None
++_mobile_lock = threading.Lock()
++
++
++def _mobile_library(db, config):
++    from web.routers import showcase
++    from core import mobile_media, mobile_works
++    from core.video_extensions import get_video_extensions
++
++    roots, mappings = get_configured_gallery_dirs(config)
++    exts = get_video_extensions(config)
++    minimum = (config.get('gallery') or {}).get('min_size_mb', 0) * 1024 * 1024
++    revision = get_showcase_revision()
++    fingerprint = compute_db_fingerprint(db)
++    groups = showcase._load_showcase_groups(
++        db, roots, mappings, None, video_extensions=exts, min_size_bytes=minimum,
++        revision=revision, db_fingerprint=fingerprint)
++    index = mobile_media.library_index(db)
++    # Registration reads the existing media cache. It does not start a probe.
++    index.register((v for group in groups for v in mobile_works.playable(group)), config,
++                   snapshot_key=(revision, fingerprint, tuple(sorted(exts)), minimum))
++    status = index.status()
++    projection = dict(mobile=True, directories=sorted(roots), path_mappings=mappings,
++                      extensions=sorted(exts), minimum=minimum, media=status['revision'])
++    key = compute_etag(revision, fingerprint, projection)
++    global _mobile_cache
++    with _mobile_lock:
++        if _mobile_cache and _mobile_cache['key'] == (db, key):
++            return _mobile_cache
++        previous = reusable = None
++        if _mobile_cache and _mobile_cache['key'][0] == db:
++            previous = _mobile_cache.get('payload') or _mobile_cache.get('previous')
++            reusable = _mobile_cache.get('reusable')
++        facts = index.snapshot()
++        works = mobile_works.group_works(groups, facts, index.choices())
++        by_id = {mobile_works.selection_id(w): w for w in works}
++        _mobile_cache = dict(key=(db, key), roots=roots, mappings=mappings, works=by_id, facts=facts,
++                             status=status, previous=previous, reusable=reusable)
++        return _mobile_cache
++
++
++def _mobile_snapshot(request, db, config, after):
++    from core import mobile_actor_cards, mobile_cast, mobile_insights
++    from core.actress_photo import GFRIENDS_DIR
++    library = _mobile_library(db, config)
++    disks = mobile_insights.disk_space(library['roots'], library['mappings'])
++    try:
++        stamp = GFRIENDS_DIR.stat().st_mtime_ns
++    except OSError:
++        stamp = 0
++    title_stamp, lookup = mobile_insights.local_titles(db)
++    revision = compute_etag(stamp, (library['key'][1], title_stamp), {})
++    tag = compute_etag(stamp, (revision,), {'volumes': disks, 'after': after})
++    headers = {'ETag': tag, 'Cache-Control': 'no-cache'}
++    if _etag_matches(request.headers.get('if-none-match'), tag):
++        return Response(status_code=304, headers=headers)
++    with _mobile_lock:
++        payload = library.get('payload')
++        if payload is None or payload['revision'] != revision:
++            if payload is not None:
++                library['previous'] = payload
++            mapping = mobile_actor_cards.display_names(db)
++            tags = _merge_badge_alias_manifest(_build_alias_lookup(TagAliasRepository(db).get_all()))
++            hidden = hidden_tags(db)
++
++            def serialize(row):
++                data = _serialize_record(row, {}, tags, hidden)
++                data['actresses'] = mobile_cast.display(data['actresses'], mapping)
++                return data
++
++            records, library['reusable'] = mobile_insights.records(
++                library['works'], library['facts'], serialize, lookup,
++                (mapping, tags, hidden, title_stamp), library.get('reusable'))
++            people = {name for r in records for name in r['actresses']}
++            actors = mobile_insights.actor_data(db, people)
++            pairs = mobile_insights.issues_for_actors(db, actors)
++            payload = dict(success=True, logicalTitles=len(records), physicalRows=sum(r['files'] for r in records),
++                           records=records, actors=actors, duplicates=pairs,
++                           media=library['status'], revision=revision)
++            library['payload'] = payload
++        previous = library.get('previous')
++    result = dict(payload, storage=disks)
++    if after:
++        prior = payload if payload['revision'] == after else previous
++        if prior and prior['revision'] == after:
++            rows = result.pop('records')
++            if prior is payload:
++                result.update(changes=[], removed=[])
++            else:
++                before = {r['id']: r for r in prior['records']}
++                result['changes'] = [r for r in rows if before.get(r['id']) != r]
++                result['removed'] = sorted(set(before) - library['works'].keys())
++            for section in ('actors', 'duplicates'):
++                if prior is payload or prior[section] == payload[section]:
++                    result.pop(section)
++    return JSONResponse(result, headers=headers)
++
++
++class ReadOnlyCheck(BaseModel):
++    ids: list[int]
++    downloads: bool = False
++
++
++@router.post('/audit')
++def audit_library(body: ReadOnlyCheck):
++    from core import mobile_insights
++    from core.path_utils import uri_to_local_fs_path
++    from pathlib import Path
++    db = get_db_path()
++    if not db.exists() or len(body.ids) > 32:
++        return JSONResponse({'success': False}, status_code=400)
++    config = load_config()
++    library = _mobile_library(db, config)
++    roots = tuple(Path(uri_to_local_fs_path(uri, library['mappings'])) for uri in library['roots'])
++    works = [library['works'][key] for key in dict.fromkeys(body.ids) if key in library['works']]
++    rows = mobile_insights.audit(works, config, db, roots, library['mappings'])
++    result = dict(success=True, rows=rows)
++    if body.downloads:
++        result['temporary'] = mobile_insights._download_parts(roots)
++    return result
++
++
  @router.get("/snapshot")
- def get_insights_snapshot(request: Request):
+-def get_insights_snapshot(request: Request):
++def get_insights_snapshot(request: Request, mobile_view: bool = False, after: str = ""):
      """取得片庫分析快照（聚合在瀏覽器；本端點只出匿名最小欄位，CD-156-1）。"""
 +    global _insights_snapshot_cache
      try:
          db_path = get_db_path()
  
-@@ -200,16 +214,44 @@
+@@ -183,6 +322,8 @@
+         init_db(db_path)
+ 
+         config = load_config()
++        if mobile_view:
++            return _mobile_snapshot(request, db_path, config, after)
+         gallery_config = config.get("gallery", {})
+         configured_dir_uris, path_mappings = get_configured_gallery_dirs(config)
+ 
+@@ -200,16 +341,44 @@
                  headers={"ETag": etag, "Cache-Control": "no-cache"},
              )
  
@@ -2655,7 +2790,7 @@
              for v in firsts
          ]
          years = sorted({r["year"] for r in records if r["year"] is not None})
-@@ -221,14 +263,6 @@
+@@ -221,14 +390,6 @@
                  primary = a.name
              if primary in favorites_by_primary:            # 同組已有更早（字母序更前）的收藏命中，跳過
                  continue
@@ -2670,7 +2805,7 @@
              favorites_by_primary[primary] = {
                  "birth": a.birth or None,
                  "photoName": a.name,
-@@ -237,14 +271,19 @@
+@@ -237,14 +398,19 @@
                  "crop_mode": a.crop_mode,
              }
  
@@ -2692,6 +2827,26 @@
          resp.headers["ETag"] = etag
          resp.headers["Cache-Control"] = "no-cache"
          return resp
+@@ -255,3 +421,19 @@
+             "success": False,
+             "error": "取得片庫分析快照失敗",
+         }, status_code=500)
++
++
++@router.post('/labels')
++def title_labels(ids: list[int]):
++    """Only for a visible page of the size ranking, never a raw ID lookup."""
++    db = get_db_path()
++    if not db.exists() or len(ids) > 32:
++        return JSONResponse({'success': False}, status_code=400)
++    library = _mobile_library(db, load_config())
++    labels = {}
++    for key in ids:
++        work = library['works'].get(key)
++        if work:
++            row = work.lead.members[0]
++            labels[str(key)] = (row.number or row.title or f'#{key}')[:160]
++    return dict(success=True, labels=labels)
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
 @@ -17,46 +17,128 @@
@@ -5625,7 +5780,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2941,2434 @@
+@@ -1046,125 +2941,2503 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -6981,8 +7136,37 @@
 +        })
 +
 +
++class TitleReviewRequest(BaseModel):
++    key: str = Field(min_length=1, max_length=64)
++    confirmed: StrictBool = False
++    title: StrictBool = False
++    original: StrictBool = False
++
++
++@router.post("/title-review")
++def review_title(body: TitleReviewRequest):
++    from core import mobile_name_check as names, mobile_title_review
++    if not body.confirmed or not (body.title or body.original):
++        return {"success": False, "error": "selection"}
++    token = object()
++    if not try_mark_generate_active(token):
++        return {"success": False, "error": "busy"}
++    try:
++        return mobile_title_review.apply(get_db_path(), load_config(), body.key,
++                                         title=body.title, original=body.original)
++    except names.CheckError as exc:
++        return {"success": False, "error": str(exc)}
++    except Exception as exc:
++        logger.warning("Title review failed: %s", type(exc).__name__)
++        return {"success": False, "error": "failed"}
++    finally:
++        mark_generate_done(token)
++
++
 +class ElementBackfillRequest(BaseModel):
 +    sources: Dict[str, str]
++    include_details: StrictBool = False
++    review_all_titles: StrictBool = False
 +
 +
 +@router.get("/backfill-elements/sources")
@@ -6993,7 +7177,8 @@
 +    return {"success": True, "sources": element_sources(load_config(), cf_availability_here(request))}
 +
 +
-+def _element_backfill_generator(cancel_event, sources, shell, file_path=None):
++def _element_backfill_generator(cancel_event, sources, shell, file_path=None, *, include_details=False,
++                                verify_jable=False, review_all_titles=False):
 +    from core.element_backfill import backfill_events
 +    from core.element_sources import element_sources
 +
@@ -7007,7 +7192,9 @@
 +            yield _sse_event({"type": "error", "message": _runtime_text(
 +                "scanner", "batch_unknown_source", _active_locale(config))})
 +            return
-+        for event in backfill_events(get_db_path(), config, sources, cancel_event, file_path=file_path):
++        for event in backfill_events(get_db_path(), config, sources, cancel_event, file_path=file_path,
++                                     include_details=include_details, verify_jable=verify_jable,
++                                     review_all_titles=review_all_titles):
 +            yield _sse_event(event)
 +    except Exception:
 +        logger.exception("Element backfill failed")
@@ -7021,12 +7208,15 @@
 +
 +    shell = cf_availability_here(request)
 +    return await _cancelable_sse_response(
-+        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell),
++        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell,
++                                                          include_details=body.include_details,
++                                                          review_all_titles=body.review_all_titles),
 +    )
 +
 +
 +class ElementRescrapeRequest(ElementBackfillRequest):
 +    file_path: str = Field(min_length=1)
++    verify_jable: StrictBool = False
 +
 +
 +@router.post("/rescrape-elements")
@@ -7035,7 +7225,9 @@
 +
 +    shell = cf_availability_here(request)
 +    return await _cancelable_sse_response(
-+        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell, body.file_path),
++        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell, body.file_path,
++                                                          include_details=body.include_details,
++                                                          verify_jable=body.verify_jable),
 +    )
 +
 +
@@ -7406,6 +7598,8 @@
 +
 +
 +class NameCheckRequest(BaseModel):
++    file_path: str = ""
++    rename_folder: StrictBool = False
 +    plan_id: str = ""
 +    selection: list[str] = Field(default_factory=list)
 +    title: Optional[str] = None
@@ -7421,6 +7615,25 @@
 +    from core import mobile_name_check as names
 +    from core import mobile_name_online as online
 +    try:
++        if action in ("file-preview", "file-apply"):
++            config, db = load_config(), get_db_path()
++            owner = (db, names.gallery_scope(config))
++            if action == "file-preview":
++                if not db.exists() or not body.file_path or not body.title or body.confirmed:
++                    raise names.CheckError("selection")
++                request = (body.file_path, body.title, body.rename_folder)
++                _, signature, description = names.file_edit_plan(VideoRepository(db), config, *request)
++                plan_id = names.uuid.uuid4().hex
++                _remember_rename_plan(dict(plan_id=plan_id, owner=owner, file_edit=request, signature=signature))
++                return {"success": True, "plan_id": plan_id, **description}
++            if not body.confirmed or body.selection or body.file_path or body.title is not None:
++                raise names.CheckError("selection")
++            with _rename_plan_cache_lock:
++                cached = _rename_plan_cache.get(body.plan_id)
++            if (not cached or "file_edit" not in cached[1] or cached[1]["owner"] != owner
++                    or time.monotonic() - cached[0] > _RENAME_PLAN_TTL_SECONDS):
++                raise names.CheckError("plan_expired")
++            return _apply_name_check(cached[1], [])
 +        missing_only = action == "online-missing"
 +        start = action in ("online-start", "online-retry", "online-missing")
 +        poll = action in ("online-status", "online-cancel", "online-result")
@@ -7537,7 +7750,16 @@
 +        try:
 +            db = get_db_path()
 +            repo = VideoRepository(db)
-+            plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
++            edit = snapshot.get("file_edit")
++            if edit:
++                config = load_config()
++                if snapshot["owner"] != (db, names.gallery_scope(config)):
++                    raise names.CheckError("changed")
++                plan, signature, _ = names.file_edit_plan(repo, config, *edit)
++                if signature != snapshot["signature"]:
++                    raise names.CheckError("changed")
++            else:
++                plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
 +            with _rename_plan_cache_lock:
 +                if _rename_plan_cache.pop(snapshot["plan_id"], None) is None:
 +                    return {"success": False, "error": "plan_expired"}
@@ -7566,6 +7788,8 @@
 +                    except Exception as exc:
 +                        logger.warning("Thumbnail refresh failed: %s", type(exc).__name__)
 +            return {"success": True, "updated": len(plan["items"]),
++                    "paths": {v["db_old_uri"]: v["db_new_uri"] for g in plan["items"] for v in g["videos"]
++                              if v["db_old_uri"] != v["db_new_uri"]},
 +                    "log_saved": result.get("manifest_finalized", True)}
 +        finally:
 +            mark_generate_done(token)
@@ -8131,7 +8355,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +5381,25 @@
+@@ -1177,12 +5450,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -8159,7 +8383,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +5408,43 @@
+@@ -1191,30 +5477,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -8221,7 +8445,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +5454,29 @@
+@@ -1224,17 +5523,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -8253,7 +8477,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +5488,31 @@
+@@ -1246,13 +5557,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -8287,7 +8511,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +5521,129 @@
+@@ -1261,45 +5590,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -8434,7 +8658,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5687,13 @@
+@@ -1343,6 +5756,13 @@
      return result
  
  
@@ -8448,7 +8672,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5710,37 @@
+@@ -1359,348 +5779,37 @@
  
  
  @router.get("/jellyfin-update")
@@ -12185,7 +12409,7 @@
  
      return {
          "path": v.path,                                          # file:/// URI（開啟影片用）
-@@ -119,47 +210,263 @@
+@@ -119,47 +210,282 @@
          "user_tags": v.user_tags or [],              # list[str]，空時回空 list
          "user_rating": v.user_rating or 0,            # 精選標記（spec-123）；無條件輸出，未精選為 0（FE-ALPINE-06）
          "has_cover": bool(v.cover_path),             # DB 初判（不做 IO）
@@ -12371,12 +12595,15 @@
 +class MediaPulse(BaseModel):
 +    active: bool = True
 +    retry: bool = False
++    refresh_tracks: bool = False
 +
 +
 +@router.post("/media-status")
 +def media_status(body: MediaPulse):
 +    """No paths from the caller. Only the gallery view registers files."""
 +    index = mobile_media.library_index(get_db_path())
++    if body.refresh_tracks and body.active:
++        return index.pulse(active=True, retry=body.retry, refresh_tracks=True)
 +    return index.pulse(active=body.active, retry=body.retry)
 +
 +
@@ -12441,6 +12668,22 @@
 +        with _showcase_groups_cache_lock:
 +            _showcase_groups_cache = (cache_key, tuple(groups))
 +    return groups
++
++
++@router.post("/videos")
++def selected_videos(request: Request, ids: list[int],
++                    page: int = Query(1, ge=1), per_page: int = Query(45, ge=1, le=500),
++                    sort: str = 'date', order: str = 'desc', q: Optional[str] = None,
++                    actress: Optional[str] = None, tag: Optional[str] = None,
++                    favorites_only: bool = False, favorite_tier: str = '', favorite_op: str = 'eq',
++                    random_seed: Optional[int] = None, quality: str = '', anchor_path: str = ''):
++    """An ephemeral analysis selection only narrows normal in-library results."""
++    request.state.insights_ids = set(ids)
++    return get_videos(request, page=page, per_page=per_page, sort=sort, order=order,
++                      paged=True, mobile_view=True, q=q, actress=actress, tag=tag,
++                      favorites_only=favorites_only, favorite_tier=favorite_tier,
++                      favorite_op=favorite_op, random_seed=random_seed, quality=quality,
++                      anchor_path=anchor_path)
  
  
  @router.get("/videos")
@@ -12476,7 +12719,7 @@
  
      帶 ETag（CD-145a-8/11/12）：涵蓋 DB 內部寫入 revision、DB/-wal 檔案指紋（涵蓋外部
      抽換或還原備份）、無機密設定投影（來源資料夾／path_mappings／縮圖開關）三項，
-@@ -172,6 +479,8 @@
+@@ -172,6 +498,8 @@
  
          # 空庫情境：資料庫檔案不存在
          if not db_path.exists():
@@ -12485,7 +12728,7 @@
              return JSONResponse({
                  "success": True,
                  "videos": [],
-@@ -182,93 +491,396 @@
+@@ -182,93 +510,399 @@
  
          # 只取「當前設定資料夾」底下的記錄（DB 保留全部當 cache）
          config = load_config()
@@ -12591,6 +12834,9 @@
 +                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
 +                if keyword or browse_tag else None,
 +            )
++            ids = getattr(getattr(request, 'state', None), 'insights_ids', None)
++            if ids is not None:
++                groups = [work for work in groups if mobile_works.selection_id(work) in ids]
 +            if favorites_only or favorite_tier:
 +                # Seeded shuffle depends on input length. Shuffle the same works
 +                # as All, then collect each tier in that relative order.
@@ -12916,7 +13162,7 @@
      """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
  
      只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
-@@ -294,6 +906,15 @@
+@@ -294,6 +928,15 @@
  
      init_db(db_path)
      repo = VideoRepository(db_path)
@@ -12932,7 +13178,7 @@
  
      group = None
      try:
-@@ -319,6 +940,7 @@
+@@ -319,6 +962,7 @@
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  _MANUAL_DETECT_WALL_BUDGET_S = 5.0
  _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
@@ -12940,7 +13186,7 @@
  
  
  @router.post("/video/detect-focal")
-@@ -353,30 +975,58 @@
+@@ -353,30 +997,58 @@
      ⚠️ 停用狀態已於上方端點層短路，不會走到這裡，所以「關掉之後直接進手動」不受鎖排隊影響。
      **不進 capabilities（不揭露）。**
      """
@@ -13004,7 +13250,7 @@
  
          # 152d-T-D8：停用時在這裡就回，不要進 run_detection ——
          # pre_spawn_check 跑在全域 _slot_lock 裡面（subprocess_runner.py:298→309），
-@@ -405,17 +1055,24 @@
+@@ -405,17 +1077,24 @@
          def _on_outcome(o):
              decision["just_disabled"] = device_state.record_manual_outcome(o)
  
@@ -13037,7 +13283,7 @@
          focal = outcome.focal if outcome.kind == "FOUND" else None
          auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
          reason = device_state.classify_manual_reason(
-@@ -429,8 +1086,14 @@
+@@ -429,8 +1108,14 @@
          })
  
      except Exception as e:
@@ -13054,7 +13300,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +1114,164 @@
+@@ -451,148 +1136,164 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -13324,7 +13570,7 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1281,29 @@
+@@ -602,25 +1303,29 @@
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """
@@ -13362,7 +13608,7 @@
  @router.get("/source-status")
 --- /dev/null
 +++ b/web/routers/showcase_plot.py
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,426 @@
 +"""Lightbox plot API: read and translate NFO plot text on demand."""
 +
 +from __future__ import annotations
@@ -13371,7 +13617,7 @@
 +from typing import Optional
 +
 +from fastapi import APIRouter, Query
-+from pydantic import BaseModel
++from pydantic import BaseModel, StrictBool
 +
 +from core.android_storage import (
 +    AndroidStoragePermissionError,
@@ -13421,6 +13667,7 @@
 +class PlotRefetchRequest(BaseModel):
 +    file_path: str
 +    source: str = "auto"
++    include_details: Optional[StrictBool] = None
 +
 +
 +_ERROR_KEYS = {
@@ -13661,6 +13908,42 @@
 +        return _fail("nfo_write_failed", locale)
 +
 +
++def _mobile_refetch(repo, video, config, locale, source, metadata, include_details):
++    """Keep quick refetch on its existing auto source, with one staged write."""
++    from threading import Event
++    from core.element_backfill import _FieldError
++    from core.element_rescrape import DetailMovie
++    from core.gallery_scanner import VideoScanner
++    from core.mobile_credits import MissingPlot
++    from core.multipart_group import VideoGroup
++
++    scanner = VideoScanner((config.get("gallery") or {}).get("path_mappings") or {})
++    movie = DetailMovie(repo, config, VideoGroup([video], []), False, Event(), scanner,
++                        plot_source=source if include_details else "")
++    if source != "auto" and any(metadata.get(key) not in (None, "", source) for key in ("source", "_source")):
++        return _refetch_fail("invalid_source", "plot_refetch_failed", locale)
++    card = dict(metadata, _summary=metadata.get("_summary") or metadata.get("summary"))
++    try:
++        movie.apply("plot", video.path, card)
++    except MissingPlot:
++        return {**_refetch_fail("no_summary", "plot_refetch_not_found", locale),
++                "details_filled": sorted(movie.details_filled),
++                "title_candidates": list(movie.title_candidates.values())}
++    except _FieldError as exc:
++        return {"success": False, "error": "refetch_failed",
++                "title_candidates": list(movie.title_candidates.values()),
++                "message": i18n_t("runtime." + str(exc), locale=locale, number=movie.number)}
++    except AndroidStoragePermissionError:
++        return _fail("storage_permission_required", locale)
++    actual = str(metadata.get("source") or source)
++    return {
++        "success": True, "plot": movie.source_plot, "original_plot": movie.source_plot,
++        "source": actual, "source_label": source_display_name(actual),
++        "details_filled": sorted(movie.details_filled),
++        "title_candidates": list(movie.title_candidates.values()),
++    }
++
++
 +@router.post("/video/plot/refetch")
 +def refetch_video_plot(req: PlotRefetchRequest):
 +    """Re-fetch video synopsis from scraper and persist to NFO."""
@@ -13671,12 +13954,12 @@
 +            return error
 +        config, path_mappings, locale = context
 +        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-+        if nfo_path is None:
++        if nfo_path is None and (req.include_details is None or locate_error != "no_nfo"):
 +            return _fail(locate_error, locale)
-+
-+        current_plot, current_original, error = _read_plots(nfo_path, locale)
-+        if error is not None:
-+            return error
++        if req.include_details is None:
++            current_plot, current_original, error = _read_plots(nfo_path, locale)
++            if error is not None:
++                return error
 +
 +        source = (req.source or "auto").strip() or "auto"
 +        if not validate_source_id(source):
@@ -13715,6 +13998,9 @@
 +
 +        if not metadata:
 +            return _refetch_fail("no_summary", "plot_refetch_not_found", locale)
++
++        if req.include_details is not None:
++            return _mobile_refetch(repo, video, config, locale, source, metadata, req.include_details)
 +
 +        source_plot = clean_summary_text(
 +            metadata.get("_summary") or metadata.get("summary") or ""

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from core.android_storage import (
     AndroidStoragePermissionError,
@@ -56,6 +56,7 @@ class PlotWritebackRequest(BaseModel):
 class PlotRefetchRequest(BaseModel):
     file_path: str
     source: str = "auto"
+    include_details: Optional[StrictBool] = None
 
 
 _ERROR_KEYS = {
@@ -296,6 +297,42 @@ def write_video_plot(req: PlotWritebackRequest):
         return _fail("nfo_write_failed", locale)
 
 
+def _mobile_refetch(repo, video, config, locale, source, metadata, include_details):
+    """Keep quick refetch on its existing auto source, with one staged write."""
+    from threading import Event
+    from core.element_backfill import _FieldError
+    from core.element_rescrape import DetailMovie
+    from core.gallery_scanner import VideoScanner
+    from core.mobile_credits import MissingPlot
+    from core.multipart_group import VideoGroup
+
+    scanner = VideoScanner((config.get("gallery") or {}).get("path_mappings") or {})
+    movie = DetailMovie(repo, config, VideoGroup([video], []), False, Event(), scanner,
+                        plot_source=source if include_details else "")
+    if source != "auto" and any(metadata.get(key) not in (None, "", source) for key in ("source", "_source")):
+        return _refetch_fail("invalid_source", "plot_refetch_failed", locale)
+    card = dict(metadata, _summary=metadata.get("_summary") or metadata.get("summary"))
+    try:
+        movie.apply("plot", video.path, card)
+    except MissingPlot:
+        return {**_refetch_fail("no_summary", "plot_refetch_not_found", locale),
+                "details_filled": sorted(movie.details_filled),
+                "title_candidates": list(movie.title_candidates.values())}
+    except _FieldError as exc:
+        return {"success": False, "error": "refetch_failed",
+                "title_candidates": list(movie.title_candidates.values()),
+                "message": i18n_t("runtime." + str(exc), locale=locale, number=movie.number)}
+    except AndroidStoragePermissionError:
+        return _fail("storage_permission_required", locale)
+    actual = str(metadata.get("source") or source)
+    return {
+        "success": True, "plot": movie.source_plot, "original_plot": movie.source_plot,
+        "source": actual, "source_label": source_display_name(actual),
+        "details_filled": sorted(movie.details_filled),
+        "title_candidates": list(movie.title_candidates.values()),
+    }
+
+
 @router.post("/video/plot/refetch")
 def refetch_video_plot(req: PlotRefetchRequest):
     """Re-fetch video synopsis from scraper and persist to NFO."""
@@ -306,12 +343,12 @@ def refetch_video_plot(req: PlotRefetchRequest):
             return error
         config, path_mappings, locale = context
         nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-        if nfo_path is None:
+        if nfo_path is None and (req.include_details is None or locate_error != "no_nfo"):
             return _fail(locate_error, locale)
-
-        current_plot, current_original, error = _read_plots(nfo_path, locale)
-        if error is not None:
-            return error
+        if req.include_details is None:
+            current_plot, current_original, error = _read_plots(nfo_path, locale)
+            if error is not None:
+                return error
 
         source = (req.source or "auto").strip() or "auto"
         if not validate_source_id(source):
@@ -350,6 +387,9 @@ def refetch_video_plot(req: PlotRefetchRequest):
 
         if not metadata:
             return _refetch_fail("no_summary", "plot_refetch_not_found", locale)
+
+        if req.include_details is not None:
+            return _mobile_refetch(repo, video, config, locale, source, metadata, req.include_details)
 
         source_plot = clean_summary_text(
             metadata.get("_summary") or metadata.get("summary") or ""

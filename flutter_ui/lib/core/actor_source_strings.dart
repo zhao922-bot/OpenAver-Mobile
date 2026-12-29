@@ -30,6 +30,12 @@ extension ActorSourceText on AppStrings {
   String get editCastHint => tr(
     zhCn: '只修改本片在片库中的演员名单。多个名字用逗号或换行分隔。保留原 NFO。', zhTw: '只修改本片在片庫中的演員名單。多個名字用逗號或換行分隔。保留原 NFO。', en: 'This edition only. Separate names with commas or new lines. The original NFO is preserved.', ja: 'この版のライブラリ内の出演者のみ変更します。改行かカンマで区切ってください。NFO は維持されます。', ko: '이 버전만 바꿉니다. 쉼표나 줄바꿈으로 구분하세요. NFO는 유지됩니다.',
   );
+  String get castBefore => tr(
+    zhCn: '手动修改前', zhTw: '手動修改前', en: 'Before manual edits', ja: '手動修正前', ko: '수동 변경 전',
+  );
+  String get castUnknownHint => tr(
+    zhCn: '这条记录没有保存片源。无法根据现有演员名判断最初来源。', zhTw: '這筆記錄未儲存來源。無法從現有演員名判斷最初來源。', en: 'No source was recorded. Names alone cannot identify the original source.', ja: '出典の記録がありません。名前だけでは特定できません。', ko: '출처 기록이 없습니다. 이름만으로는 원래 출처를 알 수 없습니다.',
+  );
   String get castReset => tr(
     zhCn: '恢复原演员名单', zhTw: '恢復原演員名單', en: 'Restore original cast', ja: '元の出演者に戻す', ko: '원래 출연자 복원',
   );

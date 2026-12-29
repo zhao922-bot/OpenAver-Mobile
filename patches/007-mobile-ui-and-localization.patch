@@ -2293,7 +2293,7 @@
      if source == 'auto':
          # auto fan-out（CD-63c-4）：
          # - builtin：循序執行（維持既有行為）
-@@ -402,10 +435,25 @@
+@@ -402,17 +435,36 @@
  
          for scraper in scrapers:
              try:
@@ -2320,17 +2320,18 @@
                      all_data[video.source] = video
                      logger.debug(f"[Search] {scraper_name} 找到結果")
              except Exception as e:
-@@ -414,6 +462,10 @@
+                 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
+                 if isinstance(e, (CfChallengeRequired, CfTransportUnavailable)):
                      raise          # bubble 給 router，不 continue
-                 if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable)):
-                     raise
+-                if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable)):
++                if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable, TimeoutError)):
++                    raise
 +                if title_only:
 +                    if isinstance(e, ValueError):
 +                        continue  # Unsupported catalogue format for this source.
-+                    raise
+                     raise
                  # [CF-DIAG] DEBUG→INFO + 例外型別：explicit 分支是 JL 的唯一路徑
                  # （manual_only）。型別讓 40 分鐘重現能分辨 WebViewException（死窗）
-                 # vs TimeoutError（靜默死亡）vs 其他——之前藏在 DEBUG 看不到。
 @@ -421,7 +473,8 @@
                  continue
  
@@ -4792,7 +4793,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2767,454 @@
+@@ -1976,5 +2767,458 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -4863,6 +4864,10 @@
 +      "tag_source_cf_ready": "{source} verification is complete; continuing with tag lookup",
 +      "tag_source_cf_timeout": "{source} verification timed out. Try again.",
 +      "tag_source_cf_unavailable": "Could not open the {source} verification window. Reopen the app and try again.",
++      "source_request_timeout": "The source timed out. Check your connection and retry.",
++      "source_access_denied": "{source} denied access (HTTP 403). Check your access to this site.",
++      "source_temporarily_unavailable": "{source} is temporarily unavailable (HTTP 503). Try again later.",
++      "source_verification_closed": "The {source} verification window was closed. You can start verification again.",
 +      "tag_source_cf_rejected": "{source} still returned a verification page after verification. Try again.",
 +      "tag_source_no_result": "{number}: the selected source returned no results",
 +      "tag_source_no_tags": "{number}: the selected source has no tags; existing tags kept",
@@ -6746,7 +6751,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2767,454 @@
+@@ -1976,5 +2767,458 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -6817,6 +6822,10 @@
 +      "tag_source_cf_ready": "{source} の認証が完了しました。タグ取得を続行します",
 +      "tag_source_cf_timeout": "{source} の認証がタイムアウトしました。もう一度お試しください",
 +      "tag_source_cf_unavailable": "{source} の認証ウィンドウを開けませんでした。アプリを開き直してから再試行してください",
++      "source_request_timeout": "取得元がタイムアウトしました。接続を確認して再試行してください。",
++      "source_access_denied": "{source} がアクセスを拒否しました（HTTP 403）。アクセス権を確認してください。",
++      "source_temporarily_unavailable": "{source} は一時的に利用できません（HTTP 503）。後でもう一度お試しください。",
++      "source_verification_closed": "{source} の認証画面を閉じました。再度認証できます。",
 +      "tag_source_cf_rejected": "{source} の認証後も確認ページが返されました。もう一度お試しください",
 +      "tag_source_no_result": "{number}：選択したソースに結果がありません",
 +      "tag_source_no_tags": "{number}：選択したソースにタグがないため、元のタグを保持しました",
@@ -7203,7 +7212,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3220 @@
+@@ -0,0 +1,3224 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -10040,6 +10049,10 @@
 +      "tag_source_cf_ready": "{source} 검증이 완료되었습니다. 태그 조회 계속",
 +      "tag_source_cf_timeout": "{source} 확인 시간이 초과되었습니다. 다시 시도해 보세요.",
 +      "tag_source_cf_unavailable": "{source} 확인 창을 열 수 없습니다. 앱을 다시 열고 다시 시도해 보세요.",
++      "source_request_timeout": "요청 시간이 초과되었습니다. 네트워크를 확인한 뒤 다시 시도하세요.",
++      "source_access_denied": "{source}에서 접근을 거부했습니다(HTTP 403). 사이트 접근 권한을 확인하세요.",
++      "source_temporarily_unavailable": "{source}을(를) 일시적으로 사용할 수 없습니다(HTTP 503). 나중에 다시 시도하세요.",
++      "source_verification_closed": "{source} 인증 창이 닫혔습니다. 다시 인증할 수 있습니다.",
 +      "tag_source_cf_rejected": "{source}는 확인 후에도 여전히 확인 페이지를 반환했습니다. 다시 시도해 보세요.",
 +      "tag_source_no_result": "{number}: 선택한 소스에서 결과가 반환되지 않았습니다.",
 +      "tag_source_no_tags": "{number}: 선택한 소스에 태그가 없습니다. 기존 태그 유지",
@@ -11923,7 +11936,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2767,454 @@
+@@ -1976,5 +2767,458 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -11994,6 +12007,10 @@
 +      "tag_source_cf_ready": "{source} 验证完成，正在继续获取标签",
 +      "tag_source_cf_timeout": "{source} 验证超时，请重试",
 +      "tag_source_cf_unavailable": "无法启动 {source} 验证窗口，请重新打开 App 后重试",
++      "source_request_timeout": "片源请求超时，请检查网络后重试",
++      "source_access_denied": "{source} 拒绝访问（HTTP 403），请检查该站的访问权限",
++      "source_temporarily_unavailable": "{source} 暂时不可用（HTTP 503），请稍后重试",
++      "source_verification_closed": "已关闭 {source} 验证窗口，可重新发起验证",
 +      "tag_source_cf_rejected": "{source} 验证完成后仍返回验证页面，请重试",
 +      "tag_source_no_result": "{number}：所选来源没有结果",
 +      "tag_source_no_tags": "{number}：所选来源没有标签，保留原标签",
@@ -14125,7 +14142,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2767,454 @@
+@@ -1976,5 +2767,458 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -14196,6 +14213,10 @@
 +      "tag_source_cf_ready": "{source} 驗證完成，正在繼續取得標籤",
 +      "tag_source_cf_timeout": "{source} 驗證逾時，請重試",
 +      "tag_source_cf_unavailable": "無法啟動 {source} 驗證視窗，請重新開啟 App 後重試",
++      "source_request_timeout": "來源請求逾時，請檢查網路後重試",
++      "source_access_denied": "{source} 拒絕存取（HTTP 403），請檢查網站存取權限",
++      "source_temporarily_unavailable": "{source} 暫時無法使用（HTTP 503），請稍後重試",
++      "source_verification_closed": "已關閉 {source} 驗證視窗，可重新驗證",
 +      "tag_source_cf_rejected": "{source} 驗證完成後仍回傳驗證頁面，請重試",
 +      "tag_source_no_result": "{number}：所選來源沒有結果",
 +      "tag_source_no_tags": "{number}：所選來源沒有標籤，保留原標籤",

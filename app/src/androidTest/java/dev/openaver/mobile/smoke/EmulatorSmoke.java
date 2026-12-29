@@ -255,11 +255,13 @@ public final class EmulatorSmoke extends Instrumentation {
         stage("Media scanned, segments stayed independent, and CD1 resumed at " + resumed + "s");
 
         int latest = savedFirstPartSeconds();
-        // ListTile can merge its title and subtitle into one accessibility label.
-        tap(awaitNode("Continue Watching tile", node -> {
+        // The tile can appear while the detail route is still sliding away.
+        // Activate its clickable semantics directly, using the first line of the
+        // merged ListTile label to avoid matching its separate remove button.
+        clickAccessible("Continue Watching tile", node -> {
             String title = label(node).split("\n", 2)[0];
             return title.equals("Continue Watching") || title.equals("继续观看");
-        }, UI_TIMEOUT_MS));
+        });
         awaitNode("selected CD1 in the resumed playlist", node -> labelled(node, "CD1")
                 && node.isSelected(), UI_TIMEOUT_MS);
         int continued = awaitPlaybackTime(Math.max(bookmark, latest) - 2, 10_000);

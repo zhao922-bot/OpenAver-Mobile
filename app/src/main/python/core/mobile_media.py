@@ -54,6 +54,9 @@ def _validate_result(data):
     if not (0 < width <= 65535 and 0 < height <= 65535):
         return {}
     info = {'width': width, 'height': height, 'tier': quality(width, height)}
+    tracks = data.get('subtitle_tracks')
+    if type(tracks) is int and 0 <= tracks <= 128:
+        info['subtitle_tracks'] = tracks
     for key in ('codec', 'audio_codec'):
         codec = data.get(key)
         if isinstance(codec, str) and codec:
@@ -218,6 +221,21 @@ class MediaIndex:
             if (not partial and snapshot_key is not None and scope == self._scope
                     and self._snapshot_key == snapshot_key):
                 return
+            compare = (not partial and scope == self._scope and self._snapshot_key is not None
+                       and self._skipped == 0)
+        if compare:
+            # A rating, label or cast edit changes the DB revision, but does
+            # not change which files the media reader can inspect. Compare
+            # every input and fall back to normal validation on any mismatch.
+            rows = tuple(rows)
+            with self._lock:
+                if (scope == self._scope and self._snapshot_key is not None and not self._skipped
+                        and len(rows) == len(self._items)
+                        and all(r.path == item.uri and r.size_bytes == item.size
+                                and (r.mtime or 0) == item.mtime
+                                for r, item in zip(rows, self._items.values()))):
+                    self._snapshot_key = snapshot_key
+                    return
         inputs, skipped = _candidates(rows, config)
         with self._lock:
             if partial and self._scope == scope:
@@ -251,12 +269,13 @@ class MediaIndex:
                     'pending': count - len(self._results), 'skipped': self._skipped,
                     'revision': self._revision, 'running': self._running}
 
-    def pulse(self, *, active, retry=False):
+    def pulse(self, *, active, retry=False, refresh_tracks=False):
         """Only run with a short renewable UI lease. Background/playing = no lease."""
         with self._lock:
             self._lease = time.monotonic() + 8 if active else 0
-            if retry:
-                for uri in [p for p,v in self._results.items() if not v]:
+            if retry or refresh_tracks:
+                for uri in [p for p, v in self._results.items()
+                            if (retry and not v) or (refresh_tracks and v and 'subtitle_tracks' not in v)]:
                     self._pending[uri] = self._items[uri]
                     self._results.pop(uri)
                     self._saved.pop(uri, None)

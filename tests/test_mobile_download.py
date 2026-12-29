@@ -269,7 +269,9 @@ def wait(queue, state, name='Fixture', timeout=6):
 def test_names_and_types():
     assert safe_stem('  电影 A.mp4  ') == '电影 A'
     assert safe_stem('..\\a:/b?.mkv') == 'a b'
-    assert len(safe_stem('山' * 200).encode()) <= 180
+    assert safe_stem('山' * 80 + 'ab') == '山' * 80 + 'ab'
+    with pytest.raises(DownloadError, match='name_length'):
+        safe_stem('山' * 81)
     for name in ('../', '....', '.nomedia', '', 'NUL', ' \n'):
         with pytest.raises(DownloadError):
             safe_stem(name)
@@ -1461,3 +1463,14 @@ def test_changed_staging_file_is_not_published_or_reported_as_ready(env, monkeyp
     failed = wait(q, 'failed')
     assert failed['error'] == 'changed' and not failed['local_ready']
     assert not indexed and not list(root.rglob('*.mp4')) and stage.read_bytes() == b'not the video'
+
+
+def test_multibyte_download_keeps_suffix_and_full_title(env):
+    root, private, cfg, queue, create, indexed = env
+    name = 'ABC-123 ' + '長' * 69 + ' 完結-CD1'
+    full = name + '追加' * 300
+    create(name=name + '.mp4', meta={'title': full})
+    item = wait(queue, 'done', name)
+    actual = root / name / (name + '.mp4')
+    assert item['name'] == name and actual.is_file()
+    assert indexed == [(actual, {'title': full})]

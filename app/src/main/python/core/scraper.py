@@ -460,7 +460,7 @@ def search_jav(
                 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
                 if isinstance(e, (CfChallengeRequired, CfTransportUnavailable)):
                     raise          # bubble 給 router，不 continue
-                if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable)):
+                if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable, TimeoutError)):
                     raise
                 if title_only:
                     if isinstance(e, ValueError):

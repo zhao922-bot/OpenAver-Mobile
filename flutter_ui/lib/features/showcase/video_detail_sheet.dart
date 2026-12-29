@@ -8,11 +8,15 @@ import '../../core/actor_source_strings.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/metadata_labels.dart';
+import '../../core/file_edit_strings.dart';
 import '../../core/models/video_item.dart';
 import '../../core/native_bridge.dart';
+import '../../core/ui_choices.dart';
 import '../downloads/downloads.dart' show downloadsProvider;
 import '../player/builtin_player_page.dart';
 import '../scanner/metadata_source_sheet.dart';
+import '../scanner/title_review.dart';
 import '../shared/detail_cover.dart';
 import '../shared/detail_layout.dart';
 import '../shared/openaver_image.dart';
@@ -23,6 +27,7 @@ import '../shared/thumbnail_warmup.dart';
 import 'sample_gallery_viewer.dart';
 import 'library_media.dart';
 import 'favorite_grade.dart';
+import 'file_name_editor.dart';
 import 'cast_editor.dart';
 
 class DelayedDetailRefresh {
@@ -368,12 +373,13 @@ class _VideoDetailBody extends ConsumerStatefulWidget {
 class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     with AutomaticKeepAliveClientMixin {
   bool _rescraping = false;
+  List<TitleCandidate> _titleCandidates = [];
   bool _pickerOpen = false;
   String? _rescrapeStatus;
   int _plotRequest = 0;
 
   @override
-  bool get wantKeepAlive => _rescraping || _savingFavorite || _savingUserTags;
+  bool get wantKeepAlive => _rescraping || _refetchingPlot || _savingFavorite || _savingUserTags;
 
   // Dedicated ScrollController per video keeps sample scrolling reset to 0.0
   // on video transitions and prevents nested gesture leaks into the outer PageView.
@@ -394,6 +400,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   bool _savingTitle = false;
   bool _translatingTitle = false;
   late final TextEditingController _titleCtrl;
+  final _originalCtrl = TextEditingController();
 
   bool _fetchingSamples = false;
   bool _savingFavorite = false;
@@ -435,6 +442,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     _samplesScroll.dispose();
     _plotCtrl.dispose();
     _titleCtrl.dispose();
+    _originalCtrl.dispose();
     super.dispose();
   }
 
@@ -590,7 +598,6 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final path = video.path;
     if (grade == null && !video.isFavorite) return _chooseFavorite();
     final nextGrade = grade ?? 0;
-    final nextPicked = nextGrade > 0;
     setState(() => _savingFavorite = true);
     updateKeepAlive();
 
@@ -599,26 +606,17 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         widget.isCurrentVideo() && ModalRoute.of(context)?.isCurrent == true;
 
     try {
-      final resp = await api.postJson('/api/user-rating', data: {
-        'file_path': path,
-        'picked': nextPicked,
-        if (grade != null) 'tier': gradeKeys[nextGrade],
-      });
-      final results = resp['results'];
-      final item = resp['success'] == true && results is List
-          ? results.whereType<Map>().where((row) => row['path'] == path).firstOrNull
-          : null;
-      if (item?['ok'] == true) {
+      final result = await saveVideoGrade(api, path, grade);
+      if (result.ok) {
         final latest = readLatest();
         if (latest == null) {
           refresh();
         } else {
-          notifyUpdated(latest.copyWith(userRating: nextGrade,
-            otherVersions: [for (final edition in latest.otherVersions) edition.copyWith(userRating: nextGrade)]));
+          notifyUpdated(withVideoGrade(latest, nextGrade));
         }
         return;
       }
-      if (item?['reason'] == 'not_found' && readLatest() != null) {
+      if (result.missing && readLatest() != null) {
         final response = await api.dio.get<Map<String, dynamic>>(
           '/api/showcase/video',
           queryParameters: {'path': path, 'mobile_view': true},
@@ -635,7 +633,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           notifyUpdated(latest.copyWith(userRating: VideoItem.fromJson(row).userRating));
         }
       }
-      if (showFeedback()) _showToast((resp['error'] ?? strings.saveFailed).toString());
+      if (showFeedback()) _showToast(result.error ?? strings.saveFailed);
     } catch (e) {
       debugPrint('toggleFavorite error: $e');
       if (showFeedback()) _showToast(strings.requestFailed('$e'));
@@ -682,18 +680,31 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   Future<void> _refetchPlot() async {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
+    final video = widget.video;
+    final notifyUpdated = widget.onUpdated;
+    final settings = ref.read(uiChoicesProvider).read(ChoiceGroup.rescrape);
     setState(() => _refetchingPlot = true);
+    updateKeepAlive();
     try {
       final resp = await api.postJson('/api/showcase/video/plot/refetch', data: {
-        'file_path': widget.video.path,
+        'file_path': video.path,
         'source': 'auto',
+        'include_details': settings['excludeDetails'] != true,
       });
-      if (!mounted) return;
+      if (mounted && ref.read(apiClientProvider) == api && widget.video.path == video.path) {
+        _receiveTitleCandidates(resp['title_candidates'], video.path);
+      }
+      if (resp['success'] == true || (resp['details_filled'] as List?)?.isNotEmpty == true) {
+        await _refreshRescrapedVideo(
+          api: api, strings: strings, video: video, fields: const {}, notifyUpdated: notifyUpdated,
+        );
+      }
+      if (!mounted || ref.read(apiClientProvider) != api || widget.video.path != video.path) return;
       if (resp['success'] == true) {
         final fetched = (resp['plot'] as String?) ?? '';
         setState(() {
           _plotText = fetched;
-          _originalPlot = '';
+          _originalPlot = resp['original_plot'] as String? ?? '';
           _plotCtrl.text = fetched;
           _plotError = null;
           _showOriginalPlot = false;
@@ -708,7 +719,10 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       debugPrint('refetchPlot error: $e');
       _showToast(strings.requestFailed('$e'));
     } finally {
-      if (mounted) setState(() => _refetchingPlot = false);
+      if (mounted) {
+        setState(() => _refetchingPlot = false);
+        updateKeepAlive();
+      }
     }
   }
 
@@ -771,29 +785,53 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     ));
   }
 
-  Future<void> _saveTitle(String newTitle) async {
+  Future<void> _editFilename() async {
+    if (!mounted || !widget.isCurrentVideo()) return;
+    final video = widget.video;
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      builder: (_) => FileNameEditor(video: video),
+      enableDrag: false,
+      isDismissible: false,
+      useSafeArea: true,
+      isScrollControlled: true,
+    );
+    if (result == null || !mounted) return;
+    _showToast(ref.read(stringsProvider).fileEdit(result));
+    // Every path in this edition may have moved. Close the stale pager.
+    if (widget.isCurrentVideo() && ModalRoute.isCurrentOf(context) == true &&
+        Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _saveTitle(String newTitle, {String? original}) async {
     final strings = ref.read(stringsProvider);
     final trimmed = newTitle.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty || _savingTitle) return;
     final api = ref.read(apiClientProvider);
+    final path = widget.video.path;
     setState(() => _savingTitle = true);
     try {
       final resp = await api.postJson('/api/showcase/video/title', data: {
-        'file_path': widget.video.path,
+        'file_path': path,
         'title': trimmed,
+        if (original != null) 'original_title': original.trim(),
       });
-      if (!mounted) return;
+      if (!mounted || widget.video.path != path || ref.read(apiClientProvider) != api) return;
       if (resp['success'] == true) {
         final updated = widget.video.copyWith(
           title: (resp['title'] as String?) ?? trimmed,
-          originalTitle: (resp['original_title'] as String?) ?? widget.video.originalTitle,
+          originalTitle: (resp['original_title'] as String?) ?? original?.trim() ?? widget.video.originalTitle,
           needsTranslate: resp['needs_translate'] == true,
           canTranslate: resp['can_translate'] == true,
           hasNfo: true,
         );
+        ref.read(batchTitleReviewsProvider.notifier).discardPaths([path]);
         widget.onUpdated(updated);
         setState(() {
           _titleCtrl.text = updated.title;
+          _titleCandidates.clear();
           _editingTitle = false;
         });
       } else {
@@ -1058,9 +1096,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       await for (final event in api.streamSse(
         '/api/gallery/rescrape-elements',
         method: 'POST',
-        data: {'file_path': video.path, 'sources': {
-          for (final entry in sources.entries) entry.key.name: entry.value.id,
-        }},
+        data: {'file_path': video.path, ...sources.request},
       )) {
         if (finished || streamError) continue;
         final data = event.data;
@@ -1103,6 +1139,15 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           summaryText = strings.rescrapeSummary(changed.length,
               (summary['failed'] as num?)?.toInt() ?? failures.length,
               (summary['skipped'] as num?)?.toInt() ?? 0);
+          if (summary.containsKey('title_candidates') && mounted &&
+              api == ref.read(apiClientProvider) && widget.video.path == video.path) {
+            _receiveTitleCandidates(summary['title_candidates'], video.path);
+          }
+          final details = summary['details_count'];
+          if (details is int && details > 0) {
+            changed.add(MetadataField.plot);
+            summaryText = '$summaryText\n${strings.detailsFilled(details)}';
+          }
           if (data['cancelled'] == true) failures.add(strings.taskCancelled);
           finished = true;
         }
@@ -1132,6 +1177,32 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       _rescrapeStatus = [?summaryText, ...failures].join('\n');
     });
     updateKeepAlive();
+  }
+
+  void _receiveTitleCandidates(Object? raw, String path) {
+    final items = TitleCandidate.read(raw);
+    if (items.isNotEmpty) {
+      ref.read(batchTitleReviewsProvider.notifier).discardPaths([path]);
+    }
+    setState(() => _titleCandidates = items);
+  }
+
+  Future<void> _titlesSaved(Set<String> keys) async {
+    if (!mounted) return;
+    ref.read(batchTitleReviewsProvider.notifier).discardPaths([widget.video.path]);
+    setState(() => _titleCandidates.removeWhere((item) => keys.contains(item.key)));
+    final strings = ref.read(stringsProvider);
+    try {
+      await _refreshRescrapedVideo(
+        api: ref.read(apiClientProvider),
+        strings: strings,
+        video: widget.video,
+        fields: const {},
+        notifyUpdated: widget.onUpdated,
+      );
+    } catch (_) {
+      if (mounted) _showToast(strings.loadLibraryFailed);
+    }
   }
 
   Future<void> _refreshRescrapedVideo({
@@ -1275,10 +1346,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         : (_plotText ?? '');
 
     Widget tool(String label, IconData icon, VoidCallback? action,
-        {bool busy = false, bool destructive = false}) {
+        {bool busy = false, bool destructive = false, Key? key}) {
       final tint = action == null ? palette.textMuted
           : destructive ? palette.danger : palette.accent;
       return ActionChip(
+        key: key,
         onPressed: action,
         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
         labelPadding: EdgeInsets.zero,
@@ -1401,11 +1473,31 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               TextField(
+                key: const Key('video-main-title'),
                 controller: _titleCtrl,
-                maxLines: 3,
+                enabled: !_savingTitle,
+                maxLines: 6,
                 minLines: 1,
-                decoration: InputDecoration(labelText: strings.editTitleLabel),
+                decoration: InputDecoration(labelText: strings.fileEdit('display')),
               ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('video-original-title'),
+                controller: _originalCtrl,
+                enabled: !_savingTitle,
+                maxLines: 6,
+                minLines: 1,
+                decoration: InputDecoration(
+                  labelText: strings.fileEdit('original'),
+                  suffixIcon: IconButton(
+                    tooltip: strings.clear,
+                    onPressed: _savingTitle ? null : _originalCtrl.clear,
+                    icon: const Icon(Icons.clear_rounded),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(strings.fileEdit('titleInfo'), style: TextStyle(fontSize: 12, color: palette.textMuted)),
               const SizedBox(height: 8),
               Row(
                 mainAxisAlignment: MainAxisAlignment.end,
@@ -1416,7 +1508,8 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                   ),
                   const SizedBox(width: 8),
                   FilledButton(
-                    onPressed: _savingTitle ? null : () => _saveTitle(_titleCtrl.text),
+                    key: const Key('save-video-titles'),
+                    onPressed: _savingTitle ? null : () => _saveTitle(_titleCtrl.text, original: _originalCtrl.text),
                     child: Text(_savingTitle ? strings.saving : strings.save),
                   ),
                 ],
@@ -1436,11 +1529,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                   height: 1.35,
                 ),
               ),
-              if (v.originalTitle.isNotEmpty && v.originalTitle != v.title) ...[
+              if (v.hasDistinctOriginalTitle) ...[
                 const SizedBox(height: 4),
                 Text(
-                  v.originalTitle,
-                  style: TextStyle(fontSize: 12, color: palette.textMuted),
+                  '${strings.fileEdit('originalLabel')} · ${v.originalTitle}',
+                  style: TextStyle(fontSize: 12, height: 1.45, color: palette.textMuted),
                 ),
               ],
             ],
@@ -1449,10 +1542,16 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         if (!_editingTitle) ...[
           DetailActions(
             children: [
-              tool(strings.edit, Icons.edit_outlined, () {
+              tool(strings.editTitleLabel, Icons.edit_outlined, _savingTitle || _rescraping || _translatingTitle ? null : () {
                 _titleCtrl.text = v.title;
+                _originalCtrl.text = v.originalTitle;
                 setState(() => _editingTitle = true);
-              }),
+              }, key: const Key('edit-video-title')),
+              tool(strings.fileEdit('rename'), Icons.drive_file_rename_outline_rounded,
+                  canEdit && !_rescraping && !_savingTitle && !_savingUserTags &&
+                      !_translatingTitle && !_savingPlot && !_savingFavorite && !_fetchingSamples &&
+                      !_autoTagging && !_refetchingPlot && !_translatingPlot ? _editFilename : null,
+                  key: const Key('edit-video-filename')),
               if (v.canTranslate)
                 tool(strings.translateAi, Icons.translate_rounded,
                     _translatingTitle ? null : _translateTitle, busy: _translatingTitle),
@@ -1463,7 +1562,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         DetailActions(
           children: [
             tool(strings.rescrape, Icons.auto_fix_high_rounded,
-                _rescraping ? null : _openRescrapeDialog, busy: _rescraping),
+                _rescraping || _refetchingPlot ? null : _openRescrapeDialog, busy: _rescraping),
             tool(strings.detectFocal, Icons.crop_rounded, _openFocalEditor),
             tool(strings.aiAutoTag, Icons.auto_awesome_outlined,
                 _autoTagging ? null : _autoTagVideo, busy: _autoTagging),
@@ -1473,6 +1572,12 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         ),
         if (_rescrapeStatus != null)
           Semantics(liveRegion: true, child: Text(_rescrapeStatus!)),
+        if (_titleCandidates.isNotEmpty)
+          TitleReviewButton(
+            items: _titleCandidates,
+            enabled: !_rescraping && !_refetchingPlot && !_editingTitle && !_savingTitle,
+            onSaved: _titlesSaved,
+          ),
         const SizedBox(height: 14),
 
         DetailMetadata(
@@ -1593,13 +1698,14 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
               DetailHeader(
                 title: strings.plot,
                 actions: [
-                  if ((_originalPlot ?? '').isNotEmpty)
+                  if ((_originalPlot ?? '').isNotEmpty && _originalPlot != _plotText)
                     TextButton(
                       onPressed: () => setState(() => _showOriginalPlot = !_showOriginalPlot),
                       child: Text(_showOriginalPlot ? strings.showTranslated : strings.showOriginal),
                     ),
                   TextButton.icon(
-                    onPressed: _refetchingPlot ? null : _refetchPlot,
+                    onPressed: _refetchingPlot || _rescraping || _savingPlot || _translatingPlot || _editingPlot
+                        ? null : _refetchPlot,
                     icon: _refetchingPlot
                         ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.refresh_rounded, size: 16),

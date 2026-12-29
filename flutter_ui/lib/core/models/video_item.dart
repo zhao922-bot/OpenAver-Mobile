@@ -134,6 +134,23 @@ class VideoItem {
   );
   bool get isSubtitledEdition => _subtitledSuffix.hasMatch(filename);
 
+  // The library and an NFO may differ only in placement of the same ID.
+  // Preserve both exact values for editing and compare only for display.
+  bool get hasDistinctOriginalTitle {
+    if (originalTitle.isEmpty || originalTitle == title) return false;
+    final code = RegExp.escape(number.trim());
+    final prefix = code.isEmpty
+        ? null
+        : RegExp('^(?:\\[$code\\]|【$code】|\\($code\\)|$code(?=[\\s_-]|\$))[\\s_-]*',
+            caseSensitive: false);
+    String body(String value) {
+      final clean = value.trim().replaceAll(RegExp(r'\s+'), ' ');
+      return prefix == null ? clean : clean.replaceFirst(prefix, '');
+    }
+    final original = body(originalTitle);
+    return original.isNotEmpty && original != body(title);
+  }
+
   bool containsPath(String uri) =>
       path == uri ||
       partPaths.contains(uri) ||

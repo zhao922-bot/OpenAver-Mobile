@@ -240,9 +240,15 @@ class Video:
 
         # DB-only migration columns (focal_model, ai tags, plot flags, etc.)
         # must not be forwarded to the dataclass constructor.
+        cast_edited = data.get("cast_original") is not None
         allowed = _VIDEO_FIELD_NAMES if cls is Video else {f.name for f in fields(cls)}
         data = {key: value for key, value in data.items() if key in allowed}
-        return cls(**data)
+        video = cls(**data)
+        # Manual cast edits include deliberately empty lists. Never expose the
+        # saved original cast as a dataclass field or write it through upsert.
+        if cast_edited:
+            video._cast_edited = True
+        return video
 
 
 _VIDEO_FIELD_NAMES = frozenset(f.name for f in fields(Video))
@@ -319,6 +325,8 @@ class _ShowcaseRow:
     auto_focal: Optional[str]
     crop_mode: Optional[str]
     user_rating: Optional[int]
+    id: Optional[int] = None
+    created_at: Optional[str] = None
 
     @cached_property
     def actresses(self):
@@ -928,6 +936,15 @@ class VideoRepository:
                 path_changed = True
 
             for update in normalized:
+                # Only replace file-derived values for a reviewed manual edit.
+                if update.get("filename_title"):
+                    cursor.execute(
+                        "UPDATE videos SET title=? WHERE path=? AND title=? AND COALESCE(original_title,'')=''",
+                        (update["filename_title"], update["db_new_uri"], update.get("title_old")),
+                    )
+                if update.get("filename_number"):
+                    cursor.execute("UPDATE videos SET number=? WHERE path=? AND COALESCE(number,'')=''",
+                                   (update["filename_number"], update["db_new_uri"]))
                 if not update.get("title_update"):
                     continue
                 new_uri = str(update.get("db_new_uri") or "")
@@ -2039,7 +2056,7 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def update_titles(self, path: str, title: str, original_title: str, nfo_mtime: float) -> bool:
+    def update_titles(self, path: str, title: str, original_title: str, nfo_mtime: float, *, expected=None) -> bool:
         """安全更新 title / original_title / nfo_mtime（不碰其他欄位，鏡射 update_user_tags）。
 
         original_title 原樣寫入，空字串就寫空字串（復原＝改回空原文）；三態判斷是呼叫端的事。
@@ -2051,10 +2068,13 @@ class VideoRepository:
         conn = self._get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute(
-                "UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, updated_at = CURRENT_TIMESTAMP WHERE path = ?",
-                (title, original_title, nfo_mtime, path)
-            )
+            sql = ("UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, "
+                   "updated_at = CURRENT_TIMESTAMP WHERE path = ?")
+            args = [title, original_title, nfo_mtime, path]
+            if expected is not None:
+                sql += " AND id = ? AND number IS ? AND title IS ? AND original_title IS ?"
+                args.extend([expected.id, expected.number, expected.title, expected.original_title])
+            cursor.execute(sql, args)
             conn.commit()
             return cursor.rowcount > 0
         finally:
@@ -2189,7 +2209,7 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None):
+    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None, *, details=None):
         """Index the selected field and its output binding in one transaction."""
         assignments = {
             'plot': ('nfo_mtime = ?', [nfo_mtime]),
@@ -2206,12 +2226,27 @@ class VideoRepository:
                     columns += ', output_dir = ?'
                     values.append(new_output)
                     guard = " AND coalesce(output_dir, '') = ''"
+                # A user edit can race an in-flight synopsis request. Abort the
+                # staged NFO as well if any destination stopped being empty.
+                if details:
+                    if element != 'plot':
+                        raise ValueError('Credits require a synopsis selection')
+                    for field in ('maker', 'director', 'series', 'label', 'release_date', 'duration'):
+                        if field in details:
+                            columns += f', {field} = ?'
+                            values.append(details[field])
+                            guard += (" AND coalesce(duration, 0) = 0" if field == 'duration'
+                                      else f" AND trim(coalesce({field}, '')) = ''")
+                    if 'actresses' in details:
+                        columns += ', actresses = ?, cast_source = ?'
+                        values.extend([json.dumps(details['actresses'], ensure_ascii=False), details['cast_source']])
+                        guard += " AND cast_original IS NULL AND coalesce(actresses, '') IN ('', '[]', 'null')"
                 sql = f'UPDATE videos SET {columns}, updated_at = CURRENT_TIMESTAMP WHERE path = ?{guard}'
                 if conn.execute(sql, [*values, path]).rowcount != 1:
                     raise RuntimeError('Selected video changed during rescrape')
         finally:
             conn.close()
-        if element == 'tags':
+        if element == 'tags' or details:
             try:
                 from core.similar.ranker_cache import SimilarRankerCache
                 SimilarRankerCache.invalidate()

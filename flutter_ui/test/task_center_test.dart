@@ -26,6 +26,7 @@ class _FakeApi extends ApiClient {
 
   final reads = <String, int>{};
   final posts = <String>[];
+  final titleSaves = <Object?>[];
   final streamRequests = <(String, Object?)>[];
   Map<String, dynamic> sourceCatalog = {
     'success': false,
@@ -72,6 +73,10 @@ class _FakeApi extends ApiClient {
     CancelToken? cancelToken,
   }) async {
     posts.add(path);
+    if (path == '/api/gallery/title-review') {
+      titleSaves.add(data);
+      return {'success': true};
+    }
     if (path == _similarStart) similar = {...similar, 'running': true};
     return {'ok': true};
   }
@@ -448,13 +453,38 @@ void main() {
       await tester.tap(confirm);
       await tester.pump();
       expect(api.streamRequests.last.$2, {
-        'sources': {'plot': 'dmm'},
+        'include_details': true,
+      'sources': {'plot': 'dmm'},
       });
       _finish(api.streams.last.$3, {
         'type': 'done',
-        'summary': {'total': 1, 'success': 1, 'failed': 0, 'skipped': 0},
+        'summary': {
+          'total': 1, 'success': 1, 'failed': 0, 'skipped': 0,
+          'title_candidates': [
+            {'key':'one', 'number':'ABC-001', 'title':'First', 'suggested_title':'First complete'},
+            {'key':'two', 'number':'ABC-002', 'title':'Next', 'suggested_title':'Next complete', 'suspect':true},
+          ],
+        },
       });
       await tester.pumpAndSettle();
+      expect(TaskCenter.forApi(api).jobs.first.message, contains('2 title suggestions'));
+      final review = find.byKey(const Key('review-titles'));
+      await tester.ensureVisible(review);
+      await tester.tap(review);
+      await tester.pumpAndSettle();
+      expect(api.titleSaves, isEmpty);
+      final save = find.byKey(const Key('save-title-review'));
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      final pick = find.byKey(const ValueKey('title-two'));
+      expect(tester.getTopLeft(pick).dy, lessThan(tester.getTopLeft(find.byKey(const ValueKey('title-one'))).dy));
+      await tester.tap(pick);
+      await tester.pumpAndSettle();
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(api.titleSaves.single, {
+        'key':'two', 'confirmed':true, 'title':true, 'original':false,
+      });
+      expect(find.text('Review title suggestions (1)'), findsOneWidget);
     },
   );
 

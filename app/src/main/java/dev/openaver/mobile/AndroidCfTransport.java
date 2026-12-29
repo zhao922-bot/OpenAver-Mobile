@@ -173,11 +173,16 @@ public final class AndroidCfTransport {
     }
 
     public void hideOverlay() {
-        mainHandler.post(() -> {
-            if (overlay != null) {
-                overlay.setVisibility(View.GONE);
-            }
-        });
+        mainHandler.post(this::cancelVerification);
+    }
+
+    private void cancelVerification() {
+        SiteView site = activeSite;
+        activeSite = null;
+        hideOverlayNow();
+        if (site != null) {
+            site.close("Verification closed");
+        }
     }
 
     boolean hasWebViews() {
@@ -286,12 +291,29 @@ public final class AndroidCfTransport {
             }
             showSite(site);
             statusText.setText("请在下方完成 Cloudflare 验证");
-            try {
-                site.load(originUrl);
-            } catch (TransportException ignored) {
-                // Site destroyed concurrently before load could start.
-            }
         });
+        // Invalidate the old document synchronously. load() queues navigation
+        // after the UI work above. A fast poll cannot accept yesterday's page.
+        site.load(originUrl);
+    }
+
+    boolean readyForJob(String cacheKey) throws TransportException {
+        SiteView site = sites.get(cacheKey);
+        if (site == null || site.isDestroyed()) {
+            throw new TransportException("Verification closed");
+        }
+        boolean ready = isReady(cacheKey);
+        synchronized (site.lock) {
+            if (site.isDestroyed()) {
+                throw new TransportException("Verification closed");
+            }
+            if (site.error != null || site.denied != 0) {
+                String reason = site.denied != 0 ? "HTTP " + site.denied : "Verification load failed";
+                site.close(reason);
+                throw new TransportException(reason);
+            }
+        }
+        return ready;
     }
 
     public boolean isReady(String cacheKey) {
@@ -299,10 +321,11 @@ public final class AndroidCfTransport {
         if (site == null || site.isDestroyed()) {
             return false;
         }
-        boolean ready = evaluateReady(site);
+        long generation = site.generation;
+        boolean ready = evaluateReady(site) && generation == site.generation;
         if (ready) {
             mainHandler.post(() -> {
-                if (site == activeSite) {
+                if (site == activeSite && generation == site.generation) {
                     activeSite = null;
                     hideOverlayNow();
                 }
@@ -318,6 +341,31 @@ public final class AndroidCfTransport {
             primeJavLibraryCookie(site);
         }
         ensurePageForUrl(site, url);
+        if (SITE_JABLE.equals(cacheKey) && site.consumeFreshDocument(url)) {
+            // The initial navigation or user verification already fetched this
+            // exact detail. Use it once, never a previous movie's DOM.
+            JSONObject document = site.evaluateJson(
+                    "(function(){return {url:location.href,title:document.title||''," +
+                    "html:document.documentElement?document.documentElement.outerHTML:''};})()", 5_000L);
+            if (document == null || !site.checkDocument(document.optString("url", ""))
+                    || !url.equals(document.optString("url", ""))) {
+                throw new TransportException("Unexpected WebView document");
+            }
+            String html = document.optString("html", "");
+            if (site.challengeHeader || isChallengeHtml(html) || isChallengeTitle(document.optString("title", ""))) {
+                throw new ChallengeRequiredException("Cloudflare verification is required");
+            }
+            if (site.httpStatus == 403 || site.httpStatus == 503) {
+                throw new TransportException("HTTP " + site.httpStatus);
+            }
+            if (site.httpStatus == 404) {
+                return "<title>404</title>";
+            }
+            if (html.isEmpty()) {
+                throw new TransportException("Empty WebView document");
+            }
+            return html;
+        }
         if (!evaluateReady(site)) {
             if (site.isDestroyed()) {
                 throw new TransportException("CF WebView was closed");
@@ -483,7 +531,7 @@ public final class AndroidCfTransport {
                 "var r=await fetch(u,{mode:'same-origin',credentials:'include',cache:'no-store'});" +
                 "var h=await r.text();" +
                 "window.OpenAverNative.onFetchResult(id,JSON.stringify(" +
-                "{finalUrl:r.url,status:r.status,html:h}));" +
+                "{finalUrl:r.url,status:r.status,mitigated:r.headers.get('cf-mitigated')||'',html:h}));" +
                 "}catch(e){" +
                 "window.OpenAverNative.onFetchResult(id,JSON.stringify(" +
                 "{finalUrl:u,status:0,html:'',error:String(e)}));" +
@@ -532,8 +580,19 @@ public final class AndroidCfTransport {
         }
         int status = result.optInt("status", 0);
         String html = result.optString("html", "");
-        if (isChallengeHtml(html)) {
+        if ("challenge".equalsIgnoreCase(result.optString("mitigated", "")) || isChallengeHtml(html)) {
             throw new ChallengeRequiredException("Cloudflare challenge returned");
+        }
+        if (SITE_JABLE.equals(site.key)) {
+            if (status == 403 || status == 503) {
+                throw new TransportException("HTTP " + status);
+            }
+            if (status == 404) {
+                return "<title>404</title>";
+            }
+            if (!url.equals(finalUrl)) {
+                throw new TransportException("Unexpected Jable detail redirect");
+            }
         }
         if (status == 0) {
             throw new TransportException("WebView fetch returned status 0");
@@ -636,10 +695,7 @@ public final class AndroidCfTransport {
         Button close = new Button(webViewContext);
         close.setText("关闭");
         close.setAllCaps(false);
-        close.setOnClickListener(view -> {
-            activeSite = null;
-            hideOverlayNow();
-        });
+        close.setOnClickListener(view -> cancelVerification());
         toolbar.addView(close, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -707,14 +763,14 @@ public final class AndroidCfTransport {
             }
             String title = data.optString("title", "").trim();
             String html = data.optString("html", "");
-            if (title.isEmpty()) {
+            if (site.challengeHeader || isChallengeTitle(title) || isChallengeHtml(html)) {
                 return false;
             }
-            String lowerTitle = title.toLowerCase(Locale.ROOT);
-            if (lowerTitle.contains("just a moment")
-                    || title.contains("請稍候")
-                    || title.contains("请稍候")
-                    || isChallengeHtml(html)) {
+            if (SITE_JABLE.equals(site.key) && (site.httpStatus == 403 || site.httpStatus == 503)) {
+                site.denied = site.httpStatus;
+                return false;
+            }
+            if (title.isEmpty() && site.httpStatus != 404) {
                 return false;
             }
             return !SITE_JAVLIBRARY.equals(site.key) || !html.contains("agreeBtn");
@@ -723,12 +779,20 @@ public final class AndroidCfTransport {
         }
     }
 
+    private static boolean isChallengeTitle(String title) {
+        String lower = title.toLowerCase(Locale.ROOT);
+        return lower.contains("just a moment") || lower.contains("attention required")
+                || title.contains("請稍候") || title.contains("请稍候");
+    }
+
     private static boolean isChallengeHtml(String html) {
         if (html == null || html.isEmpty()) {
             return false;
         }
         String lower = html.toLowerCase(Locale.ROOT);
-        return lower.contains("just a moment")
+        return lower.contains("<title>just a moment")
+                || lower.contains("_cf_chl_opt")
+                || lower.contains("/orchestrate/chl_page/")
                 || lower.contains("challenge-form")
                 || lower.contains("cf-turnstile-response");
     }
@@ -810,7 +874,11 @@ public final class AndroidCfTransport {
         final java.util.Set<CountDownLatch> evalLatches = ConcurrentHashMap.newKeySet();
         final Map<String, CompletableFuture<String>> pendingFetches = new ConcurrentHashMap<>();
 
-        long generation;
+        volatile long generation;
+        volatile int httpStatus;
+        volatile int denied;
+        volatile boolean challengeHeader;
+        String freshUrl = "";
         long documentVersion;
         String startedUrl = "";
         boolean started;
@@ -887,6 +955,15 @@ public final class AndroidCfTransport {
             }
         }
 
+        boolean consumeFreshDocument(String url) {
+            synchronized (lock) {
+                boolean fresh = url.equals(freshUrl) && url.equals(currentUrl)
+                        && finished && error == null && !isDestroyed();
+                freshUrl = "";
+                return fresh;
+            }
+        }
+
         long load(String url) throws TransportException {
             requireAllowedUrl(key, url);
             long generation;
@@ -895,6 +972,8 @@ public final class AndroidCfTransport {
                     throw new TransportException("CF WebView was destroyed");
                 }
                 generation = ++this.generation;
+                freshUrl = SITE_JABLE.equals(key) && url.startsWith("https://jable.tv/videos/") ? url : "";
+                denied = 0;
                 started = false;
                 finished = false;
                 error = null;
@@ -1035,6 +1114,9 @@ public final class AndroidCfTransport {
             }
             synchronized (lock) {
                 documentVersion++;
+                httpStatus = 0;
+                denied = 0;
+                challengeHeader = false;
                 startedUrl = url;
                 started = true;
                 finished = false;
@@ -1078,6 +1160,21 @@ public final class AndroidCfTransport {
             if (request.isForMainFrame()) {
                 int status = errorResponse != null ? errorResponse.getStatusCode() : 0;
                 if (status == 403 || status == 404 || status == 503) {
+                    synchronized (lock) {
+                        if (!started || !startedUrl.equals(request.getUrl().toString())) {
+                            return;
+                        }
+                        httpStatus = status;
+                        Map<String, String> headers = errorResponse.getResponseHeaders();
+                        if (headers != null) {
+                            for (Map.Entry<String, String> header : headers.entrySet()) {
+                                if ("cf-mitigated".equalsIgnoreCase(header.getKey())
+                                        && "challenge".equalsIgnoreCase(header.getValue())) {
+                                    challengeHeader = true;
+                                }
+                            }
+                        }
+                    }
                     return;
                 }
                 close("Main document returned an HTTP error");

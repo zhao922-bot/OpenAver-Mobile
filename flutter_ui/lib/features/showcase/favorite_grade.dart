@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../../core/l10n.dart';
+import '../../core/api_client.dart';
+import '../../core/models/video_item.dart';
 
 const gradeKeys = ['none', 'gold', 'silver', 'bronze'];
 
@@ -16,6 +18,26 @@ Color gradeColor(int grade, {bool light = false}) => switch (grade) {
   3 => light ? const Color(0xff984929) : const Color(0xffffa67d),
   _ => light ? const Color(0xff916000) : const Color(0xffffd163),
 };
+
+VideoItem withVideoGrade(VideoItem item, int grade) => item.copyWith(
+  userRating: grade,
+  otherVersions: [for (final v in item.otherVersions) v.copyWith(userRating: grade)],
+);
+
+Future<({bool ok, bool missing, String? error})> saveVideoGrade(
+  ApiClient api, String path, int? grade,
+) async {
+  final resp = await api.postJson('/api/user-rating', data: {
+    'file_path': path,
+    'picked': (grade ?? 0) > 0,
+    if (grade != null) 'tier': gradeKeys[grade],
+  });
+  final results = resp['results'];
+  final item = resp['success'] == true && results is List
+      ? results.whereType<Map>().where((row) => row['path'] == path).firstOrNull
+      : null;
+  return (ok: item?['ok'] == true, missing: item?['reason'] == 'not_found', error: resp['error']?.toString());
+}
 
 typedef FavoriteFilter = ({int grade, String op});
 

@@ -70,6 +70,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final actors = await chooseFeaturedType(context,ref.read(stringsProvider),
         current: _favoritesOnly ? _actressMode : null);
     if (!mounted || actors == null || (_favoritesOnly && _actressMode == actors)) return;
+    if (actors) ref.read(insightSelectionProvider.notifier).set(null);
     setState(() => _setCategory(actors:actors,favorites:true));
     _saveBrowse();
     await _loadData();
@@ -158,7 +159,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     _videoTier = restoreGrade('video');
     // Explicit navigation to a search result takes precedence over the
     // previous home category. It does not replace the saved home choices.
-    if (ref.read(showcaseActressFilterProvider) != null ||
+    if (ref.read(insightSelectionProvider) != null ||
+        ref.read(showcaseActressFilterProvider) != null ||
         ref.read(showcaseTagFilterProvider) != null ||
         (ref.read(showcaseSearchTextFilterProvider) ?? '').isNotEmpty) {
       _quality = '';
@@ -274,7 +276,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   }
 
   Future<void> _updateMedia() async {
-    if (!mounted || _readingMedia) return;
+    if (!mounted || _readingMedia || ref.read(activeTabProvider)!=0) return;
     final paused = ref.read(thumbnailWarmupProvider).held ||
         (_gridScroll.hasClients && _gridScroll.position.isScrollingNotifier.value);
     if (_refreshAfterMedia && (_loading || _filtering || _actressMode || _loadingMore ||
@@ -322,9 +324,9 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final query = _searchCtrl.text.trim();
     final actress = ref.read(showcaseActressFilterProvider);
     final tag = ref.read(showcaseTagFilterProvider);
-    return ref.read(apiClientProvider).getJson(
-      '/api/showcase/videos',
-      queryParameters: {
+    final api = ref.read(apiClientProvider);
+    final selection = ref.read(insightSelectionProvider);
+    final params = <String, dynamic>{
         'paged': true,
         'mobile_view': true,
         if (_quality.isNotEmpty) 'quality': _quality,
@@ -342,9 +344,12 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
           'favorite_op': _tier.op,
         },
         if (_sort == 'random') 'random_seed': _randomSeed,
-      },
-      cancelToken: cancel,
-    );
+    };
+    if (selection != null) {
+      return api.postJson('/api/showcase/videos', data: selection.ids,
+          queryParameters: params, cancelToken: cancel);
+    }
+    return api.getJson('/api/showcase/videos', queryParameters: params, cancelToken: cancel);
   }
 
   Future<void> _refreshLibrary() => _loadData(restore: true);
@@ -750,7 +755,82 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     ref.read(showcaseActressFilterProvider.notifier).setActress(name);
   }
 
+  final _choosingGrade = <String>{};
+  final _savingVideos = <String>{};
+
+  Future<void> _chooseVideoGrade(VideoItem video) async {
+    final path = video.path;
+    if (_savingVideos.contains(path) || !_choosingGrade.add(path)) return;
+    final api = ref.read(apiClientProvider);
+    final strings = ref.read(stringsProvider);
+    final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+    try {
+      final choice = await chooseGrade(context, strings, current: video.userRating);
+      if (choice == null || choice.grade == video.userRating || !mounted ||
+          ref.read(apiClientProvider) != api ||
+          !_videos.any((v) => v.path == path && v.userRating == video.userRating)) {
+        return;
+      }
+      _choosingGrade.remove(path);
+      setState(() => _savingVideos.add(path));
+      final result = await saveVideoGrade(api, path, choice.grade);
+      if (!mounted || ref.read(apiClientProvider) != api) {
+        if (result.ok) refresh();
+        return;
+      }
+      if (!result.ok) {
+        if (result.missing) refresh();
+        _toast(result.missing ? strings.videoNotInLibrary : result.error ?? strings.saveFailed);
+        return;
+      }
+      // Patch the latest card; the probe or another screen may have replaced it.
+      final idx = _videos.indexWhere((v) => v.containsPath(path));
+      if (idx >= 0) {
+        setState(() {
+          final updated = List<VideoItem>.of(_videos);
+          updated[idx] = withVideoGrade(updated[idx], choice.grade);
+          _videos = updated;
+        });
+      }
+      if (_favoritesOnly || _loading || _filtering || idx < 0 || ref.read(activeTabProvider) != 0) {
+        refresh();
+      }
+    } catch (_) {
+      if (mounted && ref.read(apiClientProvider) == api) _toast(strings.saveFailed);
+    } finally {
+      _choosingGrade.remove(path);
+      if (_savingVideos.remove(path) && mounted) setState(() {});
+    }
+  }
+
+  Widget _videoHeart(VideoItem video, AppStrings s, {bool onCover = false}) {
+    final busy = _savingVideos.contains(video.path);
+    final color = video.isFavorite
+        ? gradeColor(video.userRating, light: !onCover && Theme.of(context).brightness == Brightness.light)
+        : onCover ? Colors.white : OpenAverPalette.of(context).textSecondary;
+    final action = busy ? null : () => _chooseVideoGrade(video);
+    final icon = busy
+        ? SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2, color: color))
+        : Icon(video.isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+            color: color, size: onCover ? 17 : 21);
+    return IconButton(
+      key: ValueKey('video-favorite:${video.path}'),
+      tooltip: video.isFavorite ? '${s.gradeChoose} · ${gradeName(s,video.userRating)}' : s.gradeChoose,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(width:44,height:44),
+      onPressed: action,
+      icon: onCover ? DecoratedBox(
+        decoration: const BoxDecoration(color: Colors.black87, shape: BoxShape.circle),
+        child: Padding(padding: const EdgeInsets.all(5), child: icon),
+      ) : icon,
+    );
+  }
+
   Future<void> _openDetail(int index) async {
+    if (_savingVideos.contains(_videos[index].path) ||
+        _choosingGrade.contains(_videos[index].path)) {
+      return;
+    }
     final cancel = _loadCancel;
     final videos = _videos;
     final total = _total;
@@ -976,17 +1056,34 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final toolbarStyle = searchToolbarStyle(context);
     final actressFilter = ref.watch(showcaseActressFilterProvider);
     final tagFilter = ref.watch(showcaseTagFilterProvider);
+    final analysis = ref.watch(insightSelectionProvider);
+    ref.listen(insightSelectionProvider, (_, next) {
+      if (next != null) {
+        _setCategory(actors: false, favorites: false);
+        _quality = '';
+        _searchCtrl.clear();
+      }
+      _scheduleLoad(Duration.zero);
+    });
 
     ref.listen<String?>(showcaseActressFilterProvider, _onFilterChanged);
     ref.listen<String?>(showcaseTagFilterProvider, _onFilterChanged);
     ref.listen<String?>(showcaseSearchTextFilterProvider, (prev, next) {
       if (next != null && next.isNotEmpty && next != prev) {
         if (_actressMode) _setCategory(actors:false,favorites:false);
+        ref.read(insightSelectionProvider.notifier).set(null);
         _searchCtrl.text = next;
         Future.microtask(() {
           if (mounted) ref.read(showcaseSearchTextFilterProvider.notifier).setText(null);
         });
         _scheduleLoad(Duration.zero);
+      }
+    });
+    ref.listen(activeTabProvider, (_, next) {
+      if (next == 0) {
+        _scheduleMedia();
+      } else {
+        _mediaTimer?.cancel();
       }
     });
     ref.listen(libraryRevisionProvider, (_, _) => _refreshLibrary());
@@ -1083,19 +1180,33 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
               child: Row(
                 children: [
+                  if (analysis != null && !_actressMode) ...[
+                    InputChip(
+                      avatar: const Icon(Icons.pie_chart_outline_rounded, size: 16),
+                      selected: true,
+                      label: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * .55),
+                        child: Text(analysis.label, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
+                      tooltip: analysis.label,
+                      onDeleted: () => ref.read(insightSelectionProvider.notifier).set(null),
+                    ),
+                    const SizedBox(width:8),
+                  ],
                   FilterChip(
                     showCheckmark: false,
                     avatar: const Icon(Icons.grid_view_rounded, size: 16),
                     label: Text(_actressMode || _favoritesOnly ? strings.allVideos : '${strings.allVideos} ($_total)'),
-                    selected: !_actressMode && !_favoritesOnly && _quality.isEmpty && actressFilter == null && tagFilter == null,
+                    selected: analysis == null && !_actressMode && !_favoritesOnly && _quality.isEmpty && actressFilter == null && tagFilter == null,
                     onSelected: (_) {
-                      final hasFilters = ref.read(showcaseActressFilterProvider) != null ||
+                      final hasFilters = analysis != null || ref.read(showcaseActressFilterProvider) != null ||
                           ref.read(showcaseTagFilterProvider) != null;
                       setState(() {
                         _setCategory(actors:false,favorites:false);
                         _quality = '';
                       });
                       _saveBrowse();
+                      ref.read(insightSelectionProvider.notifier).set(null);
                       ref.read(showcaseActressFilterProvider.notifier).setActress(null);
                       ref.read(showcaseTagFilterProvider.notifier).setTag(null);
                       if (!hasFilters) _loadData();
@@ -1131,6 +1242,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                     label: Text(strings.actresses),
                     selected: _actressMode && !_favoritesOnly,
                     onSelected: (_) {
+                      ref.read(insightSelectionProvider.notifier).set(null);
                       setState(() => _setCategory(actors:true,favorites:false));
                       _saveBrowse();
                       _loadData();
@@ -1162,7 +1274,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
             ),
 
             if (!_loading && !_filtering && !_actressMode && !_favoritesOnly && _quality.isEmpty &&
-                actressFilter == null && tagFilter == null &&
+                analysis == null && actressFilter == null && tagFilter == null &&
                 _searchCtrl.text.trim().isEmpty)
               Consumer(builder: (context, ref, _) {
                 if (ref.watch(activeTabProvider) != 0 || ModalRoute.isCurrentOf(context) != true) {
@@ -1309,9 +1421,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(fontSize: 11.5, color: palette.textMuted),
               ),
-              trailing: v.isFavorite
-                  ? Icon(Icons.favorite_rounded, color: gradeColor(v.userRating, light: Theme.of(context).brightness == Brightness.light), size: 18, semanticLabel: gradeName(strings, v.userRating))
-                  : null,
+              trailing: _videoHeart(v, strings),
               onTap: () => _openDetail(index),
             ),
             ),
@@ -1358,23 +1468,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                                   targetDecodeWidth: decodeWidth,
                                   errorIcon: Icons.movie_outlined,
                                 ),
-                                if (v.isFavorite)
-                                  Positioned(
-                                    top: 5,
-                                    right: 5,
-                                    child: Container(
-                                      padding: const EdgeInsets.all(3),
-                                      decoration: const BoxDecoration(
-                                        color: Colors.black87,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Icon(Icons.favorite_rounded, size: 15, color: gradeColor(v.userRating), semanticLabel: gradeName(strings, v.userRating)),
-                                    ),
-                                  ),
                                 if (v.media.known || v.otherVersions.isNotEmpty)
                                   Positioned(
-                                    top: 5, left: 5,
-                                    child: DecoratedBox(
+                                    top: 5, left: 5, right: 39,
+                                    child: Align(alignment: Alignment.topLeft, child: DecoratedBox(
                                       decoration: BoxDecoration(color: Colors.black87,
                                           borderRadius: BorderRadius.circular(5)),
                                       child: Padding(
@@ -1382,10 +1479,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                                         child: Text([
                                           if (v.media.known) v.media.tier,
                                           if (v.otherVersions.isNotEmpty) '${v.otherVersions.length+1}×',
-                                        ].join(' · '), style: const TextStyle(
+                                        ].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(
                                             fontSize: 10, color: Colors.white, fontWeight: FontWeight.w700)),
                                       ),
-                                    ),
+                                    )),
                                   ),
                                 if (v.isMultipart)
                                   Positioned(
@@ -1403,6 +1500,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                                       ),
                                     ),
                                   ),
+                                Positioned(
+                                  top: 0, right: 0,
+                                  child: _videoHeart(v, strings, onCover: true),
+                                ),
                               ],
                             ),
                           ),

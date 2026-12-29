@@ -135,6 +135,31 @@ final activeTabProvider = NotifierProvider<ActiveTabNotifier, int>(
   ActiveTabNotifier.new,
 );
 
+/// A one-session set of library IDs, never written to the user's preferences.
+typedef InsightSelection = ({List<int> ids, String label});
+
+class InsightSelectionNotifier extends Notifier<InsightSelection?> {
+  @override
+  InsightSelection? build() => null;
+
+  void set(InsightSelection? value) => state = value;
+}
+
+final insightSelectionProvider = NotifierProvider<InsightSelectionNotifier, InsightSelection?>(
+  InsightSelectionNotifier.new,
+);
+
+final openMetadataChoicesProvider = NotifierProvider<MetadataIntentNotifier, bool>(
+  MetadataIntentNotifier.new,
+);
+
+class MetadataIntentNotifier extends Notifier<bool> {
+  @override
+  bool build() => false;
+  void request() => state = true;
+  void clear() => state = false;
+}
+
 class ShowcaseActressFilterNotifier extends Notifier<String?> {
   @override
   String? build() => null;

@@ -498,8 +498,8 @@ def field_library(api, monkeypatch, tmp_path):
         repo.upsert(Video(path=to_file_uri(str(file)), number=number, title='Stored',
                           tags=['Cached'] if number == 'ABC-126' else []))
 
-    def run(selection):
-        return list(fields.backfill_events(db, config, selection, cancel))
+    def run(selection, **options):
+        return list(fields.backfill_events(db, config, selection, cancel, **options))
 
     def download(url, dest, **_kw):
         Path(dest).write_bytes(b'\xff\xd8\xff\xe0' + bytes(100))
@@ -633,3 +633,36 @@ def test_field_preflight_read_failure_leaves_diagnostic_to_regular_per_row_proce
     assert not replies and 'ProbeReview' in calls[-1]
     assert result[-1]['summary']['failed'] == 0
     assert repo.get_by_path(failures[0]).tags == ['公園']
+
+
+@pytest.mark.parametrize('details', [True, False])
+def test_batch_credits_request_includes_real_fields_only_when_selected(api, field_library, details):
+    calls, replies, _ = api
+    paths, run, repo, _ = field_library
+    credits = ('actresses', 'maker {', 'directors', 'series', 'label', 'makerReleasedAt', 'duration')
+
+    def respond(payload):
+        query = payload['query']
+        result = {}
+        for i, cid in enumerate(ids(query)):
+            number = 'ABC-' + cid[-3:]
+            item = detail(cid, number, '風の物語')
+            result[f'a{i}'] = {k: val for k, val in item.items() if k in query}
+        return result
+
+    replies.append(respond)
+    summary = run({'plot': 'dmm'}, include_details=details)[-1]['summary']
+    assert not summary['failed'] and len(calls) == 1
+    assert not any(key in calls[0] for key in ('genres', 'reviewSummary', 'packageImage', 'sampleImages'))
+    assert all((name in calls[0]) == details for name in credits)
+    row = repo.get_by_path(to_file_uri(str(paths['ABC-123'])))
+    assert row.title == 'Stored' and not row.tags
+    if details:
+        assert row.actresses == ['山田'] and row.maker == 'Studio' and row.director == '監督'
+        assert row.series == '連作' and row.label == '首都'
+        assert row.duration == 61 and row.release_date == '2026-05-05'
+        assert len(summary['title_candidates']) == summary['details_count'] == 4
+        assert run({'plot': 'dmm'}, include_details=True)[-1]['summary']['skipped'] == 4
+        assert len(calls) == 1
+    else:
+        assert not row.actresses and not row.maker and 'title_candidates' not in summary

@@ -1067,6 +1067,8 @@ def execute_combined_rename_plan(
                         "original_title_new", ""
                     ),
                     "title_update": bool(video.get("title_update")),
+                    "filename_title": video.get("filename_title"),
+                    "filename_number": video.get("filename_number"),
                     "number": video.get("number"),
                     "new_video_path": video.get("new_video_path", ""),
                     "nfo_path_old": video.get("nfo_path_old", ""),

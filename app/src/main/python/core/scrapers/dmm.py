@@ -43,10 +43,11 @@ _MAX_LIMIT = 100     # 單頁上限
 _MAX_FACTS = 100     # fetch_facts 單次 alias 批次的 id 上限（呼叫端視窗上限即 _MAX_LIMIT）
 _BLOCKED_STATUS = frozenset({403, 429, 503})
 _MAX_DETAILS = 50
-_BATCH_CORE_FIELDS = (
-    'id title makerContentId description packageImage { largeUrl } makerReleasedAt duration '
-    'actresses { name } directors { id name } series { id name } label { id name } maker { name }'
+_BATCH_CREDIT_FIELDS = (
+    'makerReleasedAt duration actresses { name } directors { id name } '
+    'series { id name } label { id name } maker { name }'
 )
+_BATCH_CORE_FIELDS = 'id title makerContentId description packageImage { largeUrl } ' + _BATCH_CREDIT_FIELDS
 _BATCH_OPTIONAL = {
     'genres': 'genres', 'sampleImages': 'samples', 'imageUrl': 'samples',
     'reviewSummary': 'review', 'average': 'review',
@@ -1064,6 +1065,8 @@ class DMMScraper(BaseScraper):
                     fields += ' packageImage { largeUrl }'
                 if 'plot' in wanted:
                     fields += ' description'
+                if 'details' in wanted:
+                    fields += ' ' + _BATCH_CREDIT_FIELDS
             if 'genres' not in drop and (wanted is None or 'tags' in wanted):
                 fields += ' genres { name }'
             if 'samples' not in drop and (wanted is None or 'samples' in wanted):

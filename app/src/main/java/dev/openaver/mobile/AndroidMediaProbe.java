@@ -35,6 +35,32 @@ public final class AndroidMediaProbe {
         }
     }
 
+    // Android's extractor can report caption tracks under application/*.
+    static boolean isSubtitle(String mime) {
+        if (mime == null) return false;
+        if (mime.startsWith("text/")) return true;
+        if (!mime.startsWith("application/")) return false;
+        switch (mime.substring("application/".length())) {
+            case "x-subrip":
+            case "subrip":
+            case "ttml+xml":
+            case "x-quicktime-tx3g":
+            case "x-mp4-vtt":
+            case "x-mp4-cea-608":
+            case "cea-608":
+            case "cea-708":
+            case "x-ssa":
+            case "x-ass":
+            case "vobsub":
+            case "pgs":
+            case "dvbsubs":
+            case "x-matroska-subtitle":
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private static String label(String mime) {
         if (mime == null) return "";
         switch (mime) {
@@ -114,6 +140,8 @@ public final class AndroidMediaProbe {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
             MediaFormat track = null;
             int audioTracks = 0, channels = 0;
+            int subtitleTracks = 0;
+            boolean inspectedTracks = false;
             String audioCodec = "";
             long best = 0;
             try (FileInputStream input = new FileInputStream(file)) {
@@ -131,6 +159,9 @@ public final class AndroidMediaProbe {
                             }
                             continue;
                         }
+                        if (isSubtitle(mime)) {
+                            subtitleTracks++;
+                        }
                         if (mime == null || !mime.startsWith("video/")) continue;
                         long area = (long) number(candidate, MediaFormat.KEY_WIDTH)
                                 * (long) number(candidate, MediaFormat.KEY_HEIGHT);
@@ -139,6 +170,7 @@ public final class AndroidMediaProbe {
                             track = candidate;
                         }
                     }
+                    inspectedTracks = track != null && count == extractor.getTrackCount();
                 } finally {
                     extractor.release();
                 }
@@ -182,6 +214,7 @@ public final class AndroidMediaProbe {
             boolean rotated = rotation == 90 || rotation == 270;
             data.put("width", rotated ? height : width);
             data.put("height", rotated ? width : height);
+            if (inspectedTracks) data.put("subtitle_tracks", subtitleTracks);
             if (!codec.isEmpty()) data.put("codec", codec);
             if (audioTracks > 0) {
                 data.put("audio_tracks", audioTracks);

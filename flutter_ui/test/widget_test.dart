@@ -829,7 +829,7 @@ void main() {
         }
         if (opts.path == '/api/gallery/backfill-elements') {
           expect(opts.method, 'POST');
-          expect(opts.data, {'sources': {'cover': 'javbus', 'plot': 'dmm', 'tags': 'jable'}});
+          expect(opts.data, {'include_details': true, 'sources': {'cover': 'javbus', 'plot': 'dmm', 'tags': 'jable'}});
           return _sseResponse([
             'data: {"type":"result-item","current":1,"total":2,"error":"SSIS-001 skipped"}\n\n',
             'data: {"type":"done","summary":{"success":2,"failed":1,"skipped":3}}\n\n',

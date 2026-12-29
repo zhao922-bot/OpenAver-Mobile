@@ -4,11 +4,11 @@ from pathlib import Path
 from shutil import copy2
 from tempfile import TemporaryDirectory
 
-from core import android_storage, enricher, thumbnail_cache
+from core import android_storage, enricher, mobile_credits, thumbnail_cache
 from core.config import STEM_IMAGE_MODES
 from core.cover_layout import resolve_cover_target
 from core.element_backfill import (
-    _Movie, _PartialSamples, _FieldError, _card_value, _existing_nfo, _FIELD_VALUES, _WRITE_LOCK, logger,
+    _Movie, _PartialSamples, _FieldError, _NeedCard, _card_value, _existing_nfo, _FIELD_VALUES, _WRITE_LOCK, logger,
 )
 from core.media_io import delete_file, ensure_directory, write_bytes
 from core.nfo_locator import locate_nfo_for_video, managed_output_peers
@@ -132,7 +132,10 @@ class DetailMovie(_Movie):
                     raise _FieldError('scanner.shared_detail_asset')
 
     def apply(self, element, path, card):
-        value = _card_value(card, *_FIELD_VALUES[element])
+        if card is None:
+            raise _NeedCard
+        credits = element == 'plot' and self.plot_source
+        value = None if credits else _card_value(card, *_FIELD_VALUES[element])
         with _WRITE_LOCK:
             enricher._raise_if_cancelled(self.cancel)
             row = self.repo.get_by_path(path)
@@ -141,6 +144,8 @@ class DetailMovie(_Movie):
             nfo, readonly = self.paths(row, element, card, defer_output=True)
             self._check_ownership(row, element, nfo, readonly)
             new_output = self._uri(nfo.parent) if readonly and not row.output_dir else None
+            if credits:
+                return mobile_credits.publish(self, row, nfo, new_output, card, replace=True)
             return publish_field(self, row, element, value, card, nfo, new_output)
 
 

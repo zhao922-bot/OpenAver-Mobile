@@ -14,7 +14,7 @@ from core.cf_transport import (
 )
 from core.scrapers.base import BaseScraper
 from core.scrapers.models import Actress, Video
-from core.scrapers.utils import strip_number_prefix
+from core.scrapers.utils import is_lenient_number, normalize_number_impl, strip_number_prefix
 from core.source_probe import (
     VERIFIER_PROBE_HEADERS,
     ProbePlan,
@@ -28,6 +28,13 @@ JABLE_ALLOWED_NETLOCS = frozenset({"jable.tv", "www.jable.tv"})
 
 _DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _DURATION_RE = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)")
+
+
+def detail_url_for(number: str) -> str:
+    number = normalize_number_impl(number)
+    if not is_lenient_number(number) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', number):
+        raise ValueError("Invalid Jable number")
+    return f"{BASE_URL}/videos/{number.lower()}/"
 
 
 def _clean_text(value: str | None) -> str:
@@ -53,14 +60,15 @@ def _page_title(soup: BeautifulSoup) -> str:
 
 def _is_cf_challenge(title: str, html: str) -> bool:
     title_lc = title.lower()
-    if "just a moment" in title_lc or "attention required" in title_lc:
+    if any(label in title_lc for label in ("just a moment", "attention required", "请稍候", "請稍候")):
         return True
     lower = html.lower()
-    return (
-        "cf-mitigated" in lower
-        or "cf-turnstile-response" in lower
-        or "challenge-platform" in lower
-    )
+    # A normal detail may include the passive /scripts/jsd/ bootstrap.
+    # Treat a challenge form or an active interstitial as a verification.
+    return any(marker in lower for marker in (
+        "cf-mitigated", "cf-turnstile-response", "challenge-form", "_cf_chl_opt",
+        "/challenge-platform/h/g/orchestrate/", "/orchestrate/chl_page/",
+    ))
 
 
 def _raise_if_cf(soup: BeautifulSoup, html: str) -> None:
@@ -200,6 +208,10 @@ def parse_detail(html: str, number: str, detail_url: str) -> Optional[dict]:
         or _clean_text(title_node.get_text(" ", strip=True) if title_node else "")
         or page_title.removesuffix(" - Jable.TV").removesuffix(" - Jable.tv")
     )
+    # A redirect can land on another valid film. Never apply its cast or tags.
+    prefix = re.match(r'^\s*[\[【(]?([A-Za-z]{2,12}[-_]\d{2,8})(?!\d)', raw_title)
+    if prefix and normalize_number_impl(prefix.group(1)) != normalize_number_impl(number):
+        return None
     title = strip_number_prefix(_clean_text(raw_title), number)
 
     poster = soup.select_one("video[poster]")
@@ -269,11 +281,7 @@ class JableScraper(BaseScraper):
             )
 
         number = self.normalize_number(number)
-        if not self.validate_number(number):
-            raise ValueError(f"Invalid number format: {number}")
-
-        slug = number.lower()
-        detail_url = f"{BASE_URL}/videos/{slug}/"
+        detail_url = detail_url_for(number)
         html = transport.fetch(detail_url, cache_key="jable")
         fields = parse_detail(html, number, detail_url)
         if fields is None:

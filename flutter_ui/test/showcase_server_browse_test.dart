@@ -100,6 +100,85 @@ Finder _detailHeading(String number) =>
     find.descendant(of: find.byType(AppBar), matching: find.text(number));
 
 void main() {
+  testWidgets('analysis selection transmits integer IDs as JSON and clears back to normal paging', (tester) async {
+    final adapter = _ShowcaseAdapter((o) {
+      if (o.path == '/api/showcase/videos') {
+        return _page(1, 1, o.method == 'POST' ? 'S-102' : 'B-105');
+      }
+      return {'success':true};
+    });
+    final container = await _pumpShowcase(tester, adapter);
+    container.read(insightSelectionProvider.notifier).set((ids: [8,300,722], label: 'Three films'));
+    await tester.pump();
+    await tester.pumpAndSettle();
+    final request = adapter.requests.lastWhere((o) => o.path == '/api/showcase/videos');
+    expect(request.method, 'POST');
+    expect(request.contentType, Headers.jsonContentType);
+    expect(request.data, [8,300,722]);
+    expect(find.text('S-102'), findsOneWidget);
+    expect(find.text('Three films'), findsOneWidget);
+    container.read(insightSelectionProvider.notifier).set(null);
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(adapter.requests.lastWhere((o)=>o.path=='/api/showcase/videos').method, 'GET');
+    expect(find.text('B-105'), findsOneWidget);
+  });
+
+  for (final list in [false, true]) {
+    testWidgets('video heart on ${list ? "list" : "grid"} changes grades without opening details', (tester) async {
+      final ratings = <String>[];
+      var failed = false;
+      final adapter = _ShowcaseAdapter((o) {
+        if (o.path == '/api/user-rating') {
+          final body = o.data as Map;
+          expect(body['file_path'], 'file:///library/Q-123.mp4');
+          expect(body['picked'], body['tier'] != 'none');
+          if (failed) return {'success': false, 'error': 'Unavailable'};
+          ratings.add(body['tier'] as String);
+          return {'success':true,'results':[{'path':body['file_path'],'ok':true}]};
+        }
+        return _page(1,1,'Q-123');
+      });
+      await _pumpShowcase(tester, adapter);
+      if (list) {
+        await tester.tap(find.byIcon(Icons.tune_rounded));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('List'));
+        await tester.tap(find.text('List'));
+        await tester.pumpAndSettle();
+        expect(find.byType(ListTile), findsWidgets);
+      }
+      final heart = find.byKey(const ValueKey('video-favorite:file:///library/Q-123.mp4'));
+      expect(heart, findsOneWidget);
+      Future<void> pick(String choice) async {
+        await tester.tap(heart);
+        await tester.pumpAndSettle();
+        expect(_detailHeading('Q-123'), findsNothing);
+        await tester.tap(find.text(choice));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(heart);
+      await tester.pumpAndSettle();
+      expect(ratings, isEmpty);
+      // A gallery refresh can rebuild the card behind an open grade sheet.
+      tester.element(find.byType(ShowcasePage)).markNeedsBuild();
+      await tester.pump();
+      expect(find.descendant(of:heart, matching:find.byType(CircularProgressIndicator)), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await pick('Silver');
+      expect(find.descendant(of:heart, matching:find.byIcon(Icons.favorite_rounded)),findsOneWidget);
+      await pick('Bronze');
+      failed = true;
+      await pick('Gold');
+      expect(find.text('Unavailable'), findsOneWidget);
+      failed = false;
+      await pick('Remove favorite');
+      expect(ratings,['silver','bronze','none']);
+      expect(find.descendant(of:heart,matching:find.byIcon(Icons.favorite_border_rounded)),findsOneWidget);
+    });
+  }
+
   testWidgets('duplicate review never chooses a primary name on its own', (tester) async {
     var merged = false;
     Map<String,dynamic> info(String n) => {

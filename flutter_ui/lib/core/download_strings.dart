@@ -108,6 +108,26 @@ extension DownloadText on AppStrings {
       ja: 'HTTP または HTTPS の動画ファイルの URL',
       ko: 'HTTP 또는 HTTPS 동영상 파일 URL 붙여넣기',
     ),
+    'diskHint' => tr(
+      zhCn: '片库会保留完整标题。名称过长，请确认下方用于文件夹和视频的短名称。',
+      zhTw: '片庫會保留完整標題。名稱過長，請確認下方的資料夾和影片短檔名。',
+      en: 'The library keeps the full title. Confirm a shorter name for the folder and the video file.',
+      ja: 'ライブラリには完全なタイトルを保存します。フォルダーと動画用の短い名前を確認してください。',
+      ko: '전체 제목은 보관함에 저장됩니다. 폴더와 파일에 쓸 짧은 이름을 확인하세요.',
+    ),
+    'diskName' => tr(
+      zhCn: '文件夹和视频名称', zhTw: '資料夾與影片檔名', en: 'Folder and file name',
+      ja: 'フォルダーとファイル名', ko: '폴더와 파일 이름',
+    ),
+    'diskLong' => tr(
+      zhCn: '请缩短到 242 字节以内，为封面和 NFO 留出空间', zhTw: '請縮短至 242 位元組以內，為封面和 NFO 預留空間',
+      en: 'Use up to 242 bytes to leave room for covers and NFO files.',
+      ja: '画像・NFO 用に 242 バイト以内にしてください', ko: '표지와 NFO 파일을 위해 242바이트 이하로 입력하세요.',
+    ),
+    'suggestName' => tr(
+      zhCn: '重新生成短名称', zhTw: '重新產生短檔名', en: 'Suggest a short name',
+      ja: '短い名前を再生成', ko: '짧은 이름 다시 만들기',
+    ),
     'name' => tr(
       zhCn: '影片名称',
       zhTw: '影片名稱',
@@ -774,6 +794,7 @@ extension DownloadText on AppStrings {
       'remux' => 'remux',
       'url' => 'invalid',
       'name' => 'missingName',
+      'name_length' => 'diskLong',
       'exists' || 'duplicate' => 'duplicate',
       'readonly' || 'directory' => 'directory',
       'range' || 'changed' => 'range',

@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 
 from core.mobile_tags import hidden_tags, visible
+from pydantic import BaseModel
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
@@ -177,8 +178,132 @@ def _serialize_record(v, actress_lookup, tag_lookup, hidden=()) -> dict:
     }
 
 
+# Classic web clients keep their original projection and cache. Mobile uses the
+# gallery's scan filters, editions, preferred versions and playable segments.
+_mobile_cache = None
+_mobile_lock = threading.Lock()
+
+
+def _mobile_library(db, config):
+    from web.routers import showcase
+    from core import mobile_media, mobile_works
+    from core.video_extensions import get_video_extensions
+
+    roots, mappings = get_configured_gallery_dirs(config)
+    exts = get_video_extensions(config)
+    minimum = (config.get('gallery') or {}).get('min_size_mb', 0) * 1024 * 1024
+    revision = get_showcase_revision()
+    fingerprint = compute_db_fingerprint(db)
+    groups = showcase._load_showcase_groups(
+        db, roots, mappings, None, video_extensions=exts, min_size_bytes=minimum,
+        revision=revision, db_fingerprint=fingerprint)
+    index = mobile_media.library_index(db)
+    # Registration reads the existing media cache. It does not start a probe.
+    index.register((v for group in groups for v in mobile_works.playable(group)), config,
+                   snapshot_key=(revision, fingerprint, tuple(sorted(exts)), minimum))
+    status = index.status()
+    projection = dict(mobile=True, directories=sorted(roots), path_mappings=mappings,
+                      extensions=sorted(exts), minimum=minimum, media=status['revision'])
+    key = compute_etag(revision, fingerprint, projection)
+    global _mobile_cache
+    with _mobile_lock:
+        if _mobile_cache and _mobile_cache['key'] == (db, key):
+            return _mobile_cache
+        previous = reusable = None
+        if _mobile_cache and _mobile_cache['key'][0] == db:
+            previous = _mobile_cache.get('payload') or _mobile_cache.get('previous')
+            reusable = _mobile_cache.get('reusable')
+        facts = index.snapshot()
+        works = mobile_works.group_works(groups, facts, index.choices())
+        by_id = {mobile_works.selection_id(w): w for w in works}
+        _mobile_cache = dict(key=(db, key), roots=roots, mappings=mappings, works=by_id, facts=facts,
+                             status=status, previous=previous, reusable=reusable)
+        return _mobile_cache
+
+
+def _mobile_snapshot(request, db, config, after):
+    from core import mobile_actor_cards, mobile_cast, mobile_insights
+    from core.actress_photo import GFRIENDS_DIR
+    library = _mobile_library(db, config)
+    disks = mobile_insights.disk_space(library['roots'], library['mappings'])
+    try:
+        stamp = GFRIENDS_DIR.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    title_stamp, lookup = mobile_insights.local_titles(db)
+    revision = compute_etag(stamp, (library['key'][1], title_stamp), {})
+    tag = compute_etag(stamp, (revision,), {'volumes': disks, 'after': after})
+    headers = {'ETag': tag, 'Cache-Control': 'no-cache'}
+    if _etag_matches(request.headers.get('if-none-match'), tag):
+        return Response(status_code=304, headers=headers)
+    with _mobile_lock:
+        payload = library.get('payload')
+        if payload is None or payload['revision'] != revision:
+            if payload is not None:
+                library['previous'] = payload
+            mapping = mobile_actor_cards.display_names(db)
+            tags = _merge_badge_alias_manifest(_build_alias_lookup(TagAliasRepository(db).get_all()))
+            hidden = hidden_tags(db)
+
+            def serialize(row):
+                data = _serialize_record(row, {}, tags, hidden)
+                data['actresses'] = mobile_cast.display(data['actresses'], mapping)
+                return data
+
+            records, library['reusable'] = mobile_insights.records(
+                library['works'], library['facts'], serialize, lookup,
+                (mapping, tags, hidden, title_stamp), library.get('reusable'))
+            people = {name for r in records for name in r['actresses']}
+            actors = mobile_insights.actor_data(db, people)
+            pairs = mobile_insights.issues_for_actors(db, actors)
+            payload = dict(success=True, logicalTitles=len(records), physicalRows=sum(r['files'] for r in records),
+                           records=records, actors=actors, duplicates=pairs,
+                           media=library['status'], revision=revision)
+            library['payload'] = payload
+        previous = library.get('previous')
+    result = dict(payload, storage=disks)
+    if after:
+        prior = payload if payload['revision'] == after else previous
+        if prior and prior['revision'] == after:
+            rows = result.pop('records')
+            if prior is payload:
+                result.update(changes=[], removed=[])
+            else:
+                before = {r['id']: r for r in prior['records']}
+                result['changes'] = [r for r in rows if before.get(r['id']) != r]
+                result['removed'] = sorted(set(before) - library['works'].keys())
+            for section in ('actors', 'duplicates'):
+                if prior is payload or prior[section] == payload[section]:
+                    result.pop(section)
+    return JSONResponse(result, headers=headers)
+
+
+class ReadOnlyCheck(BaseModel):
+    ids: list[int]
+    downloads: bool = False
+
+
+@router.post('/audit')
+def audit_library(body: ReadOnlyCheck):
+    from core import mobile_insights
+    from core.path_utils import uri_to_local_fs_path
+    from pathlib import Path
+    db = get_db_path()
+    if not db.exists() or len(body.ids) > 32:
+        return JSONResponse({'success': False}, status_code=400)
+    config = load_config()
+    library = _mobile_library(db, config)
+    roots = tuple(Path(uri_to_local_fs_path(uri, library['mappings'])) for uri in library['roots'])
+    works = [library['works'][key] for key in dict.fromkeys(body.ids) if key in library['works']]
+    rows = mobile_insights.audit(works, config, db, roots, library['mappings'])
+    result = dict(success=True, rows=rows)
+    if body.downloads:
+        result['temporary'] = mobile_insights._download_parts(roots)
+    return result
+
+
 @router.get("/snapshot")
-def get_insights_snapshot(request: Request):
+def get_insights_snapshot(request: Request, mobile_view: bool = False, after: str = ""):
     """取得片庫分析快照（聚合在瀏覽器；本端點只出匿名最小欄位，CD-156-1）。"""
     global _insights_snapshot_cache
     try:
@@ -197,6 +322,8 @@ def get_insights_snapshot(request: Request):
         init_db(db_path)
 
         config = load_config()
+        if mobile_view:
+            return _mobile_snapshot(request, db_path, config, after)
         gallery_config = config.get("gallery", {})
         configured_dir_uris, path_mappings = get_configured_gallery_dirs(config)
 
@@ -294,3 +421,19 @@ def get_insights_snapshot(request: Request):
             "success": False,
             "error": "取得片庫分析快照失敗",
         }, status_code=500)
+
+
+@router.post('/labels')
+def title_labels(ids: list[int]):
+    """Only for a visible page of the size ranking, never a raw ID lookup."""
+    db = get_db_path()
+    if not db.exists() or len(ids) > 32:
+        return JSONResponse({'success': False}, status_code=400)
+    library = _mobile_library(db, load_config())
+    labels = {}
+    for key in ids:
+        work = library['works'].get(key)
+        if work:
+            row = work.lead.members[0]
+            labels[str(key)] = (row.number or row.title or f'#{key}')[:160]
+    return dict(success=True, labels=labels)

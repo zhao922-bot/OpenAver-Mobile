@@ -1,6 +1,24 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/core/models/insights_models.dart';
 import 'package:flutter_ui/features/insights/insights_chart_cache.dart';
+import 'package:flutter_ui/features/insights/analysis.dart';
+
+InsightReport _view(
+  InsightsChartCache cache,
+  InsightsSnapshot snapshot, {
+  int? year,
+  String? maker,
+}) {
+  final options = InsightOptions()
+    ..year = year
+    ..maker = maker;
+  final key = options.encode().toString();
+  final existing = cache.lookup(key);
+  if (existing != null) return existing;
+  final report = InsightReport.build(snapshot, options, DateTime(2026));
+  cache.store(key, report);
+  return report;
+}
 
 void main() {
   test('chart aggregation is reused by filter and scoped to a snapshot', () {
@@ -24,36 +42,42 @@ void main() {
         },
       ],
     });
-    final cache = InsightsChartCache(snapshot);
-    final all = cache.forFilters();
-    final year = cache.forFilters(year: 2024);
-    final maker = cache.forFilters(maker: 'Studio');
-    final both = cache.forFilters(year: 2024, maker: 'Studio');
+    final cache = InsightsChartCache();
+    final all = _view(cache, snapshot);
+    final year = _view(cache, snapshot, year: 2024);
+    final maker = _view(cache, snapshot, maker: 'Studio');
+    final both = _view(cache, snapshot, year: 2024, maker: 'Studio');
 
-    expect(all.videoCount, 3);
-    expect(all.yearSpan, '2023-2024');
-    expect(all.yearCounts, {2023: 1, 2024: 2});
-    expect(all.topMakers.first.key, 'Studio');
-    expect(all.topMakers.first.value, 2);
-    expect(year.videoCount, 2);
-    expect(year.topActresses.single.value, 2);
-    expect(maker.videoCount, 2);
-    expect(maker.topTags.single.value, 2);
-    expect(both.videoCount, 1);
-    expect(cache.forFilters(), same(all));
-    expect(cache.forFilters(year: 2024, maker: 'Studio'), same(both));
+    expect(all.rows.length, 3);
+    expect(all.years, {2023: 1, 2024: 2});
+    expect(all.makers.first.label, 'Studio');
+    expect(all.makers.first.rows.length, 2);
+    expect(year.rows.length, 2);
+    expect(year.actors.single.rows.length, 2);
+    expect(maker.rows.length, 2);
+    expect(maker.tags.single.rows.length, 2);
+    expect(both.rows.length, 1);
+    expect(_view(cache, snapshot), same(all));
+    expect(_view(cache, snapshot, year: 2024, maker: 'Studio'), same(both));
 
-    final next = InsightsChartCache(InsightsSnapshot.fromJson({}));
-    expect(next.forFilters(), isNot(same(all)));
-    expect(next.forFilters().videoCount, 0);
+    cache.clear();
+    final next = _view(cache, InsightsSnapshot.fromJson({}));
+    expect(next, isNot(same(all)));
+    expect(next.rows, isEmpty);
   });
 
-  test('chart aggregation cache evicts older filter combinations', () {
-    final cache = InsightsChartCache(InsightsSnapshot.fromJson({}));
-    final oldest = cache.forFilters();
-    for (var year = 2000; year < 2008; year++) {
-      cache.forFilters(year: year);
-    }
-    expect(cache.forFilters(), isNot(same(oldest)));
-  });
+  test(
+    'chart aggregation cache evicts least recently used filter combinations',
+    () {
+      final cache = InsightsChartCache();
+      final snapshot = InsightsSnapshot.fromJson({});
+      final recent = _view(cache, snapshot);
+      final oldest = _view(cache, snapshot, year: 2000);
+      for (var year = 2001; year < 2008; year++) {
+        expect(_view(cache, snapshot), same(recent));
+        _view(cache, snapshot, year: year);
+      }
+      expect(_view(cache, snapshot, year: 2000), isNot(same(oldest)));
+    },
+  );
 }

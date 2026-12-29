@@ -263,6 +263,66 @@ void main() {
     await tap(tester, find.text(label).last);
   }
 
+  testWidgets('Jable verification only applies to this detail operation', (tester) async {
+    final check = find.byKey(const Key('metadata-verify-jable'));
+    await sheet(tester, single: true);
+    expect(check, findsNothing);
+    await choose(tester, 'tags', 'Jable');
+    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
+    await tap(tester, check);
+    await tap(tester, find.text(strings.replaceSelectedFields));
+    expect(submitted!.request, {'sources': {'tags': 'jable'}, 'verify_jable': true});
+    await sheet(tester, single: true);
+    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
+    await choose(tester, 'tags', 'DMM');
+    expect(check, findsNothing);
+  });
+
+  testWidgets('complete-title check requires a separate opt-in for each batch', (tester) async {
+    final check = find.byKey(const Key('metadata-review-all'));
+    await sheet(tester);
+    expect(check, findsNothing);
+    await choose(tester, 'plot', 'DMM');
+    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
+    await tap(tester, check);
+    await tap(tester, find.text(strings.runMetadataBackfill));
+    expect(submitted!.request, {
+      'sources': {'plot': 'dmm'},
+      'include_details': true,
+      'review_all_titles': true,
+    });
+    await sheet(tester);
+    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
+    await tap(tester, check);
+    await tap(tester, find.byKey(const Key('metadata-include-details')));
+    expect(check, findsNothing);
+    await tap(tester, find.text(strings.runMetadataBackfill));
+    expect(submitted!.request, {'sources': {'plot': 'dmm'}});
+    await sheet(tester, single: true);
+    await choose(tester, 'plot', 'DMM');
+    expect(check, findsNothing);
+  });
+
+  testWidgets('synopsis supplements default on and remember each picker independently', (tester) async {
+    final extra = find.byKey(const Key('metadata-include-details'));
+    await sheet(tester);
+    expect(extra, findsNothing);
+    await choose(tester, 'plot', 'DMM');
+    expect(tester.widget<SwitchListTile>(extra).value, isTrue);
+    await tap(tester, extra);
+    await tap(tester, find.text(strings.runMetadataBackfill));
+    expect(submitted!.request, {'sources': {'plot': 'dmm'}});
+    await sheet(tester);
+    expect(tester.widget<SwitchListTile>(extra).value, isFalse);
+    await choose(tester, 'plot', strings.skipField);
+    expect(extra, findsNothing);
+    await tap(tester, find.byType(CloseButton));
+    await sheet(tester, single: true);
+    await choose(tester, 'plot', 'DMM');
+    await tap(tester, find.text(strings.replaceSelectedFields));
+    expect(submitted!.request, {'sources': {'plot': 'dmm'}, 'include_details': true});
+  });
+
   testWidgets('can save defaults without applying any operation, including skip all', (tester) async {
     await sheet(tester);
     await choose(tester, 'tags', 'Jable');

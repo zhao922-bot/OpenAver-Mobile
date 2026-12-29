@@ -4283,8 +4283,37 @@ def _plot_backfill_generator(
         })
 
 
+class TitleReviewRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=64)
+    confirmed: StrictBool = False
+    title: StrictBool = False
+    original: StrictBool = False
+
+
+@router.post("/title-review")
+def review_title(body: TitleReviewRequest):
+    from core import mobile_name_check as names, mobile_title_review
+    if not body.confirmed or not (body.title or body.original):
+        return {"success": False, "error": "selection"}
+    token = object()
+    if not try_mark_generate_active(token):
+        return {"success": False, "error": "busy"}
+    try:
+        return mobile_title_review.apply(get_db_path(), load_config(), body.key,
+                                         title=body.title, original=body.original)
+    except names.CheckError as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        logger.warning("Title review failed: %s", type(exc).__name__)
+        return {"success": False, "error": "failed"}
+    finally:
+        mark_generate_done(token)
+
+
 class ElementBackfillRequest(BaseModel):
     sources: Dict[str, str]
+    include_details: StrictBool = False
+    review_all_titles: StrictBool = False
 
 
 @router.get("/backfill-elements/sources")
@@ -4295,7 +4324,8 @@ def get_element_backfill_sources(request: Request):
     return {"success": True, "sources": element_sources(load_config(), cf_availability_here(request))}
 
 
-def _element_backfill_generator(cancel_event, sources, shell, file_path=None):
+def _element_backfill_generator(cancel_event, sources, shell, file_path=None, *, include_details=False,
+                                verify_jable=False, review_all_titles=False):
     from core.element_backfill import backfill_events
     from core.element_sources import element_sources
 
@@ -4309,7 +4339,9 @@ def _element_backfill_generator(cancel_event, sources, shell, file_path=None):
             yield _sse_event({"type": "error", "message": _runtime_text(
                 "scanner", "batch_unknown_source", _active_locale(config))})
             return
-        for event in backfill_events(get_db_path(), config, sources, cancel_event, file_path=file_path):
+        for event in backfill_events(get_db_path(), config, sources, cancel_event, file_path=file_path,
+                                     include_details=include_details, verify_jable=verify_jable,
+                                     review_all_titles=review_all_titles):
             yield _sse_event(event)
     except Exception:
         logger.exception("Element backfill failed")
@@ -4323,12 +4355,15 @@ async def backfill_elements(request: Request, body: ElementBackfillRequest):
 
     shell = cf_availability_here(request)
     return await _cancelable_sse_response(
-        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell),
+        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell,
+                                                          include_details=body.include_details,
+                                                          review_all_titles=body.review_all_titles),
     )
 
 
 class ElementRescrapeRequest(ElementBackfillRequest):
     file_path: str = Field(min_length=1)
+    verify_jable: StrictBool = False
 
 
 @router.post("/rescrape-elements")
@@ -4337,7 +4372,9 @@ async def rescrape_elements(request: Request, body: ElementRescrapeRequest):
 
     shell = cf_availability_here(request)
     return await _cancelable_sse_response(
-        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell, body.file_path),
+        request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell, body.file_path,
+                                                          include_details=body.include_details,
+                                                          verify_jable=body.verify_jable),
     )
 
 
@@ -4708,6 +4745,8 @@ def generate_source_rename_preview(
 
 
 class NameCheckRequest(BaseModel):
+    file_path: str = ""
+    rename_folder: StrictBool = False
     plan_id: str = ""
     selection: list[str] = Field(default_factory=list)
     title: Optional[str] = None
@@ -4723,6 +4762,25 @@ def name_check(action: str, body: NameCheckRequest):
     from core import mobile_name_check as names
     from core import mobile_name_online as online
     try:
+        if action in ("file-preview", "file-apply"):
+            config, db = load_config(), get_db_path()
+            owner = (db, names.gallery_scope(config))
+            if action == "file-preview":
+                if not db.exists() or not body.file_path or not body.title or body.confirmed:
+                    raise names.CheckError("selection")
+                request = (body.file_path, body.title, body.rename_folder)
+                _, signature, description = names.file_edit_plan(VideoRepository(db), config, *request)
+                plan_id = names.uuid.uuid4().hex
+                _remember_rename_plan(dict(plan_id=plan_id, owner=owner, file_edit=request, signature=signature))
+                return {"success": True, "plan_id": plan_id, **description}
+            if not body.confirmed or body.selection or body.file_path or body.title is not None:
+                raise names.CheckError("selection")
+            with _rename_plan_cache_lock:
+                cached = _rename_plan_cache.get(body.plan_id)
+            if (not cached or "file_edit" not in cached[1] or cached[1]["owner"] != owner
+                    or time.monotonic() - cached[0] > _RENAME_PLAN_TTL_SECONDS):
+                raise names.CheckError("plan_expired")
+            return _apply_name_check(cached[1], [])
         missing_only = action == "online-missing"
         start = action in ("online-start", "online-retry", "online-missing")
         poll = action in ("online-status", "online-cancel", "online-result")
@@ -4839,7 +4897,16 @@ def _apply_name_check(snapshot, selection):
         try:
             db = get_db_path()
             repo = VideoRepository(db)
-            plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
+            edit = snapshot.get("file_edit")
+            if edit:
+                config = load_config()
+                if snapshot["owner"] != (db, names.gallery_scope(config)):
+                    raise names.CheckError("changed")
+                plan, signature, _ = names.file_edit_plan(repo, config, *edit)
+                if signature != snapshot["signature"]:
+                    raise names.CheckError("changed")
+            else:
+                plan = names.checked_plan(snapshot, repo.get_all(), load_config(), selection)
             with _rename_plan_cache_lock:
                 if _rename_plan_cache.pop(snapshot["plan_id"], None) is None:
                     return {"success": False, "error": "plan_expired"}
@@ -4868,6 +4935,8 @@ def _apply_name_check(snapshot, selection):
                     except Exception as exc:
                         logger.warning("Thumbnail refresh failed: %s", type(exc).__name__)
             return {"success": True, "updated": len(plan["items"]),
+                    "paths": {v["db_old_uri"]: v["db_new_uri"] for g in plan["items"] for v in g["videos"]
+                              if v["db_old_uri"] != v["db_new_uri"]},
                     "log_saved": result.get("manifest_finalized", True)}
         finally:
             mark_generate_done(token)

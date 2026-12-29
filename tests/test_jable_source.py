@@ -142,3 +142,23 @@ def test_jable_is_registered_as_manual_cloudflare_source():
     assert scraper_class_for("jable") is JableScraper
     assert CF_SITE_ORIGINS["jable"] == JABLE_ORIGIN
     assert "jable.tv" in CF_SITE_NETLOCS["jable"]
+
+
+def test_passive_script_on_a_matching_detail_does_not_request_another_solve():
+    html = DETAIL_HTML.replace('</body>', '<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>')
+    assert parse_detail(html, 'SSIS-448', 'https://jable.tv/videos/ssis-448/')['tags'] == ['Tag A', 'Tag B']
+
+
+@pytest.mark.parametrize('html', [
+    '<title>请稍候…</title><form id="challenge-form"></form>',
+    '<title>Checking</title><script>window._cf_chl_opt = {};</script>',
+    '<title>Waiting</title><script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>',
+])
+def test_challenges_are_not_parsed_as_movie_pages(html):
+    with pytest.raises(CfChallengeRequired):
+        parse_detail(html, 'SSIS-448', 'https://jable.tv/videos/ssis-448/')
+
+
+def test_wrong_detail_does_not_contribute_tags():
+    html = DETAIL_HTML.replace('SSIS-448', 'ZZZ-999')
+    assert parse_detail(html, 'SSIS-448', 'https://jable.tv/videos/ssis-448/') is None

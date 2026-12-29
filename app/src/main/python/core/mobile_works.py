@@ -42,7 +42,7 @@ def work_identity(group):
     return _key(row.path, row.number or '')
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=8192)
 def _key(uri, identifier):
     directory, _, filename = uri.rpartition('/')
     number = normalize_number_impl(identifier)
@@ -126,6 +126,12 @@ def _segments(groups, facts):
         merged = VideoGroup(rows, [label for _,_,label in indexed])
         combined[min(positions)] = merged
     return [combined.get(i,group) for i,group in enumerate(groups) if i in combined or i not in used]
+
+
+def selection_id(work):
+    """Stable across changes of the preferred edition. Never a filename or path."""
+    return min((v.id for g in (work.lead, *work.others) for v in playable(g)
+                if getattr(v, 'id', None)), default=0)
 
 
 def playable(group):

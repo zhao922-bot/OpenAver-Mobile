@@ -161,6 +161,7 @@ class _CastEditorState extends ConsumerState<CastEditor> {
     final s = ref.watch(stringsProvider);
     final theme = Theme.of(context);
     final names = _field('names');
+    final before = (_card?['before'] as List? ?? const []).whereType<Map>().toList();
     final primary = _field('primary');
     final parts = (_card?['parts'] as int?) ?? 1;
     final hint = theme.textTheme.bodySmall?.copyWith(
@@ -204,6 +205,8 @@ class _CastEditorState extends ConsumerState<CastEditor> {
               ),
               const SizedBox(height: 6),
               Text(s.editCastHint, style: hint),
+              if (_card?['source']=='unknown' && names.isNotEmpty)
+                Text(s.castUnknownHint,style:hint),
               if (parts > 1)
                 Text(s.castParts(parts), style: theme.textTheme.labelLarge),
               const SizedBox(height: 16),
@@ -220,6 +223,15 @@ class _CastEditorState extends ConsumerState<CastEditor> {
                   border: const OutlineInputBorder(),
                 ),
               ),
+              if (before.isNotEmpty) ...[
+                const SizedBox(height:12),
+                Text(s.castBefore,style:theme.textTheme.titleSmall),
+                for (final (i,credit) in before.indexed) ...[
+                  Text([if(before.length>1)'#${i+1}',s.castOrigin(credit['source']?.toString()??'')].join(' · '),style:hint),
+                  Text((credit['names'] as List?)?.isNotEmpty==true?(credit['names'] as List).join(' · '):'—'),
+                  if (credit['source']=='unknown') Text(s.castUnknownHint,style:hint),
+                ],
+              ],
               if (_card?['custom'] == true)
                 Align(
                   alignment: Alignment.centerLeft,

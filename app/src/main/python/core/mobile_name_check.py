@@ -133,7 +133,7 @@ def remote_title(metadata, number):
     return ''
 
 
-def _nfo(path, entries, single):
+def _nfo(path, entries, single, *, fields=None):
     matches = [
         p for p in entries if p.suffix.lower() == '.nfo' and p.stem.casefold() == path.stem.casefold()
     ]
@@ -166,6 +166,9 @@ def _nfo(path, entries, single):
         and not number.strip()
     ):
         return '', '', '', ''
+    if fields is not None:
+        fields['tags'] = any((item.text or '').strip() for key in ('tag', 'genre')
+                             for item in node.findall(key))
     return (
         number,
         node.findtext('originaltitle') or '',
@@ -746,3 +749,131 @@ def checked_plan(snapshot, videos, config, selection):
     if not validate_combined_rename_plan(plan):
         raise CheckError('changed')
     return plan
+
+
+def file_edit_plan(repo, config, file_path, name, rename_folder=False):
+    """Build a names-only plan for one local edition. Never trust client paths as targets."""
+    from core.mobile_download import MAX_DOWNLOAD_STEM_BYTES, safe_stem, DownloadError
+    from core.multipart_group import logical_video_groups
+    from core.nfo_locator import locate_nfo_for_video
+
+    row = repo.get_by_path(file_path)
+    roots, readonly = gallery_scope(config)
+    if not row or not roots:
+        raise CheckError('location')
+    original = Path(uri_to_fs_path(file_path))
+    folder = original.parent
+    if not _in_scope(original, roots):
+        raise CheckError('location')
+    if any(original.is_relative_to(r) for r in readonly) or row.output_dir:
+        raise CheckError('readonly')
+    if rename_folder and any(r.is_relative_to(folder) for r in roots):
+        raise CheckError('location')
+    if not name or len(name.encode('utf8')) > MAX_DOWNLOAD_STEM_BYTES:
+        raise CheckError('length')
+    try:
+        if name != safe_stem(name):
+            raise CheckError('invalid')
+    except DownloadError as exc:
+        raise CheckError('invalid') from exc
+    number = normalize_number_impl(row.number) if row.number else _number(original.stem)
+    requested = _number(name)
+    if number and requested and number != requested:
+        raise CheckError('number')
+    mappings = (config.get('gallery') or {}).get('path_mappings') or {}
+    extensions = SAFE_PROXY_EXTENSIONS | set(get_video_extensions(config))
+    children = list(folder.iterdir())
+    physical = {p for p in children if p.suffix.lower() in extensions and p.is_file()}
+    if original not in physical:
+        raise CheckError('location')
+    # Include the full physical multipart group, but never a different edition.
+    from core.path_utils import to_file_uri
+    peers = repo.get_by_paths([to_file_uri(str(p), mappings) for p in physical])
+    group = next((g for g in logical_video_groups(list(peers.values()), mappings)
+                  if any(member.path == row.path for member in g.members)), None)
+    if not group:
+        raise CheckError('location')
+    rows = sorted(group.members, key=lambda v: v.path)
+    paths = [Path(uri_to_fs_path(v.path)) for v in rows]
+    if any(not _in_scope(p, roots) or p.parent != folder for p in paths):
+        raise CheckError('location')
+    if any(v.output_dir for v in rows):
+        raise CheckError('readonly')
+    if rename_folder and physical != set(paths):
+        raise CheckError('shared')
+    for p in children:
+        if p.is_symlink() and (rename_folder or any(p.name.startswith(q.stem) for q in paths)):
+            raise CheckError('shared')
+        if rename_folder and p.is_dir() and p.name.lower() not in (
+                'extrafanart', 'extrathumbs', '.actors', 'actors'):
+            raise CheckError('shared')
+        if rename_folder and p.suffix.lower() in ('.part', '.crdownload', '.aria2', '.download'):
+            raise CheckError('busy')
+    if rename_folder:
+        # Do not move stale, indexed neighbors with a directory implicitly.
+        if any(v.path not in peers and Path(uri_to_fs_path(v.path)).is_relative_to(folder)
+               for v in repo.get_all()):
+            raise CheckError('shared')
+    if any(p.stem.casefold() in {q.stem.casefold() for q in paths} for p in physical.difference(paths)):
+        raise CheckError('shared')
+    # The editor can be prefilled from a part name. Do not append its CD1 to every part.
+    selected_token, _ = _part(original.stem)
+    incoming, tail = _part(name)
+    if selected_token and incoming:
+        if selected_token != incoming:
+            raise CheckError('shared')
+        if len(rows) > 1:
+            name = name[:-len(tail)].rstrip()
+    if not name:
+        raise CheckError('invalid')
+    suffixes, folder_tail = _suffixes(paths, folder if rename_folder else None, name)
+    stems = {v.path: name + suffix for v, suffix in zip(rows, suffixes)}
+    if any(len(s.encode('utf8')) > MAX_DOWNLOAD_STEM_BYTES for s in stems.values()):
+        raise CheckError('length')
+    folder_names = {v.path: name + folder_tail for v in rows} if rename_folder else {}
+    plan = build_combined_rename_plan(
+        rows, source_id='manual_file', source_roots=[str(folder.parent if rename_folder else folder)],
+        stem_overrides=stems, folder_names=folder_names, config=config, path_mappings=mappings,
+    )
+    if len(plan['items']) != 1:
+        raise CheckError('shared')
+    item = plan['items'][0]
+    if item['status'] == 'unchanged':
+        raise CheckError('unchanged')
+    if item['status'] != 'ready' or item.get('move_files') or not validate_combined_rename_plan(plan):
+        raise CheckError('collision')
+    if item['folder_action'] == 'rename' and os.path.lexists(item['new_folder_path']):
+        raise CheckError('collision')
+    files, stamps, companions = [], [], []
+    def stamp(p):
+        st = p.stat()
+        return [str(p), st.st_size, st.st_mtime_ns, st.st_ino]
+    for part in item['videos']:
+        old, new = Path(part['old_video_path']), Path(part['new_video_path'])
+        v = peers[part['db_old_uri']]
+        if old not in paths or new.stem != stems[v.path] or old.suffix != new.suffix:
+            raise CheckError('length')
+        if part.get('title_update') or part.get('nfo_create') or (new != old and os.path.lexists(new)):
+            raise CheckError('collision')
+        located, problem = locate_nfo_for_video(v, config, mappings, repo=repo)
+        if problem and problem != 'no_nfo':
+            raise CheckError('shared')
+        if not located and not v.original_title and v.title == old.stem:
+            part['filename_title'] = new.stem
+        if not v.number and requested:
+            part['filename_number'] = requested
+        stamps.append([v.id, v.title, v.original_title, v.number, stamp(old)])
+        files.append(dict(old=old.name, new=new.name))
+        for op in part['operations']:
+            before = Path(op['old_path'])
+            if before.is_symlink() or os.path.lexists(op['new_path']):
+                raise CheckError('collision')
+            if op['kind'] != 'video':
+                stamps.append(stamp(before))
+                companions.append(dict(old=before.name, new=Path(op['new_path']).name))
+    if rename_folder:
+        stamps.append(sorted(p.name for p in children))
+    signature = _digest([plan['plan_id'], stamps, mappings])
+    summary = dict(old_folder=folder.name, new_folder=item['new_name'], files=files,
+                   companions=len(companions), sidecars=companions)
+    return plan, signature, summary

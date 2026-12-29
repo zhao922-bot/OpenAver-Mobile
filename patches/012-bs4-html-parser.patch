@@ -25,15 +25,16 @@
  from core.logger import get_logger
  from core.name_match import split_paren_name
  
-@@ -40,6 +42,42 @@
+@@ -40,6 +42,43 @@
  _MAX_LIMIT = 100     # 單頁上限
  _MAX_FACTS = 100     # fetch_facts 單次 alias 批次的 id 上限（呼叫端視窗上限即 _MAX_LIMIT）
  _BLOCKED_STATUS = frozenset({403, 429, 503})
 +_MAX_DETAILS = 50
-+_BATCH_CORE_FIELDS = (
-+    'id title makerContentId description packageImage { largeUrl } makerReleasedAt duration '
-+    'actresses { name } directors { id name } series { id name } label { id name } maker { name }'
++_BATCH_CREDIT_FIELDS = (
++    'makerReleasedAt duration actresses { name } directors { id name } '
++    'series { id name } label { id name } maker { name }'
 +)
++_BATCH_CORE_FIELDS = 'id title makerContentId description packageImage { largeUrl } ' + _BATCH_CREDIT_FIELDS
 +_BATCH_OPTIONAL = {
 +    'genres': 'genres', 'sampleImages': 'samples', 'imageUrl': 'samples',
 +    'reviewSummary': 'review', 'average': 'review',
@@ -68,7 +69,7 @@
  
  
  class Named(NamedTuple):
-@@ -254,8 +292,8 @@
+@@ -254,8 +293,8 @@
              # 判定 3：正常回應 → schema 支援（即使此片 tags 為空）
              _genres_supported = True
              genres = item.get('genres') or []
@@ -79,7 +80,7 @@
              return tags, label
  
          except Exception:
-@@ -390,27 +428,34 @@
+@@ -390,27 +429,34 @@
              if resp.status_code != 200:
                  return []
  
@@ -125,7 +126,7 @@
  
          except Exception:
              return []
-@@ -557,6 +602,18 @@
+@@ -557,6 +603,18 @@
              return f"{alpha}-{stripped}"
          return content_id
  
@@ -144,7 +145,7 @@
      def _search_content_id(self, number: str) -> Optional[str]:
          """
          用搜索 API 查找正確的 content_id（MDCX 方法）
-@@ -590,21 +647,7 @@
+@@ -590,21 +648,7 @@
              if not contents:
                  return None
  
@@ -167,7 +168,7 @@
  
          except (SourceBlocked, SourceUnreachable):
              raise
-@@ -615,6 +658,71 @@
+@@ -615,6 +659,71 @@
          except Exception:
              return None
  
@@ -239,7 +240,7 @@
      def _fetch_by_id(self, content_id: str) -> Optional[Video]:
          """用 content_id 取得影片詳細資訊"""
          if not content_id:
-@@ -642,15 +750,6 @@
+@@ -642,15 +751,6 @@
  
              item = data['data']['ppvContent']
  
@@ -255,7 +256,7 @@
              # T5a: GraphQL probe → T5b: HTML fallback
              tags, label = self._probe_genres(content_id)
              if not tags:
-@@ -659,47 +758,9 @@
+@@ -659,47 +759,9 @@
              sample_images = self._probe_sample_images(content_id)
  
              rating = self._probe_review(content_id)
@@ -305,7 +306,7 @@
  
          except (SourceBlocked, SourceUnreachable):
              raise
-@@ -736,6 +797,12 @@
+@@ -736,6 +798,12 @@
          # 不支援 FC2
          if 'FC2' in number_upper:
              return None
@@ -318,7 +319,7 @@
  
          # 1. 用前綴映射轉換（快）
          converted_cid = self._convert_with_hints(number)
-@@ -790,16 +857,121 @@
+@@ -790,16 +858,121 @@
          # 4. 完全失敗
          return None
  
@@ -447,7 +448,7 @@
          if resp.status_code != 200:
              raise _http_error(resp.status_code)
          try:
-@@ -808,9 +980,13 @@
+@@ -808,9 +981,13 @@
              raise SourceUnreachable("DMM: non-JSON response") from e
          if not isinstance(body, dict):
              raise SourceUnreachable("DMM: unexpected response body")
@@ -462,7 +463,7 @@
  
      def list_contents(self, query_word: Optional[str] = None, filter: Optional[dict] = None, *,
                        limit: int, offset: int) -> ListResult:
-@@ -872,15 +1048,102 @@
+@@ -872,15 +1049,104 @@
              item = data.get(f"a{i}")
              if not isinstance(item, dict):
                  continue
@@ -490,6 +491,8 @@
 +                    fields += ' packageImage { largeUrl }'
 +                if 'plot' in wanted:
 +                    fields += ' description'
++                if 'details' in wanted:
++                    fields += ' ' + _BATCH_CREDIT_FIELDS
 +            if 'genres' not in drop and (wanted is None or 'tags' in wanted):
 +                fields += ' genres { name }'
 +            if 'samples' not in drop and (wanted is None or 'samples' in wanted):
@@ -573,7 +576,7 @@
  
      def search_by_keyword(self, keyword: str, limit: int = 20, offset: int = 0) -> list[Video]:
          """關鍵字搜尋（女優名、片商名等日文關鍵字）"""
-@@ -911,35 +1174,34 @@
+@@ -911,35 +1177,34 @@
              if not contents:
                  return []
  

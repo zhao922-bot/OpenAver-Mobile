@@ -283,11 +283,13 @@ def test_cast_source_follows_the_actual_winner_and_survives_manual_restore(libra
     monkeypatch.setattr(SimilarRankerCache, "invalidate", inv)
     mobile_cast.cast(db, [uri], mobile_cast.CastEdit(path=uri, names=["Mine"], revision=get()["revision"]))
     assert get()["source"] == "manual"
+    assert get()["before"] == [{"source": "search:JavBus", "names": ["Search credit"]}]
     inv.assert_called_once()
     path.with_suffix(".nfo").write_text("<movie><actor><name>Later</name></actor></movie>")
     repo.upsert(Video.from_video_info(gallery_scanner.VideoScanner().scan_file(str(path))))
     mobile_cast.cast(db, [uri], mobile_cast.CastEdit(path=uri, restore=True, revision=get()["revision"]))
     assert get()["source"] == "search:JavBus" and get()["names"] == ["Search credit"]
+    assert get()["before"] == []
     repo.upsert(Video.from_video_info(gallery_scanner.VideoScanner().scan_file(str(path))))
     assert get()["source"] == "nfo" and get()["names"] == ["Later"]
     other = folder / "QA-703.mp4"

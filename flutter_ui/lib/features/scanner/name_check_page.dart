@@ -9,8 +9,10 @@ import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/ui_choices.dart';
 import '../../core/name_check_strings.dart';
+import '../../core/native_bridge.dart';
 import '../../core/performance_metrics.dart';
 import '../downloads/downloads.dart';
+import 'title_review.dart';
 
 part 'name_nfo_sheet.dart';
 
@@ -726,6 +728,11 @@ class _NameCheckPageState extends ConsumerState<NameCheckPage> {
         return;
       }
       if (action == 'apply') {
+        await NativeBridge.instance.movePlaybackPositions(res['paths']);
+        if (!mounted) return;
+        if (res['paths'] is Map) {
+          ref.read(batchTitleReviewsProvider.notifier).discardPaths((res['paths'] as Map).keys.whereType<String>());
+        }
         ref.read(libraryRevisionProvider.notifier).bump();
         await ref.read(downloadsProvider.notifier).send('list');
         if (!mounted) return;

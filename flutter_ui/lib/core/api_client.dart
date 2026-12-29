@@ -89,6 +89,8 @@ class ApiClient {
     final resp = await dio.post<dynamic>(
       path,
       data: data,
+      // Dio infers JSON for maps, but not for bare arrays of library IDs.
+      options: data is List<int> ? Options(contentType: Headers.jsonContentType) : null,
       queryParameters: queryParameters,
       cancelToken: cancelToken,
     );

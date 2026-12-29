@@ -102,7 +102,7 @@ public final class CfMobileAgent {
             Object value;
             switch (kind) {
                 case "is_ready":
-                    value = transport.isReady(site);
+                    value = transport.readyForJob(site);
                     break;
                 case "begin_solve":
                     transport.beginSolve(args.optString("origin_url", ""), site);

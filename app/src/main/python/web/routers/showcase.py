@@ -366,12 +366,15 @@ def _mobile_card(work, facts, mappings, thumbs, locale, hidden=(), aliases=None)
 class MediaPulse(BaseModel):
     active: bool = True
     retry: bool = False
+    refresh_tracks: bool = False
 
 
 @router.post("/media-status")
 def media_status(body: MediaPulse):
     """No paths from the caller. Only the gallery view registers files."""
     index = mobile_media.library_index(get_db_path())
+    if body.refresh_tracks and body.active:
+        return index.pulse(active=True, retry=body.retry, refresh_tracks=True)
     return index.pulse(active=body.active, retry=body.retry)
 
 
@@ -436,6 +439,22 @@ def _load_showcase_groups(
         with _showcase_groups_cache_lock:
             _showcase_groups_cache = (cache_key, tuple(groups))
     return groups
+
+
+@router.post("/videos")
+def selected_videos(request: Request, ids: list[int],
+                    page: int = Query(1, ge=1), per_page: int = Query(45, ge=1, le=500),
+                    sort: str = 'date', order: str = 'desc', q: Optional[str] = None,
+                    actress: Optional[str] = None, tag: Optional[str] = None,
+                    favorites_only: bool = False, favorite_tier: str = '', favorite_op: str = 'eq',
+                    random_seed: Optional[int] = None, quality: str = '', anchor_path: str = ''):
+    """An ephemeral analysis selection only narrows normal in-library results."""
+    request.state.insights_ids = set(ids)
+    return get_videos(request, page=page, per_page=per_page, sort=sort, order=order,
+                      paged=True, mobile_view=True, q=q, actress=actress, tag=tag,
+                      favorites_only=favorites_only, favorite_tier=favorite_tier,
+                      favorite_op=favorite_op, random_seed=random_seed, quality=quality,
+                      anchor_path=anchor_path)
 
 
 @router.get("/videos")
@@ -582,6 +601,9 @@ def get_videos(
                 accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
                 if keyword or browse_tag else None,
             )
+            ids = getattr(getattr(request, 'state', None), 'insights_ids', None)
+            if ids is not None:
+                groups = [work for work in groups if mobile_works.selection_id(work) in ids]
             if favorites_only or favorite_tier:
                 # Seeded shuffle depends on input length. Shuffle the same works
                 # as All, then collect each tier in that relative order.

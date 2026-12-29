@@ -233,6 +233,17 @@ class NativeBridge {
     }
   }
 
+  Future<bool> movePlaybackPositions(Object? paths) async {
+    if (paths is! Map || paths.isEmpty) return true;
+    try {
+      return await _channel.invokeMethod<bool>(
+        'movePlaybackPositions', Map<String, String>.from(paths),
+      ) ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<LatestPlayback?> readLatestPlayback() async {
     try {
       final raw = await _channel.invokeMapMethod<Object?, Object?>('readLatestPlayback');

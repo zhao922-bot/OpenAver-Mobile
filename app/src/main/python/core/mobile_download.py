@@ -71,13 +71,19 @@ class _SingleOnly(Exception):
     """A server advertised ranges but did not honor them safely."""
 
 
+# Reserve the longest supported legacy sidecar suffix (".nfo (32).xml").
+# The UI offers a separate editable disk name, keeping the title intact.
+MAX_DOWNLOAD_STEM_BYTES = 255 - len('.nfo (32).xml')
+
+
 def safe_stem(raw: str) -> str:
     name = unicodedata.normalize("NFC", str(raw)).strip()
     if Path(name).suffix.lower() in (*SAFE_PROXY_EXTENSIONS, '.m3u8'):
         name = name[:-len(Path(name).suffix)]
     name = ''.join(' ' if unicodedata.category(c) in ('Cc', 'Cf', 'Cs') else c for c in name)
     name = re.sub(r'[\s<>:"/\\|?*]+', ' ', name).strip(' .')
-    name = name.encode('utf-8')[:180].decode('utf-8', 'ignore').strip(' .')
+    if len(name.encode('utf-8')) > MAX_DOWNLOAD_STEM_BYTES:
+        raise DownloadError('name_length')
     if not name or re.match(r'^(?:nomedia|con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)', name, re.I):
         raise DownloadError('name')
     return name
@@ -245,8 +251,10 @@ def _download_meta(raw) -> dict:
     """Keep only the fields approved for this download, including on resume."""
     if not isinstance(raw, dict):
         return {}
-    meta = {k: raw[k].strip()[:500] for k in ('number', 'title', 'maker', 'actor',
+    meta = {k: raw[k].strip()[:500] for k in ('number', 'maker', 'actor',
             'date', 'director', 'series', 'label') if isinstance(raw.get(k), str)}
+    if isinstance(raw.get('title'), str):
+        meta['title'] = raw['title'].strip()
     from core.cast_source import site_id
     if meta.get('actor') and (source := site_id(raw.get('actor_source'))):
         meta['actor_source'] = source
@@ -279,6 +287,10 @@ def _index(path: Path, meta: dict):
         row.num = meta['number']
     if meta.get('title') and row.title == path.stem:
         row.title = meta['title']
+        if not row.num:
+            # The separate disk name may be shorter than the entered title.
+            from core.scrapers.utils import extract_number
+            row.num = extract_number(row.title) or ''
     for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
         if meta.get(field) and not getattr(row, field):
             setattr(row, field, meta[field])

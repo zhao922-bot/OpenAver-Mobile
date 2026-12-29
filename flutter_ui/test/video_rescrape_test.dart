@@ -12,6 +12,7 @@ import 'package:flutter_ui/core/api_client.dart';
 import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/core/l10n.dart';
 import 'package:flutter_ui/core/models/video_item.dart';
+import 'package:flutter_ui/features/scanner/title_review.dart';
 import 'package:flutter_ui/features/showcase/video_detail_sheet.dart';
 
 const _path = 'content://library/document/Movies%2FABC%20%2302.mp4';
@@ -51,6 +52,7 @@ class _DetailServer implements HttpClientAdapter {
   Map<String, dynamic> get fresh => {
     ...video,
     'tags': ['Replacement tag'],
+    'actresses': ['New cast'],
   };
   bool wroteMetadata = false;
 
@@ -75,7 +77,12 @@ class _DetailServer implements HttpClientAdapter {
         },
       );
     }
+    if (options.path == '$_plot/refetch') wroteMetadata = true;
     final result = switch (options.path) {
+      '$_plot/refetch' => {
+        'success': true, 'plot': 'Replacement plot', 'source_label': 'Auto',
+        'details_filled': ['actresses'],
+      },
       _catalog => {
         'success': true,
         'sources': {
@@ -97,6 +104,18 @@ class _DetailServer implements HttpClientAdapter {
         'success': true,
         'plot': wroteMetadata ? 'Replacement plot' : 'Existing plot',
       },
+      '/api/gallery/name-check/file-preview' => {
+        'success':true, 'plan_id':'previewed', 'old_folder':'collection','new_folder':'collection',
+        'files': [{'old':'old.mp4','new':'changed.mp4'}], 'sidecars':[{'old':'old.srt','new':'changed.srt'}],
+      },
+      '/api/gallery/name-check/file-apply' => {
+        'success':true,'paths':{_path:'/Movies/changed.mp4'},
+      },
+      '/api/showcase/video/title' => {
+        'success': true, 'title': (options.data as Map)['title'],
+        'original_title': (options.data as Map)['original_title'] ?? 'OLD FALLBACK',
+      },
+      '/api/gallery/title-review' => {'success': true},
       _lookup => {'success': true, 'video': wroteMetadata ? fresh : video},
       '/api/similar-covers/by-number/ABC' => {'results': []},
       _ => throw StateError(
@@ -205,6 +224,161 @@ Future<void> _submit(WidgetTester tester, {bool doubleTap = false}) async {
 }
 
 void main() {
+  testWidgets('rename previews sidecars and applies only the reviewed path', (tester) async {
+    const channel = MethodChannel('dev.openaver.mobile/bridge');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final moves = <Object>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'videoDownloads') return jsonEncode({'items':[]});
+      if (call.method == 'movePlaybackPositions') {
+        moves.add(call.arguments);
+        return true;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final server = await _detail(tester);
+    Future<void> tap(String key) async {
+      final button = find.byKey(Key(key));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+    await tap('edit-video-filename');
+    final editor = find.byKey(const Key('filename-input'));
+    await tester.enterText(editor, 'changed');
+    await tap('preview-file-rename');
+    expect(server.writes.single.data['file_path'], _path);
+    expect(find.textContaining('changed.srt'), findsOneWidget);
+    await tester.enterText(editor, 'changed again');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('apply-file-rename')),findsNothing);
+    await tester.enterText(editor,'changed');
+    await tap('preview-file-rename');
+    await tap('apply-file-rename');
+    expect(server.writes.last.data, {'plan_id':'previewed','confirmed':true});
+    expect(moves.single,{_path:'/Movies/changed.mp4'});
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final original in ['[ABC-123]Current video', 'ABC-123 Current video', '  Current   video ', 'ABC-123']) {
+    testWidgets('redundant original hidden but remains editable ($original)', (tester) async {
+      final server = await _detail(tester, video: {
+        ..._video, 'number': 'ABC-123', 'original_title': original,
+      });
+      expect(find.textContaining('Original title · '), findsNothing);
+      final edit = find.byKey(const Key('edit-video-title'));
+      await tester.ensureVisible(edit);
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+      final second = tester.widget<TextField>(find.byKey(const Key('video-original-title')));
+      expect(second.controller!.text, original);
+      expect(server.writes, isEmpty);
+    });
+  }
+
+  testWidgets('a different original is visible even without an in-app translation', (tester) async {
+    await _detail(tester, video: {..._video, 'original_title': 'Original movie title'});
+    expect(find.text('Original title · Original movie title'), findsOneWidget);
+  });
+
+  testWidgets('a title edit retires only this edition from batch suggestions', (tester) async {
+    await _detail(tester);
+    final container = ProviderScope.containerOf(tester.element(find.byType(VideoDetailPage)));
+    final pending = container.read(batchTitleReviewsProvider.notifier);
+    pending.replace(TitleCandidate.read([
+      {'key': 'mine', 'number': 'ABC', 'file_path': _path, 'suggested_title': 'My film'},
+      {'key': 'other', 'number': 'ABC', 'file_path': _neighbor, 'suggested_title': 'Other version'},
+    ]));
+    final edit = find.byKey(const Key('edit-video-title'));
+    await tester.ensureVisible(edit);
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('video-main-title')), 'Correct title');
+    final save = find.byKey(const Key('save-video-titles'));
+    await tester.ensureVisible(save);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(container.read(batchTitleReviewsProvider).single.key, 'other');
+  });
+
+  for (final original in ['', 'Old truncated original']) {
+    testWidgets('manual title edit can replace or clear original "$original"', (tester) async {
+      final server = await _detail(tester, video: {..._video,'original_title':original});
+      final edit = find.byKey(const Key('edit-video-title'));
+      await tester.ensureVisible(edit);
+      await tester.tap(edit);
+      await tester.pumpAndSettle();
+      final main = find.byKey(const Key('video-main-title'));
+      final secondary = find.byKey(const Key('video-original-title'));
+      expect(tester.widget<TextField>(secondary).controller!.text, original);
+      await tester.enterText(main, 'Title with full ending');
+      final desired = original.isEmpty ? 'Japanese original' : '';
+      await tester.enterText(secondary, desired);
+      final save = find.byKey(const Key('save-video-titles'));
+      await tester.ensureVisible(save);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(server.writes.single.data, {
+        'file_path': _path, 'title':'Title with full ending', 'original_title': desired,
+      });
+      expect(server.updated.last.originalTitle, desired);
+      expect(find.text('Old truncated original'), findsNothing);
+    });
+  }
+
+  testWidgets('detail shows suggestions without saving and submits only the checked original', (tester) async {
+    final server = await _detail(tester);
+    await _open(tester);
+    await _select(tester, 'plot', 'DMM');
+    await _submit(tester);
+    server.event({
+      'type': 'done',
+      'summary': {
+        'failed': 0, 'success': 1, 'fields_filled': {'plot': 1},
+        'title_candidates': [
+          {'key': 'proof', 'number': 'ABC', 'title': 'Current video', 'original': 'Short',
+           'suggested_title': 'Complete display', 'suggested_original': 'Short version, extended', 'suspect': true},
+        ],
+      },
+    });
+    await server.stream.close();
+    await tester.pumpAndSettle();
+    final review = find.byKey(const Key('review-titles'));
+    await tester.ensureVisible(review);
+    await tester.tap(review);
+    await tester.pumpAndSettle();
+    final save = find.byKey(const Key('save-title-review'));
+    expect(tester.widget<FilledButton>(save).onPressed, isNull);
+    expect(find.textContaining('Complete display'), findsOneWidget);
+    final original = find.byKey(const ValueKey('original-proof'));
+    await tester.ensureVisible(original);
+    await tester.tap(original);
+    await tester.pumpAndSettle();
+    expect(server.writes, hasLength(1));
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(server.writes.last.path, '/api/gallery/title-review');
+    expect(server.writes.last.data, {
+      'confirmed': true, 'key': 'proof', 'title': false, 'original': true,
+    });
+    expect(review, findsNothing);
+    expect(server.updated, hasLength(2));
+  });
+
+  testWidgets('quick plot refetch asks for missing credits and refreshes the open movie', (tester) async {
+    final server = await _detail(tester);
+    final button = find.text('Refetch');
+    await tester.ensureVisible(button.first);
+    await tester.tap(button.first);
+    await tester.pumpAndSettle();
+    expect(server.writes.single.data, {
+      'file_path': _path, 'source': 'auto', 'include_details': true,
+    });
+    expect(server.calls(_lookup), hasLength(1));
+    expect(server.updated.single.actresses, ['New cast']);
+  });
+
   testWidgets(
     'detail tools use aligned equal columns on a phone and wrap on narrow layouts',
     (tester) async {
@@ -272,6 +446,7 @@ void main() {
     await _submit(tester);
     expect(server.writes.single.data, {
       'file_path': _path,
+      'include_details': true,
       'sources': {'plot': 'dmm'},
     });
     server.finish(success: 1, failed: 0, filled: {'plot': 1});
@@ -294,6 +469,7 @@ void main() {
         expect(request.method, 'POST');
         expect(request.data, {
           'file_path': _path,
+          'include_details': true,
           'sources': {
             'plot': 'dmm',
             'tags': 'jable',

@@ -36,7 +36,10 @@ def _snapshot(conn, paths, mapping):
     shown = display(names, mapping)
     origins = {'manual' if row[4] is not None else stored_source(row[5]) for row in rows}
     origin = next(iter(origins)) if len(origins) == 1 else 'mixed'
-    return dict(success=True, names=names, display=shown, source=origin,
+    # Preserve the actual per-part evidence, including empty original credits.
+    before = [dict(source=stored_source(row[5]), names=json.loads(row[4] or '[]'))
+              for row in rows if row[4] is not None]
+    return dict(success=True, names=names, display=shown, source=origin, before=before,
                 primary=[mapping.get(n, n) for n in names],
                 custom=any(r[4] is not None for r in rows), parts=len(rows),
                 revision=cards._revision([rows, shown]))
