@@ -22,12 +22,8 @@ Thread-safety: `generate()` (async handler / event loop) registers and clears;
 `threading.Lock` serialises across both. Tokens are the per-request `cancel_event`
 objects (unique by identity), so add/discard are idempotent and never collide.
 
-⚠️ Known residual (documented, owner-accepted): the token is cleared in the
-disconnect watcher's `finally`, which fires the instant a client disconnect is
-detected — the producer thread may process *one more file* before it observes
-`should_abort` at the next per-file checkpoint. So a switch fired in that sub-second
-window right after a disconnect could still race a single re-insert. This is far
-smaller than the original unbounded race and is not perfect serialisation by design.
+For mobile scans the producer owns the lock until its generator closes. Disconnect
+signals cancellation, but cannot safely release the lock on behalf of a worker.
 """
 import threading
 
@@ -144,10 +140,15 @@ def end_config_save(token) -> None:
 
 
 def mark_generate_done(token) -> None:
-    """Clear a generate token (idempotent; call from the watcher `finally` so it
-    runs on BOTH normal-completion and client-disconnect paths)."""
+    """Release only the specified token after its worker has stopped."""
     with _lock:
         _active_tokens.discard(token)
+
+
+def active_generate_token():
+    """Observe a sole owner without transferring ownership or weakening exclusion."""
+    with _lock:
+        return next(iter(_active_tokens)) if len(_active_tokens) == 1 else None
 
 
 def is_generate_in_progress() -> bool:

@@ -259,6 +259,7 @@ def fast_scan_directory(
     recursive: bool = True,
     *,
     observed_sizes: Optional[dict[str, int]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> List[dict]:
     """快速掃描目錄，一次取得所有檔案資訊
 
@@ -277,6 +278,8 @@ def fast_scan_directory(
         recursive: 是否遞迴掃描子目錄。
         observed_sizes: Optional FS path to size map for files with enabled extensions,
             including those below the minimum size.
+        should_abort: Stop walking on cancellation. The caller must discard
+            all partial observations before synchronization or deletion.
     """
     logger.debug(f"[FastScan] 掃描目錄: {directory}")
     results = []
@@ -325,6 +328,8 @@ def fast_scan_directory(
                 dir_nfos = {}
 
                 for entry in entries:
+                    if should_abort and should_abort():
+                        return
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             if is_nas_system_dir_name(entry.name):
@@ -367,6 +372,8 @@ def fast_scan_directory(
 
                 # 將 NFO mtime 加入對應的影片資訊
                 for f in dir_files:
+                    if should_abort and should_abort():
+                        return
                     stem = f['stem']
                     candidates = dir_nfos.get(stem.casefold(), ())
                     # Match find_sidecar_nfos without enumerating the directory per video.

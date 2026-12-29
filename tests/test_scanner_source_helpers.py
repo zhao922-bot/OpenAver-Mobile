@@ -166,3 +166,82 @@ def test_submit_focal_candidates_respects_abort(monkeypatch):
     )
 
     assert len(calls) == 1
+
+
+def test_restart_scan_waits_for_worker_exit_and_never_steals_the_lock():
+    import asyncio
+    from core import generate_state as state
+
+    async def run():
+        request = SimpleNamespace(is_disconnected=disconnected)
+        first = await scanner_module.generate(request)
+        first.cancel_event.set()
+        queued = asyncio.create_task(scanner_module.generate(request))
+        try:
+            await asyncio.sleep(0.03)
+            assert not queued.done()
+            assert state.try_begin_switch() == 'generate_in_progress'
+        finally:
+            await first.background()
+        second = await asyncio.wait_for(queued, timeout=2)
+        try:
+            assert second.cancel_event is not first.cancel_event
+            assert state.is_generate_in_progress()
+        finally:
+            await second.background()
+        assert not state.is_generate_in_progress()
+
+    async def disconnected():
+        return False
+    asyncio.run(run())
+
+
+def test_cancelled_directory_walk_never_treats_partial_results_as_deleted(tmp_path, monkeypatch):
+    import pytest
+    import threading
+    stop = threading.Event()
+    for i in range(10):
+        (tmp_path / f'test-{i}.mp4').write_bytes(b'test')
+    def should_abort():
+        should_abort.calls += 1
+        if should_abort.calls == 4:
+            stop.set()
+        return stop.is_set()
+    should_abort.calls = 0
+    repo = _FakeRepo()
+    monkeypatch.setattr(scanner_module, 'get_video_extensions', lambda config: {'.mp4'})
+    monkeypatch.setattr(scanner_module, 'sync_scan_sizes', lambda *a, **k: pytest.fail('published partial walk'))
+    _, stats = _drain_generator(scanner_module._scan_regular_source(
+        directory=str(tmp_path), normalized_dir=str(tmp_path), scanner=SimpleNamespace(),
+        repo=repo, config={}, min_size_mb=0, path_mappings={}, should_abort=should_abort))
+    assert stop.is_set() and should_abort.calls < 10
+    assert not repo.deleted_paths and not stats['deleted']
+
+
+def test_scan_restart_respects_disconnect_and_other_writers():
+    import asyncio
+    import threading
+    from core import generate_state as state
+
+    async def run():
+        other = threading.Event()
+        other.set()
+        assert state.try_mark_generate_active(other)
+        try:
+            assert not await scanner_module._reserve_scan(None, scanner_module._ScanCancel())
+            assert state.active_generate_token() is other
+        finally:
+            state.mark_generate_done(other)
+
+        first = scanner_module._ScanCancel()
+        assert state.try_mark_generate_active(first)
+        first.set()
+        try:
+            async def disconnected():
+                return True
+            req = SimpleNamespace(is_disconnected=disconnected)
+            assert not await scanner_module._reserve_scan(req, scanner_module._ScanCancel())
+            assert state.active_generate_token() is first
+        finally:
+            state.mark_generate_done(first)
+    asyncio.run(run())

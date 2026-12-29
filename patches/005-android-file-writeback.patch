@@ -12557,27 +12557,36 @@
  
  
  def fast_scan_directory(
-@@ -122,6 +256,9 @@
+@@ -122,6 +256,10 @@
      extensions: set,
      min_size_bytes: int = 0,
      on_skip: Optional[Callable[[str, Exception], None]] = None,
 +    recursive: bool = True,
 +    *,
 +    observed_sizes: Optional[dict[str, int]] = None,
++    should_abort: Optional[Callable[[], bool]] = None,
  ) -> List[dict]:
      """快速掃描目錄，一次取得所有檔案資訊
  
-@@ -137,6 +274,9 @@
+@@ -137,6 +275,11 @@
              用於讓呼叫端捕捉「因長路徑/權限而無法存取」的檔案，因為這類 entry
              根本不會進入回傳 results，僅透過 callback 讓呼叫端知道它們存在。
              callback 本身拋的例外會被吞掉，不影響掃描進度。
 +        recursive: 是否遞迴掃描子目錄。
 +        observed_sizes: Optional FS path to size map for files with enabled extensions,
 +            including those below the minimum size.
++        should_abort: Stop walking on cancellation. The caller must discard
++            all partial observations before synchronization or deletion.
      """
      logger.debug(f"[FastScan] 掃描目錄: {directory}")
      results = []
-@@ -189,7 +329,8 @@
+@@ -185,11 +328,14 @@
+                 dir_nfos = {}
+ 
+                 for entry in entries:
++                    if should_abort and should_abort():
++                        return
+                     try:
                          if entry.is_dir(follow_symlinks=False):
                              if is_nas_system_dir_name(entry.name):
                                  continue
@@ -12587,7 +12596,7 @@
                          elif entry.is_file(follow_symlinks=False):
                              ext = os.path.splitext(entry.name)[1].lower()
                              stem = os.path.splitext(entry.name)[0]
-@@ -202,10 +343,12 @@
+@@ -202,10 +348,12 @@
                                      on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                  )
                                  if mt is not None:
@@ -12602,11 +12611,13 @@
                                      dir_files.append({
                                          'path': entry.path,
                                          'mtime': stat.st_mtime,
-@@ -224,7 +367,13 @@
+@@ -224,7 +372,15 @@
  
                  # 將 NFO mtime 加入對應的影片資訊
                  for f in dir_files:
 -                    f['nfo_mtime'] = dir_nfos.get(f['stem'], 0)
++                    if should_abort and should_abort():
++                        return
 +                    stem = f['stem']
 +                    candidates = dir_nfos.get(stem.casefold(), ())
 +                    # Match find_sidecar_nfos without enumerating the directory per video.
@@ -12617,7 +12628,7 @@
                      # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
                      # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
                      # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
-@@ -240,41 +389,127 @@
+@@ -240,41 +396,127 @@
      return results
  
  
@@ -12754,7 +12765,7 @@
          self.path_mappings = path_mappings or {}
          self.nfo_title_format = nfo_title_format
          self.prefix_mapping = load_prefix_mapping()
-@@ -308,8 +543,7 @@
+@@ -308,8 +550,7 @@
  
      def find_num_from_filename(self, filename: str) -> str:
          """從檔名提取番號"""
@@ -12764,7 +12775,7 @@
  
          for pattern, extractor in self.NUM_PATTERNS:
              match = re.match(pattern, name, re.IGNORECASE)
-@@ -340,11 +574,15 @@
+@@ -340,11 +581,15 @@
      def parse_nfo(self, nfo_path: str) -> Optional[VideoInfo]:
          """讀取 NFO 檔案"""
          try:
@@ -12782,7 +12793,7 @@
  
              # 原始標題
              info.originaltitle = nfo_text(root, 'originaltitle')
-@@ -486,28 +724,10 @@
+@@ -486,28 +731,10 @@
          """
          video_path = Path(video_path)
          video_dir = video_path.parent
@@ -12815,7 +12826,7 @@
  
          # L3: NFO <thumb>
          if nfo_thumb:
-@@ -576,10 +796,12 @@
+@@ -576,10 +803,12 @@
          except OSError:
              pass
  
@@ -12831,7 +12842,7 @@
              logger.debug(f"[Scan]   nfo_exists: {t_nfo_check - t_start:.2f}s")
              nfo_info = self.parse_nfo(str(nfo_path))
              t_parse = time.time()
-@@ -596,7 +818,8 @@
+@@ -596,7 +825,8 @@
                  info.duration = nfo_info.duration if nfo_info.duration is not None else info.duration
                  info.series = nfo_info.series or info.series
                  info.label = nfo_info.label or info.label
@@ -12841,7 +12852,7 @@
                  info.nfo_thumb = nfo_info.nfo_thumb
  
          # 如果 NFO 沒有資料，從檔名解析
-@@ -679,12 +902,19 @@
+@@ -679,12 +909,19 @@
  
          # 步驟 1: 快速掃描檔案取得 mtime
          logger.info("[*] 快速掃描目錄中...")
@@ -12863,7 +12874,7 @@
  
          # 建立 file:/// 路徑到原始路徑的映射，以及原始路徑到 mtime 的映射
          # scan_file 會產生 file:/// 格式的路徑（使用 core.path_utils.to_file_uri）
-@@ -692,6 +922,7 @@
+@@ -692,6 +929,7 @@
          # 步驟 3: 比對決定需要處理的檔案
          needs_scan = []
          current_file_uris = set()
@@ -12871,7 +12882,7 @@
  
          for file_info in file_infos:
              fs_path = file_info['path']
-@@ -699,29 +930,34 @@
+@@ -699,29 +937,34 @@
              current_file_uris.add(file_uri)
  
              db_entry = db_index.get(file_uri)
@@ -12922,7 +12933,7 @@
  
          for i, file_info in enumerate(needs_scan, 1):
              video_name = os.path.basename(file_info['path'])
-@@ -733,8 +969,16 @@
+@@ -733,8 +976,16 @@
              logger.info(f"[{i}/{total_needs_scan}] 處理: {video_name}")
  
              try:
@@ -12939,7 +12950,7 @@
                  video.mtime = file_info['mtime']
                  video.nfo_mtime = file_info.get('nfo_mtime', 0)
                  videos_to_upsert.append(video)
-@@ -742,7 +986,7 @@
+@@ -742,7 +993,7 @@
                  logger.warning(f"  [!] 錯誤: {e}")
  
          # 批次寫入
@@ -12948,7 +12959,7 @@
          logger.info(f"[*] 完成: 新增 {inserted}, 更新 {updated}, 刪除 {deleted_count}")
  
          # 掃描 focal trigger（TASK-98b-T2 / Codex PR#105 P2）：與 web/routers/scanner.py
-@@ -765,13 +1009,19 @@
+@@ -765,13 +1016,19 @@
              logger.warning("[*] focal trigger 批次排程失敗（不影響掃描結果）", exc_info=True)
  
          # §b1 AC#2: sample_images 孤兒清理 pass（CLI / 直接呼叫路徑覆蓋）
@@ -12971,7 +12982,7 @@
          }
  
      def scan_directory(self, directory: str, recursive: bool = True,
-@@ -808,7 +1058,12 @@
+@@ -808,7 +1065,12 @@
          # 使用 fast_scan_directory 一次取得所有檔案資訊
          # 這大幅減少對 NAS 的系統呼叫次數
          logger.info("[*] 快速掃描目錄中...")
@@ -12985,7 +12996,7 @@
          logger.info(f"[*] 找到 {len(all_files)} 個影片檔案")
  
          # 統計緩存命中
-@@ -882,7 +1137,7 @@
+@@ -882,7 +1144,7 @@
  
  def _validate_sample_images(sample_images: list, video_path: str = "", path_mappings: dict = None) -> list:
      """驗證 sample_images 中的 file:/// URI 對應磁碟檔案存在性。
@@ -12994,7 +13005,7 @@
      非 file:/// 且非 http:// / https:// 格式（相對路徑、絕對 FS 路徑等）原樣保留 —
      cleanup pass 只管 file:/// URI 的磁碟失效情境。
      http:// / https:// 遠端 URL 為 Codex P1 修前 scraper URL 污染，一律清除。
-@@ -906,18 +1161,21 @@
+@@ -906,18 +1168,21 @@
              fs = uri_to_local_fs_path(uri, path_mappings)
          except Exception as e:
              logger.warning(
@@ -13024,7 +13035,7 @@
      if non_file_purged > 0:
          logger.info(
              "[sample_images cleanup] %s: purged %d non-file:// URI entries",
-@@ -926,15 +1184,29 @@
+@@ -926,15 +1191,29 @@
      return valid
  
  
@@ -13058,7 +13069,22 @@
          if validated != video.sample_images:
 --- a/core/generate_state.py
 +++ b/core/generate_state.py
-@@ -52,13 +52,9 @@
+@@ -22,12 +22,8 @@
+ `threading.Lock` serialises across both. Tokens are the per-request `cancel_event`
+ objects (unique by identity), so add/discard are idempotent and never collide.
+ 
+-⚠️ Known residual (documented, owner-accepted): the token is cleared in the
+-disconnect watcher's `finally`, which fires the instant a client disconnect is
+-detected — the producer thread may process *one more file* before it observes
+-`should_abort` at the next per-file checkpoint. So a switch fired in that sub-second
+-window right after a disconnect could still race a single re-insert. This is far
+-smaller than the original unbounded race and is not perfect serialisation by design.
++For mobile scans the producer owns the lock until its generator closes. Disconnect
++signals cancellation, but cannot safely release the lock on behalf of a worker.
+ """
+ import threading
+ 
+@@ -52,13 +48,9 @@
  
  
  def try_mark_generate_active(token) -> bool:
@@ -13074,6 +13100,24 @@
              return False
          _active_tokens.add(token)
          return True
+@@ -148,10 +140,15 @@
+ 
+ 
+ def mark_generate_done(token) -> None:
+-    """Clear a generate token (idempotent; call from the watcher `finally` so it
+-    runs on BOTH normal-completion and client-disconnect paths)."""
++    """Release only the specified token after its worker has stopped."""
+     with _lock:
+         _active_tokens.discard(token)
++
++
++def active_generate_token():
++    """Observe a sole owner without transferring ownership or weakening exclusion."""
++    with _lock:
++        return next(iter(_active_tokens)) if len(_active_tokens) == 1 else None
+ 
+ 
+ def is_generate_in_progress() -> bool:
 --- /dev/null
 +++ b/core/media_io.py
 @@ -0,0 +1,94 @@

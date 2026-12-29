@@ -2694,7 +2694,7 @@
          return resp
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
-@@ -17,46 +17,127 @@
+@@ -17,46 +17,128 @@
  
  import asyncio
  import base64
@@ -2786,7 +2786,9 @@
 +)
  from web.routers.gallery_media import safe_realpath
  from core.readonly_source import is_path_readonly, readonly_source_prefixes, writable_source_prefixes
- from core.generate_state import try_mark_generate_active, mark_generate_done
+-from core.generate_state import try_mark_generate_active, mark_generate_done
++from core.generate_state import (active_generate_token, is_generate_in_progress,
++                                 try_mark_generate_active, mark_generate_done)
  from core import thumbnail_cache
 -from core.scraper import smart_search
 +from core.multipart_group import (
@@ -2831,7 +2833,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +146,52 @@
+@@ -65,11 +147,52 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -2884,7 +2886,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +219,36 @@
+@@ -97,21 +220,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -2933,7 +2935,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +279,7 @@
+@@ -142,7 +280,7 @@
          summary["partial"] += 1
  
  
@@ -2942,7 +2944,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +290,39 @@
+@@ -153,25 +291,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -2988,7 +2990,7 @@
              })
  
  
-@@ -188,6 +339,7 @@
+@@ -188,6 +340,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -2996,7 +2998,7 @@
  
      def _work():
          try:
-@@ -206,39 +358,58 @@
+@@ -206,39 +359,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -3066,7 +3068,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +417,408 @@
+@@ -246,29 +418,423 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -3130,12 +3132,15 @@
 +    db_index: dict,
 +    path_mappings: dict,
 +    scan_index: Optional[ScanDirectoryIndex] = None,
++    should_abort: Optional[Callable[[], bool]] = None,
 +) -> tuple[list[dict[str, Any]], set[str], set[str]]:
 +    """Classify scanned files without mutating the database."""
 +    needs_scan = []
 +    current_paths = set()
 +    nfo_unchanged_paths = set()
 +    for file_info in all_files:
++        if should_abort and should_abort():
++            break
 +        path = file_info['path']
 +        file_uri = to_file_uri(path, path_mappings)
 +        current_paths.add(file_uri)
@@ -3287,6 +3292,8 @@
 +        skipped_paths: dict[str, OSError] = {}
 +        observed_sizes = {}
 +        size_options = {"observed_sizes": observed_sizes} if min_size_bytes > 0 else {}
++        if should_abort:
++            size_options["should_abort"] = should_abort
 +        all_files = fast_scan_directory(
 +            normalized_dir,
 +            video_extensions,
@@ -3294,13 +3301,18 @@
 +            on_skip=lambda path, error: skipped_paths.__setitem__(path, error),
 +            **size_options,
 +        )
++        if should_abort and should_abort():
++            return stats
 +        owns_path = scan_source_path_filter(
 +            directory, config.get('gallery', {}), path_mappings, readonly=False,
 +        )
-+        all_files = [
-+            file_info for file_info in all_files
-+            if owns_path(to_file_uri(file_info['path'], path_mappings))
-+        ]
++        owned_files = []
++        for file_info in all_files:
++            if should_abort and should_abort():
++                return stats
++            if owns_path(to_file_uri(file_info['path'], path_mappings)):
++                owned_files.append(file_info)
++        all_files = owned_files
 +        observed_uris = sync_scan_sizes(repo, observed_sizes, path_mappings, owns_path=owns_path)
 +
 +        if not all_files and not observed_uris and not skipped_paths:
@@ -3339,7 +3351,10 @@
 +            db_index,
 +            path_mappings,
 +            getattr(scanner, "scan_index", None),
++            should_abort=should_abort,
 +        )
++        if should_abort and should_abort():
++            return stats
 +
 +        # 清理已刪除的檔案（限定在此目錄下）。partial scan 只做 insert/update，
 +        # 不能 infer 刪除，否則讀取失敗會被誤判成檔案已刪除。
@@ -3356,6 +3371,8 @@
 +                (path for path in db_index if owns_path(path)),
 +                current_paths | observed_uris, normalized_dir, path_mappings,
 +            )
++            if should_abort and should_abort():
++                return stats
 +            if deleted_paths:
 +                deleted_count = repo.delete_by_paths(deleted_paths)
 +                # feature/71 T8: deleted_paths 已是 DB URI，原樣失效縮圖。
@@ -3485,7 +3502,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +837,12 @@
+@@ -287,7 +853,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3499,7 +3516,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,34 +850,89 @@
+@@ -295,34 +866,89 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3597,7 +3614,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +979,39 @@
+@@ -369,161 +995,39 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3785,7 +3802,7 @@
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1034,48 @@
+@@ -546,13 +1050,48 @@
              except ValueError:
                  continue
  
@@ -3838,7 +3855,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1085,7 @@
+@@ -562,6 +1101,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -3846,7 +3863,7 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -573,8 +1097,9 @@
+@@ -573,8 +1113,9 @@
          if session_added_paths:
              # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
              session_cache = {}
@@ -3857,7 +3874,7 @@
                  if video:
                      session_cache[path] = {
                          'nfo_mtime': video.nfo_mtime,
-@@ -593,19 +1118,57 @@
+@@ -593,19 +1134,57 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -3920,7 +3937,7 @@
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1178,16 @@
+@@ -615,7 +1194,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -3938,7 +3955,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1199,9 @@
+@@ -627,7 +1215,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -3949,7 +3966,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1215,13 @@
+@@ -641,12 +1231,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -3965,7 +3982,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1279,7 @@
+@@ -704,7 +1295,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -3974,7 +3991,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1298,73 @@
+@@ -723,28 +1314,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -4056,7 +4073,7 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1374,7 @@
+@@ -754,6 +1390,7 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
@@ -4064,7 +4081,7 @@
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1393,15 @@
+@@ -772,10 +1409,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -4082,12 +4099,32 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -786,6 +1412,141 @@
- # `request.is_disconnected()`，非搶 iterate_in_threadpool 的同一組 receive
- # channel（該輪詢與 StreamingResponse 內部行為互不干擾，spike 已驗證）。
+@@ -788,67 +1430,195 @@
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
-+
-+
+ 
+ 
+-@router.get("/generate")
+-async def generate(request: Request):
+-    """產生影片列表（SSE 串流回傳進度）
+-
+-    TASK-90b-T2：加入斷線偵測機制。`cancel_event`（`threading.Event`，非
+-    `asyncio.Event`——T3 要讓背景 daemon thread 安全讀取）在偵測到 client
+-    斷線時被設置；本 task 尚未把它串進 `generate_avlist`/`produce_source`
+-    （那是 T3），此處只負責建立 + 正確設置 + 生命週期收尾。
+-    """
+-    cancel_event = threading.Event()
+-    # Finding 2 + PR #93 P1 雙向互斥：以 cancel_event 為唯一 token 登記「產生進行中」，
+-    # 讓設定頁切換媒體伺服器模式在 generate 仍跑時被擋。try_mark_generate_active 同時檢查
+-    # 反方向——若設定頁正在切換模式（purge 窗口中），回 False → 拒絕開始產生，避免背景
+-    # producer 讀到舊唯讀來源、把剛被 purge 的卡 _upsert 補回（切模式後殭屍卡）。
+-    if not try_mark_generate_active(cancel_event):
+-        async def _refuse_switching():
+-            yield f"data: {json.dumps({'type': 'error', 'message': '設定切換中，請稍後再產生列表。'})}\n\n"
+-        return StreamingResponse(
+-            _refuse_switching(),
+-            media_type="text/event-stream",
+-            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+-        )
 +def _stream_cancelable_generator(
 +    request: Request,
 +    generator_factory: Callable[[threading.Event], Generator[str, None, None]],
@@ -4137,30 +4174,50 @@
 +        name="sse-cancelable-worker",
 +        daemon=True,
 +    )
-+
-+    async def _watch_disconnect() -> None:
-+        try:
-+            while not cancel_event.is_set():
-+                if await request.is_disconnected():
-+                    cancel_event.set()
+ 
+     async def _watch_disconnect() -> None:
+         try:
+             while not cancel_event.is_set():
+                 if await request.is_disconnected():
+                     cancel_event.set()
 +                    _enqueue((False, sentinel))
-+                    return
-+                await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
-+        except asyncio.CancelledError:
-+            raise
+                     return
+                 await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
+         except asyncio.CancelledError:
+-            # 正常完成路徑：外層 BackgroundTask 收尾時會 cancel 這個 task，
+-            # 屬預期流程，非錯誤。
+             raise
+-        finally:
+-            # 兩條路徑皆會走到：斷線 → watcher return → finally；正常完成 →
+-            # _cleanup_watcher cancel → CancelledError → finally。故此處清 token
+-            # 可靠涵蓋 normal + disconnect，不會讓「產生中」旗標永久卡住（切換被永久擋）。
 +
 +    watcher_task = asyncio.create_task(_watch_disconnect())
 +
 +    async def _cleanup_watcher() -> None:
 +        cancel_event.set()
 +        if not state["started"]:
-+            mark_generate_done(cancel_event)
-+        watcher_task.cancel()
-+        try:
-+            await watcher_task
-+        except asyncio.CancelledError:
-+            pass
-+
+             mark_generate_done(cancel_event)
+-
+-    watcher_task = asyncio.create_task(_watch_disconnect())
+-
+-    async def _cleanup_watcher() -> None:
+-        # BackgroundTask：涵蓋「正常完成」路徑——Starlette 於 response 正常
+-        # 傳輸結束後 await 本 background，cancel 仍在輪詢的 watcher task，不留
+-        # 孤兒（CD-90b-5 追加 P2）。⚠️ 斷線路徑不靠這裡：starlette 1.3.1 在
+-        # send() 拋 OSError→ClientDisconnect 時會在 await background 之前就
+-        # 往上拋，本 background 不會被執行；但斷線路徑的 watcher 已自行偵測到
+-        # 斷線並 return（task 自然結束），故兩條路徑皆無 dangling task。
+-        # 正常完成路徑一定走到這裡：即使 watcher task 還沒真正跑過就被 cancel
+-        # （其 finally 因而不執行），這裡也保證清掉「產生中」token（idempotent），
+-        # 不讓正常完成後旗標殘留把 mode-switch 永久擋住。斷線路徑靠 watcher finally。
+-        mark_generate_done(cancel_event)
+         watcher_task.cancel()
+         try:
+             await watcher_task
+         except asyncio.CancelledError:
+             pass
+ 
 +    async def _iterate() -> AsyncGenerator[str, None]:
 +        state["started"] = True
 +        try:
@@ -4208,7 +4265,8 @@
 +        _stream_cancelable_generator(request, generator_factory, cancel_event)
 +    )
 +
-+    response = StreamingResponse(
+     response = StreamingResponse(
+-        generate_avlist(should_abort=cancel_event.is_set),
 +        stream,
 +        media_type="text/event-stream",
 +        headers={
@@ -4221,62 +4279,52 @@
 +    response.watcher_task = watcher_task
 +    response.worker_thread = worker_thread
 +    return response
- 
- 
- @router.get("/generate")
-@@ -803,52 +1564,29 @@
-     # 反方向——若設定頁正在切換模式（purge 窗口中），回 False → 拒絕開始產生，避免背景
-     # producer 讀到舊唯讀來源、把剛被 purge 的卡 _upsert 補回（切模式後殭屍卡）。
-     if not try_mark_generate_active(cancel_event):
++
++
++class _ScanCancel(threading.Event):
++    """Identify interactive scans separately from other lock owners."""
++
++
++async def _reserve_scan(request: Request, token: _ScanCancel) -> bool:
++    if try_mark_generate_active(token):
++        return True
++    previous = active_generate_token()
++    if not isinstance(previous, _ScanCancel):
++        return False
++    # The app can reconnect before the previous SSE disconnect is observed.
++    # Wait for that same worker only, without ever releasing its lock here.
++    start = time.monotonic()
++    while active_generate_token() is previous:
++        elapsed = time.monotonic() - start
++        if elapsed >= 5 or (elapsed >= 0.75 and not previous.is_set()):
++            return False
++        if await request.is_disconnected():
++            return False
++        await asyncio.sleep(0.05)
++    if not previous.is_set() or await request.is_disconnected():
++        return False
++    return try_mark_generate_active(token)
++
++
++@router.get("/generate")
++async def generate(request: Request):
++    """Stream scan progress while preserving the worker's exclusive write lease."""
++    cancel_event = _ScanCancel()
++    if not await _reserve_scan(request, cancel_event):
++        reason = "busy" if is_generate_in_progress() else "config_switching"
 +        locale = await asyncio.to_thread(_active_locale)
 +
-         async def _refuse_switching():
--            yield f"data: {json.dumps({'type': 'error', 'message': '設定切換中，請稍後再產生列表。'})}\n\n"
++        async def _refuse_busy():
 +            yield _sse_event({
 +                "type": "error",
-+                "message": _runtime_text("scanner", "config_switching", locale),
++                "message": _runtime_text("scanner", reason, locale),
 +            })
-         return StreamingResponse(
-             _refuse_switching(),
-             media_type="text/event-stream",
-             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
-         )
- 
--    async def _watch_disconnect() -> None:
--        try:
--            while not cancel_event.is_set():
--                if await request.is_disconnected():
--                    cancel_event.set()
--                    return
--                await asyncio.sleep(_DISCONNECT_POLL_INTERVAL_SEC)
--        except asyncio.CancelledError:
--            # 正常完成路徑：外層 BackgroundTask 收尾時會 cancel 這個 task，
--            # 屬預期流程，非錯誤。
--            raise
--        finally:
--            # 兩條路徑皆會走到：斷線 → watcher return → finally；正常完成 →
--            # _cleanup_watcher cancel → CancelledError → finally。故此處清 token
--            # 可靠涵蓋 normal + disconnect，不會讓「產生中」旗標永久卡住（切換被永久擋）。
--            mark_generate_done(cancel_event)
--
--    watcher_task = asyncio.create_task(_watch_disconnect())
--
--    async def _cleanup_watcher() -> None:
--        # BackgroundTask：涵蓋「正常完成」路徑——Starlette 於 response 正常
--        # 傳輸結束後 await 本 background，cancel 仍在輪詢的 watcher task，不留
--        # 孤兒（CD-90b-5 追加 P2）。⚠️ 斷線路徑不靠這裡：starlette 1.3.1 在
--        # send() 拋 OSError→ClientDisconnect 時會在 await background 之前就
--        # 往上拋，本 background 不會被執行；但斷線路徑的 watcher 已自行偵測到
--        # 斷線並 return（task 自然結束），故兩條路徑皆無 dangling task。
--        # 正常完成路徑一定走到這裡：即使 watcher task 還沒真正跑過就被 cancel
--        # （其 finally 因而不執行），這裡也保證清掉「產生中」token（idempotent），
--        # 不讓正常完成後旗標殘留把 mode-switch 永久擋住。斷線路徑靠 watcher finally。
--        mark_generate_done(cancel_event)
--        watcher_task.cancel()
--        try:
--            await watcher_task
--        except asyncio.CancelledError:
--            pass
++        return StreamingResponse(
++            _refuse_busy(),
++            media_type="text/event-stream",
++            headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
++        )
++
 +    stream, watcher_task, _cleanup_watcher, worker_thread = (
 +        _stream_cancelable_generator(
 +            request,
@@ -4284,14 +4332,13 @@
 +            cancel_event,
 +        )
 +    )
- 
-     response = StreamingResponse(
--        generate_avlist(should_abort=cancel_event.is_set),
++
++    response = StreamingResponse(
 +        stream,
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1599,7 @@
+@@ -861,6 +1631,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -4299,7 +4346,7 @@
      return response
  
  
-@@ -874,7 +1613,15 @@
+@@ -874,7 +1645,15 @@
              return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
  
          repo = VideoRepository(db_path)
@@ -4316,7 +4363,7 @@
  
          return {
              "success": True,
-@@ -887,7 +1634,10 @@
+@@ -887,7 +1666,10 @@
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -4328,7 +4375,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1647,21 @@
+@@ -897,9 +1679,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4351,7 +4398,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1669,17 @@
+@@ -907,10 +1701,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4371,7 +4418,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1728,876 @@
+@@ -959,6 +1760,876 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -5248,7 +5295,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +2610,297 @@
+@@ -971,73 +2642,297 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -5578,7 +5625,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2909,2434 @@
+@@ -1046,125 +2941,2434 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -8084,7 +8131,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +5349,25 @@
+@@ -1177,12 +5381,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -8112,7 +8159,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +5376,43 @@
+@@ -1191,30 +5408,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -8174,7 +8221,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +5422,29 @@
+@@ -1224,17 +5454,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -8206,7 +8253,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +5456,31 @@
+@@ -1246,13 +5488,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -8240,7 +8287,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +5489,129 @@
+@@ -1261,45 +5521,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -8387,7 +8434,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5655,13 @@
+@@ -1343,6 +5687,13 @@
      return result
  
  
@@ -8401,7 +8448,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5678,37 @@
+@@ -1359,348 +5710,37 @@
  
  
  @router.get("/jellyfin-update")

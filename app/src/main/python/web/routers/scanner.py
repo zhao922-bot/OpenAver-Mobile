@@ -98,7 +98,8 @@ from core.rename_normalizer import (
 )
 from web.routers.gallery_media import safe_realpath
 from core.readonly_source import is_path_readonly, readonly_source_prefixes, writable_source_prefixes
-from core.generate_state import try_mark_generate_active, mark_generate_done
+from core.generate_state import (active_generate_token, is_generate_in_progress,
+                                 try_mark_generate_active, mark_generate_done)
 from core import thumbnail_cache
 from core.multipart_group import (
     group_rows,
@@ -467,12 +468,15 @@ def _collect_scan_refresh_sets(
     db_index: dict,
     path_mappings: dict,
     scan_index: Optional[ScanDirectoryIndex] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
     """Classify scanned files without mutating the database."""
     needs_scan = []
     current_paths = set()
     nfo_unchanged_paths = set()
     for file_info in all_files:
+        if should_abort and should_abort():
+            break
         path = file_info['path']
         file_uri = to_file_uri(path, path_mappings)
         current_paths.add(file_uri)
@@ -624,6 +628,8 @@ def _scan_regular_source(
         skipped_paths: dict[str, OSError] = {}
         observed_sizes = {}
         size_options = {"observed_sizes": observed_sizes} if min_size_bytes > 0 else {}
+        if should_abort:
+            size_options["should_abort"] = should_abort
         all_files = fast_scan_directory(
             normalized_dir,
             video_extensions,
@@ -631,13 +637,18 @@ def _scan_regular_source(
             on_skip=lambda path, error: skipped_paths.__setitem__(path, error),
             **size_options,
         )
+        if should_abort and should_abort():
+            return stats
         owns_path = scan_source_path_filter(
             directory, config.get('gallery', {}), path_mappings, readonly=False,
         )
-        all_files = [
-            file_info for file_info in all_files
-            if owns_path(to_file_uri(file_info['path'], path_mappings))
-        ]
+        owned_files = []
+        for file_info in all_files:
+            if should_abort and should_abort():
+                return stats
+            if owns_path(to_file_uri(file_info['path'], path_mappings)):
+                owned_files.append(file_info)
+        all_files = owned_files
         observed_uris = sync_scan_sizes(repo, observed_sizes, path_mappings, owns_path=owns_path)
 
         if not all_files and not observed_uris and not skipped_paths:
@@ -676,7 +687,10 @@ def _scan_regular_source(
             db_index,
             path_mappings,
             getattr(scanner, "scan_index", None),
+            should_abort=should_abort,
         )
+        if should_abort and should_abort():
+            return stats
 
         # 清理已刪除的檔案（限定在此目錄下）。partial scan 只做 insert/update，
         # 不能 infer 刪除，否則讀取失敗會被誤判成檔案已刪除。
@@ -693,6 +707,8 @@ def _scan_regular_source(
                 (path for path in db_index if owns_path(path)),
                 current_paths | observed_uris, normalized_dir, path_mappings,
             )
+            if should_abort and should_abort():
+                return stats
             if deleted_paths:
                 deleted_count = repo.delete_by_paths(deleted_paths)
                 # feature/71 T8: deleted_paths 已是 DB URI，原樣失效縮圖。
@@ -1549,30 +1565,46 @@ async def _cancelable_sse_response(
     return response
 
 
+class _ScanCancel(threading.Event):
+    """Identify interactive scans separately from other lock owners."""
+
+
+async def _reserve_scan(request: Request, token: _ScanCancel) -> bool:
+    if try_mark_generate_active(token):
+        return True
+    previous = active_generate_token()
+    if not isinstance(previous, _ScanCancel):
+        return False
+    # The app can reconnect before the previous SSE disconnect is observed.
+    # Wait for that same worker only, without ever releasing its lock here.
+    start = time.monotonic()
+    while active_generate_token() is previous:
+        elapsed = time.monotonic() - start
+        if elapsed >= 5 or (elapsed >= 0.75 and not previous.is_set()):
+            return False
+        if await request.is_disconnected():
+            return False
+        await asyncio.sleep(0.05)
+    if not previous.is_set() or await request.is_disconnected():
+        return False
+    return try_mark_generate_active(token)
+
+
 @router.get("/generate")
 async def generate(request: Request):
-    """產生影片列表（SSE 串流回傳進度）
-
-    TASK-90b-T2：加入斷線偵測機制。`cancel_event`（`threading.Event`，非
-    `asyncio.Event`——T3 要讓背景 daemon thread 安全讀取）在偵測到 client
-    斷線時被設置；本 task 尚未把它串進 `generate_avlist`/`produce_source`
-    （那是 T3），此處只負責建立 + 正確設置 + 生命週期收尾。
-    """
-    cancel_event = threading.Event()
-    # Finding 2 + PR #93 P1 雙向互斥：以 cancel_event 為唯一 token 登記「產生進行中」，
-    # 讓設定頁切換媒體伺服器模式在 generate 仍跑時被擋。try_mark_generate_active 同時檢查
-    # 反方向——若設定頁正在切換模式（purge 窗口中），回 False → 拒絕開始產生，避免背景
-    # producer 讀到舊唯讀來源、把剛被 purge 的卡 _upsert 補回（切模式後殭屍卡）。
-    if not try_mark_generate_active(cancel_event):
+    """Stream scan progress while preserving the worker's exclusive write lease."""
+    cancel_event = _ScanCancel()
+    if not await _reserve_scan(request, cancel_event):
+        reason = "busy" if is_generate_in_progress() else "config_switching"
         locale = await asyncio.to_thread(_active_locale)
 
-        async def _refuse_switching():
+        async def _refuse_busy():
             yield _sse_event({
                 "type": "error",
-                "message": _runtime_text("scanner", "config_switching", locale),
+                "message": _runtime_text("scanner", reason, locale),
             })
         return StreamingResponse(
-            _refuse_switching(),
+            _refuse_busy(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
         )
