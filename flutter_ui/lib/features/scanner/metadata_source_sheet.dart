@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/api_client.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/ui_choices.dart';
 
 const metadataBackfillPath = '/api/gallery/backfill-elements';
 
@@ -51,7 +53,7 @@ Future<Map<MetadataField, Map<String, String>>> loadMetadataSources(
   return options;
 }
 
-class MetadataSourceSheet extends StatefulWidget {
+class MetadataSourceSheet extends ConsumerStatefulWidget {
   const MetadataSourceSheet({
     super.key,
     required this.api,
@@ -64,10 +66,13 @@ class MetadataSourceSheet extends StatefulWidget {
   final String? videoLabel;
 
   @override
-  State<MetadataSourceSheet> createState() => _MetadataSourceSheetState();
+  ConsumerState<MetadataSourceSheet> createState() => _MetadataSourceSheetState();
 }
 
-class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
+class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
+  ChoiceGroup get _group =>
+      widget.videoLabel == null ? ChoiceGroup.backfill : ChoiceGroup.rescrape;
+
   final _selected = SourceSelection();
   Map<MetadataField, Map<String, String>>? _options;
   String? _error;
@@ -83,15 +88,33 @@ class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
     setState(() => _error = null);
     try {
       final options = await loadMetadataSources(widget.api, widget.strings);
-      if (mounted) setState(() => _options = options);
+      if (!mounted) return;
+      final saved = ref.read(uiChoicesProvider).read(_group);
+      _selected.clear();
+      for (final field in MetadataField.values) {
+        final id = saved[field.name];
+        final label = options[field]?[id];
+        // If a provider disappears, keep this field skipped. Never redirect
+        // a user's explicit choice to a different provider.
+        if (id is String && label != null) _selected[field] = (id: id, label: label);
+      }
+      setState(() => _options = options);
     } catch (e) {
       if (mounted) setState(() => _error = widget.strings.requestFailed('$e'));
     }
   }
 
-  void _confirm() {
-    if (_submitted || _selected.isEmpty) return;
+  void _confirm({bool saveOnly = false}) {
+    if (_submitted || (_selected.isEmpty && !saveOnly)) return;
     _submitted = true;
+    ref.read(uiChoicesProvider).save(_group, {
+      for (final entry in _selected.entries) entry.key.name: entry.value.id,
+    });
+    if (saveOnly) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(widget.strings.saved)));
+      Navigator.pop(context);
+      return;
+    }
     Navigator.pop(context, SourceSelection.unmodifiable(_selected));
   }
 
@@ -118,6 +141,11 @@ class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
                     ),
                   ),
                 ),
+                if (options != null)
+                  TextButton(
+                    onPressed: () => _confirm(saveOnly: true),
+                    child: Text(strings.saveChoicesOnly),
+                  ),
                 CloseButton(onPressed: () => Navigator.pop(context)),
               ],
             ),
@@ -136,7 +164,7 @@ class _MetadataSourceSheetState extends State<MetadataSourceSheet> {
                   iconEnabledColor: OpenAverPalette.of(context).accent,
                   key: ValueKey(field.name),
                   decoration: InputDecoration(labelText: field.label(strings)),
-                  initialValue: '',
+                  initialValue: _selected[field]?.id ?? '',
                   isExpanded: true,
                   items: [
                     DropdownMenuItem(value: '', child: Text(strings.skipField)),

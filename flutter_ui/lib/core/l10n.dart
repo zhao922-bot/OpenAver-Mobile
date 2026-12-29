@@ -146,11 +146,11 @@ class AppStrings {
   String get favoriteActress => tr(zhCn: '精选女优', zhTw: '精選女優', ja: 'お気に入り登録', en: 'Favorite', ko: '즐겨찾기 추가');
   String get unfavoriteActress => tr(zhCn: '已精选', zhTw: '已精選', ja: 'お気に入り済み', en: 'Favorited', ko: '즐겨찾기됨');
   String get confirmUnfavoriteActress => tr(
-        zhCn: '是否取消精选该女优？这将从本地精选列表移除她。',
-        zhTw: '是否取消精選該女優？這會將她從精選列表移除。',
-        ja: 'この女優をお気に入りから削除しますか？',
-        en: 'Remove this actress from favorites?',
-        ko: '이 배우를 즐겨찾기에서 제거할까요?',
+        zhCn: '取消精选后，资料和照片会保留。要继续吗？',
+        zhTw: '取消精選後，資料和照片會保留。要繼續嗎？',
+        ja: 'お気に入りから外しますか？プロフィールと写真は残ります。',
+        en: 'Remove from favorites? The profile and photo will be kept.',
+        ko: '즐겨찾기에서 제거할까요? 프로필과 사진은 유지됩니다.',
       );
   String get addFavoriteActress => tr(zhCn: '添加精选女优', zhTw: '新增精選女優', ja: '女優を追加', en: 'Add Favorite Actress', ko: '즐겨찾기 배우 추가');
   String get actressNameHint => tr(zhCn: '输入女优名字', zhTw: '輸入女優名字', ja: '女優名を入力', en: 'Enter actress name', ko: '배우 이름 입력');
@@ -159,24 +159,17 @@ class AppStrings {
   String get actressRemoved => tr(zhCn: '已移出精选列表', zhTw: '已移出精選列表', ja: 'お気に入りから削除しました', en: 'Removed from favorites', ko: '즐겨찾기에서 제거됨');
   String get changeCoverPhoto => tr(zhCn: '更换封面照片', zhTw: '更換封面照片', ja: '写真を選択', en: 'Change Photo', ko: '사진 변경');
   String get uploadLocalPhoto => tr(zhCn: '上传本地照片', zhTw: '上傳本機照片', ja: 'ローカル画像をアップロード', en: 'Upload Photo', ko: '로컬 사진 업로드');
-  String get nextPhotoBatch => tr(zhCn: '换一批', zhTw: '換一批', ja: '他の候補', en: 'Next Batch', ko: '다른 후보');
+  String get nextPhotoBatch => tr(zhCn: '加载更多', zhTw: '載入更多', ja: 'さらに表示', en: 'Load more', ko: '더 보기');
   String get viewActressVideos => tr(zhCn: '查看全部影片', zhTw: '查看全部影片', ja: '出演作を見る', en: 'View Videos', ko: '출연작 보기');
   String get photoCandidatesTitle => tr(zhCn: '选择封面照片', zhTw: '選擇封面照片', ja: '写真候補を選択', en: 'Choose Cover Photo', ko: '커버 사진 선택');
   String get photoCandidatesEmpty => tr(
-        zhCn: '暂无更多候选照片，可尝试「换一批」或「上传本地照片」',
-        zhTw: '暫無更多候選照片，可嘗試「換一批」或「上傳本機照片」',
+        zhCn: '此来源没有匹配的照片。可切换来源或上传本地照片。',
+        zhTw: '此來源沒有符合的相片。可切換來源或上傳本機相片。',
         ja: '候補が見つかりません。「他の候補」やアップロードをお試しください',
-        en: 'No candidates found. Try Next Batch or Upload.',
+        en: 'No matching photos. Try another source or upload a photo.',
         ko: '후보가 없습니다. 다른 후보 또는 업로드를 시도하세요.',
       );
   String get photoReplaced => tr(zhCn: '照片已更换', zhTw: '照片已更換', ja: '写真を変更しました', en: 'Photo updated', ko: '사진이 변경됨');
-  String get favoriteFirstHint => tr(
-        zhCn: '需先将女优设为精选才能更换封面照片，是否立即添加精选并继续？',
-        zhTw: '需先將女優設為精選才能更換封面照片，是否立即加入精選並繼續？',
-        ja: '写真を変更するには先にお気に入り登録が必要です。登録して続けますか？',
-        en: 'Favorite this actress first to pick a custom cover photo. Continue?',
-        ko: '사진을 변경하려면 먼저 즐겨찾기에 추가해야 합니다. 계속할까요?',
-      );
   String get detectFocal => tr(
         zhCn: '人脸 / 裁切对焦',
         zhTw: '人臉 / 裁切對焦',
@@ -379,6 +372,7 @@ class AppStrings {
       );
   String get scanLibrary => tr(zhCn: '扫描片库', zhTw: '掃描片庫', ja: 'スキャン開始', en: 'Scan Library', ko: '라이브러리 스캔');
   String get stopTask => tr(zhCn: '停止任务', zhTw: '停止任務', ja: 'タスク停止', en: 'Stop Task', ko: '작업 중지');
+  String get saveChoicesOnly => tr(zhCn: '仅保存选择', zhTw: '僅儲存選擇', ja: '選択のみ保存', en: 'Save choices only', ko: '선택만 저장');
   String get metadataBackfill => tr(zhCn: '元数据补全', zhTw: '中繼資料補全', ja: 'メタデータ補完', en: 'Metadata Backfill', ko: '메타데이터 채우기');
   String get metadataFieldsDescription => tr(zhCn: '封面、简介、剧照和标签', zhTw: '封面、簡介、劇照和標籤', ja: 'カバー、あらすじ、サンプル画像、タグ', en: 'Cover, synopsis, samples and tags', ko: '커버, 줄거리, 샘플 이미지, 태그');
   String get metadataBackfillHint => tr(

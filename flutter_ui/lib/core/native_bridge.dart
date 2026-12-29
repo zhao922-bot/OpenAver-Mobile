@@ -24,6 +24,7 @@ class BootstrapInfo {
     this.openaverCommit = '',
     this.accentColor = '',
     this.galleryRevision = 0,
+    this.uiChoices = '',
   });
 
   final bool ready;
@@ -39,6 +40,7 @@ class BootstrapInfo {
   final String theme;
   final String accentColor;
   final int galleryRevision;
+  final String uiChoices;
   final bool hasStorageAccess;
   final bool hasTreeAccess;
   final String treeDescription;
@@ -57,6 +59,7 @@ class BootstrapInfo {
       uiLocale: (map['uiLocale'] as String?) ?? 'zh-CN',
       theme: (map['theme'] as String?) ?? 'dim',
       accentColor: map['accentColor'] is String ? map['accentColor'] as String : '',
+      uiChoices: map['uiChoices'] is String ? map['uiChoices'] as String : '',
       galleryRevision: map['galleryRevision'] is int ? map['galleryRevision'] as int : 0,
       hasStorageAccess: map['hasStorageAccess'] == true,
       hasTreeAccess: map['hasTreeAccess'] == true,
@@ -432,6 +435,14 @@ class NativeBridge {
       'filename': filename,
       'mimeType': mimeType,
     });
+  }
+
+  Future<void> saveUiChoices(String json) async {
+    try {
+      await _channel.invokeMethod<void>('saveUiChoices', {'json': json});
+    } catch (_) {
+      debugPrint('Could not persist display and source choices');
+    }
   }
 
   Future<void> saveGalleryRevision(int revision) async {

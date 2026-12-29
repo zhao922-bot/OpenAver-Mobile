@@ -9,6 +9,8 @@ import '../../core/actor_source_strings.dart';
 import '../../core/l10n.dart';
 import '../../core/models/actress_models.dart';
 import '../../core/native_bridge.dart';
+import '../../core/ui_choices.dart';
+import '../shared/prompt_dialog.dart';
 import '../shared/openaver_image.dart';
 import 'actor_editor.dart';
 import 'favorite_grade.dart';
@@ -112,6 +114,7 @@ class _ActressDetailPageState extends ConsumerState<ActressDetailPage> {
           return _ActressDetailBody(
             key: ValueKey((item.name, _editRevision)),
             initialProfile: item,
+            active: idx == _currentIndex,
             onUpdated: (updated) {
               setState(() => _actresses[idx] = updated);
               widget.onActressUpdated(updated);
@@ -131,11 +134,13 @@ class _ActressDetailBody extends ConsumerStatefulWidget {
   const _ActressDetailBody({
     super.key,
     required this.initialProfile,
+    required this.active,
     required this.onUpdated,
     required this.onViewVideos,
   });
 
   final ActressProfile initialProfile;
+  final bool active;
   final ValueChanged<ActressProfile> onUpdated;
   final ValueChanged<String> onViewVideos;
 
@@ -147,42 +152,106 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
   late ActressProfile _profile;
   bool _loadingDetail = false;
   bool _togglingFavorite = false;
+  bool _lookupFailed = false;
+  List<String> _lookupIssues = const [];
+  CancelToken? _detailCancel;
 
   @override
   void initState() {
     super.initState();
     _profile = widget.initialProfile;
-    _fetchDetailIfNeeded();
+    if (widget.active) _fetchDetailIfNeeded();
   }
 
-  Future<void> _fetchDetailIfNeeded() async {
-    setState(() => _loadingDetail = true);
-    try {
-      final resp = await ref.read(apiClientProvider).getJson(
-        '/api/actresses/${Uri.encodeComponent(_profile.name)}',
+  @override
+  void didUpdateWidget(_ActressDetailBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active == widget.active) return;
+    if (widget.active) {
+      _fetchDetailIfNeeded();
+    } else {
+      _cancelDetail();
+    }
+  }
+
+  void _cancelDetail() {
+    _detailCancel?.cancel();
+    _detailCancel = null;
+    _loadingDetail = false;
+  }
+
+  @override
+  void dispose() {
+    _cancelDetail();
+    super.dispose();
+  }
+
+  Future<void> _fetchDetailIfNeeded({bool retry = false}) async {
+    if (_togglingFavorite || !widget.active) return;
+    _cancelDetail();
+    final token = _detailCancel = CancelToken();
+    final api = ref.read(apiClientProvider);
+    final path = '/api/actresses/${Uri.encodeComponent(_profile.name)}';
+    bool current() => mounted && widget.active && _detailCancel == token &&
+        ref.read(apiClientProvider) == api;
+    void apply(Map<String, dynamic> response) {
+      final raw = response['actress'];
+      if (raw is! Map || raw['name'] != _profile.name) return;
+      final detail = ActressProfile.fromJson(
+        Map<String, dynamic>.from(raw),
+        fallbackVideoCount: _profile.videoCount,
       );
-      if (!mounted) return;
-      if (resp['actress'] is Map) {
-        final merged = ActressProfile.fromJson(
-          Map<String, dynamic>.from(resp['actress'] as Map),
-          fallbackVideoCount: _profile.videoCount,
-        ).copyWith(isFavorite: resp['is_favorite'] != false);
+      final favorite = response['is_favorite'] ?? raw['is_favorite'] ?? _profile.isFavorite;
+      final merged = detail.copyWith(
+        isFavorite: favorite == true,
+        photoUrl: detail.photoUrl.isEmpty ? _profile.photoUrl : detail.photoUrl,
+      );
+      setState(() => _profile = merged);
+      widget.onUpdated(merged);
+    }
+
+    setState(() {
+      _loadingDetail = true;
+      _lookupFailed = false;
+      _lookupIssues = const [];
+    });
+    try {
+      if (!retry) {
+        final local = await api.getJson(path, cancelToken: token);
+        if (!current()) return;
+        apply(local);
+        if (local['lookup_needed'] != true || _profile.isFavorite) {
+          _lookupFailed = local['no_text'] == true;
+          return;
+        }
+      }
+      final result = await api.postJson(
+        '$path/profile-lookup',
+        queryParameters: retry ? const {'refresh': true} : null,
+        cancelToken: token,
+      );
+      if (!current()) return;
+      apply(result);
+      if (result['lookup_needed'] == true || result['no_text'] == true || result['actress'] is! Map) {
+        _lookupFailed = true;
+        _lookupIssues = ref.read(stringsProvider).actorSourceIssues(result['source_issues']);
+      }
+    } catch (_) {
+      if (current()) _lookupFailed = true;
+    } finally {
+      if (current()) {
         setState(() {
-          _profile = merged;
+          _detailCancel = null;
           _loadingDetail = false;
         });
-        widget.onUpdated(merged);
-        return;
       }
-    } catch (e) {
-      debugPrint('Failed to fetch actress detail ${_profile.name}: $e');
     }
-    if (mounted) setState(() => _loadingDetail = false);
   }
 
   Future<bool> _favoriteActress() async {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
+    _cancelDetail();
     setState(() => _togglingFavorite = true);
     try {
       final resp = await api.dio.post<dynamic>(
@@ -237,6 +306,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
     }
     if (next.grade == 0) return _toggleFavorite();
     final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+    _cancelDetail();
     setState(() => _togglingFavorite = true);
     try {
       final result = await api.postJson('/api/actresses/cards/grade',
@@ -272,14 +342,16 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
     );
     if (!mounted || confirm != true) return;
 
+    _cancelDetail();
     setState(() => _togglingFavorite = true);
     try {
       final resp = await ref.read(apiClientProvider).deleteJson(
         '/api/actresses/${Uri.encodeComponent(_profile.name)}',
+        queryParameters: const {'keep_profile': true},
       );
       if (!mounted) return;
       if (resp['success'] == true) {
-        final updated = _profile.copyWith(isFavorite: false);
+        final updated = _profile.copyWith(isFavorite: false, grade: 0);
         setState(() => _profile = updated);
         widget.onUpdated(updated);
         _toast(strings.actressRemoved);
@@ -297,23 +369,6 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
   Future<void> _openPhotoPicker() async {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-
-    if (!_profile.isFavorite) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text(strings.changeCoverPhoto),
-          content: Text(strings.favoriteFirstHint),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text(strings.cancel)),
-            FilledButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text(strings.confirm)),
-          ],
-        ),
-      );
-      if (!mounted || ref.read(apiClientProvider) != api || ok != true) return;
-      final added = await _favoriteActress();
-      if (!added || !mounted || ref.read(apiClientProvider) != api) return;
-    }
 
     final profile = _profile;
     final result = await showModalBottomSheet<ActressProfile>(
@@ -338,7 +393,13 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
         await OpenAverNetworkImage.evictUrl(api, newCanonical);
       }
       if (!mounted || ref.read(apiClientProvider) != api || _profile.name != profile.name) return;
-      setState(() => _profile = result.copyWith(grade: _profile.grade));
+      _cancelDetail();
+      setState(() => _profile = _profile.copyWith(
+        photoUrl: result.photoUrl,
+        photoSource: result.photoSource,
+        autoFocal: result.autoFocal,
+        cropMode: result.cropMode,
+      ));
       widget.onUpdated(_profile);
     }
   }
@@ -404,7 +465,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
                     borderRadius: BorderRadius.circular(999),
                   ),
                   child: Text(
-                    _profile.photoSource,
+                    strings.photoSourceLabel(_profile.photoSource),
                     style: const TextStyle(color: Colors.white, fontSize: 11),
                   ),
                 ),
@@ -458,7 +519,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
           children: [
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: _openPhotoPicker,
+                onPressed: _togglingFavorite ? null : _openPhotoPicker,
                 icon: const Icon(Icons.photo_library_outlined, size: 18),
                 label: Text(strings.changeCoverPhoto),
               ),
@@ -493,6 +554,29 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              if (!_profile.isFavorite) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _loadingDetail ? strings.loadingProfile :
+                            _lookupFailed ? strings.profileUnavailable : strings.actressDetail,
+                        style: TextStyle(color: palette.textSecondary, fontSize: 13),
+                      ),
+                    ),
+                    if (!_loadingDetail)
+                      TextButton.icon(
+                        key: const Key('lookup-actress-profile'),
+                        onPressed: _togglingFavorite ? null : () => _fetchDetailIfNeeded(retry: true),
+                        icon: const Icon(Icons.refresh_rounded, size: 17),
+                        label: Text(_lookupFailed ? strings.retry : strings.lookupProfile),
+                      ),
+                  ],
+                ),
+                if (_lookupIssues.isNotEmpty)
+                  Text(_lookupIssues.join('  '), style: TextStyle(color: palette.textMuted, fontSize: 12)),
+                const SizedBox(height: 8),
+              ],
               Wrap(
                 spacing: 14,
                 runSpacing: 8,
@@ -507,7 +591,7 @@ class _ActressDetailBodyState extends ConsumerState<_ActressDetailBody> {
                           : _profile.birth,
                     ),
                   if (_profile.height.isNotEmpty)
-                    _ActressInfoRow(label: strings.heightLabel, value: '${_profile.height} cm'),
+                    _ActressInfoRow(label: strings.heightLabel, value: '${_profile.height.replaceFirst(RegExp(r"\s*cm$", caseSensitive: false), "")} cm'),
                   if (_profile.cup.isNotEmpty)
                     _ActressInfoRow(label: strings.cupLabel, value: _profile.cup),
                   if (_profile.measurementsText.isNotEmpty)
@@ -595,7 +679,7 @@ class _ActressInfoRow extends StatelessWidget {
   }
 }
 
-class _ActressPhotoPickerSheet extends StatefulWidget {
+class _ActressPhotoPickerSheet extends ConsumerStatefulWidget {
   const _ActressPhotoPickerSheet({
     required this.api,
     required this.strings,
@@ -609,15 +693,26 @@ class _ActressPhotoPickerSheet extends StatefulWidget {
   final bool Function() ownsProfile;
 
   @override
-  State<_ActressPhotoPickerSheet> createState() => _ActressPhotoPickerSheetState();
+  ConsumerState<_ActressPhotoPickerSheet> createState() => _ActressPhotoPickerSheetState();
 }
 
-class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
-  final List<PhotoCandidate> _candidates = [];
-  List<String> _issues = const [];
-  final Set<String> _seenIds = {};
+class _PhotoList {
+  final candidates = <PhotoCandidate>[];
+  final ids = <String>{};
+  final urls = <String>{};
+  List<String> issues = const [];
+  int attempt = 0;
+  bool finished = false;
+  bool more = true;
+  String? article;
+}
+
+class _ActressPhotoPickerSheetState extends ConsumerState<_ActressPhotoPickerSheet> {
+  static const _albums = ['mixed', 'life', 'events', 'official', 'local'];
+  final _lists = <String, _PhotoList>{};
+  late String _album;
+  _PhotoList get _list => _lists.putIfAbsent(_album, _PhotoList.new);
   CancelToken? _cancel;
-  int _attempt = 0;
   bool _loading = true;
   bool _applying = false;
   String? _error;
@@ -625,6 +720,8 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
   @override
   void initState() {
     super.initState();
+    final saved = ref.read(uiChoicesProvider).source(ChoiceGroup.photos);
+    _album = _albums.contains(saved) ? saved! : 'mixed';
     _fetchCandidates();
   }
 
@@ -634,26 +731,40 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
     super.dispose();
   }
 
+  void _switchAlbum(String album) {
+    if (_applying || album == _album) return;
+    _cancel?.cancel();
+    setState(() {
+      _album = album;
+      _loading = false;
+      _error = null;
+    });
+    ref.read(uiChoicesProvider).setSource(ChoiceGroup.photos, album);
+    if (!_list.finished) _fetchCandidates();
+  }
+
   Future<void> _fetchCandidates({bool nextBatch = false}) async {
     _cancel?.cancel();
-    final cancel = CancelToken();
-    _cancel = cancel;
+    final cancel = _cancel = CancelToken();
+    final list = _list;
     bool ownsBatch() => mounted && widget.ownsProfile() && _cancel == cancel && !cancel.isCancelled;
-    if (nextBatch) _attempt += 1;
-
+    if (nextBatch && _album == 'mixed') list.attempt++;
+    final previous = list.candidates.length;
     setState(() {
       _loading = true;
       _error = null;
-      _issues = const [];
-      _candidates.clear();
+      list.finished = false;
+      list.issues = const [];
     });
 
     try {
       await for (final event in widget.api.streamSse(
         '/api/actresses/${Uri.encodeComponent(widget.profile.name)}/photo-candidates',
         queryParameters: {
-          if (_attempt > 0) 'attempt': _attempt,
-          if (_seenIds.isNotEmpty) 'exclude': _seenIds.join(','),
+          'album': _album,
+          if (list.article != null) 'article': list.article,
+          if (list.attempt > 0) 'attempt': list.attempt,
+          if (list.ids.isNotEmpty) 'exclude': list.ids.take(500).join(','),
         },
         cancelToken: cancel,
       )) {
@@ -663,25 +774,110 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
             _loading = false;
             _error = (event.data['message'] ?? event.data['error'] ?? widget.strings.taskFailed).toString();
           });
-          break;
+          return;
         }
         if (event.data['source_issues'] is Map) {
-          setState(() => _issues = widget.strings.actorSourceIssues(event.data['source_issues']));
+          list.issues = widget.strings.actorSourceIssues(event.data['source_issues']);
         }
+        if (event.data['has_more'] is bool) list.more = event.data['has_more'] as bool;
         if (event.data.containsKey('full_url')) {
           final cand = PhotoCandidate.fromJson(event.data);
-          if (cand.id.isNotEmpty) _seenIds.add(cand.id);
-          setState(() => _candidates.add(cand));
+          if (cand.fullUrl.isEmpty || list.urls.contains(cand.fullUrl) ||
+              (cand.id.isNotEmpty && !list.ids.add(cand.id))) {
+            continue;
+          }
+          list.urls.add(cand.fullUrl);
+          setState(() => list.candidates.add(cand));
         }
       }
+      if (!ownsBatch()) return;
+      list.finished = true;
+      if (_album == 'local') list.more = list.candidates.length - previous >= 12;
+      if (list.ids.length >= 500) list.more = false;
     } catch (e) {
-      if (ownsBatch()) {
-        debugPrint('photo candidates SSE error: $e');
-        setState(() => _error = e.toString());
-      }
+      if (ownsBatch()) setState(() => _error = e.toString());
     } finally {
       if (ownsBatch()) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _enterArticle() async {
+    final s = widget.strings;
+    final link = await showPromptTextDialog(
+      context: context,
+      title: s.articleLink,
+      subtitle: s.articleHint,
+      hintText: 'https://fempass.today/article/…',
+      cancelLabel: s.cancel,
+      confirmLabel: s.confirm,
+    );
+    if (!mounted || link == null || _album != 'life') return;
+    final uri = Uri.tryParse(link.trim());
+    final id = uri == null || uri.scheme != 'https' || uri.authority != 'fempass.today'
+        ? null : RegExp(r'^/article/([0-9]{1,9})/?$').firstMatch(uri.path)?.group(1);
+    if (id == null) {
+      setState(() => _error = s.articleLink);
+      return;
+    }
+    _list.article = id;
+    await _fetchCandidates();
+  }
+
+  String _imageUrl(PhotoCandidate photo, {bool preview = false}) {
+    final url = preview ? photo.fullUrl : photo.thumbUrl;
+    return photo.source == 'local_crop' ? url : '/api/proxy-image?url=${Uri.encodeQueryComponent(url)}';
+  }
+
+  Future<void> _preview(PhotoCandidate photo) async {
+    final s = widget.strings;
+    final sourcePage = Uri.tryParse(photo.pageUrl);
+    final approved = sourcePage?.scheme == 'https' && const {
+      'commons.wikimedia.org', 'fempass.today', 'www.t-powers.co.jp', 'capsule.bz', 'www.cmore.jp'
+    }.contains(sourcePage?.authority);
+    final use = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Dialog(
+        clipBehavior: Clip.antiAlias,
+        insetPadding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: Text(s.photoSourceLabel(photo.source)),
+              trailing: const CloseButton(),
+            ),
+            Flexible(
+              child: InteractiveViewer(
+                maxScale: 4,
+                child: OpenAverNetworkImage(
+                  api: widget.api, url: _imageUrl(photo, preview: true),
+                  fit: BoxFit.contain, targetDecodeWidth: 1200,
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                children: [
+                  if (approved)
+                    IconButton(
+                      tooltip: s.openOriginalUrl,
+                      icon: const Icon(Icons.open_in_new_rounded),
+                      onPressed: () => NativeBridge.instance.openExternalUrl(photo.pageUrl),
+                    ),
+                  const Spacer(),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(s.usePhoto),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted && use == true) await _selectCandidate(photo);
   }
 
   Future<void> _selectCandidate(PhotoCandidate cand) async {
@@ -782,131 +978,190 @@ class _ActressPhotoPickerSheetState extends State<_ActressPhotoPickerSheet> {
     }
   }
 
+  Widget _card(PhotoCandidate photo) {
+    final strings = widget.strings;
+    final palette = OpenAverPalette.of(context);
+    return GestureDetector(
+      key: ValueKey('photo-${photo.id.isEmpty ? photo.fullUrl : photo.id}'),
+      onTap: _applying ? null : () => _selectCandidate(photo),
+      onLongPress: _applying ? null : () => _preview(photo),
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: palette.stroke),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            OpenAverNetworkImage(
+              api: widget.api,
+              url: _imageUrl(photo),
+              fit: BoxFit.cover,
+              alignment: const Alignment(0, -.45),
+              targetDecodeWidth: 400,
+            ),
+            Positioned(
+              top: 0, right: 0,
+              child: IconButton(
+                tooltip: strings.previewPhoto,
+                style: IconButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  backgroundColor: Colors.black54,
+                  minimumSize: const Size.square(32),
+                ),
+                onPressed: _applying ? null : () => _preview(photo),
+                icon: const Icon(Icons.zoom_in_rounded, size: 18),
+              ),
+            ),
+            Positioned(
+              left: 0, right: 0, bottom: 0,
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter, end: Alignment.bottomCenter,
+                    colors: [Colors.transparent, Colors.black87],
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 16, 8, 6),
+                  child: Text(
+                    strings.photoSourceLabel(photo.source),
+                    maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final palette = OpenAverPalette.of(context);
+    final s = widget.strings;
+    final list = _list;
+    final count = list.candidates.length;
+    final retry = _error != null || (count == 0 && list.issues.isNotEmpty);
+    final height = MediaQuery.sizeOf(context).height;
     return SizedBox(
-      height: MediaQuery.of(context).size.height * 0.78,
+      height: height * (height < 520 ? .96 : .83),
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+            padding: const EdgeInsets.fromLTRB(16, 6, 4, 0),
             child: Row(
               children: [
                 Expanded(
                   child: Text(
-                    widget.strings.photoCandidatesTitle,
+                    s.photoCandidatesTitle,
+                    maxLines: 1, overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                   ),
                 ),
-                TextButton.icon(
-                  onPressed: (_loading || _applying) ? null : () => _fetchCandidates(nextBatch: true),
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  label: Text(widget.strings.nextPhotoBatch),
-                ),
+                if (count > 0)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Text('$count', style: TextStyle(color: palette.accent, fontWeight: FontWeight.w600)),
+                  ),
+                if (retry || list.more)
+                  TextButton.icon(
+                    onPressed: (_loading || _applying) ? null : () => _fetchCandidates(nextBatch: !retry),
+                    icon: Icon(retry ? Icons.refresh_rounded : Icons.add_rounded, size: 18),
+                    label: Text(retry ? s.retry : s.nextPhotoBatch),
+                  ),
                 IconButton(
+                  tooltip: s.close,
                   icon: const Icon(Icons.close_rounded),
                   onPressed: () => Navigator.of(context).pop(),
                 ),
               ],
             ),
           ),
-          if (_loading || _applying) const LinearProgressIndicator(minHeight: 2),
-          if (_issues.isNotEmpty)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                for (final album in _albums)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      key: Key('album-$album'),
+                      showCheckmark: false,
+                      selected: album == _album,
+                      label: Text(s.albumTitle(album)),
+                      onSelected: _applying ? null : (_) => _switchAlbum(album),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 2,
+            child: _loading || _applying ? const LinearProgressIndicator() : null,
+          ),
+          if (list.issues.isNotEmpty || _error != null)
             ConstrainedBox(
-              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .16),
+              constraints: BoxConstraints(maxHeight: height * .11),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                child: Wrap(
-                  spacing: 14,
-                  runSpacing: 4,
-                  children: [
-                    for (final issue in _issues)
-                      Text(issue, style: TextStyle(fontSize: 12, color: palette.textMuted)),
-                  ],
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                child: Text(
+                  _error ?? list.issues.join('   '),
+                  style: TextStyle(fontSize: 12, color: _error != null ? palette.danger : palette.textMuted),
                 ),
               ),
             ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: Text(_error!, style: TextStyle(color: palette.danger, fontSize: 12.5)),
-            ),
           Expanded(
-            child: _candidates.isEmpty && !_loading && _error == null
+            child: count == 0 && !_loading && _error == null && list.issues.isEmpty
                 ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.all(18),
                       child: Text(
-                        widget.strings.photoCandidatesEmpty,
+                        s.photoCandidatesEmpty,
                         textAlign: TextAlign.center,
                         style: TextStyle(color: palette.textMuted),
                       ),
                     ),
                   )
                 : GridView.builder(
+                    key: PageStorageKey('actor-photos-$_album'),
                     padding: const EdgeInsets.all(12),
-                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 10,
-                      crossAxisSpacing: 10,
-                      childAspectRatio: 0.75,
+                    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 154,
+                      mainAxisSpacing: 8,
+                      crossAxisSpacing: 8,
+                      childAspectRatio: .75,
                     ),
-                    itemCount: _candidates.length,
-                    itemBuilder: (_, idx) {
-                      final c = _candidates[idx];
-                      final url = c.source == 'local_crop'
-                          ? c.thumbUrl
-                          : '/api/proxy-image?url=${Uri.encodeQueryComponent(c.thumbUrl)}';
-                      return GestureDetector(
-                        onTap: _applying ? null : () => _selectCandidate(c),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: palette.stroke),
-                          ),
-                          clipBehavior: Clip.antiAlias,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              OpenAverNetworkImage(
-                                api: widget.api,
-                                url: url,
-                                fit: BoxFit.cover,
-                              ),
-                              Positioned(
-                                left: 5,
-                                bottom: 5,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: Color(0xA6000000),
-                                    borderRadius: BorderRadius.circular(5),
-                                  ),
-                                  child: Text(
-                                    c.source,
-                                    style: const TextStyle(color: Colors.white, fontSize: 10),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
+                    itemCount: count,
+                    itemBuilder: (_, index) => _card(list.candidates[index]),
                   ),
           ),
           SafeArea(
             top: false,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
-              child: SizedBox(
-                width: double.infinity,
-                child: OutlinedButton.icon(
-                  onPressed: _applying ? null : _uploadLocal,
-                  icon: const Icon(Icons.upload_rounded),
-                  label: Text(widget.strings.uploadLocalPhoto),
-                ),
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+              child: Row(
+                children: [
+                  if (_album == 'life') ...[
+                    IconButton.filledTonal(
+                      tooltip: s.articleLink,
+                      onPressed: _applying ? null : _enterArticle,
+                      icon: const Icon(Icons.add_link_rounded),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _applying ? null : _uploadLocal,
+                      icon: const Icon(Icons.upload_rounded),
+                      label: Text(s.uploadLocalPhoto),
+                    ),
+                  ),
+                ],
               ),
             ),
           ),

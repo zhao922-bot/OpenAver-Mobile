@@ -207,3 +207,138 @@ def test_unfavorite_drops_grade_but_keeps_manual_fields(cards, monkeypatch):
     actors.save(Actress(name='Ada', nickname='Replacement'))
     profile = c.get('/api/actresses/Ada').json()['actress']
     assert profile['grade'] == 1 and profile['nickname'] == 'Adele'
+
+def test_unstarred_detail_is_local_first_and_lookup_never_adds_a_favorite(cards, monkeypatch):
+    from types import SimpleNamespace
+    c, actors, aliases, _ = cards
+    calls = []
+
+    def lookup(name, **options):
+        calls.append(name)
+        return SimpleNamespace(data={
+            'text': {'birth': '1995-06-10', 'height': '163cm', 'aliases': ['New Name'],
+                     'hobby': 'Movie', 'hometown': 'Tokyo'},
+            'photo_url': 'https://upload.wikimedia.org/wikipedia/commons/f/f1/Person.jpg',
+            'photo_source': 'wiki', 'primary_text_source': 'wiki',
+        }, source_issues={}, timed_out=False)
+
+    monkeypatch.setattr(actress, 'get_actress_profile', lookup)
+    path = '/api/actresses/Cara'
+    detail = c.get(path)
+    assert detail.status_code == 200 and detail.json()['lookup_needed']
+    assert detail.json()['actress']['video_count'] == 1
+    assert not detail.json()['actress']['is_favorite'] and not calls
+    assert c.get('/api/actresses/Unknown').status_code == 404
+    assert c.post('/api/actresses/Unknown/profile-lookup').status_code == 404
+    assert c.post('/api/actresses/Ada/profile-lookup').json()['is_favorite']
+    assert not calls
+
+    response = c.post(path + '/profile-lookup').json()
+    assert response['actress']['hometown'] == 'Tokyo'
+    assert response['actress']['grade'] == 0 and not response['is_favorite']
+    assert response['actress']['photo_url'].startswith('/api/proxy-image?')
+    assert 'New Name' in response['actress']['aliases']
+    assert aliases.resolve('New Name') == {'New Name'}  # preview aliases are display-only
+    assert not c.get(path).json()['lookup_needed']
+    assert c.get(path).json()['actress']['birth'] == '1995-06-10'
+    assert info(c, 'Cara')['fields']['height'] == '163cm'
+    assert edit(c, 'Cara', fields={'hobby': 'Painting'}, locked=['hobby']).status_code == 200
+    result = c.post(path + '/profile-lookup').json()
+    assert result['actress']['hobby'] == 'Painting'
+    assert result['actress']['hometown'] == 'Tokyo'
+    assert not actors.exists('Cara')
+    assert c.get('/api/actresses').json()['total'] == 2
+    wall = c.get('/api/actresses/library').json()['actresses']
+    card, = [a for a in wall if a['primary_name'] == 'Cara']
+    assert not card['is_favorite'] and card['photo_url'].startswith('/api/proxy-image?')
+    assert set(calls) == {'Cara'}
+
+
+def test_unstarred_failure_keeps_local_fields_and_does_not_invent_a_favorite(cards, monkeypatch):
+    from types import SimpleNamespace
+    c, actors, _, _ = cards
+    assert edit(c, 'Cara', fields={'hobby': 'Paint'}).status_code == 200
+    monkeypatch.setattr(actress, 'get_actress_profile', lambda name, **kwargs: SimpleNamespace(
+        data=None, source_issues={'wiki': 'timeout'}, timed_out=True))
+    result = c.post('/api/actresses/Cara/profile-lookup').json()
+    assert not result['is_favorite'] and result['actress']['hobby'] == 'Paint'
+    assert result['source_issues'] == {'wiki': 'timeout'}
+    assert not actors.exists('Cara')
+
+
+def test_photo_upload_and_picking_work_before_favorite_and_survive_toggle(cards, tmp_path, monkeypatch):
+    import io
+    from PIL import Image
+    from core import actress_photo
+
+    c, actors, _, videos = cards
+    monkeypatch.setattr(actress, 'GFRIENDS_DIR', tmp_path)
+    monkeypatch.setattr(actress_photo, 'GFRIENDS_DIR', tmp_path)
+    monkeypatch.setattr(actress, 'get_local_photo_path', actress_photo.get_local_photo_path)
+    photo = io.BytesIO()
+    Image.new('RGB', (160, 200), 'navy').save(photo, 'JPEG')
+    path = '/api/actresses/Cara'
+    assert c.get(path + '/photo-candidates', params={'album': 'local'}).status_code == 200
+    assert c.get('/api/actresses/Missing/photo-candidates', params={'album': 'local'}).status_code == 404
+    response = c.post(path + '/photo/upload', files={'file': ('custom.jpg', photo.getvalue(), 'image/jpeg')})
+    assert response.status_code == 200, response.text
+    assert not actors.exists('Cara')
+    assert c.get(path).json()['actress']['photo_source'] == 'upload'
+    assert c.get('/api/actresses/photo/Cara').content == photo.getvalue()
+    assert edit(c, 'Cara', fields={'hobby': 'My own text'}).status_code == 200
+    monkeypatch.setattr(actress, 'get_cached_profile', lambda n: {
+        'text': {'hobby':'Remote'}, 'photo_url':'https://upload.wikimedia.org/sample.jpg',
+        'photo_source':'wiki'})
+    monkeypatch.setattr(actress, 'download_actress_photo', lambda *a: pytest.fail('would replace portrait'))
+    r = c.post('/api/actresses/favorite', json={'name': 'Cara'})
+    assert r.status_code == 200, r.text
+    assert actors.exists('Cara') and r.json()['actress']['photo_source'] == 'upload'
+    assert r.json()['actress']['hobby'] == 'My own text'
+    assert c.post(BASE + 'grade', json={'name': 'Cara', 'tier': 'silver'}).status_code == 200
+    assert c.delete(path, params={'keep_profile': True}).status_code == 200
+    detail = c.get(path).json()['actress']
+    assert detail['grade'] == 0 and not detail['is_favorite']
+    assert detail['hobby'] == 'My own text' and detail['photo_source'] == 'upload'
+    assert c.get('/api/actresses/photo/Cara').content == photo.getvalue()
+    assert not actors.exists('Cara')
+    assert 'grade' not in actress.cards.extras('Cara')
+
+def test_locking_unchanged_suggestions_and_renaming_keep_the_library_profile(cards):
+    c, actors, _, _ = cards
+    actress.cards.cache_profile('Cara', {'text': {'birth': '1996-02-01', 'hobby': 'Reading'}})
+    assert edit(c, 'Cara', locked=['birth']).status_code == 200
+    actress.cards.cache_profile('Cara', {'text': {'birth': '1997-05-02', 'hobby': 'New hobby'}})
+    data = info(c, 'Cara')
+    assert data['fields']['birth'] == '1996-02-01'
+    assert data['fields']['hobby'] == 'New hobby'
+    assert edit(c, 'Cara', primary='Carla').status_code == 200
+    assert c.get('/api/actresses/Carla').json()['actress']['hobby'] == 'New hobby'
+    assert not actress.cards.cached_profile('Cara')
+    assert not actors.exists('Carla')
+
+
+def test_unstarred_profile_merge_does_not_lose_or_null_out_cached_fields(cards):
+    c, actors, _, _ = cards
+    actress.cards.cache_profile('Cara', {'text': {'hobby': 'Reading'}})
+    actress.cards.cache_profile('Dora', {'text': {'hometown': 'Town'}})
+    data, compare = pair(c, 'Cara', 'Dora')
+    assert compare['keep']['fields']['hobby'] == 'Reading'
+    assert compare['other']['fields']['hometown'] == 'Town'
+    result = c.post(BASE + 'merge', json={**data, 'revision': compare['revision']}).json()
+    assert result['fields']['hometown'] == 'Town'
+    actress.cards.cache_profile('Cara', {'text': {'height': '169cm'}})
+    assert info(c, 'Cara')['fields']['height'] == '169cm'
+    assert not actors.exists('Cara')
+
+
+def test_photo_only_or_partial_results_do_not_hide_missing_text_for_a_week(cards, monkeypatch):
+    c, _, _, _ = cards
+    from types import SimpleNamespace
+    monkeypatch.setattr(actress, 'get_actress_profile', lambda *a, **kw: SimpleNamespace(
+        data={'photo_source': 'wiki', 'photo_url': 'https://upload.wikimedia.org/a.jpg'},
+        timed_out=True, source_issues={'xcity':'timeout'}))
+    result = c.post('/api/actresses/Cara/profile-lookup').json()
+    assert result['no_text'] and not result['lookup_needed']
+    stamp = actress.cards.cached_profile('Cara')['saved_at']
+    monkeypatch.setattr(actress.cards.time, 'time', lambda: stamp + 3601)
+    assert c.get('/api/actresses/Cara').json()['lookup_needed']

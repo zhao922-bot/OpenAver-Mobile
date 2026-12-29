@@ -15,7 +15,7 @@ from collections import OrderedDict
 from core.atomic_write import atomic_write
 from core.data_root import get_data_root
 from core.database.version_tracker import bump_showcase_revision
-from core.image_host_policy import download_hosts_for
+from core.image_host_policy import ALBUM_PATHS, download_hosts_for, valid_album_image
 from core.logger import get_logger
 from core.proxy_policy import proxy_kwargs
 from core.organizer import sanitize_filename
@@ -49,6 +49,11 @@ REFERER_MAP: dict[str, str] = {
     "gfriends": "https://github.com/gfriends/gfriends",
     "wiki": "https://ja.wikipedia.org/",
     "xcity": "https://xcity.jp/",
+    "commons": "https://commons.wikimedia.org/",
+    "fempass": "https://fempass.today/",
+    "tpowers": "https://www.t-powers.co.jp/",
+    "capsule": "https://capsule.bz/",
+    "cmore": "https://www.cmore.jp/",
 }
 
 
@@ -68,6 +73,8 @@ def validate_photo_url(photo_url: str, photo_source: str) -> bool:
         return False
     if parsed.scheme not in ("http", "https"):
         return False
+    if photo_source in ALBUM_PATHS:
+        return valid_album_image(photo_url, photo_source)
     allowed = download_hosts_for(photo_source)
     return parsed.hostname in allowed
 
@@ -103,8 +110,12 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
 
     final_path = GFRIENDS_DIR / f"{safe_name}{ext}"
 
+    album = photo_source in ALBUM_PATHS
+    resp = None
     try:
         headers = _HEADERS.copy()
+        if photo_source == "commons":
+            headers["User-Agent"] = "OpenAver-Mobile (https://github.com/zhao922-bot/OpenAver-Mobile)"
         referer = REFERER_MAP.get(photo_source, "")
         if referer:
             headers["Referer"] = referer
@@ -114,6 +125,7 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
         # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
         resp = requests.get(
             photo_url, headers=headers, timeout=15, allow_redirects=False,
+            **({"stream": True} if album else {}),
             **proxy_kwargs('actress'),
         )
 
@@ -152,8 +164,23 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
         # 寫同一個 temp 檔互撞（CD-113d-4）。temp 的清理也一併交給 primitive——原本
         # 的 `finally: if tmp.exists(): unlink()` 因此整段移除，語意等價（成功路徑上
         # temp 已被 replace 搬走，那個 finally 永遠是 no-op）。
+        if album:
+            from PIL import Image
+            data = bytearray()
+            for part in resp.iter_content(64 * 1024):
+                data.extend(part)
+                if len(data) > 10 * 1024 * 1024:
+                    return False
+            with Image.open(io.BytesIO(data)) as image:
+                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(image.format)
+                if not ext or image.width * image.height > 24_000_000:
+                    return False
+                image.verify()
+            final_path = GFRIENDS_DIR / f"{safe_name}{ext}"
+        else:
+            data = resp.content
         with atomic_write(final_path, suffix=ext) as f:
-            f.write(resp.content)
+            f.write(data)
 
         # 5. 🔴 replace 成功「之後」才刪其他副檔名的舊檔（final_path 除外）。
         # 順序是承重的（spec-100 §3.3 + Codex P1）：原本是「先刪舊檔 → os.replace」，
@@ -187,6 +214,9 @@ def download_actress_photo(name: str, photo_url: str, photo_source: str) -> bool
     except Exception as e:
         logger.warning("[actress_photo] 下載例外 (%s): %s", name, e)
         return False
+    finally:
+        if album and resp is not None:
+            resp.close()
 
 
 def get_local_photo_path(name: str) -> Optional[Path]:

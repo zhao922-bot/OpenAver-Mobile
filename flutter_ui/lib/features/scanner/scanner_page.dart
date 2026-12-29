@@ -8,6 +8,7 @@ import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/ui_choices.dart';
 import '../../core/name_check_strings.dart';
 import '../../core/native_bridge.dart';
 import '../../core/rating_audit_page.dart';
@@ -1107,17 +1108,17 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
 
 typedef _TagSelection = ({String id, String label, bool preview});
 
-class _TagSourceSheet extends StatefulWidget {
+class _TagSourceSheet extends ConsumerStatefulWidget {
   const _TagSourceSheet({required this.api, required this.strings});
 
   final ApiClient api;
   final AppStrings strings;
 
   @override
-  State<_TagSourceSheet> createState() => _TagSourceSheetState();
+  ConsumerState<_TagSourceSheet> createState() => _TagSourceSheetState();
 }
 
-class _TagSourceSheetState extends State<_TagSourceSheet> {
+class _TagSourceSheetState extends ConsumerState<_TagSourceSheet> {
   Map<String, String>? _options;
   String? _selectedId;
   String? _error;
@@ -1141,7 +1142,8 @@ class _TagSourceSheetState extends State<_TagSourceSheet> {
       );
       if (!mounted) return;
       _options = sources[MetadataField.tags]!;
-      _selectedId = _options!.keys.firstOrNull;
+      final saved = ref.read(uiChoicesProvider).source(ChoiceGroup.tags);
+      _selectedId = saved == null ? _options!.keys.firstOrNull : (_options!.containsKey(saved) ? saved : null);
     } catch (e) {
       if (mounted) _error = widget.strings.requestFailed('$e');
     } finally {
@@ -1155,6 +1157,7 @@ class _TagSourceSheetState extends State<_TagSourceSheet> {
     if (!mounted || id == null || label == null || ModalRoute.of(context)?.isCurrent != true) {
       return;
     }
+    ref.read(uiChoicesProvider).setSource(ChoiceGroup.tags, id);
     Navigator.pop(context, (id: id, label: label, preview: preview));
   }
 
@@ -1212,7 +1215,7 @@ class _TagSourceSheetState extends State<_TagSourceSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () => _submit(true),
+                      onPressed: _selectedId == null ? null : () => _submit(true),
                       icon: const Icon(Icons.visibility_outlined, size: 18),
                       label: Text(strings.batchTagSourcePreviewBtn),
                     ),
@@ -1220,7 +1223,7 @@ class _TagSourceSheetState extends State<_TagSourceSheet> {
                   const SizedBox(width: 10),
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => _submit(false),
+                      onPressed: _selectedId == null ? null : () => _submit(false),
                       icon: const Icon(Icons.sell_outlined, size: 18),
                       label: Text(strings.batchTagSourceRunBtn),
                     ),

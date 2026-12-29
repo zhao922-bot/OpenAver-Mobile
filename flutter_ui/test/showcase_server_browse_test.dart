@@ -99,6 +99,91 @@ Finder _detailHeading(String number) =>
     find.descendant(of: find.byType(AppBar), matching: find.text(number));
 
 void main() {
+  testWidgets(
+    'favorites sort by grade, work count and name; nonfavorites follow',
+    (tester) async {
+      final rows = <String, int>{
+        'Others': 91,
+        'Copper': 81,
+        'Silver': 55,
+        'Zoe': 2,
+        'Ada': 2,
+        'Gold': 7,
+      };
+      var goldGrade = 1;
+      final adapter = _ShowcaseAdapter((o) {
+        if (o.path == '/api/actresses/cards/grade') {
+          expect(o.data, {'name': 'Gold', 'tier': 'bronze'});
+          goldGrade = 3;
+          return {'success': true};
+        }
+        if (o.path == '/api/actresses/library') {
+          return {
+            'actresses': [
+              for (final row in rows.entries)
+                {
+                  'primary_name': row.key,
+                  'names': [row.key],
+                  'video_count': row.value,
+                  'is_favorite': row.key != 'Others',
+                },
+            ],
+          };
+        }
+        if (o.path == '/api/actresses') {
+          return {
+            'actresses': [
+              for (final name in [...rows.keys.skip(1), 'NoWorks'])
+                {
+                  'name': name,
+                  'grade': name == 'Copper'
+                      ? 3
+                      : name == 'Silver'
+                      ? 2
+                      : name == 'Gold'
+                      ? goldGrade
+                      : 1,
+                  'is_favorite': true,
+                },
+            ],
+          };
+        }
+        return _page(1, 1, 'X-123');
+      });
+      await _pumpShowcase(tester, adapter);
+      tester.view.physicalSize = const Size(530, 1350);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Actresses'));
+      await tester.pumpAndSettle();
+      List<String> visible() => tester
+          .widgetList<Text>(find.byType(Text))
+          .map((t) => t.data ?? '')
+          .where((s) => rows.containsKey(s) || s == 'NoWorks')
+          .toList();
+      expect(visible(), [
+        'Gold',
+        'Ada',
+        'Zoe',
+        'NoWorks',
+        'Silver',
+        'Copper',
+        'Others',
+      ]);
+      await tester.tap(find.text('Favorites'));
+      await tester.pumpAndSettle();
+      expect(visible(), ['Gold', 'Ada', 'Zoe', 'NoWorks', 'Silver', 'Copper']);
+      await tester.tap(find.text('Gold'));
+      await tester.pumpAndSettle();
+      await tester.longPress(find.byIcon(Icons.favorite_rounded).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Bronze').last);
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(visible(), ['Ada', 'Zoe', 'NoWorks', 'Silver', 'Copper', 'Gold']);
+    },
+  );
+
   test(
     'manual actor profile honors explicit unfavorite over legacy photo key',
     () {

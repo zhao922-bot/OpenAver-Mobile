@@ -18,7 +18,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 from core.public_target import check_public
 
@@ -39,9 +39,40 @@ class ImageHost:
     payload_codec: str | None = None
 
 
+# The picker accepts image paths only, never an arbitrary URL from a profile.
+_ALBUM_UPLOAD = r"/wp-content/uploads/\d{4}/\d{2}/[^/]+"
+ALBUM_PATHS = {
+    "commons": (("upload.wikimedia.org", "thumb.wikimedia.org"),
+                r"/wikipedia/commons/(?:thumb/)?[0-9a-f]/[0-9a-f]{2}/[^/]+(?:/\d+px-[^/]+)?"),
+    "fempass": (("fempass.today",), _ALBUM_UPLOAD),
+    "tpowers": (("www.t-powers.co.jp",), r"/wp2021" + _ALBUM_UPLOAD),
+    "capsule": (("capsule.bz", "bfccx48g.user.webaccel.jp"), _ALBUM_UPLOAD),
+    "cmore": (("www.cmore.jp",), r"/official/img/model//?[\w-]+/[^/]+"),
+}
+
+
+def valid_album_image(url: str, source: str) -> bool:
+    if source not in ALBUM_PATHS or not isinstance(url, str) or len(url) > 2048:
+        return False
+    hosts, path = ALBUM_PATHS[source]
+    try:
+        parsed = urlparse(url)
+        decoded = unquote(parsed.path, errors="strict")
+    except ValueError:
+        return False
+    return bool(
+        parsed.scheme == "https" and parsed.netloc in hosts
+        and not (parsed.query or parsed.fragment or parsed.params)
+        and not re.search(r"[%\\\x00-\x1f\x7f]", decoded)
+        and re.fullmatch(path + r"\.(?:jpg|jpeg|png|webp)", decoded, re.IGNORECASE)
+    )
+
+
 # 只服務女優照片下載（download）與 javdb 解碼（payload_codec）。
 # Dynamic metatube entries come from proxy_dynamic_hosts(), not this tuple.
 IMAGE_HOSTS: tuple[ImageHost, ...] = (
+    *(ImageHost(host, "exact", ("https",), ("download",), source)
+      for source, (hosts, _) in ALBUM_PATHS.items() for host in hosts),
     # ---- download（女優照片來源；schemes 為上界）----
     ImageHost(
         host="www.graphis.ne.jp",

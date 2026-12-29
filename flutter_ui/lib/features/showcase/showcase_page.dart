@@ -10,6 +10,7 @@ import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/models/actress_models.dart';
 import '../../core/models/video_item.dart';
+import '../../core/ui_choices.dart';
 import '../shared/openaver_image.dart';
 import '../shared/prompt_dialog.dart';
 import '../shared/thumbnail_warmup.dart';
@@ -50,6 +51,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       _tier = choice;
       _page = 1;
     });
+    _saveBrowse();
     await _loadData();
   }
   bool _listView = false;
@@ -74,9 +76,58 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   double _rowExtent = 1;
   double _listHeight = 96;
 
+  void _restoreBrowse() {
+    final saved = ref.read(uiChoicesProvider).read(ChoiceGroup.browse);
+    String choice(String key, List<String> allowed) {
+      final value = saved[key];
+      return value is String && allowed.contains(value) ? value : allowed.first;
+    }
+
+    _sort = choice('sort', const ['date', 'mdate', 'num', 'title', 'actor', 'maker', 'size', 'random']);
+    _order = choice('order', const ['desc', 'asc']);
+    _quality = choice('quality', const ['', 'SD', 'HD', 'FHD', '2K', '4K', '8K', 'unknown']);
+    if (_sort == 'random') {
+      final seed = saved['seed'];
+      _randomSeed = seed is int && seed >= 0 && seed < (1 << 31) ? seed : Random().nextInt(1 << 31);
+    }
+    final columns = saved['columns'];
+    if (columns is int && columns >= 2 && columns <= 4) _columnOverride = columns;
+    _listView = saved['list'] == true;
+    // Explicit navigation to a search result takes precedence over the
+    // previous home category. It does not replace the saved home choices.
+    if (ref.read(showcaseActressFilterProvider) != null ||
+        ref.read(showcaseTagFilterProvider) != null ||
+        (ref.read(showcaseSearchTextFilterProvider) ?? '').isNotEmpty) {
+      _quality = '';
+      return;
+    }
+    _actressMode = saved['actresses'] == true;
+    _favoritesOnly = saved['favorites'] == true;
+    final grade = saved['grade'];
+    if (_favoritesOnly && grade is int && grade >= 1 && grade <= 3) {
+      _tier = (grade: grade, op: choice('op', const ['eq', 'gte', 'lte']));
+    }
+  }
+
+  void _saveBrowse() {
+    ref.read(uiChoicesProvider).save(ChoiceGroup.browse, {
+      'sort': _sort,
+      'order': _order,
+      'seed': ?_randomSeed,
+      'quality': _quality,
+      'list': _listView,
+      'columns': ?_columnOverride,
+      'actresses': _actressMode,
+      'favorites': _favoritesOnly,
+      'grade': _tier.grade,
+      'op': _tier.op,
+    });
+  }
+
   @override
   void initState() {
     super.initState();
+    _restoreBrowse();
     _gridScroll.addListener(_onScroll);
     final initialText = ref.read(showcaseSearchTextFilterProvider);
     if (initialText != null && initialText.isNotEmpty) {
@@ -201,6 +252,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     });
     if (!mounted || next == null || next == _quality) return;
     setState(() => _quality = next);
+    _saveBrowse();
     await _loadData();
   }
 
@@ -447,23 +499,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       }
 
       final query = _searchCtrl.text.trim().toLowerCase();
-      var filtered = merged;
-      if (_favoritesOnly) {
-        filtered = filtered.where((a) => a.isFavorite && (_tier.grade == 0 ||
-          switch (_tier.op) {
-            'gte' => a.grade <= _tier.grade,
-            'lte' => a.grade >= _tier.grade,
-            _ => a.grade == _tier.grade,
-          })).toList();
-      }
-      if (query.isNotEmpty) {
-        filtered = filtered
-            .where((a) =>
-                a.name.toLowerCase().contains(query) ||
-                a.aliases.any((al) => al.toLowerCase().contains(query)))
-            .toList();
-      }
-
+      final filtered = merged.where((a) => _matchesActress(a, query)).toList()
+        ..sort(_compareActresses);
       setState(() {
         _actresses = filtered;
         _total = filtered.length;
@@ -496,10 +533,13 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
           ),
         );
         if (ok != true) return;
-        final resp = await api.deleteJson('/api/actresses/${Uri.encodeComponent(actress.name)}');
+        final resp = await api.deleteJson(
+          '/api/actresses/${Uri.encodeComponent(actress.name)}',
+          queryParameters: const {'keep_profile': true},
+        );
         if (!mounted) return;
         if (resp['success'] == true) {
-          _updateActressItem(actress.copyWith(isFavorite: false));
+          _updateActressItem(actress.copyWith(isFavorite: false, grade: 0));
           _toast(strings.actressRemoved);
         }
       } else {
@@ -563,23 +603,59 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     }
   }
 
+  bool _matchesActress(ActressProfile a, String query) {
+    if (!a.isFavorite && (_favoritesOnly || a.videoCount == 0)) return false;
+    if (_favoritesOnly && _tier.grade != 0) {
+      final matchesGrade = switch (_tier.op) {
+        'gte' => a.grade <= _tier.grade,
+        'lte' => a.grade >= _tier.grade,
+        _ => a.grade == _tier.grade,
+      };
+      if (!matchesGrade) return false;
+    }
+    return query.isEmpty ||
+        a.name.toLowerCase().contains(query) ||
+        a.aliases.any((al) => al.toLowerCase().contains(query));
+  }
+
+  static int _compareActresses(ActressProfile a, ActressProfile b) {
+    if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
+    if (a.isFavorite) {
+      final grade = a.grade.compareTo(b.grade);
+      if (grade != 0) return grade;
+    }
+    final count = b.videoCount.compareTo(a.videoCount);
+    if (count != 0) return count;
+    final name = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    return name != 0 ? name : a.name.compareTo(b.name);
+  }
+
   void _updateActressItem(ActressProfile updated) {
-    if (!mounted) return;
+    if (!mounted || !_actressMode) return;
+    final index = _actresses.indexWhere((a) => a.name == updated.name);
+    // Keep the library's alias-merged work count when a detail response
+    // carries a count for only one spelling of the name.
+    final item = index < 0 ? updated : updated.copyWith(videoCount: _actresses[index].videoCount);
+    final visible = _matchesActress(item, _searchCtrl.text.trim().toLowerCase());
+    if (!visible && index < 0) return;
+    final copy = List<ActressProfile>.from(_actresses);
+    if (index >= 0) copy.removeAt(index);
+    if (visible) {
+      final next = copy.indexWhere((other) => _compareActresses(item, other) < 0);
+      copy.insert(next < 0 ? copy.length : next, item);
+    }
     setState(() {
-      final idx = _actresses.indexWhere((a) => a.name == updated.name);
-      if (idx != -1) {
-        final copy = List<ActressProfile>.from(_actresses);
-        copy[idx] = updated;
-        _actresses = copy;
-      }
+      _actresses = copy;
+      _total = copy.length;
     });
   }
 
   void _openActressDetail(int index) {
+    final snapshot = _actresses;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ActressDetailPage(
-          actresses: _actresses,
+          actresses: snapshot,
           initialIndex: index,
           onActressUpdated: _updateActressItem,
           onViewVideos: _showActressVideos,
@@ -726,6 +802,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                           _order = values.first;
                           _page = 1;
                         });
+                        _saveBrowse();
                         Navigator.of(ctx).pop();
                         _loadData();
                       },
@@ -746,6 +823,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                           _randomSeed = _sort == 'random' ? Random().nextInt(1 << 31) : null;
                           _page = 1;
                         });
+                        _saveBrowse();
                         Navigator.of(ctx).pop();
                         _loadData();
                       },
@@ -770,6 +848,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       selected: {_listView},
                       onSelectionChanged: (values) {
                         setState(() => _listView = values.first);
+                        _saveBrowse();
                         Navigator.of(ctx).pop();
                       },
                     ),
@@ -795,6 +874,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                       selected: {_columnOverride},
                       onSelectionChanged: (values) {
                         setState(() => _columnOverride = values.first);
+                        _saveBrowse();
                         Navigator.of(ctx).pop();
                       },
                     ),
@@ -929,6 +1009,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                         _tier = (grade: 0, op: 'eq');
                         _quality = '';
                       });
+                      _saveBrowse();
                       ref.read(showcaseActressFilterProvider.notifier).setActress(null);
                       ref.read(showcaseTagFilterProvider.notifier).setTag(null);
                       if (!hasFilters) _loadData();
@@ -952,6 +1033,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                         _tier = (grade: 0, op: 'eq');
                         _page = 1;
                       });
+                      _saveBrowse();
                       _loadData();
                     },
                   ),
@@ -963,6 +1045,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                     selected: _actressMode,
                     onSelected: (v) {
                       setState(() => _actressMode = v);
+                      _saveBrowse();
                       _loadData();
                     },
                   ),

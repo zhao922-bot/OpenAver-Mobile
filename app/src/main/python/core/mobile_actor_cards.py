@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from datetime import date
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ FIELDS = ('name_en', 'nickname', 'birth', 'height', 'cup', 'bust', 'waist', 'hip
 _MEASURES = {'height': (100, 220), 'bust': (50, 150), 'waist': (40, 120), 'hip': (50, 150)}
 _CARD = 'person.card:'
 _UNDO = 'person.undo:'
+_PROFILE = 'person.profile:'
 
 
 class CardError(ValueError):
@@ -139,6 +141,99 @@ def _state(conn, name):
                 local=_meta(conn, _CARD + name))
 
 
+def _known(conn, state):
+    """A visible library identity or a previously managed card, never an arbitrary name."""
+    if state['favorite'] or state['local'].get('managed'):
+        return True
+    names = _names(state['group']) or [state['name']]
+    marks = ','.join('?' for _ in names)
+    return bool(conn.execute(
+        'SELECT 1 FROM videos v, json_each(v.actresses) j '
+        f'WHERE j.value IN ({marks}) LIMIT 1', names).fetchone())
+
+
+def known(name):
+    try:
+        name = _name(name)
+    except CardError:
+        return False
+    with _session() as conn:
+        return _known(conn, _state(conn, name))
+
+
+def cached_profile(name):
+    with _session() as conn:
+        return _meta(conn, _PROFILE + name)
+
+
+def list_profiles():
+    """Only the portrait is needed for the wall. No per-person DB connections."""
+    with _session() as conn:
+        return {key[len(_PROFILE):]: url for key, url in conn.execute(
+            "SELECT key,json_extract(value,'$.photo_url') FROM app_meta WHERE key GLOB ?",
+            (_PROFILE + '*',)) if url}
+
+
+def profile_due(profile):
+    # A lone image or a transient failure must not suppress text for a week.
+    if not profile:
+        return True
+    ttl = 600 if profile.get('no_text') or not profile.get('text') else 7 * 86400
+    return not 0 <= time.time() - profile.get('saved_at', 0) < ttl
+
+
+def cache_profile(name, profile):
+    """Store remote suggestions separately from edits, aliases and favorite rows."""
+    with _session(True) as conn:
+        state = _state(conn, _name(name))
+        if state['favorite'] or not _known(conn, state):
+            return
+        prev = _meta(conn, _PROFILE + name)
+        merged = {**prev, **profile, 'saved_at': int(time.time())}
+        merged['text'] = {**prev.get('text', {}), **profile.get('text', {})}
+        merged['no_text'] = not bool(profile.get('text'))
+        _write_meta(conn, _PROFILE + name, merged)
+
+
+def update_library_photo(name, **changes):
+    """Photo mutators for library-only people. Never create an actress row."""
+    if changes.keys() - {'photo_source', 'auto_focal', 'crop_mode'}:
+        return False
+    with _session(True) as conn:
+        state = _state(conn, _name(name))
+        if state['favorite'] or not _known(conn, state):
+            return False
+        local = state['local']
+        if 'photo_source' in changes:
+            local['photo'] = name
+        _write_meta(conn, _CARD + name, {**local, **changes, 'managed': True})
+        return True
+
+
+def unfavorite(name):
+    """Atomically demote a favorite to a cached library profile, retaining its photo."""
+    with _session(True) as conn:
+        state = _state(conn, _name(name))
+        row, local = state['favorite'], state['local']
+        if not row:
+            return False
+        local.pop('grade', None)
+        local.update(managed=True, photo_source=row['photo_source'],
+                     crop_mode=row['crop_mode'], auto_focal=row['auto_focal'])
+        local.setdefault('photo', name)
+        _write_meta(conn, _CARD + name, local)
+        profile = _meta(conn, _PROFILE + name)
+        fields = {k: row[k] for k in FIELDS if row.get(k) not in (None, '')}
+        for key in ('tags', 'aliases'):
+            if row.get(key):
+                fields[key] = json.loads(row[key])
+        profile.update(text=fields, no_text=False, primary_text_source=row.get('primary_text_source'),
+                       saved_at=int(time.time()) if any(k in fields for k in FIELDS) else 0)
+        _write_meta(conn, _PROFILE + name, profile)
+        _store(conn, name, None)
+        return True
+
+
 def _aliases(state):
     name = state['name']
     group = state['group']
@@ -148,9 +243,10 @@ def _aliases(state):
     return list(dict.fromkeys(n for n in members if isinstance(n, str) and n and n != name))
 
 
-def _card(state):
+def _card(conn, state):
     local, favorite = state['local'], state['favorite']
-    values = favorite or local.get('values', {})
+    values = favorite or {**_meta(conn, _PROFILE + state['name']).get('text', {}),
+                          **local.get('values', {})}
     return dict(name=state['name'], fields={k: values.get(k) for k in FIELDS},
                 favorite=bool(favorite), locked=local.get('locked', []),
                 aliases=_aliases(state), revision=_revision(state))
@@ -160,7 +256,7 @@ def info(name):
     with _session() as conn:
         state = _state(conn, _name(name))
         undo = _meta(conn, _UNDO + state['name'])
-        return dict(success=True, **_card(state), undo=undo.get('other', ''),
+        return dict(success=True, **_card(conn, state), undo=undo.get('other', ''),
                     undo_blocked=bool(undo and undo['after'] != _revision(state)))
 
 
@@ -217,6 +313,13 @@ def edit(req):
         locks = set(req.locked if req.locked is not None else state['local'].get('locked', []))
         if locks.difference(FIELDS):
             raise CardError('invalid', 'locked')
+        if not state['favorite']:
+            # Locking an unchanged suggestion must pin its displayed value.
+            suggestions = _meta(conn, _PROFILE + name).get('text', {})
+            manual = state['local'].get('values', {})
+            for key in locks:
+                if key not in manual:
+                    fields.setdefault(key, suggestions.get(key))
         aliases = _aliases(state) if req.aliases is None else [_name(n) for n in req.aliases]
         aliases = list(dict.fromkeys(n for n in [*aliases, name] if n != primary))
         if len(aliases) > 120:
@@ -235,6 +338,10 @@ def edit(req):
                 state['local'].setdefault('photo', name)
                 _store(conn, name, None)
             _write_meta(conn, _CARD + name, None)
+            cached = _meta(conn, _PROFILE + name)
+            if cached:
+                _write_meta(conn, _PROFILE + primary, cached)
+                _write_meta(conn, _PROFILE + name, None)
         _save_card(conn, state, primary, aliases, fields, locks, [old])
     return info(primary)
 
@@ -298,7 +405,7 @@ def _preview(conn, name, other):
     sides = [_state(conn, n) for n in (name, other)]
     cards, works = [], []
     for side in sides:
-        c = _card(side)
+        c = _card(conn, side)
         rows = _works(conn, [side['name'], *c['aliases']])
         if not rows and not side['favorite'] and not side['local']:
             raise CardError('missing', status=404)
@@ -334,7 +441,8 @@ def merge(req):
                 value = b['fields'][key]
                 if key in b['locked']:
                     locks.add(key)
-            fields[key] = value
+            if value is not None or key in locks or keep['favorite'] or drop['favorite']:
+                fields[key] = value
         if keep['favorite'] or drop['favorite']:
             keep['local']['grade'] = strongest_rating(
                 side['local'].get('grade', 1) for side in (keep, drop) if side['favorite'])

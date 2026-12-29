@@ -371,6 +371,10 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 }
                 break;
             }
+            case "saveUiChoices":
+                FlutterEngineManager.saveUiChoices(this, call.argument("json"));
+                result.success(null);
+                break;
             case "saveGalleryRevision":
                 FlutterEngineManager.saveGalleryRevision(this, call.argument("revision"));
                 result.success(null);

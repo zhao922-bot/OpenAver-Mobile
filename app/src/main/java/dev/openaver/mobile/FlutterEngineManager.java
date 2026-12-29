@@ -50,6 +50,12 @@ final class FlutterEngineManager {
         }
     }
 
+    static void saveUiChoices(Context context, String json) {
+        if (json == null || json.length() > 8192) return;
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString("ui_choices_v1", json).apply();
+    }
+
     static void saveGalleryRevision(Context context, Number revision) {
         if (revision == null || revision.longValue() <= 0L) return;
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -62,6 +68,10 @@ final class FlutterEngineManager {
             switch (call.method) {
                 case "getBootstrapInfo":
                     result.success(buildBootstrapPayload(appContext));
+                    break;
+                case "saveUiChoices":
+                    saveUiChoices(appContext, call.argument("json"));
+                    result.success(null);
                     break;
                 case "saveGalleryRevision":
                     saveGalleryRevision(appContext, call.argument("revision"));
@@ -154,6 +164,7 @@ final class FlutterEngineManager {
         info.put("abi", MobileRuntimeSession.getAbi());
         info.put("uiLocale", prefs.getString(PREF_UI_LOCALE, DEFAULT_UI_LOCALE));
         info.put("galleryRevision", prefs.getLong("gallery_revision", 0L));
+        info.put("uiChoices", prefs.getString("ui_choices_v1", ""));
         info.put("accentColor", themePrefs.getString("accentColor", ""));
         info.put("theme", themePrefs.getString("theme", "dim"));
         info.put("hasStorageAccess", OpenAverFlutterActivity.hasStorageAccess(context));

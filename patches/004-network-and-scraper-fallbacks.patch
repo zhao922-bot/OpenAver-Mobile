@@ -196,11 +196,52 @@
  import re
  from dataclasses import dataclass
 -from urllib.parse import parse_qsl, urlparse
-+from urllib.parse import parse_qsl, urljoin, urlparse
++from urllib.parse import parse_qsl, unquote, urljoin, urlparse
  
  from core.public_target import check_public
  
-@@ -228,7 +228,7 @@
+@@ -39,9 +39,40 @@
+     payload_codec: str | None = None
+ 
+ 
++# The picker accepts image paths only, never an arbitrary URL from a profile.
++_ALBUM_UPLOAD = r"/wp-content/uploads/\d{4}/\d{2}/[^/]+"
++ALBUM_PATHS = {
++    "commons": (("upload.wikimedia.org", "thumb.wikimedia.org"),
++                r"/wikipedia/commons/(?:thumb/)?[0-9a-f]/[0-9a-f]{2}/[^/]+(?:/\d+px-[^/]+)?"),
++    "fempass": (("fempass.today",), _ALBUM_UPLOAD),
++    "tpowers": (("www.t-powers.co.jp",), r"/wp2021" + _ALBUM_UPLOAD),
++    "capsule": (("capsule.bz", "bfccx48g.user.webaccel.jp"), _ALBUM_UPLOAD),
++    "cmore": (("www.cmore.jp",), r"/official/img/model//?[\w-]+/[^/]+"),
++}
++
++
++def valid_album_image(url: str, source: str) -> bool:
++    if source not in ALBUM_PATHS or not isinstance(url, str) or len(url) > 2048:
++        return False
++    hosts, path = ALBUM_PATHS[source]
++    try:
++        parsed = urlparse(url)
++        decoded = unquote(parsed.path, errors="strict")
++    except ValueError:
++        return False
++    return bool(
++        parsed.scheme == "https" and parsed.netloc in hosts
++        and not (parsed.query or parsed.fragment or parsed.params)
++        and not re.search(r"[%\\\x00-\x1f\x7f]", decoded)
++        and re.fullmatch(path + r"\.(?:jpg|jpeg|png|webp)", decoded, re.IGNORECASE)
++    )
++
++
+ # 只服務女優照片下載（download）與 javdb 解碼（payload_codec）。
+ # Dynamic metatube entries come from proxy_dynamic_hosts(), not this tuple.
+ IMAGE_HOSTS: tuple[ImageHost, ...] = (
++    *(ImageHost(host, "exact", ("https",), ("download",), source)
++      for source, (hosts, _) in ALBUM_PATHS.items() for host in hosts),
+     # ---- download（女優照片來源；schemes 為上界）----
+     ImageHost(
+         host="www.graphis.ne.jp",
+@@ -228,7 +259,7 @@
      reason: str | None
  
  
@@ -209,7 +250,7 @@
      """這個**完整 URL** 能不能經 `/api/proxy-image` 取得？
  
      兩個呼叫端問的是同一個問題，只是拿來做不同的事：
-@@ -279,7 +279,7 @@
+@@ -279,7 +310,7 @@
          return ProxyVerdict(False, host, scheme, "scheme 不符")
      if _effective_port(parsed) != (443 if scheme == "https" else 80):
          return ProxyVerdict(False, host, scheme, "port 不符")
@@ -218,7 +259,7 @@
      if violation is not None:
          return ProxyVerdict(False, host, scheme, f"非公網目標（{violation.reason}）")
      return ProxyVerdict(True, host, scheme, None)
-@@ -436,3 +436,114 @@
+@@ -436,3 +467,114 @@
              return False
          return True
      return False
@@ -1104,6 +1145,273 @@
 +            note('layout')
 +            value = None
 +        return (value, None) if value else (None, reason(notes))
+--- /dev/null
++++ b/core/scrapers/actress/photo_albums.py
+@@ -0,0 +1,264 @@
++"""Public portrait collections. Only their indexes or matched profiles are read.
++
++Image bytes are loaded lazily by the picker, and only the user's selection is
++saved. The process cache stores short lists of URLs, not pages or user files.
++"""
++from functools import lru_cache
++import json
++import re
++import time
++import unicodedata
++from urllib.parse import urljoin, urlsplit
++
++from bs4 import BeautifulSoup
++import requests
++
++from core.image_host_policy import valid_album_image
++from core.proxy_policy import proxy_kwargs
++from core.scrapers.actress import diagnostics
++
++
++ALBUMS = {
++    "life": ("cover_model", "kimino_ondo", "favorite_photos"),
++    "events": ("commons",),
++    "official": ("tpowers", "capsule", "cmore"),
++}
++FEMPASS = "https://fempass.today"
++_OFFICES = {
++    "tpowers": ("https://www.t-powers.co.jp/talent/", r"/talent/[^/]+/",
++                ".p-talent__list-item a[href]", ".p-talent__list-name"),
++    "capsule": ("https://capsule.bz/model/", r"/model/[^/]+/",
++                "p.title a[href]", None),
++    "cmore": ("https://www.cmore.jp/official/model.html", r"/official/model-[\w-]+\.html",
++              "a.box[href]", "img[alt]"),
++}
++_AGENT = "OpenAver-Mobile (https://github.com/zhao922-bot/OpenAver-Mobile)"
++
++
++def _get(url, *, params=None):
++    with requests.get(url, params=params, headers={"User-Agent": _AGENT},
++                      timeout=(5, 7), stream=True, allow_redirects=False,
++                      **proxy_kwargs("actress")) as response:
++        if response.status_code != 200:
++            raise requests.HTTPError(response=response)
++        data = bytearray()
++        for part in response.iter_content(32768):
++            data.extend(part)
++            if len(data) > 1_500_000:
++                raise ValueError("oversized index")
++        return data.decode("utf-8", errors="replace")
++
++
++def _name(text):
++    return "".join(unicodedata.normalize("NFKC", text).casefold().split())
++
++
++def _subject(title):
++    # Match the byline, not a substring in the article or its related links.
++    title = _name(title)
++    for pattern in (r"covermodelvol\.\d+(.+?)「.*", r"君の温度第\d+回(.+)",
++                    r"スマホの中身を覗き見!【(.+?)編】"):
++        match = re.fullmatch(pattern, title)
++        if match:
++            return match[1]
++    return ""
++
++
++def _photo(source, url, page, thumb=None):
++    full = url.split("?", 1)[0]
++    small = (thumb or full).split("?", 1)[0]
++    if not valid_album_image(full, source):
++        return None
++    return {"source": source, "full_url": full, "page_url": page,
++            "thumb_url": small if valid_album_image(small, source) else full}
++
++
++def _unique(rows):
++    return list({row["full_url"]: row for row in rows if row}.values())
++
++
++def _is_landscape(row):
++    match = re.search(r"-(\d+)x(\d+)\.\w+$", row["full_url"])
++    return bool(match and int(match[1]) > int(match[2]))
++
++
++def magazine_photos(html, article, names):
++    soup = BeautifulSoup(html, "html.parser")
++    heading = soup.select_one("article h1.article__heading")
++    if not heading or _subject(heading.get_text(strip=True)) not in {_name(n) for n in names}:
++        return []
++    page = f"{FEMPASS}/article/{article}"
++    rows = []
++    for link in soup.select("article a[href]"):
++        if not re.fullmatch(re.escape(page) + r"/photo/\d+/?", urljoin(page, link["href"])):
++            continue
++        image = link.select_one("img[src]")
++        if image:
++            rows.append(_photo("fempass", urljoin(page, image["src"]), page))
++    return sorted(_unique(rows), key=_is_landscape)
++
++
++def _profile_link(index, href, pattern):
++    url = urljoin(index, href)
++    parsed = urlsplit(url)
++    if (parsed.scheme == "https" and parsed.netloc == urlsplit(index).netloc
++            and not parsed.query and not parsed.fragment and re.fullmatch(pattern, parsed.path)
++            and not re.search(r"[%]2[fFeE]|\\|\.\.", parsed.path, re.I)):
++        return url
++    return None
++
++
++@lru_cache(maxsize=16)
++def _index(source, epoch):
++    magazine = source in ALBUMS["life"]
++    if magazine:
++        page = f"{FEMPASS}/series/{source}"
++        pattern, selector, label = r"/article/\d+", "a.c-card[href]", ".c-card__heading"
++    else:
++        page, pattern, selector, label = _OFFICES[source]
++    html = _get(page)
++    soup = BeautifulSoup(html, "html.parser")
++    profiles = []
++    for link in soup.select(selector):
++        match = link.select_one(label) if label else link
++        if not match:
++            continue
++        title = match.get("alt") or match.get_text(strip=True)
++        name = _subject(title) if magazine else _name(title)
++        profile = _profile_link(page, link["href"], pattern)
++        if name and profile:
++            profiles.append((name, profile))
++    if not profiles:
++        diagnostics.page(html)
++        raise ValueError("no profile cards")
++    return tuple(dict.fromkeys(profiles))
++
++
++def _office_photos(source, page, names):
++    soup = BeautifulSoup(_get(page), "html.parser")
++    header, selector = {
++        "tpowers": ("h1.p-talent-detail__name-pc", ".p-talent-detail__vis-slider-img[style]"),
++        "capsule": ("h1.model-name .name", ".model-image.pc-elem img[src]"),
++        "cmore": ("main h1", "main .block-item_media-large img[src], main .eyecatch-page img[src]"),
++    }[source]
++    if not any(_name(h.get_text(strip=True)) in names for h in soup.select(header)):
++        return []
++    rows = []
++    for node in soup.select(selector):
++        if source == "tpowers":
++            match = re.search(r"""url\(\s*['"]?([^'")]+)['"]?\s*\)""", node["style"])
++            if not match:
++                continue
++            src = match[1]
++        else:
++            src = node["src"]
++        rows.append(_photo(source, urljoin(page, src), page))
++    return _unique(rows)
++
++
++def _claims(item, key):
++    for claim in item.get("claims", {}).get(key, []):
++        if claim.get("rank") != "deprecated":
++            yield claim.get("mainsnak", {}).get("datavalue", {}).get("value")
++
++
++def _wiki_api(host, **params):
++    data = json.loads(_get(f"https://{host}/w/api.php", params={"format": "json", **params}))
++    if "error" in data:
++        raise ValueError("wiki API error")
++    return data
++
++
++def _commons_category(name):
++    if not name or len(name) > 120 or "|" in name:
++        return None
++    data = _wiki_api("ja.wikipedia.org", action="query", formatversion=2,
++                     prop="pageprops", titles=name, redirects=1)
++    page, = data.get("query", {}).get("pages") or [{}]
++    props = page.get("pageprops", {})
++    qid = props.get("wikibase_item", "")
++    if "disambiguation" in props or not re.fullmatch(r"Q[0-9]+", qid):
++        return None
++    item = _wiki_api("www.wikidata.org", action="wbgetentities", ids=qid,
++                     props="claims|sitelinks", sitefilter="commonswiki").get("entities", {}).get(qid, {})
++    if not any(isinstance(v, dict) and v.get("id") == "Q5" for v in _claims(item, "P31")):
++        return None
++    title = item.get("sitelinks", {}).get("commonswiki", {}).get("title", "")
++    if title.startswith("Category:"):
++        return title
++    category = next((v for v in _claims(item, "P373") if isinstance(v, str) and v), None)
++    return f"Category:{category}" if category else None
++
++
++def _commons_photos(names):
++    category = next((category for name in names[:2] if (category := _commons_category(name))), None)
++    if not category:
++        return []
++    data = _wiki_api("commons.wikimedia.org", action="query", formatversion=2,
++                     generator="categorymembers", gcmtitle=category, gcmtype="file",
++                     gcmlimit=50, prop="imageinfo", iiprop="url|size|mime", iiurlwidth=330)
++    rows = []
++    for page in data.get("query", {}).get("pages", []):
++        title = page.get("title", "").replace("_", " ")
++        if re.search(r"\b(?:and|with|group|logo|signature|fans?)\b|[&＆]|集合写真|サイン", title, re.I):
++            continue
++        info = (page.get("imageinfo") or [{}])[0]
++        if info.get("mime") not in ("image/jpeg", "image/png", "image/webp"):
++            continue
++        w, h = info.get("width", 0), info.get("height", 0)
++        if min(w, h) < 250 or w > 1.8 * h:
++            continue
++        thumb = info.get("thumburl", "")
++        full = info.get("responsiveUrls", {}).get("2")
++        if not full:
++            full = info.get("url") if info.get("size", 0) <= 8_000_000 else thumb
++        page_url = info.get("descriptionurl", "")
++        if not page_url.startswith("https://commons.wikimedia.org/wiki/File:") or not full:
++            continue
++        photo = _photo("commons", full, page_url, thumb)
++        if photo:
++            rows.append((w > h, photo))
++    return _unique(row for _, row in sorted(rows, key=lambda pair: pair[0]))
++
++
++@lru_cache(maxsize=96)
++def _fetch(source, names, epoch):
++    if source == "commons":
++        return _commons_photos(names)
++    normalized = {_name(n) for n in names}
++    rows = []
++    for subject, page in _index(source, epoch):
++        if subject not in normalized:
++            continue
++        if source in ALBUMS["life"]:
++            rows.extend(magazine_photos(_get(page), page.rsplit("/", 1)[1], names))
++        else:
++            rows.extend(_office_photos(source, page, normalized))
++        if len(rows) >= 48:
++            break
++    return _unique(rows)
++
++
++def fetch(source, names):
++    """Only active selections trigger a lookup. Failed requests are not cached."""
++    if source not in ALBUMS["life"] and source not in ALBUMS["official"] and source != "commons":
++        raise ValueError("unknown album")
++    return _fetch(source, tuple(names), int(time.monotonic() // 1800))
++
++
++@lru_cache(maxsize=16)
++def _article(article, names, epoch):
++    page = f"{FEMPASS}/article/{article}"
++    return magazine_photos(_get(page), article, names)
++
++
++def fetch_article(article, names):
++    if not re.fullmatch(r"[0-9]{1,9}", article):
++        raise ValueError("invalid article")
++    return _article(article, tuple(names), int(time.monotonic() // 1800))
++
++
++def clear_cache():
++    _article.cache_clear()
++    _index.cache_clear()
++    _fetch.cache_clear()
 --- a/core/scrapers/actress/gfriends.py
 +++ b/core/scrapers/actress/gfriends.py
 @@ -1,14 +1,17 @@
@@ -1252,7 +1560,7 @@
  _CACHE_TTL = 3600    # 1 小時
  _FETCH_BUDGET_S = 5  # 五路並行抓取的共享預算（秒）；於 _fetch_all_sources 函式體內讀取
  
-@@ -135,18 +139,19 @@
+@@ -135,94 +139,66 @@
  
  def get_cached_profile(name: str) -> Optional[dict]:
      """公開 cache 讀取 — 回傳 cached profile dict 或 None（不觸發 scrape）"""
@@ -1270,18 +1578,20 @@
      return None
  
  
- def _fetch_all_sources(name: str, makers: list = None) -> dict:
-     """Fetch five raw sources in parallel within a shared five-second budget."""
+-def _fetch_all_sources(name: str, makers: list = None) -> dict:
+-    """Fetch five raw sources in parallel within a shared five-second budget."""
 -    import time
 -    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
++def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False) -> dict:
++    """Ordinary requests use five seconds. A visible profile may await late text."""
 +    from concurrent.futures import ThreadPoolExecutor
      from core.scrapers.actress.xcity import scrape_xcity
      from core.scrapers.actress.wiki_ja import scrape_wiki_ja
      from core.scrapers.actress.graphis import scrape_graphis_photo
-@@ -154,75 +159,33 @@
+     from core.scrapers.actress.gfriends import lookup_gfriends
      from core.scrapers.actress.avbase import scrape_avbase
  
-     # 並行抓取（5 routes，嚴格 5s 上限，shutdown 不等待背景執行緒）
+-    # 並行抓取（5 routes，嚴格 5s 上限，shutdown 不等待背景執行緒）
 -    executor = ThreadPoolExecutor(max_workers=5)
 -    xcity_future    = executor.submit(scrape_xcity, name)
 -    wiki_future     = executor.submit(scrape_wiki_ja, name)
@@ -1292,7 +1602,7 @@
 -    start = time.time()
 -    any_timed_out = False
 -
-+    from concurrent.futures import wait
++    from concurrent.futures import FIRST_COMPLETED, wait
 +    from core.scrapers.actress.diagnostics import observe
 +
 +    jobs = {
@@ -1356,7 +1666,21 @@
 -        "avbase": avbase_result or None,
 -    }, timed_out=any_timed_out)
 +        futures = {k: executor.submit(observe, *job) for k, job in jobs.items()}
-+        done, _ = wait(futures.values(), timeout=_FETCH_BUDGET_S)
++        done, pending = wait(futures.values(), timeout=_FETCH_BUDGET_S)
++        if wait_for_text and pending:
++            # On a cold mobile connection, Wikipedia can arrive just after the
++            # normal budget. Reuse those exact futures; never resubmit a job.
++            text_jobs = {futures[k] for k in ("wiki", "xcity", "graphis", "avbase")}
++            deadline = time.monotonic() + 10
++            while (pending & text_jobs and
++                   not any(_has_meaningful_text(f.result()[0]) for f in done & text_jobs)):
++                remaining = deadline - time.monotonic()
++                if remaining <= 0:
++                    break
++                more, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
++                done.update(more)
++                if not more:
++                    break
 +        results = _FetchedSources()
 +        for key, future in futures.items():
 +            value, issue = future.result() if future in done else (None, "timeout")
@@ -1376,9 +1700,13 @@
  
  
  def _sources_to_photo_candidates(sources: dict) -> list:
-@@ -241,16 +204,9 @@
+@@ -239,20 +215,17 @@
+     return candidates
  
- def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
+ 
+-def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
++def get_actress_profile(name: str, makers: list = None, *, wait_for_text=False,
++                        refresh=False) -> ProfileResult:
      """Return a merged actress profile and preserve the legacy return shape."""
 -    import time
 -
@@ -1390,13 +1718,20 @@
 -            return ProfileResult(data=cached['data'], timed_out=False)
 -        else:
 -            del _cache[cache_key]  # 過期清理
-+    cached = get_cached_profile(name)
-+    if cached is not None:
+-
+-    sources = _fetch_all_sources(name, makers)
++    cached = None if refresh else get_cached_profile(name)
++    if cached is not None and (not wait_for_text or cached.get("text")):
 +        return ProfileResult(data=cached, timed_out=False, source_issues=cached.get("source_issues", {}))
- 
-     sources = _fetch_all_sources(name, makers)
++
++    if wait_for_text:
++        sources = _fetch_all_sources(name, makers, wait_for_text=True)
++    else:
++        sources = _fetch_all_sources(name, makers)
      xcity_result = sources["xcity"]
-@@ -260,7 +216,7 @@
+     wiki_result = sources["wiki"]
+     graphis_result = sources["graphis"]
+@@ -260,7 +233,7 @@
  
      # Edge case: all routes returned nothing
      if not any(sources.values()):
@@ -1405,7 +1740,7 @@
  
      # C1 — each field takes the first non-empty value in source priority order.
      merged = _merge_text_fields(sources, name)
-@@ -303,6 +259,7 @@
+@@ -303,6 +276,7 @@
          "photo_source": photo_source,                  # "graphis"|"gfriends"|"wiki"|"xcity"|None
          "backdrop_url": backdrop_url,                  # Graphis-only, or None
          "current_age": current_age,                    # int or None (TD-1 fix)
@@ -1413,7 +1748,7 @@
          "all_sources": dict(sources),                  # five unmerged dict/dict/dict/str/dict values
  
          # === LEGACY flat shortcuts (derived) ===
-@@ -323,10 +280,8 @@
+@@ -323,10 +297,8 @@
          "hobby":    (text or {}).get("hobby"),
      }
  

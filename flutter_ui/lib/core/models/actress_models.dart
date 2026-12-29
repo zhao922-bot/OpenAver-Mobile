@@ -151,6 +151,7 @@ class PhotoCandidate {
     required this.source,
     required this.thumbUrl,
     required this.fullUrl,
+    this.pageUrl = '',
     this.videoPath,
   });
 
@@ -158,6 +159,7 @@ class PhotoCandidate {
   final String source;
   final String thumbUrl;
   final String fullUrl;
+  final String pageUrl;
   final String? videoPath;
 
   factory PhotoCandidate.fromJson(Map<String, dynamic> json) {
@@ -166,6 +168,7 @@ class PhotoCandidate {
       source: (json['source'] as String?) ?? '',
       thumbUrl: (json['thumb_url'] as String?) ?? '',
       fullUrl: (json['full_url'] as String?) ?? '',
+      pageUrl: (json['page_url'] as String?) ?? '',
       videoPath: json['video_path'] as String?,
     );
   }

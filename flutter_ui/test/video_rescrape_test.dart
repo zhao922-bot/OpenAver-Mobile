@@ -407,7 +407,12 @@ void main() {
         }
         await _open(tester);
         expect(server.calls(_catalog), hasLength(2));
-        expect(tester.widget<FilledButton>(_confirm).onPressed, isNull);
+        // The last choice is ready for manual retry, but never resubmitted.
+        expect(
+          tester.state<FormFieldState<String>>(find.byKey(const ValueKey('tags'))).value,
+          'jable',
+        );
+        expect(tester.widget<FilledButton>(_confirm).onPressed, isNotNull);
         expect(server.writes, hasLength(1));
       },
     );

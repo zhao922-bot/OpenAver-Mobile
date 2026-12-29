@@ -542,7 +542,7 @@ void main() {
 
     await tester.tap(find.text(_strings.changeCoverPhoto));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('local_crop'));
+    await tester.tap(find.byKey(const Key('photo-cand-1')));
     await tester.pumpAndSettle();
 
     final afterImg = tester.widget<CachedNetworkImage>(find.byType(CachedNetworkImage).first);

@@ -658,9 +658,9 @@ void main() {
 
     await tester.tap(find.text('Change Photo'));
     await tester.pumpAndSettle();
-    expect(find.text('local_crop'), findsOneWidget);
+    expect(find.byKey(const Key('photo-c1')), findsOneWidget);
 
-    await tester.tap(find.text('local_crop'));
+    await tester.tap(find.byKey(const Key('photo-c1')));
     await tester.pumpAndSettle();
     expect(photoReplaced, true);
   });
@@ -816,7 +816,10 @@ void main() {
               'cover': [{'id': 'javbus', 'label': 'JavBus'}],
               'plot': [{'id': 'dmm', 'label': 'DMM'}],
               'samples': [],
-              'tags': [{'id': 'jable', 'label': 'Jable'}],
+              'tags': [
+                {'id': 'javbus', 'label': 'JavBus tags'},
+                {'id': 'jable', 'label': 'Jable'},
+              ],
             },
           });
         }
@@ -1001,6 +1004,15 @@ void main() {
     scannerScroll.jumpTo(0);
     await tester.pumpAndSettle();
     expect(find.text('Tag source updated (42)'), findsOneWidget);
+    await showScannerItem(find.text('Batch Fetch / Replace Tags'));
+    await tester.tap(find.text('Batch Fetch / Replace Tags').first);
+    await tester.pumpAndSettle();
+    final savedTag = find.widgetWithText(ChoiceChip, 'Jable');
+    expect(tester.widget<ChoiceChip>(savedTag).selected, true);
+    await tester.tap(find.byType(CloseButton).last);
+    await tester.pumpAndSettle();
+    scannerScroll.jumpTo(0);
+    await tester.pumpAndSettle();
 
     // Scanner: Collection Analysis -> Fix Corrupted Numbers (uses real backend schema + affected + ids)
     await showScannerItem(find.text('Library Health & Number Fix'));

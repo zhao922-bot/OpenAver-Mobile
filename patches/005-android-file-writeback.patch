@@ -342,7 +342,83 @@
  import io
  import os
  import threading
-@@ -165,7 +166,7 @@
+@@ -14,7 +15,7 @@
+ from core.atomic_write import atomic_write
+ from core.data_root import get_data_root
+ from core.database.version_tracker import bump_showcase_revision
+-from core.image_host_policy import download_hosts_for
++from core.image_host_policy import ALBUM_PATHS, download_hosts_for, valid_album_image
+ from core.logger import get_logger
+ from core.proxy_policy import proxy_kwargs
+ from core.organizer import sanitize_filename
+@@ -48,6 +49,11 @@
+     "gfriends": "https://github.com/gfriends/gfriends",
+     "wiki": "https://ja.wikipedia.org/",
+     "xcity": "https://xcity.jp/",
++    "commons": "https://commons.wikimedia.org/",
++    "fempass": "https://fempass.today/",
++    "tpowers": "https://www.t-powers.co.jp/",
++    "capsule": "https://capsule.bz/",
++    "cmore": "https://www.cmore.jp/",
+ }
+ 
+ 
+@@ -67,6 +73,8 @@
+         return False
+     if parsed.scheme not in ("http", "https"):
+         return False
++    if photo_source in ALBUM_PATHS:
++        return valid_album_image(photo_url, photo_source)
+     allowed = download_hosts_for(photo_source)
+     return parsed.hostname in allowed
+ 
+@@ -102,8 +110,12 @@
+ 
+     final_path = GFRIENDS_DIR / f"{safe_name}{ext}"
+ 
++    album = photo_source in ALBUM_PATHS
++    resp = None
+     try:
+         headers = _HEADERS.copy()
++        if photo_source == "commons":
++            headers["User-Agent"] = "OpenAver-Mobile (https://github.com/zhao922-bot/OpenAver-Mobile)"
+         referer = REFERER_MAP.get(photo_source, "")
+         if referer:
+             headers["Referer"] = referer
+@@ -113,6 +125,7 @@
+         # 若對方 30x 到內網，跟隨會繞過驗證。照抄 core/metatube/client.py。
+         resp = requests.get(
+             photo_url, headers=headers, timeout=15, allow_redirects=False,
++            **({"stream": True} if album else {}),
+             **proxy_kwargs('actress'),
+         )
+ 
+@@ -151,8 +164,23 @@
+         # 寫同一個 temp 檔互撞（CD-113d-4）。temp 的清理也一併交給 primitive——原本
+         # 的 `finally: if tmp.exists(): unlink()` 因此整段移除，語意等價（成功路徑上
+         # temp 已被 replace 搬走，那個 finally 永遠是 no-op）。
++        if album:
++            from PIL import Image
++            data = bytearray()
++            for part in resp.iter_content(64 * 1024):
++                data.extend(part)
++                if len(data) > 10 * 1024 * 1024:
++                    return False
++            with Image.open(io.BytesIO(data)) as image:
++                ext = {"JPEG": ".jpg", "WEBP": ".webp", "PNG": ".png"}.get(image.format)
++                if not ext or image.width * image.height > 24_000_000:
++                    return False
++                image.verify()
++            final_path = GFRIENDS_DIR / f"{safe_name}{ext}"
++        else:
++            data = resp.content
+         with atomic_write(final_path, suffix=ext) as f:
+-            f.write(resp.content)
++            f.write(data)
+ 
+         # 5. 🔴 replace 成功「之後」才刪其他副檔名的舊檔（final_path 除外）。
+         # 順序是承重的（spec-100 §3.3 + Codex P1）：原本是「先刪舊檔 → os.replace」，
+@@ -165,7 +193,7 @@
          # 修掉（見該處 :538-547 註解），此處是被漏掉的雙胞胎。
          # 成功路徑行為不變（最終同樣只留 final_path 一個檔），兩個 caller
          # （add_favorite / set_actress_photo）皆不受影響。
@@ -351,7 +427,17 @@
              if old == final_path:
                  continue
              try:
-@@ -216,7 +217,7 @@
+@@ -186,6 +214,9 @@
+     except Exception as e:
+         logger.warning("[actress_photo] 下載例外 (%s): %s", name, e)
+         return False
++    finally:
++        if album and resp is not None:
++            resp.close()
+ 
+ 
+ def get_local_photo_path(name: str) -> Optional[Path]:
+@@ -216,7 +247,7 @@
          找到回 Path，不存在回 None
      """
      safe_name = sanitize_filename(name)
@@ -360,7 +446,7 @@
      if len(matches) <= 1:
          return matches[0] if matches else None
  
-@@ -241,7 +242,7 @@
+@@ -241,7 +272,7 @@
      try:
          safe_name = sanitize_filename(name)
          deleted_any = False
@@ -369,7 +455,7 @@
              file.unlink()
              deleted_any = True
          if deleted_any:
-@@ -323,41 +324,41 @@
+@@ -323,41 +354,41 @@
          return None
  
      try:
@@ -658,7 +744,7 @@
 +        raise AndroidStorageWriteError(str(error))
 --- /dev/null
 +++ b/core/mobile_actor_cards.py
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,485 @@
 +"""Mobile actor cards: user changes, locked fields and reversible identity merges.
 +
 +An actress row denotes a favorite. Extra data for unstarred people is kept
@@ -671,6 +757,7 @@
 +import json
 +import re
 +import sqlite3
++import time
 +from contextlib import closing, contextmanager
 +from datetime import date
 +from types import SimpleNamespace
@@ -687,6 +774,7 @@
 +_MEASURES = {'height': (100, 220), 'bust': (50, 150), 'waist': (40, 120), 'hip': (50, 150)}
 +_CARD = 'person.card:'
 +_UNDO = 'person.undo:'
++_PROFILE = 'person.profile:'
 +
 +
 +class CardError(ValueError):
@@ -800,6 +888,99 @@
 +                local=_meta(conn, _CARD + name))
 +
 +
++def _known(conn, state):
++    """A visible library identity or a previously managed card, never an arbitrary name."""
++    if state['favorite'] or state['local'].get('managed'):
++        return True
++    names = _names(state['group']) or [state['name']]
++    marks = ','.join('?' for _ in names)
++    return bool(conn.execute(
++        'SELECT 1 FROM videos v, json_each(v.actresses) j '
++        f'WHERE j.value IN ({marks}) LIMIT 1', names).fetchone())
++
++
++def known(name):
++    try:
++        name = _name(name)
++    except CardError:
++        return False
++    with _session() as conn:
++        return _known(conn, _state(conn, name))
++
++
++def cached_profile(name):
++    with _session() as conn:
++        return _meta(conn, _PROFILE + name)
++
++
++def list_profiles():
++    """Only the portrait is needed for the wall. No per-person DB connections."""
++    with _session() as conn:
++        return {key[len(_PROFILE):]: url for key, url in conn.execute(
++            "SELECT key,json_extract(value,'$.photo_url') FROM app_meta WHERE key GLOB ?",
++            (_PROFILE + '*',)) if url}
++
++
++def profile_due(profile):
++    # A lone image or a transient failure must not suppress text for a week.
++    if not profile:
++        return True
++    ttl = 600 if profile.get('no_text') or not profile.get('text') else 7 * 86400
++    return not 0 <= time.time() - profile.get('saved_at', 0) < ttl
++
++
++def cache_profile(name, profile):
++    """Store remote suggestions separately from edits, aliases and favorite rows."""
++    with _session(True) as conn:
++        state = _state(conn, _name(name))
++        if state['favorite'] or not _known(conn, state):
++            return
++        prev = _meta(conn, _PROFILE + name)
++        merged = {**prev, **profile, 'saved_at': int(time.time())}
++        merged['text'] = {**prev.get('text', {}), **profile.get('text', {})}
++        merged['no_text'] = not bool(profile.get('text'))
++        _write_meta(conn, _PROFILE + name, merged)
++
++
++def update_library_photo(name, **changes):
++    """Photo mutators for library-only people. Never create an actress row."""
++    if changes.keys() - {'photo_source', 'auto_focal', 'crop_mode'}:
++        return False
++    with _session(True) as conn:
++        state = _state(conn, _name(name))
++        if state['favorite'] or not _known(conn, state):
++            return False
++        local = state['local']
++        if 'photo_source' in changes:
++            local['photo'] = name
++        _write_meta(conn, _CARD + name, {**local, **changes, 'managed': True})
++        return True
++
++
++def unfavorite(name):
++    """Atomically demote a favorite to a cached library profile, retaining its photo."""
++    with _session(True) as conn:
++        state = _state(conn, _name(name))
++        row, local = state['favorite'], state['local']
++        if not row:
++            return False
++        local.pop('grade', None)
++        local.update(managed=True, photo_source=row['photo_source'],
++                     crop_mode=row['crop_mode'], auto_focal=row['auto_focal'])
++        local.setdefault('photo', name)
++        _write_meta(conn, _CARD + name, local)
++        profile = _meta(conn, _PROFILE + name)
++        fields = {k: row[k] for k in FIELDS if row.get(k) not in (None, '')}
++        for key in ('tags', 'aliases'):
++            if row.get(key):
++                fields[key] = json.loads(row[key])
++        profile.update(text=fields, no_text=False, primary_text_source=row.get('primary_text_source'),
++                       saved_at=int(time.time()) if any(k in fields for k in FIELDS) else 0)
++        _write_meta(conn, _PROFILE + name, profile)
++        _store(conn, name, None)
++        return True
++
++
 +def _aliases(state):
 +    name = state['name']
 +    group = state['group']
@@ -809,9 +990,10 @@
 +    return list(dict.fromkeys(n for n in members if isinstance(n, str) and n and n != name))
 +
 +
-+def _card(state):
++def _card(conn, state):
 +    local, favorite = state['local'], state['favorite']
-+    values = favorite or local.get('values', {})
++    values = favorite or {**_meta(conn, _PROFILE + state['name']).get('text', {}),
++                          **local.get('values', {})}
 +    return dict(name=state['name'], fields={k: values.get(k) for k in FIELDS},
 +                favorite=bool(favorite), locked=local.get('locked', []),
 +                aliases=_aliases(state), revision=_revision(state))
@@ -821,7 +1003,7 @@
 +    with _session() as conn:
 +        state = _state(conn, _name(name))
 +        undo = _meta(conn, _UNDO + state['name'])
-+        return dict(success=True, **_card(state), undo=undo.get('other', ''),
++        return dict(success=True, **_card(conn, state), undo=undo.get('other', ''),
 +                    undo_blocked=bool(undo and undo['after'] != _revision(state)))
 +
 +
@@ -878,6 +1060,13 @@
 +        locks = set(req.locked if req.locked is not None else state['local'].get('locked', []))
 +        if locks.difference(FIELDS):
 +            raise CardError('invalid', 'locked')
++        if not state['favorite']:
++            # Locking an unchanged suggestion must pin its displayed value.
++            suggestions = _meta(conn, _PROFILE + name).get('text', {})
++            manual = state['local'].get('values', {})
++            for key in locks:
++                if key not in manual:
++                    fields.setdefault(key, suggestions.get(key))
 +        aliases = _aliases(state) if req.aliases is None else [_name(n) for n in req.aliases]
 +        aliases = list(dict.fromkeys(n for n in [*aliases, name] if n != primary))
 +        if len(aliases) > 120:
@@ -896,6 +1085,10 @@
 +                state['local'].setdefault('photo', name)
 +                _store(conn, name, None)
 +            _write_meta(conn, _CARD + name, None)
++            cached = _meta(conn, _PROFILE + name)
++            if cached:
++                _write_meta(conn, _PROFILE + primary, cached)
++                _write_meta(conn, _PROFILE + name, None)
 +        _save_card(conn, state, primary, aliases, fields, locks, [old])
 +    return info(primary)
 +
@@ -959,7 +1152,7 @@
 +    sides = [_state(conn, n) for n in (name, other)]
 +    cards, works = [], []
 +    for side in sides:
-+        c = _card(side)
++        c = _card(conn, side)
 +        rows = _works(conn, [side['name'], *c['aliases']])
 +        if not rows and not side['favorite'] and not side['local']:
 +            raise CardError('missing', status=404)
@@ -995,7 +1188,8 @@
 +                value = b['fields'][key]
 +                if key in b['locked']:
 +                    locks.add(key)
-+            fields[key] = value
++            if value is not None or key in locks or keep['favorite'] or drop['favorite']:
++                fields[key] = value
 +        if keep['favorite'] or drop['favorite']:
 +            keep['local']['grade'] = strongest_rating(
 +                side['local'].get('grade', 1) for side in (keep, drop) if side['favorite'])
@@ -6609,11 +6803,12 @@
  
      # name -> (primary_name, names_list)；names_list 對同一 group 內每個名字共用同一物件
      lookup: dict = {}
-@@ -64,14 +87,16 @@
+@@ -64,14 +87,19 @@
  
      favorite_names = {a.name for a in ActressRepository().get_all()}
  
 -    groups: dict = {}  # primary_name -> {"names": list, "rowids": set}
++    covers = {v.id: v.cover_path for v in videos if getattr(v, "cover_path", None)}
 +    groups: dict = {}  # primary_name -> {"names": list, "logical_ids": set}
      for rowid, name in pairs:
          primary_name, names_list = lookup.get(name, (name, [name]))
@@ -6623,18 +6818,21 @@
 +            group = {"names": names_list, "logical_ids": set()}
              groups[primary_name] = group
 -        group["rowids"].add(rowid)
++        if rowid in covers:
++            group.setdefault("sample_cover", covers[rowid])
 +        group["logical_ids"].add(
 +            logical_group_by_rowid.get(rowid, f"rowid:{rowid}")
 +        )
  
      result = []
      for primary_name, group in groups.items():
-@@ -85,9 +110,87 @@
+@@ -85,9 +113,88 @@
              {
                  "primary_name": display_name,
                  "names": names_list,
 -                "video_count": len(group["rowids"]),
 +                "video_count": len(group["logical_ids"]),
++                "sample_cover": group.get("sample_cover"),
                  "is_favorite": any(n in favorite_names for n in names_list),
              }
          )

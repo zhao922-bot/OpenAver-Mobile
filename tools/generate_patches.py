@@ -108,6 +108,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/scrapers/__init__.py",
             "core/scrapers/actress/avbase.py",
             "core/scrapers/actress/diagnostics.py",
+            "core/scrapers/actress/photo_albums.py",
             "core/scrapers/actress/gfriends.py",
             "core/scrapers/actress/graphis.py",
             "core/scrapers/actress/orchestrator.py",

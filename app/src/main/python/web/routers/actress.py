@@ -38,6 +38,8 @@ from core.database import (
 )
 from core.database.actress_library import get_favorite_actress_stats
 from core import mobile_actor_cards as cards
+from core.image_host_policy import ALBUM_PATHS
+from core.scrapers.actress import photo_albums
 from web.routers import actor_cards
 from core.scrapers.actress.graphis_pool import (
     candidate_id,
@@ -120,6 +122,7 @@ class LibraryActressItem(BaseModel):
     names: List[str]
     video_count: int
     is_favorite: bool
+    photo_url: str = ""
 
 
 class LibraryActressesResponse(BaseModel):
@@ -360,7 +363,14 @@ def add_favorite(req: FavoriteRequest):
         resolved_makers = ordered or None
 
     # 3. cache hit — 不打網路
+    local = cards.extras(name)
+    keep_photo = bool(local.get('photo_source') and
+                      (get_local_photo_path(name) or
+                       (local.get('photo') and get_local_photo_path(local['photo']))))
     profile = get_cached_profile(name)
+    saved = cards.cached_profile(name)
+    if profile is None and saved and not saved.get('no_text') and not cards.profile_due(saved):
+        profile = saved
     source_issues = (profile or {}).get('source_issues', {})
 
     # 4. cache miss → 重新抓取
@@ -369,7 +379,9 @@ def add_favorite(req: FavoriteRequest):
     if profile is None:
         result = get_actress_profile(name, makers=resolved_makers)
         source_issues = getattr(result, 'source_issues', None) or {}
-        if result.data is None:
+        if result.data is None and (saved.get('text') or keep_photo or local.get('values')):
+            profile = saved or {"name": name, "text": {}, "primary_text_source": "local"}
+        elif result.data is None:
             if result.timed_out:
                 return JSONResponse(
                     status_code=504,
@@ -410,7 +422,7 @@ def add_favorite(req: FavoriteRequest):
 
     actress = Actress(
         name=profile.get("name") or name,
-        name_en=profile.get("name_en"),
+        name_en=profile.get("name_en") or text.get("name_en"),
         birth=text.get("birth"),
         height=text.get("height"),
         cup=text.get("cup"),
@@ -426,7 +438,9 @@ def add_favorite(req: FavoriteRequest):
         nickname=text.get("nickname"),
         blog_url=text.get("blog_url"),
         official_url=text.get("official_url"),
-        photo_source=profile.get("photo_source"),
+        photo_source=local['photo_source'] if keep_photo else profile.get("photo_source"),
+        auto_focal=local.get('auto_focal', '') if keep_photo else '',
+        crop_mode=local.get('crop_mode', 'auto') if keep_photo else 'auto',
         primary_text_source=profile.get("primary_text_source"),
     )
 
@@ -455,7 +469,7 @@ def add_favorite(req: FavoriteRequest):
     # 必須在別名同步「之後」：新別名（例：維基／avbase 帶來的舊藝名）剛寫進 actress_aliases，
     # 她的片可能全以舊名登錄；影片查詢與 video_count 同一來源（resolve(actress.name)），
     # 被拒的衝突別名自然不納入。不碰 profile（共享快取 dict，I-P1）；只更新 DB 與本次回應。
-    if not profile.get("photo_url") and not crop_attempted:
+    if not keep_photo and not profile.get("photo_url") and not crop_attempted:
         videos = _get_actress_videos(actress.name)
         if videos and _try_local_crop_photo(actress.name, videos):
             local_crop_ok = True
@@ -465,7 +479,7 @@ def add_favorite(req: FavoriteRequest):
     # 5. 下載照片（photo_url 可能為 None，函數內部已有 guard）
     # TASK-122-T10：local_crop fallback 已經裁圖成功時（local_crop_ok=True）
     # short-circuit，不呼叫 download_actress_photo（沒有 profile["photo_url"] 可下載）。
-    photo_downloaded = local_crop_ok or download_actress_photo(
+    photo_downloaded = keep_photo or local_crop_ok or download_actress_photo(
         actress.name, profile.get("photo_url"), profile.get("photo_source")
     )
 
@@ -777,17 +791,30 @@ def list_actresses():
 # NOTE：必須定義在 GET /{name} 之前！
 # ---------------------------------------------------------------------------
 
+def _proxy_portrait(url):
+    return "/api/proxy-image?url=" + quote(url, safe="")
+
+
 @router.get("/library", response_model=LibraryActressesResponse)
 def list_library_actresses() -> LibraryActressesResponse:
-    """列出庫內全部女優（依 alias group 聚合，含片數與收藏狀態）。
-
-    分組／聚合邏輯的單一所有者是 core.database.actress_library.get_library_actresses()
-    （Opus 裁決①）——本端點函式本體只做 init_db() → 呼叫聚合函式 → 包 response model，
-    不含任何分組邏輯。函式名刻意與 core.database.get_library_actresses 不同名，避免
-    import 遮蔽。
-    """
+    """Resolve already-known portraits and local covers in a single pass. No scraping."""
     init_db()
     groups = get_library_actresses()
+    profiles, extras = cards.list_profiles(), cards.list_extras()
+    try:
+        photos = {p.stem for p in GFRIENDS_DIR.iterdir()
+                  if p.suffix.lower() in {'.jpg', '.jpeg', '.png', '.gif', '.webp'}}
+    except OSError:
+        photos = set()
+    for group in groups:
+        name = group['primary_name']
+        fallback = extras.get(name, {}).get('photo') or name
+        if sanitize_filename(name) in photos or sanitize_filename(fallback) in photos:
+            group['photo_url'] = '/api/actresses/photo/' + quote(name, safe='')
+        elif profiles.get(name):
+            group['photo_url'] = _proxy_portrait(profiles[name])
+        elif group.get('sample_cover'):
+            group['photo_url'] = _local_crop_path(group['sample_cover'])
     return LibraryActressesResponse(success=True, actresses=groups, total=len(groups))
 
 
@@ -837,11 +864,11 @@ _GRAPHIS_TIMEOUT_S = 5.0
 
 def local_crop_url(video) -> str:
     """Build a local crop candidate URL from a video's cover, if usable."""
-    cover_fs_path = (
-        uri_to_fs_path(str(video.cover_path))
-        if video.cover_path
-        else ""
-    )
+    return _local_crop_path(video.cover_path)
+
+
+def _local_crop_path(cover_path):
+    cover_fs_path = uri_to_fs_path(str(cover_path)) if cover_path else ""
     if not cover_fs_path:
         return ""
     return (
@@ -896,9 +923,27 @@ def _get_random_videos_with_covers(
 # ---------------------------------------------------------------------------
 
 class _CandidateStream(StreamingResponse):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._started = asyncio.Event()
+
+    async def listen_for_disconnect(self, receive):
+        # ASGI 2.3 races the producer with the disconnect listener. Even a
+        # client that already left needs headers sent to BaseHTTPMiddleware.
+        await self._started.wait()
+        await super().listen_for_disconnect(receive)
+
     async def stream_response(self, send):
+        async def start_then_send(message):
+            await send(message)
+            if message['type'] == 'http.response.start':
+                # GZipMiddleware buffers even excluded SSE headers until the
+                # first body frame. Flush them before waiting on a slow site.
+                await send({'type': 'http.response.body', 'body': b'', 'more_body': True})
+                self._started.set()
+
         try:
-            await super().stream_response(send)
+            await super().stream_response(start_then_send)
         finally:
             # A failed send can leave the generator suspended at a yield.
             with CancelScope(shield=True):
@@ -911,9 +956,12 @@ async def list_photo_candidates(
     attempt: int = Query(0, ge=0),
     exclude: str = Query(""),
     request: Request = None,
+    album: str = "",
+    article: str = "",
 ):
     """
-    SSE 串流回傳女優候選照片（最多 6 張）。
+    SSE 串流回傳女優候選照片。舊版每次 6 張，手機指定相簿每次 12 張。
+    mixed 使用原有來源，local 僅使用本機，其他相簿僅查詢所選的照片類型。
     Graphis 固定先送 2 張、本機封面補位，仍有空位才由 Graphis 其餘照片補足。
     actress 不存在 → JSONResponse 404。
 
@@ -923,6 +971,11 @@ async def list_photo_candidates(
 
     exclude：逗號分隔的候選 id，用來略過本次換照片已看過的圖片。
     """
+    if album not in ("", "mixed", "local") and album not in photo_albums.ALBUMS:
+        return JSONResponse({"error": "unknown_album"}, status_code=400)
+    if article and (album != "life" or not re.fullmatch(r"[0-9]{1,9}", article)):
+        return JSONResponse({"error": "invalid_article"}, status_code=400)
+    limit = 12 if album else 6
     _, actress = await asyncio.to_thread(_load_actress, name)
     if actress is None:
         return JSONResponse(
@@ -934,7 +987,7 @@ async def list_photo_candidates(
     cloud_sources = [
         source
         for source in ["gfriends", "wiki", "xcity"]
-        if source != current_source
+        if source != current_source and album != "local"
     ]
     exclude_ids = parse_exclude(exclude)
 
@@ -947,7 +1000,7 @@ async def list_photo_candidates(
         resolved = AliasRepository().resolve(n)  # set；miss → {n}
         return [n] + sorted(resolved - {n})
 
-    if attempt == 0:
+    if not isinstance(attempt, int) or attempt == 0 or album not in ("", "mixed"):
         # names[0] 恆為請求 name（見上方 CD-2 註解），attempt=0 不需要 resolve()
         # 就能算出 query_name==name——省一次 DB 呼叫，也讓 attempt 省略/0 的路徑
         # 與 0.12.3（未帶輪替邏輯前）resolve() 呼叫次數逐位一致，不動既有回歸測試。
@@ -955,15 +1008,75 @@ async def list_photo_candidates(
     else:
         names = await asyncio.to_thread(_resolve_query_names, name)
         query_name = names[attempt % len(names)]  # len(names) >= 1 恆成立
-    logger.info(
-        "[actress] photo-candidates attempt=%d query_name=%s", attempt, query_name
-    )  # CD-10(b)：不對此行寫斷言
+    logger.debug("[actress] photo-candidates album=%s", album or "legacy")
 
     def _event(payload: dict) -> str:
         return (
             "event: candidate\n"
             f"data: {json.dumps({**payload, 'id': candidate_id(payload['full_url'])})}\n\n"
         )
+
+    async def generate_album():
+        names = await asyncio.to_thread(_resolve_query_names, name)
+        seen = set(exclude_ids)
+        total = 0
+        issues = {}
+        more = False
+
+        sources = ("fempass",) if article else photo_albums.ALBUMS[album]
+
+        async def read_collection(source):
+            lookup = photo_albums.fetch_article if article else photo_albums.fetch
+            try:
+                # One bounded retry for a slow first connection. Closing the
+                # sheet cancels this coroutine before a second request starts.
+                async with asyncio.timeout(24):
+                    for attempt_no in range(2):
+                        rows, issue = await asyncio.to_thread(
+                            diagnostics.observe, lookup, article or source, tuple(names))
+                        if issue != "timeout" or attempt_no:
+                            return source, rows or [], issue
+                        await asyncio.sleep(0.3)
+            except asyncio.TimeoutError:
+                return source, [], "timeout"
+
+        pending = tasks = {asyncio.create_task(read_collection(s)) for s in sources}
+        try:
+            while pending:
+                if request is not None and await request.is_disconnected():
+                    return
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED, timeout=0.25,
+                )
+                for task in done:
+                    source, rows, issue = task.result()
+                    if issue:
+                        issues[source] = issue
+                    for row in rows:
+                        cid = candidate_id(row['full_url'])
+                        if cid in seen:
+                            continue
+                        if total >= limit:
+                            more = True
+                            break
+                        seen.add(cid)
+                        yield _event(row)
+                        total += 1
+        finally:
+            for task in pending:
+                task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        if album == "life":
+            issues = {"fempass": diagnostics.reason(issues.values())} if issues and not total and (article or not exclude_ids) else {}
+        elif total or exclude_ids:
+            issues = {k: v for k, v in issues.items() if v not in ("not_found", "no_photo")}
+        data = json.dumps({"total": total, "source_issues": issues, "has_more": more})
+        yield f"event: done\ndata: {data}\n\n"
+
+    if album in photo_albums.ALBUMS:
+        return _CandidateStream(generate_album(), media_type="text/event-stream")
 
     async def generate():
         seen_ids = set()
@@ -1036,12 +1149,15 @@ async def list_photo_candidates(
                 )
             return events
 
-        graphis_task = asyncio.ensure_future(fetch_graphis())
+        graphis_task = asyncio.ensure_future(fetch_graphis()) if album != "local" else None
+        graphis_first = 6 if album == "mixed" else 2
         source_tasks = [
             asyncio.ensure_future(fetch_source(source))
             for source in cloud_sources
         ]
-        tasks = {*source_tasks, graphis_task}
+        tasks = set(source_tasks)
+        if graphis_task is not None:
+            tasks.add(graphis_task)
         pending = tasks
         graphis_picks = []
         try:
@@ -1055,7 +1171,7 @@ async def list_photo_candidates(
                 for task in done:
                     if task is graphis_task:
                         graphis_picks = task.result()
-                        for event in take_graphis(graphis_picks[:2]):
+                        for event in take_graphis(graphis_picks[:graphis_first]):
                             yield event
                             total += 1
                         continue
@@ -1081,7 +1197,7 @@ async def list_photo_candidates(
             with CancelScope(shield=True):
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        needed = 6 - total
+        needed = limit - total
         if needed > 0:
             if request is not None and await request.is_disconnected():
                 return
@@ -1114,11 +1230,11 @@ async def list_photo_candidates(
                 )
                 total += 1
 
-        if graphis_picks and total < 6:
-            for event in take_graphis(graphis_picks[2:]):
+        if graphis_picks and total < limit:
+            for event in take_graphis(graphis_picks[graphis_first:]):
                 yield event
                 total += 1
-                if total >= 6:
+                if total >= limit:
                     break
 
         done_data = json.dumps({"total": total, "source_issues": issues})
@@ -1142,15 +1258,29 @@ def _check_cover_path(fs_path: str) -> bool:
     return VideoRepository().is_known_cover_path(fs_path)
 
 
-def _load_actress(name: str):
-    """Threadpool helper: init DB + load ActressRepository + fetch actress by name.
+class _LibraryPhotoRepository(ActressRepository):
+    """Store a library-only portrait without turning the person into a favorite."""
+    def clear_focal(self, name):
+        return cards.update_library_photo(name, auto_focal='', crop_mode='auto')
 
-    Returns (repo, actress) tuple so the caller can reuse the same repo instance
-    for repo.save() later, preserving original semantics.
-    """
+    def update_manual_focal(self, name, focal):
+        return cards.update_library_photo(name, auto_focal=focal, crop_mode='manual')
+
+    def update_fields(self, name, fields):
+        return cards.update_library_photo(name, **fields)
+
+
+def _load_actress(name: str):
     init_db()
     repo = ActressRepository()
-    return repo, repo.get_by_name(name)
+    actress = repo.get_by_name(name)
+    if actress or not cards.known(name):
+        return repo, actress
+    local = cards.extras(name)
+    return _LibraryPhotoRepository(), Actress(
+        name=name, photo_source=local.get('photo_source'),
+        auto_focal=local.get('auto_focal', ''), crop_mode=local.get('crop_mode', 'auto'),
+    )
 
 
 def _get_actress_videos(name: str) -> list:
@@ -1406,7 +1536,7 @@ async def actress_crop(path: str, spec: str = "v1"):
 # NOTE：必須定義在 GET /{name} 之前！
 # ---------------------------------------------------------------------------
 
-CLOUD_SOURCES = {"graphis", "gfriends", "wiki", "xcity"}
+CLOUD_SOURCES = {"graphis", "gfriends", "wiki", "xcity"} | set(ALBUM_PATHS)
 
 # CD-8（AGENTS.md:33）：T3 在本端點新增的失敗路徑一律固定中文；既有 7 個
 # snake_case 錯誤字面（not_found/unknown_source/... ）是舊碼遺留，範圍外不動
@@ -1975,40 +2105,101 @@ async def set_actress_focal(name: str, req: SetActressFocalRequest):
 # 端點二：GET /api/actresses/{name} — 查詢已收藏女優
 # ---------------------------------------------------------------------------
 
-@router.get("/{name}")
-def get_actress(name: str):
-    """
-    查詢已收藏的女優資料。
-    """
-    init_db()
+def _profile_subset(profile: dict) -> dict:
+    """Keep only display fields and an approved image URL, never raw scraper responses."""
+    raw = profile.get('text') or {}
+    fields = {}
+    for key in cards.FIELDS:
+        value = raw.get(key)
+        if key == 'name_en' and not value:
+            value = profile.get('name_en')
+        if value is None or value == '':
+            continue
+        if key in ('bust', 'waist', 'hip'):
+            value = _safe_int(value)
+        if isinstance(value, (str, int)) and len(str(value)) <= 500:
+            fields[key] = value
+    for key in ('aliases', 'tags'):
+        values = raw.get(key)
+        if isinstance(values, list):
+            fields[key] = [v for v in _flatten_aliases(values) if isinstance(v, str) and 0 < len(v) <= 180][:120]
+    clean = {}
+    if any(fields.values()):
+        clean.update(text=fields, primary_text_source=profile.get('primary_text_source'))
+    url, source = profile.get('photo_url'), profile.get('photo_source')
+    if url and source and validate_photo_url(url, source):
+        clean.update(photo_url=url, photo_source=source)
+    return clean
+
+
+def _profile_details(name: str):
     repo = ActressRepository()
     actress = repo.get_by_name(name)
     favorite = actress is not None
     local = cards.extras(name)
-    if not favorite:
-        if not local.get('managed'):
-            return JSONResponse(status_code=404, content={"error": "not_found"})
-        actress = Actress(name=name, **{k: v for k, v in local.get('values', {}).items() if k in cards.FIELDS})
-
     alias_repo = AliasRepository()
-    if local.get('managed'):
-        actress.aliases = sorted(alias_repo.resolve(name) - {name})
-    video_count = _count_logical_actress_videos(
-        alias_repo.resolve(actress.name)
+    names = alias_repo.resolve(name)
+    video_count = _count_logical_actress_videos(names)
+    profile = {}
+    if not favorite:
+        if not video_count and not local.get('managed'):
+            return None
+        profile = cards.cached_profile(name)
+        text = profile.get('text', {})
+        values = {**text, **local.get('values', {})}
+        actress = Actress(
+            name=name, **{k: values[k] for k in cards.FIELDS if k in values},
+            tags=text.get('tags', []),
+            primary_text_source=profile.get('primary_text_source'),
+            photo_source=local.get('photo_source') or profile.get('photo_source'),
+            auto_focal=local.get('auto_focal', ''), crop_mode=local.get('crop_mode', 'auto'),
+        )
+        # Suggested aliases are display-only. Never regroup the library on a read.
+        actress.aliases = list(dict.fromkeys([*sorted(names - {name}), *text.get('aliases', [])]))
+    elif local.get('managed'):
+        actress.aliases = sorted(names - {name})
+    result = _actress_to_response(
+        actress, video_count, recent_score=_safe_recent_score(name, repo, alias_repo) if favorite else 0,
+        local=local, favorite=favorite,
     )
-    recent_score = _safe_recent_score(actress.name, repo, alias_repo)
-    return JSONResponse(
-        status_code=200,
-        content={
-            "actress": _actress_to_response(
-                actress,
-                video_count,
-                recent_score=recent_score,
-                local=local, favorite=favorite,
-            ),
-            "is_favorite": favorite,
-        }
-    )
+    if not result.get('photo_url') and profile.get('photo_url'):
+        result['photo_url'] = _proxy_portrait(profile['photo_url'])
+    return {'actress': result, 'is_favorite': favorite, 'no_text': profile.get('no_text', False),
+            'lookup_needed': not favorite and cards.profile_due(profile)}
+
+
+@router.get("/{name}")
+def get_actress(name: str):
+    """Return local data immediately, without scraping anyone on the actor wall."""
+    init_db()
+    details = _profile_details(name)
+    if details is None:
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return JSONResponse(content=details)
+
+
+@router.post("/{name}/profile-lookup")
+def lookup_library_actress(name: str, refresh: bool = False):
+    """Enrich only the opened library card, without adding a favorite or changing aliases."""
+    init_db()
+    if not cards.known(name):
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    issues = {}
+    no_text = False
+    if not ActressRepository().exists(name):
+        try:
+            result = get_actress_profile(name, wait_for_text=True, refresh=refresh)
+            issues = getattr(result, 'source_issues', None) or {}
+            clean = _profile_subset(result.data or {})
+        except Exception:
+            logger.warning("[actress] profile lookup failed", exc_info=False)
+            clean, issues = {}, {'profile': 'error'}
+        no_text = not clean.get('text')
+        cards.cache_profile(name, clean)
+    details = _profile_details(name)
+    if details is None:
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    return JSONResponse(content={**details, 'source_issues': issues, 'no_text': no_text})
 
 
 # ---------------------------------------------------------------------------
@@ -2016,7 +2207,7 @@ def get_actress(name: str):
 # ---------------------------------------------------------------------------
 
 @router.delete("/{name}")
-def delete_actress(name: str):
+def delete_actress(name: str, keep_profile: bool = False):
     """
     刪除已收藏的女優（DB + 本地照片）。
     """
@@ -2029,8 +2220,12 @@ def delete_actress(name: str):
             content={"error": "not_found"}
         )
 
-    repo.delete_by_name(name)
-    delete_local_photo(name)  # idempotent，不需檢查回傳值
+    if keep_profile:
+        if not cards.unfavorite(name):
+            return JSONResponse(status_code=404, content={"error": "not_found"})
+    else:
+        repo.delete_by_name(name)
+        delete_local_photo(name)
     logger.info("[actress] 刪除女優：%s", name)
 
     return JSONResponse(

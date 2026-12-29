@@ -573,8 +573,23 @@ def get_videos(
                 if keyword or browse_tag else None,
             )
             if favorites_only or favorite_tier:
-                groups = [work for work in groups if (rating := _work_rating(work))
-                          and matches_rating(rating, favorite_tier, favorite_op)]
+                # Seeded shuffle depends on input length. Shuffle the same works
+                # as All, then collect each tier in that relative order.
+                if use_pagination and requested_sort == 'random':
+                    groups = _sort_groups(groups, requested_sort, requested_order,
+                                          random_seed=random_seed)
+                by_grade = {}
+                for work in groups:
+                    rating = _work_rating(work)
+                    if rating and matches_rating(rating, favorite_tier, favorite_op):
+                        by_grade.setdefault(rating, []).append(work)
+                groups = []
+                for rating in sorted(by_grade):
+                    bucket = by_grade[rating]
+                    if use_pagination and requested_sort != 'random':
+                        bucket = _sort_groups(bucket, requested_sort, requested_order,
+                                              filtered=bool(keyword or browse_tag))
+                    groups.extend(bucket)
         elif has_browse_filters:
             groups = [
                 group for group in groups
@@ -585,10 +600,11 @@ def get_videos(
         total_pages = 1
         anchor_index = -1
         if use_pagination:
-            groups = _sort_groups(
-                groups, requested_sort, requested_order,
-                random_seed=random_seed, filtered=has_browse_filters,
-            )
+            if not (mobile_view and (favorites_only or favorite_tier)):
+                groups = _sort_groups(
+                    groups, requested_sort, requested_order,
+                    random_seed=random_seed, filtered=has_browse_filters,
+                )
             if mobile_view and anchor_path:
                 anchor_index = next((i for i, w in enumerate(groups)
                                      if any(v.path == anchor_path for g in (w.lead, *w.others)

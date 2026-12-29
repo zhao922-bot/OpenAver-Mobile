@@ -165,7 +165,7 @@ public final class EmulatorSmoke extends Instrumentation {
     }
 
     private void configureLibrary(File folder) {
-        click("Settings", "设置");
+        selectTab("Settings", "设置");
         // Wait for the settings sections before reading the active language.
         AccessibilityNodeInfo section = awaitNode("settings sections", node -> node.isClickable()
                 && labelled(node, "Library & Display", "片库目录与展示"), UI_TIMEOUT_MS);
@@ -191,10 +191,10 @@ public final class EmulatorSmoke extends Instrumentation {
     }
 
     private void scanAndPlay(boolean hasExternalPlayer) {
-        click("Scanner", "片库");
+        selectTab("Scanner", "片库");
         click("Scan Library", "扫描片库");
         awaitNode("successful scan completion", node -> label(node).contains("100%"), 45_000);
-        click("Showcase", "浏览");
+        selectTab("Showcase", "浏览");
         clickAccessible("indexed video", node -> label(node).contains(MOVIE));
         awaitNode("video details", node -> labelled(node, "Built-in Player", "内置播放器"),
                 UI_TIMEOUT_MS);
@@ -282,7 +282,7 @@ public final class EmulatorSmoke extends Instrumentation {
         for (int i = 0; i < 4_096; i++) {
             Files.write(new File(folder, "ZZZ-" + (20000 + i) + ".mp4").toPath(), contents);
         }
-        click("Scanner", "片库");
+        selectTab("Scanner", "片库");
         click("Scan Library", "扫描片库");
         click("Stop Task", "停止任务");
         awaitNode("cancelled task", node -> {
@@ -292,7 +292,7 @@ public final class EmulatorSmoke extends Instrumentation {
         if (find(node -> label(node).contains("100%")) != null) {
             throw new AssertionError("A cancelled scan rendered as complete");
         }
-        click("Tasks", "任务");
+        selectTab("Tasks", "任务");
         awaitTaskCenter(UI_TIMEOUT_MS);
         awaitNode("recent cancelled scan", node -> {
             String text = label(node);
@@ -303,7 +303,7 @@ public final class EmulatorSmoke extends Instrumentation {
 
     private void verifyBackgroundNotification() {
         // Reuse the large fixture after the original cancellation check has completed.
-        click("Scanner", "片库");
+        selectTab("Scanner", "片库");
         click("Scan Library", "扫描片库");
         awaitNode("active scan before Home", node -> labelled(node, "Stop Task", "停止任务"), UI_TIMEOUT_MS);
         goHome();
@@ -402,6 +402,18 @@ public final class EmulatorSmoke extends Instrumentation {
         Bundle status = new Bundle();
         status.putString("stream", "\n" + message + "\n");
         sendStatus(0, status);
+    }
+
+    private void selectTab(String... labels) {
+        // After Android permission screens the Flutter view can still be
+        // laying out. Activate the navigation item, not its old coordinates.
+        Predicate<AccessibilityNodeInfo> tab = node -> labelled(node, labels)
+                && label(node).contains("\nTab ");
+        AccessibilityNodeInfo item = awaitNode(labels[0] + " tab", tab, UI_TIMEOUT_MS);
+        if (!item.isSelected()) {
+            clickAccessible(labels[0] + " tab", tab);
+            awaitNode(labels[0] + " tab selected", tab.and(AccessibilityNodeInfo::isSelected), UI_TIMEOUT_MS);
+        }
     }
 
     private void click(String... labels) {

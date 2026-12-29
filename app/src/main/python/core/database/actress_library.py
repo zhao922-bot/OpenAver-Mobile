@@ -87,6 +87,7 @@ def get_library_actresses() -> List[dict]:
 
     favorite_names = {a.name for a in ActressRepository().get_all()}
 
+    covers = {v.id: v.cover_path for v in videos if getattr(v, "cover_path", None)}
     groups: dict = {}  # primary_name -> {"names": list, "logical_ids": set}
     for rowid, name in pairs:
         primary_name, names_list = lookup.get(name, (name, [name]))
@@ -94,6 +95,8 @@ def get_library_actresses() -> List[dict]:
         if group is None:
             group = {"names": names_list, "logical_ids": set()}
             groups[primary_name] = group
+        if rowid in covers:
+            group.setdefault("sample_cover", covers[rowid])
         group["logical_ids"].add(
             logical_group_by_rowid.get(rowid, f"rowid:{rowid}")
         )
@@ -111,6 +114,7 @@ def get_library_actresses() -> List[dict]:
                 "primary_name": display_name,
                 "names": names_list,
                 "video_count": len(group["logical_ids"]),
+                "sample_cover": group.get("sample_cover"),
                 "is_favorite": any(n in favorite_names for n in names_list),
             }
         )

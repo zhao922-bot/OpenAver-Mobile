@@ -66,3 +66,33 @@ def test_partial_timeout_does_not_poison_profile_cache(monkeypatch, empty):
     assert profile.data['height'] == 162
     assert profile.source_issues['xcity'] == 'timeout' and profile.timed_out
     assert actors.get_cached_profile('fixture-issues-01') is None
+
+def test_visible_library_profile_waits_for_first_late_text_without_resubmitting(monkeypatch, empty):
+    from concurrent import futures
+    from threading import Event
+    calls = []
+    release = Event()
+    wait = futures.wait
+
+    def controlled_wait(tasks, timeout, **options):
+        if options.get('return_when') == futures.FIRST_COMPLETED:
+            release.set()
+        return wait(tasks, timeout=timeout, **options)
+
+    def wiki(name):
+        calls.append(name)
+        assert release.wait(2)
+        return {'hometown': 'Text arrived'}
+
+    monkeypatch.setattr(actors, '_cache', {})
+    monkeypatch.setattr(actors, '_FETCH_BUDGET_S', 0.05)
+    monkeypatch.setattr(futures, 'wait', controlled_wait)
+    monkeypatch.setattr(wiki_ja, 'scrape_wiki_ja', wiki)
+    monkeypatch.setattr(xcity, 'scrape_xcity', lambda *a: None)
+    monkeypatch.setattr(graphis, 'scrape_graphis_photo', lambda *a: {'prof_url': 'https://example.test/img'})
+    try:
+        profile = actors.get_actress_profile('Visible', wait_for_text=True)
+        assert profile.data['text']['hometown'] == 'Text arrived'
+        assert calls == ['Visible']
+    finally:
+        release.set()

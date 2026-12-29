@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/ui_choices.dart';
 import '../../core/name_check_strings.dart';
 import '../../core/performance_metrics.dart';
 import '../downloads/downloads.dart';
@@ -766,7 +767,8 @@ class _NameCheckPageState extends ConsumerState<NameCheckPage> {
           _online = res['online'] is Map;
           final job = res['online'] ?? res['online_job'];
           _job = job is Map ? _TitleJob(job) : null;
-          if (_job != null) _source = _job!.source;
+          final saved = ref.read(uiChoicesProvider).source(ChoiceGroup.originals);
+          _source = saved ?? _job?.source ?? 'auto';
           _reconnecting = false;
           if (_job?.running == true) _schedulePoll();
         }
@@ -896,6 +898,7 @@ class _NameCheckPageState extends ConsumerState<NameCheckPage> {
     );
     if (!mounted || picked == null || _busy != null) return;
     _source = picked.$1;
+    ref.read(uiChoicesProvider).setSource(ChoiceGroup.originals, _source);
     if (item != null) {
       await _request('lookup', item: item, forceRefresh: picked.$2);
     } else {

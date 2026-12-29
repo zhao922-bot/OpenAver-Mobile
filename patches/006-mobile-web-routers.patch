@@ -12411,7 +12411,7 @@
              return JSONResponse({
                  "success": True,
                  "videos": [],
-@@ -182,93 +484,351 @@
+@@ -182,93 +484,367 @@
  
          # 只取「當前設定資料夾」底下的記錄（DB 保留全部當 cache）
          config = load_config()
@@ -12515,8 +12515,23 @@
 +                if keyword or browse_tag else None,
 +            )
 +            if favorites_only or favorite_tier:
-+                groups = [work for work in groups if (rating := _work_rating(work))
-+                          and matches_rating(rating, favorite_tier, favorite_op)]
++                # Seeded shuffle depends on input length. Shuffle the same works
++                # as All, then collect each tier in that relative order.
++                if use_pagination and requested_sort == 'random':
++                    groups = _sort_groups(groups, requested_sort, requested_order,
++                                          random_seed=random_seed)
++                by_grade = {}
++                for work in groups:
++                    rating = _work_rating(work)
++                    if rating and matches_rating(rating, favorite_tier, favorite_op):
++                        by_grade.setdefault(rating, []).append(work)
++                groups = []
++                for rating in sorted(by_grade):
++                    bucket = by_grade[rating]
++                    if use_pagination and requested_sort != 'random':
++                        bucket = _sort_groups(bucket, requested_sort, requested_order,
++                                              filtered=bool(keyword or browse_tag))
++                    groups.extend(bucket)
 +        elif has_browse_filters:
 +            groups = [
 +                group for group in groups
@@ -12527,10 +12542,11 @@
 +        total_pages = 1
 +        anchor_index = -1
 +        if use_pagination:
-+            groups = _sort_groups(
-+                groups, requested_sort, requested_order,
-+                random_seed=random_seed, filtered=has_browse_filters,
-+            )
++            if not (mobile_view and (favorites_only or favorite_tier)):
++                groups = _sort_groups(
++                    groups, requested_sort, requested_order,
++                    random_seed=random_seed, filtered=has_browse_filters,
++                )
 +            if mobile_view and anchor_path:
 +                anchor_index = next((i for i, w in enumerate(groups)
 +                                     if any(v.path == anchor_path for g in (w.lead, *w.others)
@@ -12797,7 +12813,7 @@
      """從收藏移除影片（71-T7，CD-10 / §1.6；feature/122 T4 改整組刪除）。
  
      只刪 DB row（repo.delete_by_paths，DB-only）+ 砍衍生縮圖 WebP
-@@ -294,6 +854,15 @@
+@@ -294,6 +870,15 @@
  
      init_db(db_path)
      repo = VideoRepository(db_path)
@@ -12813,7 +12829,7 @@
  
      group = None
      try:
-@@ -319,6 +888,7 @@
+@@ -319,6 +904,7 @@
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  _MANUAL_DETECT_WALL_BUDGET_S = 5.0
  _manual_detect_executor = ThreadPoolExecutor(max_workers=1)
@@ -12821,7 +12837,7 @@
  
  
  @router.post("/video/detect-focal")
-@@ -353,30 +923,58 @@
+@@ -353,30 +939,58 @@
      ⚠️ 停用狀態已於上方端點層短路，不會走到這裡，所以「關掉之後直接進手動」不受鎖排隊影響。
      **不進 capabilities（不揭露）。**
      """
@@ -12885,7 +12901,7 @@
  
          # 152d-T-D8：停用時在這裡就回，不要進 run_detection ——
          # pre_spawn_check 跑在全域 _slot_lock 裡面（subprocess_runner.py:298→309），
-@@ -405,17 +1003,24 @@
+@@ -405,17 +1019,24 @@
          def _on_outcome(o):
              decision["just_disabled"] = device_state.record_manual_outcome(o)
  
@@ -12918,7 +12934,7 @@
          focal = outcome.focal if outcome.kind == "FOUND" else None
          auto_focal = format_focal(focal)          # None → ''，純預覽不寫 DB
          reason = device_state.classify_manual_reason(
-@@ -429,8 +1034,14 @@
+@@ -429,8 +1050,14 @@
          })
  
      except Exception as e:
@@ -12935,7 +12951,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +1062,164 @@
+@@ -451,148 +1078,164 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -13205,7 +13221,7 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1229,29 @@
+@@ -602,25 +1245,29 @@
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """

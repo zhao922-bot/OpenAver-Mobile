@@ -101,6 +101,7 @@ class _DelayedCandidates extends _Client {
   _DelayedCandidates(super.server);
   final batches = <StreamController<SseEvent>>[];
   final tokens = <CancelToken>[];
+  final queries = <Map<String, dynamic>>[];
 
   @override
   Stream<SseEvent> streamSse(
@@ -112,6 +113,7 @@ class _DelayedCandidates extends _Client {
   }) {
     expect(path, candidates);
     tokens.add(cancelToken!);
+    queries.add({...?queryParameters});
     final stream = StreamController<SseEvent>();
     batches.add(stream);
     return stream.stream;
@@ -180,6 +182,147 @@ Widget videoPage(List<VideoItem> updates) => VideoDetailPage(
 );
 
 void main() {
+  testWidgets('a late result never replaces the next actress after a swipe', (tester) async {
+    final response = Completer<ResponseBody>();
+    final updates = <ActressProfile>[];
+    final server = _Server((r) {
+      if (r.path == '/api/actresses/A/profile-lookup') return response.future;
+      return jsonBody({
+        'is_favorite': false,
+        'lookup_needed': false,
+        'actress': {'name': r.path.split('/').last, 'is_favorite': false, 'hobby': 'Reading'},
+      });
+    });
+    await mount(tester, _Client(server), ActressDetailPage(
+      actresses: [
+        for (final name in ['A', 'B'])
+          ActressProfile.fromJson({'name': name, 'is_favorite': false, 'video_count': 2}),
+      ],
+      initialIndex: 0,
+      onActressUpdated: updates.add,
+      onViewVideos: (_) {},
+    ));
+    expect(server.calls('/api/actresses/A/profile-lookup'), isEmpty);
+    await press(tester, find.byKey(const Key('lookup-actress-profile')));
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(server.calls('/api/actresses/A/profile-lookup').single.queryParameters['refresh'], true);
+    await tester.drag(find.byType(PageView), const Offset(-1020, 0));
+    await tester.pumpAndSettle();
+    expect(updates.last.name, 'B');
+    response.complete(jsonBody({'actress': {'name': 'A', 'hobby': 'Late'}}));
+    await tester.pumpAndSettle();
+    expect(updates.last.name, 'B');
+    expect(find.textContaining('Late', findRichText: true), findsNothing);
+    expect(find.textContaining('Reading', findRichText: true), findsOneWidget);
+  });
+
+  testWidgets('opening one library actress loads only her missing profile and allows a photo without starring', (tester) async {
+    const lookup = '/api/actresses/A/profile-lookup';
+    final updates = <ActressProfile>[];
+    final server = _Server((r) {
+      if (r.path == '/api/actresses/A' || r.path == lookup) {
+        return jsonBody({
+          'is_favorite': false,
+          'lookup_needed': r.path != lookup,
+          'actress': {
+            'name': 'A', 'is_favorite': false, 'grade': 0,
+            if (r.path == lookup) 'hometown': 'Test Town',
+            if (r.path == lookup) 'height': '163cm',
+          },
+        });
+      }
+      return null;
+    });
+    final api = _DelayedCandidates(server);
+    await mount(tester, api, ActressDetailPage(
+      actresses: [
+        for (final name in ['A', 'B'])
+          ActressProfile.fromJson({'name': name, 'is_favorite': false, 'video_count': 5, 'photo_url': '/crop'}),
+      ],
+      initialIndex: 0,
+      onActressUpdated: updates.add,
+      onViewVideos: (_) {},
+    ));
+    expect(server.calls(lookup).length, 1);
+    expect(server.calls('/api/actresses/B/profile-lookup'), isEmpty);
+    expect(updates.last.hometown, 'Test Town');
+    expect(updates.last.photoUrl, '/crop');
+    expect(updates.last.videoCount, 5);
+    expect(updates.any((p) => p.isFavorite), false);
+    expect(find.textContaining('Test Town', findRichText: true), findsOneWidget);
+    expect(find.textContaining('163 cm', findRichText: true), findsOneWidget);
+    await press(tester, find.text(strings.changeCoverPhoto));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(api.queries.single['album'], 'mixed');
+    expect(server.calls('/api/actresses/favorite'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await api.batches.single.close();
+  });
+
+  testWidgets('cached profiles do not refetch and unstarring keeps the local card', (tester) async {
+    final server = _Server((r) {
+      if (r.path != '/api/actresses/A') return null;
+      if (r.method == 'DELETE') return jsonBody({'success': true});
+      return jsonBody({
+        'is_favorite': true,
+        'actress': {'name': 'A', 'hobby': 'Tennis', 'grade': 2},
+      });
+    });
+    await mount(tester, _Client(server), actressPage());
+    await press(tester, find.text(strings.unfavoriteActress));
+    await tester.pumpAndSettle();
+    await press(tester, find.text(strings.confirm));
+    await tester.pumpAndSettle();
+    expect(server.calls('/api/actresses/A').last.queryParameters['keep_profile'], true);
+    expect(find.textContaining('Tennis', findRichText: true), findsOneWidget);
+    expect(find.text(strings.favoriteActress), findsOneWidget);
+    expect(server.calls('/api/actresses/A/profile-lookup'), isEmpty);
+  });
+
+  testWidgets('photo tabs append, deduplicate, ignore stale events and remember the selected collection', (tester) async {
+    final api = _DelayedCandidates(_Server((_) => null));
+    await mount(tester, api, actressPage());
+    await press(tester, find.text(strings.changeCoverPhoto));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(api.queries.single['album'], 'mixed');
+    await press(tester, find.byKey(const Key('album-events')));
+    expect(api.tokens.first.isCancelled, true);
+    expect(api.queries.last['album'], 'events');
+    SseEvent photo(String id) => SseEvent({
+      'id': id, 'type': 'candidate', 'full_url': 'https://example.org/$id.jpg',
+      'thumb_url': '', 'source': 'commons',
+    });
+    api.batches.first.add(photo('stale'));
+    api.batches.last.add(photo('aaa10000'));
+    unawaited(api.batches.last.close());
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('photo-stale')), findsNothing);
+    await press(tester, find.widgetWithText(TextButton, strings.nextPhotoBatch));
+    expect(api.queries.last['exclude'], 'aaa10000');
+    api.batches.last.add(photo('aaa10000'));
+    api.batches.last.add(photo('aaa20000'));
+    unawaited(api.batches.last.close());
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('photo-aaa10000')), findsOneWidget);
+    expect(find.byKey(const Key('photo-aaa20000')), findsOneWidget);
+    await press(tester, find.byKey(const Key('album-local')));
+    expect(api.queries.last, {'album': 'local'});
+    await press(tester, find.byKey(const Key('album-events')));
+    await tester.pumpAndSettle();
+    expect(api.queries, hasLength(4));
+    expect(find.byKey(const Key('photo-aaa10000')), findsOneWidget);
+    await press(tester, find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
+    await press(tester, find.text(strings.changeCoverPhoto));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(api.queries.last, {'album': 'events'});
+    unawaited(api.batches.last.close());
+    await tester.pumpAndSettle();
+    for (final batch in api.batches) {
+      if (!batch.isClosed) unawaited(batch.close());
+    }
+  });
+
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   setUp(() => messenger.setMockMethodCallHandler(bridge, (_) async => null));
@@ -332,7 +475,8 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(find.text('current error'), findsOneWidget);
-      expect(tester.widget<TextButton>(next).onPressed, isNotNull);
+      final retry = find.widgetWithText(TextButton, strings.retry);
+      expect(tester.widget<TextButton>(retry).onPressed, isNotNull);
     },
   );
 

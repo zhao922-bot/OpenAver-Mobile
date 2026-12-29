@@ -149,8 +149,8 @@ def get_cached_profile(name: str) -> Optional[dict]:
     return None
 
 
-def _fetch_all_sources(name: str, makers: list = None) -> dict:
-    """Fetch five raw sources in parallel within a shared five-second budget."""
+def _fetch_all_sources(name: str, makers: list = None, *, wait_for_text=False) -> dict:
+    """Ordinary requests use five seconds. A visible profile may await late text."""
     from concurrent.futures import ThreadPoolExecutor
     from core.scrapers.actress.xcity import scrape_xcity
     from core.scrapers.actress.wiki_ja import scrape_wiki_ja
@@ -158,8 +158,7 @@ def _fetch_all_sources(name: str, makers: list = None) -> dict:
     from core.scrapers.actress.gfriends import lookup_gfriends
     from core.scrapers.actress.avbase import scrape_avbase
 
-    # 並行抓取（5 routes，嚴格 5s 上限，shutdown 不等待背景執行緒）
-    from concurrent.futures import wait
+    from concurrent.futures import FIRST_COMPLETED, wait
     from core.scrapers.actress.diagnostics import observe
 
     jobs = {
@@ -170,7 +169,21 @@ def _fetch_all_sources(name: str, makers: list = None) -> dict:
     executor = ThreadPoolExecutor(max_workers=len(jobs))
     try:
         futures = {k: executor.submit(observe, *job) for k, job in jobs.items()}
-        done, _ = wait(futures.values(), timeout=_FETCH_BUDGET_S)
+        done, pending = wait(futures.values(), timeout=_FETCH_BUDGET_S)
+        if wait_for_text and pending:
+            # On a cold mobile connection, Wikipedia can arrive just after the
+            # normal budget. Reuse those exact futures; never resubmit a job.
+            text_jobs = {futures[k] for k in ("wiki", "xcity", "graphis", "avbase")}
+            deadline = time.monotonic() + 10
+            while (pending & text_jobs and
+                   not any(_has_meaningful_text(f.result()[0]) for f in done & text_jobs)):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                more, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                done.update(more)
+                if not more:
+                    break
         results = _FetchedSources()
         for key, future in futures.items():
             value, issue = future.result() if future in done else (None, "timeout")
@@ -202,13 +215,17 @@ def _sources_to_photo_candidates(sources: dict) -> list:
     return candidates
 
 
-def get_actress_profile(name: str, makers: list = None) -> ProfileResult:
+def get_actress_profile(name: str, makers: list = None, *, wait_for_text=False,
+                        refresh=False) -> ProfileResult:
     """Return a merged actress profile and preserve the legacy return shape."""
-    cached = get_cached_profile(name)
-    if cached is not None:
+    cached = None if refresh else get_cached_profile(name)
+    if cached is not None and (not wait_for_text or cached.get("text")):
         return ProfileResult(data=cached, timed_out=False, source_issues=cached.get("source_issues", {}))
 
-    sources = _fetch_all_sources(name, makers)
+    if wait_for_text:
+        sources = _fetch_all_sources(name, makers, wait_for_text=True)
+    else:
+        sources = _fetch_all_sources(name, makers)
     xcity_result = sources["xcity"]
     wiki_result = sources["wiki"]
     graphis_result = sources["graphis"]

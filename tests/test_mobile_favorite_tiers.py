@@ -95,3 +95,39 @@ def test_repath_collision_keeps_stronger_grade(library):
     assert repo.set_user_rating(new, 3)
     repo.repath(old, new, Video(path=new, number='AA-123'))
     assert repo.get_by_path(new).user_rating == 1
+
+
+@pytest.mark.parametrize('order,expected', [
+    ('desc', [6, 2, 4, 3, 7, 1]),
+    ('asc', [2, 6, 3, 4, 1, 7]),
+])
+def test_featured_grade_order_is_global_before_page_and_anchor(library, order, expected):
+    add, rate, view, repo = library
+    files = {}
+    for i, grade in enumerate([3, 1, 2, 2, 0, 1, 3], start=1):
+        files[i] = add(f'TST-10{i}.mp4', f'TST-10{i}')
+        if grade:
+            assert repo.set_user_rating(files[i], grade)
+    query = dict(paged=True, per_page=3, sort='num', order=order, anchor_path=files[7])
+    first, second = [view(favorites_only=True, page=n, **query) for n in (1, 2)]
+    assert [v['path'] for v in first['videos'] + second['videos']] == [files[i] for i in expected]
+    assert first['anchor_index'] == expected.index(7)
+    assert [v['path'] for v in view('silver', 'lte', **query)['videos']] == [files[i] for i in expected[2:5]]
+    assert [v['path'] for v in view(**query)['videos']] == [files[i] for i in (
+        [7, 6, 5] if order == 'desc' else [1, 2, 3])]
+
+
+def test_same_grade_uses_all_sort_even_with_mixed_case_and_seeded_shuffle(library):
+    add, _, view, repo = library
+    for i, title in enumerate(['alpha', 'Beta', 'X', 'Zulu', 'charlie', 'A', 'z']):
+        uri = add(f'S-{i+100}.mp4', f'S-{i+100}')
+        row = repo.get_by_path(uri)
+        row.title = title
+        repo.upsert(row)
+        if i != 2:
+            assert repo.set_user_rating(uri, 1 if i < 5 else 2)
+    for sort in ('title', 'random'):
+        params = dict(sort=sort, order='asc', random_seed=21, paged=True, per_page=10)
+        all_rows = view(**params)['videos']
+        expect = [v['path'] for g in (1, 2) for v in all_rows if v['user_rating'] == g]
+        assert [v['path'] for v in view(favorites_only=True, **params)['videos']] == expect

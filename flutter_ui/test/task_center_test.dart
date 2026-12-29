@@ -437,9 +437,13 @@ void main() {
       page.value = 0;
       await tester.pumpAndSettle();
       await open();
+      // Last confirmed choices persist even when a later retry is cancelled.
+      for (final entry in {'cover': 'javbus', 'samples': 'javdb', 'tags': 'jable'}.entries) {
+        final state = tester.state<FormFieldState<String>>(find.byKey(ValueKey(entry.key)));
+        expect(state.value, entry.value);
+        await select(entry.key, _strings.skipField);
+      }
       await select('plot', 'DMM');
-      await select('tags', 'Jable');
-      await select('tags', _strings.skipField);
       await tester.ensureVisible(confirm);
       await tester.tap(confirm);
       await tester.pump();

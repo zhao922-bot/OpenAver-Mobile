@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/core/api_client.dart';
 import 'package:flutter_ui/core/app_providers.dart';
+import 'package:flutter_ui/core/ui_choices.dart';
 import 'package:flutter_ui/features/scanner/name_check_page.dart';
 import 'package:flutter_ui/features/scanner/scanner_page.dart';
 
@@ -353,6 +354,33 @@ void main() {
       expect(api.events.where((v) => v['op'] == 'apply'), isEmpty);
       expect(find.byKey(const Key('repair-nfo')), findsNothing);
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'original title source persists without carrying a refresh or a confirmation',
+    (tester) async {
+      final initial = UiChoices('{"originals":{"source":"javbus"}}');
+      final api = _Library()..allSources = true;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            uiChoicesProvider.overrideWithValue(initial),
+          ],
+          child: const MaterialApp(home: NameCheckPage()),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tapByKey(tester, 'lookup-chosen');
+      expect(tester.widget<Switch>(find.byKey(const Key('force-refresh'))).value, false);
+      expect(api.events.single['op'], 'preview');
+      await tapByKey(tester, 'confirm-source');
+      expect(api.events.last['source'], 'javbus');
+      await tapByKey(tester, 'online-all');
+      await tapByKey(tester, 'name-source-javdb');
+      await tapByKey(tester, 'confirm-online-check');
+      expect(initial.source(ChoiceGroup.originals), 'javdb');
     },
   );
 
