@@ -171,7 +171,7 @@ def test_title_backfill_generator_processes_only_missing_candidates(
         def __init__(self, _db_path):
             pass
 
-        def get_untranslated_title_candidates(self):
+        def get_all(self):
             return candidates
 
     class FakeService:
@@ -249,7 +249,7 @@ def test_title_backfill_rejects_model_refusal_without_writing_nfo(
         def __init__(self, _db_path):
             pass
 
-        def get_untranslated_title_candidates(self):
+        def get_all(self):
             return [candidate]
 
     class FakeService:
@@ -321,7 +321,7 @@ def test_title_backfill_translates_concurrently_and_reports_progress(
         def __init__(self, _db_path):
             pass
 
-        def get_untranslated_title_candidates(self):
+        def get_all(self):
             return candidates
 
     class FakeService:

@@ -482,7 +482,7 @@
                     {{ number_drilldown_panel() }}
                 </div>
                 <button class="btn-nfo-update"
-                        @click="runTitleBackfill()"
+                        @click="previewLibraryTranslation('title')"
                         :disabled="titleBackfillDisabled"
                         x-html="titleBackfillButtonText"
                         :title="window.t('scanner.stats.title_backfill_hint')">
@@ -490,8 +490,8 @@
             </div>
 
             <button type="button" class="btn btn-warning btn-sm"
-                    :disabled="isBusy || loadingLibraryPlots"
-                    @click="previewLibraryPlots()"
+                    :disabled="isBusy || loadingLibraryTranslation"
+                    @click="previewLibraryTranslation('plot')"
                     x-text="window.t('scanner.plot_flow.library_title')"></button>
         </div>
 
@@ -1152,16 +1152,23 @@
         </div>
     </dialog>
 
-    <dialog class="modal fluent-modal" :class="{ 'modal-open': plotTranslationConfirmOpen }"
-            @cancel.prevent="keepOriginalPlots()" @click.self="keepOriginalPlots()"
-            aria-labelledby="plotTranslationTitle">
+    <dialog class="modal fluent-modal" :class="{ 'modal-open': libraryTranslationConfirmOpen }"
+            @cancel.prevent="cancelLibraryTranslation()" @click.self="cancelLibraryTranslation()"
+            aria-labelledby="libraryTranslationTitle">
         <div class="modal-box fluent-modal-box">
-            <h3 id="plotTranslationTitle" class="fluent-modal-title" x-text="window.t('scanner.plot_flow.library_title')"></h3>
-            <p class="fluent-modal-body" x-text="window.t('scanner.plot_flow.library_confirm', {n:libraryPlotPreview?.untranslated_plots || 0})"></p>
+            <h3 id="libraryTranslationTitle" class="fluent-modal-title"
+                x-text="window.t(libraryTranslationPreview?.kind === 'title' ? 'scanner.title_flow.title' : 'scanner.plot_flow.library_title')"></h3>
+            <p class="fluent-modal-body" x-text="libraryTranslationPreview?.kind === 'title'
+                ? window.t('scanner.title_flow.confirm', {n:libraryTranslationPreview.untranslated_titles})
+                : window.t('scanner.plot_flow.library_confirm', {n:libraryTranslationPreview?.untranslated_plots || 0})"></p>
+            <p class="fluent-modal-body" x-show="libraryTranslationPreview?.kind === 'title'"
+               x-text="window.t('scanner.title_flow.summary', {
+                   matched:libraryTranslationPreview?.matched_titles || 0, empty:libraryTranslationPreview?.empty_titles || 0,
+                   multipart:libraryTranslationPreview?.multipart_titles || 0})"></p>
             <p class="fluent-modal-body" x-show="config?.translate?.enabled !== true" x-text="window.t('scanner.plot_flow.enable_translation')"></p>
             <div class="modal-action fluent-modal-actions">
-                <button type="button" class="btn btn-ghost" @click="keepOriginalPlots()" x-text="window.t('scanner.plot_flow.keep_original')"></button>
-                <button type="button" class="btn btn-warning" :disabled="isBusy || config?.translate?.enabled !== true" @click="runPlotTranslation()" x-text="window.t('scanner.plot_flow.library_all')"></button>
+                <button type="button" class="btn btn-ghost" @click="cancelLibraryTranslation()" x-text="window.t('common.action.cancel')"></button>
+                <button type="button" class="btn btn-warning" :disabled="isBusy || config?.translate?.enabled !== true" @click="confirmLibraryTranslation()" x-text="window.t('scanner.plot_flow.library_all')"></button>
             </div>
         </div>
     </dialog>

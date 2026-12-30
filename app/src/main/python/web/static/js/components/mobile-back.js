@@ -197,7 +197,7 @@
         if (!page) return false;
         var overlayHandled = closeFlag(page, 'dirtyCheckModalOpen', 'dirtyCheckCancel')
             || closeFlag(page, 'maintenanceSourceModalOpen', 'closeMaintenanceSourcePicker')
-            || closeFlag(page, 'plotTranslationConfirmOpen', 'keepOriginalPlots')
+            || closeFlag(page, 'libraryTranslationConfirmOpen', 'cancelLibraryTranslation')
             || closeFlag(page, 'renamePreviewOpen', 'closeRenamePreview')
             || closeFlag(page, 'missingConfirmModalOpen', 'cancelLargeMissingEnrich')
             || closeFlag(page, 'nfoUpdateConfirmModalOpen', 'cancelNfoUpdate')

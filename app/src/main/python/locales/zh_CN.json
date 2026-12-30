@@ -1540,9 +1540,14 @@
       "summary": "已补全 {success} · 已跳过 {skipped} · 失败 {failed}",
       "create_nfos": "创建缺失的 NFO 文件"
     },
+    "title_flow": {
+      "title": "翻译标题",
+      "confirm": "将用 AI 把 {n} 部影片的标题翻译为当前应用语言。原名保留在片库和 NFO 中，缺少 NFO 时会创建。分段影片按一部计算。",
+      "summary": "已是当前语言 {matched} · 无标题 {empty} · 待译分段影片 {multipart} 部",
+      "none": "没有待翻译的标题"
+    },
     "plot_flow": {
-      "keep_original": "保留原文",
-      "enable_translation": "请先在设置中启用并配置翻译功能。简介原文已保存，可稍后继续翻译。",
+      "enable_translation": "请先在设置中启用并配置翻译功能。",
       "translating": "正在翻译简介…",
       "translated": "简介翻译完成：成功 {success} 部",
       "translation_mixed": "简介翻译完成：成功 {success}，失败 {failed}；失败项保留原文",
@@ -2843,6 +2848,7 @@
       "generate_ids_html_failed": "HTML 生成失败"
     },
     "title": {
+      "scope_changed": "待译标题或应用语言已改变，请重新确认后再翻译。",
       "db_missing": "数据库不存在，请先生成列表",
       "translate_disabled": "翻译功能未启用",
       "japanese_no_backfill": "当前界面语言为日语，无需补齐翻译标题",

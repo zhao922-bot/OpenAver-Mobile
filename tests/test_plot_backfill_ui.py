@@ -60,7 +60,7 @@ vm._runBackfillStream = async options => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/api/gallery/backfill-elements');
     assert.deepEqual(calls[0].body, {sources: {cover: 'cover-site', plot: 'plot-site'}});
-    assert.equal(vm.plotTranslationConfirmOpen, false);
+    assert.equal(vm.libraryTranslationConfirmOpen, false);
     assert.equal(stored.get(oldKey), saved);
 
     catalog.cover = [];
@@ -71,9 +71,9 @@ vm._runBackfillStream = async options => {
     assert.deepEqual(vm.elementSelection, {cover: '', plot: '', samples: '', tags: ''});
     vm.elementSelection.plot = 'plot-site';
     await vm.runElementBackfill();
-    assert.equal(vm.plotTranslationConfirmOpen, false);
+    assert.equal(vm.libraryTranslationConfirmOpen, false);
     vm.config.translate.enabled = true;
-    await vm.runPlotTranslation();
+    await vm.confirmLibraryTranslation();
     assert.equal(calls.length, 2);
 
     // Old server responses must not reinstate saved-batch controls.
@@ -90,7 +90,7 @@ vm._runBackfillStream = async options => {
     };
     await vm.checkMissing();
     assert.equal(vm.pendingPlotTranslation, undefined);
-    assert.equal(vm.plotTranslationConfirmOpen, false);
+    assert.equal(vm.libraryTranslationConfirmOpen, false);
     assert.equal(stored.get(oldKey), saved);
 
     const plan = {scope_id: 'c'.repeat(64), untranslated_plots: 5};
@@ -98,23 +98,45 @@ vm._runBackfillStream = async options => {
         assert.equal(url, '/api/gallery/plot-translation-preview');
         return {ok: true, json: async () => ({success: true, data: plan})};
     };
-    await vm.previewLibraryPlots();
-    assert.equal(vm.plotTranslationConfirmOpen, true);
+    await vm.previewLibraryTranslation('plot');
+    assert.equal(vm.libraryTranslationConfirmOpen, true);
     assert.equal(calls.length, 2);
-    vm.keepOriginalPlots();
-    assert.equal(vm.libraryPlotPreview, null);
+    vm.cancelLibraryTranslation();
+    assert.equal(vm.libraryTranslationPreview, null);
     assert.equal(calls.length, 2);
-    await vm.previewLibraryPlots();
-    await vm.runPlotTranslation();
+    await vm.previewLibraryTranslation('plot');
+    await vm.confirmLibraryTranslation();
     assert.equal(calls[2].url, '/api/gallery/translate-library-plots');
     assert.deepEqual(calls[2].body, {scope_id: plan.scope_id});
     assert.equal(calls[2].total, 5);
     assert.equal(stored.get(oldKey), saved);
-    assert.equal(vm.libraryPlotPreview, null);
+    assert.equal(vm.libraryTranslationPreview, null);
     plan.untranslated_plots = 0;
-    await vm.previewLibraryPlots();
-    assert.equal(vm.plotTranslationConfirmOpen, false);
+    await vm.previewLibraryTranslation('plot');
+    assert.equal(vm.libraryTranslationConfirmOpen, false);
     assert.equal(calls.length, 3);
+
+    const titles = {scope_id: 't'.repeat(64), untranslated_titles: 2, matched_titles: 1,
+        empty_titles: 1, multipart_titles: 1};
+    vm.untranslatedTitleCount = 9;
+    global.fetch = async url => {
+        assert.equal(url, '/api/gallery/title-translation-preview');
+        return {ok: true, json: async () => ({success: true, data: titles})};
+    };
+    await vm.previewLibraryTranslation('title');
+    assert.equal(calls.length, 3);
+    assert.equal(vm.libraryTranslationPreview.untranslated_titles, 2);
+    assert.equal(vm.libraryTranslationPreview.kind, 'title');
+    vm.cancelLibraryTranslation();
+    await vm.confirmLibraryTranslation();
+    assert.equal(calls.length, 3);
+    await vm.previewLibraryTranslation('title');
+    await vm.confirmLibraryTranslation();
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3].url, '/api/gallery/backfill-titles');
+    assert.deepEqual(calls[3].body, {scope_id: titles.scope_id});
+    assert.equal(calls[3].total, 2);
+    assert.equal(vm.libraryTranslationPreview, null);
 })().catch(error => {console.error(error); process.exitCode = 1});
 '''
     result = subprocess.run(

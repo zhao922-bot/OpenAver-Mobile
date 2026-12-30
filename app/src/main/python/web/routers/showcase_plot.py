@@ -195,7 +195,7 @@ def _load_video(file_path: str):
 
 
 def _locate_nfo(video, config: dict, path_mappings: dict, repo):
-    return locate_nfo_for_video(video, config, path_mappings, repo=repo)
+    return locate_nfo_for_video(video, config, path_mappings, repo=repo, allow_shared_parts=True)
 
 
 def _read_plots(nfo_path: str, locale: str):

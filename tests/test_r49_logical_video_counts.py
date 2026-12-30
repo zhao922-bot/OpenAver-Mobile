@@ -181,7 +181,7 @@ def test_title_backfill_translates_once_and_writes_every_part(
         def __init__(self, _db_path):
             pass
 
-        def get_untranslated_title_candidates(self):
+        def get_all(self):
             return [cd1, cd2]
 
         def get_by_folder_uri_prefix(self, _prefix):

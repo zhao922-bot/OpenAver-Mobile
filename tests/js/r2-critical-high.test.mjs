@@ -47,16 +47,16 @@ function setupBrowserGlobals() {
 test('R2-H19(1): a confirmed library preview is consumed once and cannot replace a newer preview', async () => {
     setupBrowserGlobals();
     const { stateBatch } = await import(jsRoot + 'pages/scanner/state-batch.js');
-    const planA = { scope_id: 'a'.repeat(64), untranslated_plots: 2 };
-    const planB = { scope_id: 'b'.repeat(64), untranslated_plots: 3 };
+    const planA = { kind: 'plot', scope_id: 'a'.repeat(64), untranslated_plots: 2 };
+    const planB = { kind: 'plot', scope_id: 'b'.repeat(64), untranslated_plots: 3 };
     let finish;
     const gate = new Promise(resolve => { finish = resolve; });
     const requests = [];
     const state = stateBatch();
     Object.assign(state, {
         isBusy: false,
-        libraryPlotPreview: planA,
-        plotTranslationConfirmOpen: true,
+        libraryTranslationPreview: planA,
+        libraryTranslationConfirmOpen: true,
         config: { translate: { enabled: true } },
         async _runBackfillStream(options) {
             requests.push(options.body);
@@ -64,15 +64,15 @@ test('R2-H19(1): a confirmed library preview is consumed once and cannot replace
             return { type: 'done', cancelled: false, summary: { failed: 0 } };
         },
     });
-    const first = state.runPlotTranslation();
-    const duplicate = state.runPlotTranslation();
+    const first = state.confirmLibraryTranslation();
+    const duplicate = state.confirmLibraryTranslation();
     assert.deepEqual(requests, [{ scope_id: planA.scope_id }]);
-    state.libraryPlotPreview = planB;
-    state.plotTranslationConfirmOpen = true;
+    state.libraryTranslationPreview = planB;
+    state.libraryTranslationConfirmOpen = true;
     finish();
     await Promise.all([first, duplicate]);
-    assert.equal(state.libraryPlotPreview, planB);
-    assert.equal(state.plotTranslationConfirmOpen, true);
+    assert.equal(state.libraryTranslationPreview, planB);
+    assert.equal(state.libraryTranslationConfirmOpen, true);
 });
 
 test('R2-H19(2): ai-faces allows pending state for openai without target_model and surfaces started:false error', async () => {

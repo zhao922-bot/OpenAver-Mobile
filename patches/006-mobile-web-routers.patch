@@ -2849,11 +2849,12 @@
 +    return dict(success=True, labels=labels)
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
-@@ -17,46 +17,118 @@
+@@ -17,46 +17,119 @@
  
  import asyncio
  import base64
 +import contextvars
++import hashlib
  import json
  import os
  import queue
@@ -2978,7 +2979,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +137,50 @@
+@@ -65,11 +138,50 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -3029,7 +3030,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +208,36 @@
+@@ -97,21 +209,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -3078,7 +3079,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +268,7 @@
+@@ -142,7 +269,7 @@
          summary["partial"] += 1
  
  
@@ -3087,7 +3088,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +279,39 @@
+@@ -153,25 +280,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -3133,7 +3134,7 @@
              })
  
  
-@@ -188,6 +328,7 @@
+@@ -188,6 +329,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -3141,7 +3142,7 @@
  
      def _work():
          try:
-@@ -206,39 +347,58 @@
+@@ -206,39 +348,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -3211,7 +3212,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +406,423 @@
+@@ -246,29 +407,423 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -3645,7 +3646,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +841,12 @@
+@@ -287,7 +842,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3659,7 +3660,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,34 +854,89 @@
+@@ -295,34 +855,89 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3757,7 +3758,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +983,39 @@
+@@ -369,161 +984,39 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3945,7 +3946,7 @@
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1038,48 @@
+@@ -546,13 +1039,48 @@
              except ValueError:
                  continue
  
@@ -3998,7 +3999,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1089,7 @@
+@@ -562,6 +1090,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -4006,7 +4007,7 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -573,8 +1101,9 @@
+@@ -573,8 +1102,9 @@
          if session_added_paths:
              # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
              session_cache = {}
@@ -4017,7 +4018,7 @@
                  if video:
                      session_cache[path] = {
                          'nfo_mtime': video.nfo_mtime,
-@@ -593,19 +1122,57 @@
+@@ -593,19 +1123,57 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -4080,7 +4081,7 @@
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1182,16 @@
+@@ -615,7 +1183,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -4098,7 +4099,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1203,9 @@
+@@ -627,7 +1204,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -4109,7 +4110,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1219,13 @@
+@@ -641,12 +1220,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -4125,7 +4126,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1283,7 @@
+@@ -704,7 +1284,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -4134,7 +4135,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1302,73 @@
+@@ -723,28 +1303,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -4216,7 +4217,7 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1378,7 @@
+@@ -754,6 +1379,7 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
@@ -4224,7 +4225,7 @@
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1397,15 @@
+@@ -772,10 +1398,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -4242,7 +4243,7 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -788,67 +1418,195 @@
+@@ -788,67 +1419,195 @@
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
  
  
@@ -4481,7 +4482,7 @@
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1619,7 @@
+@@ -861,6 +1620,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -4489,7 +4490,7 @@
      return response
  
  
-@@ -874,7 +1633,15 @@
+@@ -874,7 +1634,15 @@
              return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
  
          repo = VideoRepository(db_path)
@@ -4506,7 +4507,7 @@
  
          return {
              "success": True,
-@@ -887,7 +1654,10 @@
+@@ -887,7 +1655,10 @@
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -4518,7 +4519,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1667,21 @@
+@@ -897,9 +1668,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4541,7 +4542,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1689,17 @@
+@@ -907,10 +1690,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4561,7 +4562,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1748,184 @@
+@@ -959,6 +1749,184 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -4746,7 +4747,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +1938,296 @@
+@@ -971,73 +1939,296 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -5075,7 +5076,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2236,2509 @@
+@@ -1046,125 +2237,2543 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -5306,7 +5307,42 @@
 +        loop.close()
 +
 +
-+def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, None, None]:
++def _title_translation_plan(rows, path_mappings: dict, locale: str):
++    # Use one local snapshot for the counts, request text and write targets.
++    # Complete multipart groups translate once, as in the library browser.
++    candidates = []
++    groups = {}
++    matched = empty = multipart = 0
++    digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
++    for group in logical_video_groups(rows, path_mappings):
++        candidate = next((member for member in group.members
++                          if _is_untranslated_title_candidate(member, locale)), None)
++        if candidate is None:
++            if any((m.title or "").strip() for m in group.members):
++                matched += 1
++            else:
++                empty += 1
++            continue
++        if len(group.members) > 1:
++            multipart += 1
++        candidates.append(candidate)
++        groups[candidate.path] = group
++        # Count alone cannot distinguish a changed title, original or member.
++        fields = [(m.path, m.number, m.title, m.original_title, m.actresses)
++                  for m in group.members]
++        digest.update(json.dumps(fields, ensure_ascii=False).encode("utf-8"))
++    return candidates, groups, {
++        "scope_id": digest.hexdigest(),
++        "untranslated_titles": len(candidates),
++        "matched_titles": matched,
++        "empty_titles": empty,
++        "multipart_titles": multipart,
++    }
++
++
++def _title_backfill_generator(
++    cancel_event: threading.Event, *, library_scope: str | None = None,
++) -> Generator[str, None, None]:
 +    """Translate every title that is not in the active UI language."""
 +    locale = _active_locale()
      try:
@@ -5338,29 +5374,15 @@
 +
 +        repo = VideoRepository(db_path)
 +        path_mappings = config.get("gallery", {}).get("path_mappings", {})
-+        candidate_rows = [
-+            video for video in repo.get_untranslated_title_candidates()
-+            if _is_untranslated_title_candidate(video, locale)
-+        ]
-+        candidates = []
-+        group_by_candidate_path = {}
-+        for group in resolve_logical_video_groups(
-+            repo,
-+            candidate_rows,
-+            path_mappings,
-+        ):
-+            candidate = next(
-+                (
-+                    member
-+                    for member in group.members
-+                    if _is_untranslated_title_candidate(member, locale)
-+                ),
-+                None,
-+            )
-+            if candidate is None:
-+                continue
-+            candidates.append(candidate)
-+            group_by_candidate_path[candidate.path] = group
++        candidates, group_by_candidate_path, plan = _title_translation_plan(
++            repo.get_all(), path_mappings, locale,
++        )
++        if library_scope is not None and library_scope != plan["scope_id"]:
++            yield _sse_event({
++                "type": "error", "code": "scope_changed",
++                "message": _runtime_text("title", "scope_changed", locale),
++            })
++            return
 +        total = len(candidates)
 +        if total == 0:
 +            yield _sse_event({
@@ -6550,10 +6572,27 @@
 +    )
 +
 +
++class LibraryTranslationRequest(BaseModel):
++    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
++
++
++@router.get("/title-translation-preview")
++def title_translation_preview():
++    """Count logical titles without reading sidecars, preparing AI or returning paths."""
++    config = load_config()
++    db_path = get_db_path()
++    rows = VideoRepository(db_path).get_all() if db_path.exists() else []
++    mappings = config.get("gallery", {}).get("path_mappings", {})
++    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config))
++    return {"success": True, "data": plan}
++
++
 +@router.post("/backfill-titles")
-+async def backfill_titles(request: Request):
-+    """SSE: translate all titles that differ from the active UI language."""
-+    return await _cancelable_sse_response(request, _title_backfill_generator)
++async def backfill_titles(request: Request, body: LibraryTranslationRequest):
++    """SSE: recheck the confirmed list before making any title translation request."""
++    return await _cancelable_sse_response(
++        request, lambda cancel: _title_backfill_generator(cancel, library_scope=body.scope_id),
++    )
 +
 +
 +@router.post("/backfill-samples")
@@ -6595,12 +6634,8 @@
 +    }}
 +
 +
-+class LibraryPlotTranslationRequest(BaseModel):
-+    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
-+
-+
 +@router.post("/translate-library-plots")
-+async def translate_library_plots(request: Request, body: LibraryPlotTranslationRequest):
++async def translate_library_plots(request: Request, body: LibraryTranslationRequest):
 +    """Translate the confirmed selection, without accepting client-supplied paths or text."""
 +    return await _cancelable_sse_response(
 +        request, lambda cancel: _plot_backfill_generator(cancel, library_scope=body.scope_id),
@@ -7656,7 +7691,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +4751,25 @@
+@@ -1177,12 +4786,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7684,7 +7719,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +4778,43 @@
+@@ -1191,30 +4813,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7746,7 +7781,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +4824,29 @@
+@@ -1224,17 +4859,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7778,7 +7813,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +4858,31 @@
+@@ -1246,13 +4893,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7812,7 +7847,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +4891,129 @@
+@@ -1261,45 +4926,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7959,7 +7994,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5057,13 @@
+@@ -1343,6 +5092,13 @@
      return result
  
  
@@ -7973,7 +8008,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5080,37 @@
+@@ -1359,348 +5115,37 @@
  
  
  @router.get("/jellyfin-update")
@@ -13116,7 +13151,7 @@
 +
 +
 +def _locate_nfo(video, config: dict, path_mappings: dict, repo):
-+    return locate_nfo_for_video(video, config, path_mappings, repo=repo)
++    return locate_nfo_for_video(video, config, path_mappings, repo=repo, allow_shared_parts=True)
 +
 +
 +def _read_plots(nfo_path: str, locale: str):

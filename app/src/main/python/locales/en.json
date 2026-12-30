@@ -1540,9 +1540,14 @@
       "summary": "Filled {success} · Skipped {skipped} · Failed {failed}",
       "create_nfos": "Create missing NFO files"
     },
+    "title_flow": {
+      "title": "Translate titles",
+      "confirm": "Translate {n} film titles into the app language with AI? Originals stay in the library and NFO. Missing NFOs are created. Each multipart film counts once.",
+      "summary": "{matched} already in the app language · {empty} empty · {multipart} multipart films to translate",
+      "none": "No titles need translation"
+    },
     "plot_flow": {
-      "keep_original": "Keep originals",
-      "enable_translation": "Enable and configure translation in Settings first. The originals are saved; you can translate them later.",
+      "enable_translation": "Enable and configure translation in Settings first.",
       "translating": "Translating synopses…",
       "translated": "Synopsis translation finished: {success} succeeded",
       "translation_mixed": "Synopsis translation finished: {success} succeeded, {failed} failed; originals kept for failures",
@@ -2843,6 +2848,7 @@
       "generate_ids_html_failed": "Failed to generate HTML"
     },
     "title": {
+      "scope_changed": "The titles or app language changed. Review the selection again.",
       "db_missing": "Database not found; generate the list first",
       "translate_disabled": "Translation is not enabled",
       "japanese_no_backfill": "The UI language is Japanese; title backfill is not needed",

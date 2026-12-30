@@ -18,6 +18,7 @@ Scanner API 路由 - 影片列表生成
 import asyncio
 import base64
 import contextvars
+import hashlib
 import json
 import os
 import queue
@@ -2455,7 +2456,42 @@ def _iter_title_translations(
         loop.close()
 
 
-def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, None, None]:
+def _title_translation_plan(rows, path_mappings: dict, locale: str):
+    # Use one local snapshot for the counts, request text and write targets.
+    # Complete multipart groups translate once, as in the library browser.
+    candidates = []
+    groups = {}
+    matched = empty = multipart = 0
+    digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
+    for group in logical_video_groups(rows, path_mappings):
+        candidate = next((member for member in group.members
+                          if _is_untranslated_title_candidate(member, locale)), None)
+        if candidate is None:
+            if any((m.title or "").strip() for m in group.members):
+                matched += 1
+            else:
+                empty += 1
+            continue
+        if len(group.members) > 1:
+            multipart += 1
+        candidates.append(candidate)
+        groups[candidate.path] = group
+        # Count alone cannot distinguish a changed title, original or member.
+        fields = [(m.path, m.number, m.title, m.original_title, m.actresses)
+                  for m in group.members]
+        digest.update(json.dumps(fields, ensure_ascii=False).encode("utf-8"))
+    return candidates, groups, {
+        "scope_id": digest.hexdigest(),
+        "untranslated_titles": len(candidates),
+        "matched_titles": matched,
+        "empty_titles": empty,
+        "multipart_titles": multipart,
+    }
+
+
+def _title_backfill_generator(
+    cancel_event: threading.Event, *, library_scope: str | None = None,
+) -> Generator[str, None, None]:
     """Translate every title that is not in the active UI language."""
     locale = _active_locale()
     try:
@@ -2485,29 +2521,15 @@ def _title_backfill_generator(cancel_event: threading.Event) -> Generator[str, N
 
         repo = VideoRepository(db_path)
         path_mappings = config.get("gallery", {}).get("path_mappings", {})
-        candidate_rows = [
-            video for video in repo.get_untranslated_title_candidates()
-            if _is_untranslated_title_candidate(video, locale)
-        ]
-        candidates = []
-        group_by_candidate_path = {}
-        for group in resolve_logical_video_groups(
-            repo,
-            candidate_rows,
-            path_mappings,
-        ):
-            candidate = next(
-                (
-                    member
-                    for member in group.members
-                    if _is_untranslated_title_candidate(member, locale)
-                ),
-                None,
-            )
-            if candidate is None:
-                continue
-            candidates.append(candidate)
-            group_by_candidate_path[candidate.path] = group
+        candidates, group_by_candidate_path, plan = _title_translation_plan(
+            repo.get_all(), path_mappings, locale,
+        )
+        if library_scope is not None and library_scope != plan["scope_id"]:
+            yield _sse_event({
+                "type": "error", "code": "scope_changed",
+                "message": _runtime_text("title", "scope_changed", locale),
+            })
+            return
         total = len(candidates)
         if total == 0:
             yield _sse_event({
@@ -3697,10 +3719,27 @@ async def rescrape_elements(request: Request, body: ElementRescrapeRequest):
     )
 
 
+class LibraryTranslationRequest(BaseModel):
+    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+@router.get("/title-translation-preview")
+def title_translation_preview():
+    """Count logical titles without reading sidecars, preparing AI or returning paths."""
+    config = load_config()
+    db_path = get_db_path()
+    rows = VideoRepository(db_path).get_all() if db_path.exists() else []
+    mappings = config.get("gallery", {}).get("path_mappings", {})
+    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config))
+    return {"success": True, "data": plan}
+
+
 @router.post("/backfill-titles")
-async def backfill_titles(request: Request):
-    """SSE: translate all titles that differ from the active UI language."""
-    return await _cancelable_sse_response(request, _title_backfill_generator)
+async def backfill_titles(request: Request, body: LibraryTranslationRequest):
+    """SSE: recheck the confirmed list before making any title translation request."""
+    return await _cancelable_sse_response(
+        request, lambda cancel: _title_backfill_generator(cancel, library_scope=body.scope_id),
+    )
 
 
 @router.post("/backfill-samples")
@@ -3742,12 +3781,8 @@ def plot_translation_preview():
     }}
 
 
-class LibraryPlotTranslationRequest(BaseModel):
-    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
-
-
 @router.post("/translate-library-plots")
-async def translate_library_plots(request: Request, body: LibraryPlotTranslationRequest):
+async def translate_library_plots(request: Request, body: LibraryTranslationRequest):
     """Translate the confirmed selection, without accepting client-supplied paths or text."""
     return await _cancelable_sse_response(
         request, lambda cancel: _plot_backfill_generator(cancel, library_scope=body.scope_id),

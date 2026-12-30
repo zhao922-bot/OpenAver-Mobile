@@ -568,8 +568,8 @@ export function stateScan() {
                     this.untranslatedTitleItems = [];
                     this.missingSampleItems = [];
                     this.missingPlotItems = [];
-                    this.libraryPlotPreview = null;
-                    this.plotTranslationConfirmOpen = false;
+                    this.libraryTranslationPreview = null;
+                    this.libraryTranslationConfirmOpen = false;
                     this.missingItems = [];
                     this.missingCoverItems = [];
                     this.pendingEnrichItems = [];
@@ -1097,7 +1097,7 @@ export function stateScan() {
                 return;
             }
             if (this.taskKind === 'title-backfill') {
-                this.runTitleBackfill();
+                this.previewLibraryTranslation('title');
                 return;
             }
             if (this.taskKind === 'element-backfill') {
@@ -1105,7 +1105,7 @@ export function stateScan() {
                 return;
             }
             if (this.taskKind === 'plot-translate') {
-                this.previewLibraryPlots();
+                this.previewLibraryTranslation('plot');
                 return;
             }
         },

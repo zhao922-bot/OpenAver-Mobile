@@ -1540,9 +1540,14 @@
       "summary": "補完 {success} · スキップ {skipped} · 失敗 {failed}",
       "create_nfos": "不足している NFO ファイルを作成"
     },
+    "title_flow": {
+      "title": "タイトル翻訳",
+      "confirm": "AI で {n} 作品のタイトルをアプリの言語に翻訳します。原題はライブラリと NFO に残し、NFO がなければ作成します。分割動画は 1 作品と数えます。",
+      "summary": "アプリの言語 {matched} 件 · タイトルなし {empty} 件 · 翻訳対象の分割動画 {multipart} 作品",
+      "none": "翻訳待ちのタイトルはありません"
+    },
     "plot_flow": {
-      "keep_original": "原文を保持",
-      "enable_translation": "先に設定で翻訳を有効にし、接続を設定してください。原文は保存済みで、後から翻訳できます。",
+      "enable_translation": "先に設定で翻訳を有効にして構成してください。",
       "translating": "あらすじを翻訳中…",
       "translated": "あらすじの翻訳完了：成功 {success} 本",
       "translation_mixed": "あらすじの翻訳完了：成功 {success}、失敗 {failed}。失敗分の原文は保持されます。",
@@ -2843,6 +2848,7 @@
       "generate_ids_html_failed": "HTML の生成に失敗しました"
     },
     "title": {
+      "scope_changed": "翻訳対象のタイトルまたはアプリの言語が変わりました。もう一度確認してください。",
       "db_missing": "データベースがありません。先にリストを生成してください",
       "translate_disabled": "翻訳機能が有効になっていません",
       "japanese_no_backfill": "表示言語が日本語のため、タイトルの補完翻訳は不要です",

@@ -29,6 +29,8 @@ class _FakeApi extends ApiClient {
   final posts = <String>[];
   final titleSaves = <Object?>[];
   int plotCount = 0;
+  int titleCount = 3;
+  bool titlePreviewInvalid = false;
   List<Map<String, dynamic>> pendingPlots = [];
   final streamRequests = <(String, Object?)>[];
   Map<String, dynamic> sourceCatalog = {
@@ -47,6 +49,13 @@ class _FakeApi extends ApiClient {
     CancelToken? cancelToken,
   }) async {
     reads.update(path, (value) => value + 1, ifAbsent: () => 1);
+    if (path == '/api/gallery/title-translation-preview') {
+      return {'success': true, 'data': {
+        'untranslated_titles': titleCount,
+        if (!titlePreviewInvalid) 'scope_id': 'titles-$titleCount',
+        'matched_titles': 4, 'empty_titles': 2, 'multipart_titles': titleCount > 0 ? 1 : 0,
+      }};
+    }
     if (path == '/api/gallery/plot-translation-preview') {
       return {'success': true, 'data': {
         'untranslated_plots': plotCount, 'scope_id': 'preview-$plotCount',
@@ -515,12 +524,11 @@ void main() {
       final tile = find.text(plot ? _strings.translatePendingPlots : _strings.backfillTitles);
       await tester.ensureVisible(tile);
       await tester.tap(tile);
-      if (plot) {
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('translate-library-plots')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 450));
-      }
+      await tester.pumpAndSettle();
+      expect(api.streams, isEmpty);
+      await tester.tap(find.byKey(Key(plot ? 'translate-library-plots' : 'translate-library-titles')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 450));
       await tester.pump();
       final stream = api.streams.single.$3;
       stream.add(const SseEvent({
@@ -641,6 +649,78 @@ void main() {
     expect(api.streams, isEmpty);
   });
 
+  testWidgets('titles preview counts and confirms only a freshly checked scope', (tester) async {
+    final api = _FakeApi();
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final tile = find.text(_strings.backfillTitles);
+    final confirm = find.byKey(const Key('translate-library-titles'));
+    Future<void> open() async {
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+    }
+
+    await open();
+    expect(api.reads['/api/gallery/title-translation-preview'], 1);
+    expect(api.reads['/api/gallery/missing-check'], isNull);
+    expect(api.reads['/api/gallery/plot-translation-preview'], isNull);
+    expect(find.textContaining('4 already in the app language'), findsOneWidget);
+    expect(find.textContaining('2 empty'), findsOneWidget);
+    expect(find.textContaining('1 multipart'), findsOneWidget);
+    expect(find.textContaining('NFO'), findsWidgets);
+    expect(find.descendant(of: confirm, matching: find.textContaining('3')), findsOneWidget);
+    expect(api.streams, isEmpty);
+    await tester.tap(find.text(_strings.cancel).last);
+    await tester.pumpAndSettle();
+    expect(api.streams, isEmpty);
+    api.titleCount = 0;
+    await open();
+    expect(find.text('No titles need translation'), findsOneWidget);
+    expect(confirm, findsNothing);
+    await tester.tap(find.text(_strings.close));
+    await tester.pumpAndSettle();
+    api.titleCount = 5;
+    await open();
+    expect(api.reads['/api/gallery/title-translation-preview'], 3);
+    expect(find.descendant(of: confirm, matching: find.textContaining('5')), findsOneWidget);
+    expect(api.streams, isEmpty);
+    await tester.tap(confirm);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pump();
+    expect(api.streams.single.$1, '/api/gallery/backfill-titles');
+    expect(api.streamRequests.single.$1, 'POST');
+    expect(api.streamRequests.single.$2, {'scope_id': 'titles-5'});
+    _finish(api.streams.single.$3, {'type': 'done', 'summary': {'success': 5}});
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('invalid title preview cannot start AI', (tester) async {
+    final api = _FakeApi()..titlePreviewInvalid = true;
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final tile = find.text(_strings.backfillTitles);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(api.streams, isEmpty);
+    expect(find.byKey(const Key('translate-library-titles')), findsNothing);
+    expect(find.text(_strings.taskFailed), findsOneWidget);
+  });
+
   testWidgets('batch translation retires only successful title review paths', (tester) async {
     final api = _FakeApi();
     await tester.pumpWidget(ProviderScope(
@@ -660,6 +740,11 @@ void main() {
     final tile = find.text(_strings.backfillTitles);
     await tester.ensureVisible(tile);
     await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(api.streams, isEmpty);
+    await tester.tap(find.byKey(const Key('translate-library-titles')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
     await tester.pump();
     final (path, _, stream) = api.streams.single;
     expect(path, '/api/gallery/backfill-titles');
@@ -673,6 +758,11 @@ void main() {
     _finish(stream, {'type': 'done', 'summary': {'success': 1, 'failed': 1}});
     await tester.pumpAndSettle();
     expect(scope.read(batchTitleReviewsProvider).map((item) => item.path), ['other']);
+    // The review button sits above the task log. Scroll it back into the viewport.
+    await tester.scrollUntilVisible(
+      find.text('Review title suggestions (1)'), -250,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('Review title suggestions (1)'), findsOneWidget);
   });
 

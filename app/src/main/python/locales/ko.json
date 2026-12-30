@@ -1540,9 +1540,14 @@
       "summary": "완료 {success} · 건너뜀 {skipped} · 실패 {failed}",
       "create_nfos": "누락된 NFO 파일 만들기"
     },
+    "title_flow": {
+      "title": "제목 번역",
+      "confirm": "AI로 작품 {n}개의 제목을 앱 언어로 번역합니다. 원제는 라이브러리와 NFO에 보관하고 NFO가 없으면 만듭니다. 분할 영상은 한 작품으로 계산합니다.",
+      "summary": "앱 언어와 일치 {matched} · 제목 없음 {empty} · 번역할 분할 영상 {multipart}편",
+      "none": "번역할 제목이 없습니다"
+    },
     "plot_flow": {
-      "keep_original": "원문 유지",
-      "enable_translation": "먼저 설정에서 번역을 활성화하고 연결을 구성하세요. 원문은 저장되어 나중에 번역할 수 있습니다.",
+      "enable_translation": "먼저 설정에서 번역을 활성화하고 구성해 주세요.",
       "translating": "줄거리 번역 중…",
       "translated": "줄거리 번역 완료: {success}편 성공",
       "translation_mixed": "줄거리 번역 완료: 성공 {success}, 실패 {failed}. 실패한 항목의 원문은 유지됩니다.",
@@ -2843,6 +2848,7 @@
       "generate_ids_html_failed": "HTML을 생성하지 못했습니다."
     },
     "title": {
+      "scope_changed": "번역할 제목이나 앱 언어가 변경되었습니다. 다시 확인해 주세요.",
       "db_missing": "데이터베이스를 찾을 수 없습니다. 먼저 목록을 생성하십시오",
       "translate_disabled": "번역이 활성화되지 않았습니다.",
       "japanese_no_backfill": "UI 언어는 일본어입니다. 제목 백필이 필요하지 않습니다",

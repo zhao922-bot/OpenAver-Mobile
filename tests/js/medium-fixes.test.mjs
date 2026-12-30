@@ -166,10 +166,10 @@ test('M13.3: mobile-back closes object editors in showcase and confirm/preview m
     let keptPlots = 0;
     let closedRename = 0;
     rootData = {
-        plotTranslationConfirmOpen: true,
-        keepOriginalPlots() {
+        libraryTranslationConfirmOpen: true,
+        cancelLibraryTranslation() {
             keptPlots += 1;
-            this.plotTranslationConfirmOpen = false;
+            this.libraryTranslationConfirmOpen = false;
         },
         renamePreviewOpen: true,
         closeRenamePreview() {
@@ -251,8 +251,8 @@ test('M13.5 & M13.6: scanner preserves requires_cf / clears counts; showcase act
         untranslatedTitleItems: ['a'],
         missingSampleItems: ['b'],
         missingPlotItems: ['c'],
-        libraryPlotPreview: {scope_id: 'a'.repeat(64), untranslated_plots: 2},
-        plotTranslationConfirmOpen: true,
+        libraryTranslationPreview: {scope_id: 'a'.repeat(64), untranslated_plots: 2},
+        libraryTranslationConfirmOpen: true,
         showToast() {},
     });
     store.set('avlist_plot_translation_pending', '[{"batch_id":"abc"}]');
@@ -267,8 +267,8 @@ test('M13.5 & M13.6: scanner preserves requires_cf / clears counts; showcase act
     assert.equal(scan.untranslatedTitleCount, 0);
     assert.equal(scan.missingSampleCount, 0);
     assert.equal(scan.missingPlotCount, 0);
-    assert.equal(scan.libraryPlotPreview, null);
-    assert.equal(scan.plotTranslationConfirmOpen, false);
+    assert.equal(scan.libraryTranslationPreview, null);
+    assert.equal(scan.libraryTranslationConfirmOpen, false);
     assert.equal(store.get('avlist_plot_translation_pending') ?? null, null);
 
     const videosMod = await import(jsRoot + 'pages/showcase/state-videos.js');

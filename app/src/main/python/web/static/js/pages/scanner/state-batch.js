@@ -22,9 +22,9 @@ export function estimateEnrichMinutes(noNfoCount, coverOnlyCount) {
 
 export function stateBatch() {
     return {
-        plotTranslationConfirmOpen: false,
-        libraryPlotPreview: null,
-        loadingLibraryPlots: false,
+        libraryTranslationConfirmOpen: false,
+        libraryTranslationPreview: null,
+        loadingLibraryTranslation: false,
         // ===== T10: Missing NFO/Cover Enrich =====
         missingPillVisible: false,
         missingBothCount: 0,
@@ -272,7 +272,7 @@ export function stateBatch() {
 
         get titleBackfillDisabled() {
             return this.isBusy
-                || this.untranslatedTitleCount === 0
+                || this.loadingLibraryTranslation
                 || this.config?.translate?.enabled !== true;
         },
 
@@ -590,20 +590,6 @@ export function stateBatch() {
             }
         },
 
-        async runTitleBackfill() {
-            if (this.titleBackfillDisabled) return;
-            await this._runBackfillStream({
-                url: '/api/gallery/backfill-titles',
-                taskState: 'titleBackfilling',
-                taskKind: 'title-backfill',
-                startStatus: window.t('scanner.stats.title_backfill_preparing'),
-                total: this.untranslatedTitleCount,
-                doneToastKey: 'scanner.stats.title_backfill_toast_success',
-                mixedToastKey: 'scanner.stats.title_backfill_toast_mixed',
-                errorText: window.t('scanner.stats.title_backfill_error'),
-            });
-        },
-
         async runElementBackfill() {
             const dialog = this.$refs.elementPicker;
             const sources = this.selectedElementSources;
@@ -623,45 +609,64 @@ export function stateBatch() {
             });
         },
 
-        async previewLibraryPlots() {
-            if (this.isBusy || this.loadingLibraryPlots || this.plotTranslationConfirmOpen) return;
-            this.loadingLibraryPlots = true;
+        async previewLibraryTranslation(kind) {
+            if (this.isBusy || this.loadingLibraryTranslation || this.libraryTranslationConfirmOpen) return;
+            const titles = kind === 'title';
+            if (titles ? this.titleBackfillDisabled : kind !== 'plot') return;
+            this.loadingLibraryTranslation = true;
             try {
-                const response = await fetch('/api/gallery/plot-translation-preview', {cache: 'no-store'});
+                const response = await fetch('/api/gallery/' + kind + '-translation-preview', {cache: 'no-store'});
                 if (!response.ok) throw new Error('preview');
                 const result = await response.json();
-                if (this.isBusy || this.plotTranslationConfirmOpen) return;
+                if (this.isBusy || this.libraryTranslationConfirmOpen) return;
                 const plan = result.data;
-                if (!result.success || !plan?.scope_id) throw new Error('preview');
-                if (!plan.untranslated_plots) {
-                    this.showToast(window.t('scanner.plot_flow.library_none'), 'info');
+                const total = titles ? plan?.untranslated_titles : plan?.untranslated_plots;
+                if (!result.success || !plan?.scope_id || !Number.isInteger(total) || total < 0) {
+                    throw new Error('preview');
+                }
+                if (!total) {
+                    this.showToast(window.t(titles ? 'scanner.title_flow.none' : 'scanner.plot_flow.library_none'), 'info');
                     return;
                 }
-                this.libraryPlotPreview = plan;
-                this.plotTranslationConfirmOpen = true;
+                this.libraryTranslationPreview = {...plan, kind};
+                this.libraryTranslationConfirmOpen = true;
             } catch {
-                this.showToast(window.t('scanner.plot_flow.translation_error'), 'error');
+                this.showToast(window.t(titles ? 'scanner.stats.title_backfill_error' : 'scanner.plot_flow.translation_error'), 'error');
             } finally {
-                this.loadingLibraryPlots = false;
+                this.loadingLibraryTranslation = false;
             }
         },
 
-        keepOriginalPlots() {
-            this.plotTranslationConfirmOpen = false;
-            this.libraryPlotPreview = null;
+        cancelLibraryTranslation() {
+            this.libraryTranslationConfirmOpen = false;
+            this.libraryTranslationPreview = null;
         },
 
-        async runPlotTranslation() {
-            const plan = this.libraryPlotPreview;
-            if (this.isBusy || !this.plotTranslationConfirmOpen || !plan?.scope_id || !plan.untranslated_plots) return;
+        async confirmLibraryTranslation() {
+            const plan = this.libraryTranslationPreview;
+            if (this.isBusy || !this.libraryTranslationConfirmOpen || !plan?.scope_id) return;
+            const titles = plan.kind === 'title';
+            if (titles ? !plan.untranslated_titles : plan.kind !== 'plot' || !plan.untranslated_plots) return;
             if (this.config?.translate?.enabled !== true) {
                 this.showToast(window.t('scanner.plot_flow.enable_translation'), 'warn');
                 return;
             }
-            this.keepOriginalPlots();
+            this.cancelLibraryTranslation();
+            const body = {scope_id: plan.scope_id};
+            if (titles) {
+                await this._runBackfillStream({
+                    url: '/api/gallery/backfill-titles', body,
+                    taskState: 'titleBackfilling', taskKind: 'title-backfill',
+                    startStatus: window.t('scanner.stats.title_backfill_preparing'),
+                    total: plan.untranslated_titles,
+                    doneToastKey: 'scanner.stats.title_backfill_toast_success',
+                    mixedToastKey: 'scanner.stats.title_backfill_toast_mixed',
+                    errorText: window.t('scanner.stats.title_backfill_error'),
+                });
+                return;
+            }
             await this._runBackfillStream({
-                url: '/api/gallery/translate-library-plots',
-                body: {scope_id: plan.scope_id},
+                url: '/api/gallery/translate-library-plots', body,
                 taskState: 'plotTranslating', taskKind: 'plot-translate',
                 startStatus: window.t('scanner.plot_flow.translating'),
                 total: plan.untranslated_plots,

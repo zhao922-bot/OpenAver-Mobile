@@ -421,6 +421,33 @@ class AppStrings {
     zhCn: '翻译日文简介', zhTw: '翻譯日文簡介', ja: '日本語のあらすじを翻訳',
     en: 'Translate Japanese synopses', ko: '일본어 줄거리 번역',
   );
+  String get libraryTitlesHint => tr(
+    zhCn: '查找尚未译为当前应用语言的标题', zhTw: '尋找尚未譯為目前應用程式語言的標題',
+    ja: 'アプリの言語に未翻訳のタイトルを検索', en: 'Find titles not yet in the app language',
+    ko: '현재 앱 언어로 번역되지 않은 제목 찾기',
+  );
+  String get libraryTitlesConfirm => tr(
+    zhCn: '用 AI 将标题翻译为当前应用语言。原名保留在片库和 NFO 中，缺少 NFO 时会创建。分段影片按一部计算。',
+    zhTw: '用 AI 將標題翻譯為目前的應用程式語言。原名保留在片庫和 NFO 中，缺少 NFO 時會建立。分段影片以一部計算。',
+    ja: 'AI でタイトルをアプリの言語に翻訳します。原題はライブラリと NFO に残し、NFO がなければ作成します。分割動画は 1 作品と数えます。',
+    en: 'AI translates titles into the app language. Originals stay in the library and NFO. Missing NFOs are created. Each multipart film counts once.',
+    ko: 'AI가 제목을 앱 언어로 번역합니다. 원제는 라이브러리와 NFO에 보관하고 NFO가 없으면 만듭니다. 분할 영상은 한 작품으로 계산합니다.',
+  );
+  String titleScanSummary(int matched, int empty, int multipart) => tr(
+    zhCn: '已是当前语言 $matched · 无标题 $empty${multipart > 0 ? '\n待译中含分段影片 $multipart 部' : ''}',
+    zhTw: '已是目前語言 $matched · 無標題 $empty${multipart > 0 ? '\n待譯中含分段影片 $multipart 部' : ''}',
+    ja: 'アプリの言語 $matched 件 · タイトルなし $empty 件${multipart > 0 ? '\n翻訳対象に分割動画 $multipart 作品を含む' : ''}',
+    en: '$matched already in the app language · $empty empty${multipart > 0 ? '\nIncludes $multipart multipart film${multipart == 1 ? '' : 's'}' : ''}',
+    ko: '앱 언어와 일치 $matched · 제목 없음 $empty${multipart > 0 ? '\n번역 대상 중 분할 영상 $multipart편' : ''}',
+  );
+  String get noPendingTitles => tr(
+    zhCn: '没有待翻译的标题', zhTw: '沒有待翻譯的標題', ja: '翻訳待ちのタイトルはありません',
+    en: 'No titles need translation', ko: '번역할 제목이 없습니다',
+  );
+  String translateAllTitles(int count) => tr(
+    zhCn: '翻译全部（$count 部）', zhTw: '翻譯全部（$count 部）', ja: 'すべて翻訳（$count 作品）',
+    en: 'Translate all ($count)', ko: '모두 번역 ($count편)',
+  );
   String get libraryPlotsHint => tr(
     zhCn: '查找整个片库中尚未翻译的日文简介', zhTw: '尋找整個片庫中尚未翻譯的日文簡介',
     ja: 'ライブラリ全体から未翻訳の日本語のあらすじを検索します',

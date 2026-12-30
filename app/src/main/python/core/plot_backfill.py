@@ -131,6 +131,7 @@ def _group_plot_files(groups, config, path_mappings, repo, *, scan=None, cancel_
             try:
                 path, _error = locate_nfo_for_video(
                     member, config, path_mappings, repo=repo, directory_index=directory_index,
+                    allow_shared_parts=True, group=group,
                 )
             except Exception:
                 path = None

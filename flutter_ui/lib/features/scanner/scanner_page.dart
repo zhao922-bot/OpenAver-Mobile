@@ -30,12 +30,14 @@ class ScannerPage extends ConsumerStatefulWidget {
   ConsumerState<ScannerPage> createState() => _ScannerPageState();
 }
 
+enum _LibraryTranslation { titles, plots }
+
 class _ScannerPageState extends ConsumerState<ScannerPage> {
   int _totalVideos = 0;
   (ApiClient, int)? _statsFor;
   int _statsRequest = 0;
   bool _choosingSources = false;
-  bool _loadingTranslation = false;
+  _LibraryTranslation? _loadingTranslation;
   String? _loadError;
 
   CancelToken? _taskCancel;
@@ -467,30 +469,35 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     }
   }
 
-  Future<void> _translatePendingPlots() async {
-    if (_runningTask || _loadingTranslation) return;
+  Future<void> _previewTranslation(_LibraryTranslation kind) async {
+    if (_runningTask || _loadingTranslation != null) return;
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
-    setState(() => _loadingTranslation = true);
+    final titles = kind == _LibraryTranslation.titles;
+    final label = titles ? strings.backfillTitles : strings.translatePendingPlots;
+    setState(() => _loadingTranslation = kind);
     try {
-      final resp = await api.getJson('/api/gallery/plot-translation-preview');
-      if (!mounted) return;
+      final resp = await api.getJson(titles
+          ? '/api/gallery/title-translation-preview'
+          : '/api/gallery/plot-translation-preview');
+      if (!mounted || ref.read(apiClientProvider) != api || _runningTask) return;
       if (resp['success'] != true) {
         _toast((resp['error'] ?? strings.taskFailed).toString());
         return;
       }
       final data = resp['data'] as Map? ?? resp;
-      if (ref.read(apiClientProvider) != api || _runningTask) return;
-      final count = _taskInt(data['untranslated_plots']) ?? 0;
+      final count = _taskInt(data[titles ? 'untranslated_titles' : 'untranslated_plots']);
       final scope = _taskText(data['scope_id']);
-      if (count > 0 && scope.isEmpty) {
+      if (count == null || count < 0 || (count > 0 && scope.isEmpty)) {
         _toast(strings.taskFailed);
         return;
       }
-      final protected = _taskInt(data['protected_plots']) ?? 0;
-      final other = _taskInt(data['other_plots']) ?? 0;
-      final empty = _taskInt(data['empty_plots']) ?? 0;
-      final unavailable = _taskInt(data['unavailable_nfos']) ?? 0;
+      final emptyLabel = titles ? strings.noPendingTitles : strings.noPendingPlots;
+      final description = titles
+          ? strings.libraryTitlesConfirm
+          : count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty;
+      final summary = _translationSummary(kind, data, strings);
+      setState(() => _loadingTranslation = null);
       final confirmed = await showModalBottomSheet<bool>(
         context: context,
         showDragHandle: true,
@@ -507,22 +514,20 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Text(count > 0 ? strings.translatePendingPlots : strings.noPendingPlots,
-                        style: theme.textTheme.titleLarge),
+                    Text(count > 0 ? label : emptyLabel, style: theme.textTheme.titleLarge),
                     const SizedBox(height: 10),
-                    Text(count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty,
-                        style: theme.textTheme.bodyMedium),
-                    if (protected + other + empty + unavailable > 0) ...[
+                    Text(description, style: theme.textTheme.bodyMedium),
+                    if (summary.isNotEmpty) ...[
                       const SizedBox(height: 8),
-                      Text(strings.plotScanSkipped(protected, other, empty, unavailable),
+                      Text(summary,
                           style: theme.textTheme.bodySmall?.copyWith(color: OpenAverPalette.of(ctx).textMuted)),
                     ],
                     const SizedBox(height: 18),
                     if (count > 0)
                       FilledButton.icon(
-                        key: const Key('translate-library-plots'),
+                        key: Key(titles ? 'translate-library-titles' : 'translate-library-plots'),
                         icon: const Icon(Icons.translate_rounded),
-                        label: Text(strings.translateAllPlots(count)),
+                        label: Text(titles ? strings.translateAllTitles(count) : strings.translateAllPlots(count)),
                         onPressed: () => Navigator.pop(ctx, true),
                       ),
                     TextButton(
@@ -537,18 +542,31 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         },
       );
       if (confirmed != true || !mounted || ref.read(apiClientProvider) != api || _runningTask) return;
-      setState(() => _loadingTranslation = false);
       await _runSseTask(
-        label: strings.translatePendingPlots,
-        path: '/api/gallery/translate-library-plots',
+        label: label,
+        path: titles ? '/api/gallery/backfill-titles' : '/api/gallery/translate-library-plots',
         method: 'POST',
         data: {'scope_id': scope},
       );
     } catch (e) {
       if (mounted) _toast(strings.requestFailed('$e'));
     } finally {
-      if (mounted && _loadingTranslation) setState(() => _loadingTranslation = false);
+      if (mounted && _loadingTranslation == kind) setState(() => _loadingTranslation = null);
     }
+  }
+
+  String _translationSummary(_LibraryTranslation kind, Map data, AppStrings strings) {
+    int count(String key) => _taskInt(data[key]) ?? 0;
+    if (kind == _LibraryTranslation.titles) {
+      return strings.titleScanSummary(count('matched_titles'), count('empty_titles'), count('multipart_titles'));
+    }
+    final protected = count('protected_plots');
+    final other = count('other_plots');
+    final empty = count('empty_plots');
+    final unavailable = count('unavailable_nfos');
+    return protected + other + empty + unavailable > 0
+        ? strings.plotScanSkipped(protected, other, empty, unavailable)
+        : '';
   }
 
   Future<void> _openRenameSheet() async {
@@ -1107,19 +1125,19 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                   key: const Key('open-library-plot-translation'),
                   icon: Icons.g_translate_rounded,
                   title: strings.translatePendingPlots,
-                  subtitle: _loadingTranslation ? strings.loading : strings.libraryPlotsHint,
-                  onTap: _runningTask || _loadingTranslation ? null : _translatePendingPlots,
+                  subtitle: _loadingTranslation == _LibraryTranslation.plots ? strings.loading : strings.libraryPlotsHint,
+                  onTap: _runningTask || _loadingTranslation != null
+                      ? null
+                      : () => _previewTranslation(_LibraryTranslation.plots),
                 ),
                 _BackfillTile(
+                  key: const Key('open-library-title-translation'),
                   icon: Icons.translate_rounded,
                   title: strings.backfillTitles,
-                  onTap: _runningTask
+                  subtitle: _loadingTranslation == _LibraryTranslation.titles ? strings.loading : strings.libraryTitlesHint,
+                  onTap: _runningTask || _loadingTranslation != null
                       ? null
-                      : () => _runSseTask(
-                            label: strings.backfillTitles,
-                            path: '/api/gallery/backfill-titles',
-                            method: 'POST',
-                          ),
+                      : () => _previewTranslation(_LibraryTranslation.titles),
                 ),
                 _BackfillTile(
                   icon: Icons.image_outlined,

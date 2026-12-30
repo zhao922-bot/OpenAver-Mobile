@@ -8,6 +8,7 @@ from pathlib import Path
 
 from core.config import iter_gallery_sources
 from core.multipart_group import part_token, resolve_group
+from core.multipart_tokens import strip_part_token
 from core.nfo_read import nfo_first_text
 from core.nfo_utils import sanitize_nfo_bytes
 from core.path_utils import (
@@ -76,6 +77,7 @@ def _matching_sidecars(candidates: list[Path], stem: str) -> list[Path]:
 def writable_nfo(
     media: Path, root: Path, video_extensions: set[str], *,
     directory_index: dict[Path, dict[str, list[Path]]] | None = None,
+    video=None, repo=None, mappings=None, group=None,
 ) -> tuple[Path | None, str | None]:
     """Return the existing sidecar, or the checked path at which one can be created."""
     try:
@@ -93,6 +95,16 @@ def writable_nfo(
         candidates = _matching_sidecars(files, media.stem)
         if len(candidates) > 1:
             return None, "nfo_ambiguous"
+        if not candidates and video is not None and part_token(media.name):
+            # Only title/plot callers opt in. An exact per-part NFO always wins.
+            stem = strip_part_token(media.stem)
+            pool = files if directory_index is None else directory_index[media.parent].get(stem.casefold(), [])
+            shared = [path for path in pool if path.stem.casefold() == stem.casefold()]
+            if shared:
+                if group is None and repo is not None:
+                    group = resolve_group(repo, video.path, mappings or {})
+                if group is not None and group.part_tokens:
+                    return _shared_part_nfo(media, root, shared, group, video_extensions)
         if candidates and candidates[0].stem != media.stem:
             sidecar_stem = candidates[0].stem
             known_extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
@@ -110,6 +122,27 @@ def writable_nfo(
         return None, "nfo_unreadable"
     candidate = candidates[0] if candidates else media.with_suffix(".nfo")
     return checked_nfo(candidate, root), None if candidates else "no_nfo"
+
+
+def _shared_part_nfo(media, root, shared, group, video_extensions):
+    """Allow a unique common stem only for an identified, unambiguous multipart work."""
+    if len(shared) != 1:
+        return None, "nfo_ambiguous"
+    target = checked_nfo(shared[0], root)
+    extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
+    # A standalone copy can be present on the card but absent from the index.
+    if any(
+        peer.stem.casefold() == target.stem.casefold()
+        and peer.suffix.lower() in extensions and peer.is_file()
+        for peer in media.parent.iterdir()
+    ):
+        return None, "nfo_ambiguous"
+    number = next((m.number for m in group.members if m.number), None)
+    number = normalize_number_impl(number or extract_number(media.name) or "")
+    declared = _nfo_number(target, number)
+    if declared and number and declared != number:
+        return None, "nfo_ambiguous"
+    return target, None
 
 
 def resolve_output_nfo_dir(output_dir: str, roots: tuple[str, ...], mappings: dict) -> tuple[Path, Path]:
@@ -241,7 +274,10 @@ def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None
     return (str(path) if path is not None else None), error
 
 
-def locate_nfo_for_video(video, config: dict, path_mappings: dict, *, repo=None, directory_index=None):
+def locate_nfo_for_video(
+    video, config: dict, path_mappings: dict, *, repo=None, directory_index=None,
+    allow_shared_parts=False, group=None,
+):
     """Return ``(nfo_path, error_code)`` for one database video row."""
     owning = resolve_owning_output_root(video.path, config)
     if owning is not None:
@@ -256,6 +292,7 @@ def locate_nfo_for_video(video, config: dict, path_mappings: dict, *, repo=None,
             return None, "invalid_path"
         path, error = writable_nfo(
             media, root, get_video_extensions(config), directory_index=directory_index,
+            video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,
         )
     except (ValueError, OSError, RuntimeError):
         return None, "invalid_path"

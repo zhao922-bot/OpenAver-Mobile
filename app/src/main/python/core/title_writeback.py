@@ -100,6 +100,10 @@ def rewrite_nfo_titles(
         ET.SubElement(rec, "body").text = body
 
     out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    # A second member of the same work can point to this exact NFO. Keep
+    # its timestamp stable while updating the second member's database row.
+    if out == raw:
+        return out
     # Android／外接儲存上的直接 write_bytes 若中途失敗會把原 NFO 截斷。
     # 同目錄暫存 + replace 讓失敗時原檔保持不變。
     with atomic_write(
@@ -173,7 +177,9 @@ def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
         if not (source and source.readonly):
             if owning is not None:
                 return None, "invalid_path"
-            return writable_nfo(media, root, get_video_extensions(config))
+            return writable_nfo(
+                media, root, get_video_extensions(config), video=video, repo=repo, mappings=path_mappings,
+            )
 
         if not video.output_dir:
             return None, "no_nfo"
