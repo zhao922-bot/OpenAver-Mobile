@@ -50,7 +50,6 @@ export function stateLightboxPlot() {
             return plotFaceButtons({
                 translateEnabled: this.lbPlotTranslateEnabled,
                 hasOriginal: this._lbPlotView.hasOriginal,
-                showing: this._lbPlotView.showing,
             });
         },
 
@@ -214,11 +213,9 @@ export function stateLightboxPlot() {
 
             this._lbPlotInFlight[path] = true;
             this._lbPlotBusyAction[path] = 'translate';
-            const sourceText = view.showing === 'original'
-                ? (view.original || '')
-                : view.plot;
-            const isRetranslate = view.showing === 'original';
             const snapshot = { plot: view.plot, original: view.original || '' };
+            const isRetranslate = snapshot.original.trim().length > 0;
+            const sourceText = isRetranslate ? snapshot.original : snapshot.plot;
             try {
                 let translationData;
                 try {
@@ -229,6 +226,7 @@ export function stateLightboxPlot() {
                             text: sourceText,
                             kind: 'plot',
                             mode: 'translate',
+                            force: isRetranslate,
                             actors: (video.actresses || '')
                                 .split(',')
                                 .map((actor) => actor.trim())
@@ -252,7 +250,7 @@ export function stateLightboxPlot() {
                 if (
                     translationData.success !== true
                     || typeof translationData.result !== 'string'
-                    || !translationData.result
+                    || !translationData.result.trim()
                 ) {
                     report(translationData.message || translationData.error
                         || window.t(translateFailureToastKey(translationData.reason)));

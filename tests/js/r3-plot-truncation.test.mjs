@@ -59,6 +59,44 @@ test('classic plot truncation shows the server message and allows a retry', asyn
     assert.equal(state._lbPlotView.plot, translated);
 });
 
+test('classic plot retranslation from the translated view preserves both fields on failure', async t => {
+    globalThis.window = { t: key => key, __SHOWCASE_TRANSLATE__: { enabled: true } };
+    const state = stateLightboxPlot();
+    const path = 'file:///fixture/ABC-123.mp4';
+    const original = '港へ行きます。';
+    const previous = 'An earlier translation.';
+    const next = 'We are going to the harbor.';
+    const inputs = [];
+    const writes = [];
+    state.currentLightboxVideo = { path, number: 'ABC-123' };
+    state.showToast = () => {};
+    state.lbPlotOpen = true;
+    Object.assign(state._lbPlotView, { path, plot: previous, original, hasOriginal: true, showing: 'plot' });
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url === '/api/translate') {
+            inputs.push(body.text);
+            const data = inputs.length === 1 ? { success: false, message: 'Declined' } : { success: true, result: next };
+            return { ok: true, json: async () => data };
+        }
+        writes.push(body);
+        return { ok: true, json: async () => ({success: true, plot: next, original_plot: original, has_original: true}) };
+    });
+    await state.lbPlotTranslate();
+    assert.deepEqual(inputs, [original]);
+    assert.deepEqual(writes, []);
+    assert.equal(state._lbPlotView.plot, previous);
+    assert.equal(state._lbPlotView.original, original);
+    assert.ok(state.lbPlotButtons.includes('retranslate'));
+    await state.lbPlotTranslate();
+    assert.deepEqual(inputs, [original, original]);
+    assert.deepEqual(writes, [{
+        file_path: path, plot: next, original_plot: original, expected_plot: previous, expected_original_plot: original,
+    }]);
+    assert.equal(state._lbPlotView.plot, next);
+    assert.equal(state._lbPlotView.original, original);
+});
+
 test('classic title translation reports the number and guards both fields', async t => {
     const { stateLightboxTranslate } = await import(root + 'pages/showcase/state-lightbox-translate.js');
     globalThis.window = { t: key => key };

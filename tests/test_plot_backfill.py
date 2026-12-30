@@ -364,13 +364,20 @@ def test_edit_during_translation_is_not_overwritten(saved_plot_batch,monkeypatch
     assert ET.fromstring(nfo.read_bytes()).findtext('plot')=='Manually edited'
 
 
-def test_saved_batch_is_discoverable_without_a_browser_token(saved_plot_batch,monkeypatch):
-    from core.plot_backfill import pending_plot_translation_batches
-    batch,nfo,_old,_config=saved_plot_batch
-    # Simulate loss of the SSE done response/localStorage. Discovery uses saved NFOs.
-    found=pending_plot_translation_batches(scanner_router.get_db_path(), 'zh-CN')
-    assert [(item['batch_id'],item['count']) for item in found]==[(batch,1)]
-    assert scanner_router.check_missing()['data']['pending_plot_translations'][0]['batch_id']==batch
+def test_empty_library_has_no_historical_translation_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(scanner_router, 'get_db_path', lambda: tmp_path / 'missing.db')
+    result = scanner_router.check_missing()
+    assert result['success'] and 'pending_plot_translations' not in result['data']
+
+
+def test_maintenance_check_does_not_return_or_change_old_batches(saved_plot_batch):
+    from core.plot_backfill import PlotTranslationBatch
+    token, nfo, _old, _config = saved_plot_batch
+    batch = PlotTranslationBatch(scanner_router.get_db_path(), token)
+    before = batch.path.read_bytes(), nfo.read_bytes()
+    result = scanner_router.check_missing()
+    assert result['success'] and 'pending_plot_translations' not in result['data']
+    assert (batch.path.read_bytes(), nfo.read_bytes()) == before
 
 
 def test_search_preserves_quoted_source_and_keeps_it_eligible(saved_plot_batch,monkeypatch):

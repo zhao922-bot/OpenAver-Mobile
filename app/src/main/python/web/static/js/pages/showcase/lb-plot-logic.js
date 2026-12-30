@@ -1,12 +1,9 @@
 /** Pure helpers for the showcase lightbox plot panel. */
 
 export function plotFaceButtons(state) {
-    const { translateEnabled, hasOriginal, showing } = state;
+    const { translateEnabled, hasOriginal } = state;
     if (!hasOriginal) {
         return translateEnabled ? ['translate'] : [];
-    }
-    if (showing === 'plot') {
-        return ['toggle'];
     }
     return translateEnabled ? ['toggle', 'retranslate'] : ['toggle'];
 }

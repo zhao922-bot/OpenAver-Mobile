@@ -2900,7 +2900,7 @@
 +)
 +from core.plot_backfill import (
 +    PlotTranslationBatch, PlotBackfillError,
-+    pending_plot_translation_batches, find_library_plot_translations,
++    find_library_plot_translations,
 +    clean_summary_text,
 +    find_missing_plot_candidates,
 +)
@@ -4746,7 +4746,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +1938,297 @@
+@@ -971,73 +1938,296 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -4922,7 +4922,6 @@
 +                    "untranslated_title_items": [],
 +                    "missing_sample_items": [],
 +                    "missing_plot_items": [],
-+                    "pending_plot_translations": [],
 +                },
 +            }
  
@@ -5076,7 +5075,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2237,2513 @@
+@@ -1046,125 +2236,2509 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -5087,7 +5086,6 @@
 +                "untranslated_title_items": untranslated_title_items,
 +                "missing_sample_items": missing_sample_items,
 +                "missing_plot_items": missing_plot_items,
-+                "pending_plot_translations": pending_plot_translation_batches(db_path, locale),
 +            },
          }
      except Exception as e:
@@ -6594,9 +6592,6 @@
 +        "unavailable_nfos": scan.unavailable_nfos,
 +        "protected_plots": scan.protected_plots,
 +        "other_plots": scan.other_plots,
-+        "pending_plot_translations": pending_plot_translation_batches(
-+            db_path, locale, known_plots=scan.plots,
-+        ),
 +    }}
 +
 +
@@ -7661,7 +7656,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +4756,25 @@
+@@ -1177,12 +4751,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7689,7 +7684,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +4783,43 @@
+@@ -1191,30 +4778,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7751,7 +7746,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +4829,29 @@
+@@ -1224,17 +4824,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7783,7 +7778,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +4863,31 @@
+@@ -1246,13 +4858,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7817,7 +7812,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +4896,129 @@
+@@ -1261,45 +4891,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7964,7 +7959,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5062,13 @@
+@@ -1343,6 +5057,13 @@
      return result
  
  
@@ -7978,7 +7973,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5085,37 @@
+@@ -1359,348 +5080,37 @@
  
  
  @router.get("/jellyfin-update")

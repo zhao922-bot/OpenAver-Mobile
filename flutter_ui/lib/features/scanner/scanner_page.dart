@@ -95,7 +95,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     var partialFields = 0;
     final translatedPaths = <String>{};
     final isTranslation = path == '/api/gallery/backfill-titles' ||
-        path == '/api/gallery/translate-backfilled-plots' ||
         path == '/api/gallery/translate-library-plots';
     final progressClock = Stopwatch()..start();
     var lastProgressMs = -120;
@@ -482,16 +481,6 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       }
       final data = resp['data'] as Map? ?? resp;
       if (ref.read(apiClientProvider) != api || _runningTask) return;
-      final batches = <({String id, String numbers, int count})>[];
-      for (final batch in data['pending_plot_translations'] as List? ?? const []) {
-        final id = batch is Map ? batch['batch_id'] : batch;
-        if (id is! String || id.isEmpty) continue;
-        batches.add((
-          id: id,
-          numbers: batch is Map ? _taskText(batch['numbers']) : '',
-          count: batch is Map ? _taskInt(batch['count']) ?? 0 : 0,
-        ));
-      }
       final count = _taskInt(data['untranslated_plots']) ?? 0;
       final scope = _taskText(data['scope_id']);
       if (count > 0 && scope.isEmpty) {
@@ -502,80 +491,58 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       final other = _taskInt(data['other_plots']) ?? 0;
       final empty = _taskInt(data['empty_plots']) ?? 0;
       final unavailable = _taskInt(data['unavailable_nfos']) ?? 0;
-      var showBatches = false;
-      final choice = await showModalBottomSheet<({bool library, String id})>(
+      final confirmed = await showModalBottomSheet<bool>(
         context: context,
         showDragHandle: true,
         isScrollControlled: true,
         useSafeArea: true,
-        builder: (ctx) => SafeArea(
-          top: false,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * .75),
-            child: StatefulBuilder(
-              builder: (context, update) => ListView.builder(
-                shrinkWrap: true,
+        builder: (ctx) {
+          final theme = Theme.of(ctx);
+          return SafeArea(
+            top: false,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * .75),
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
-                itemCount: 1 + (showBatches ? batches.length : 0),
-                itemBuilder: (_, i) {
-                  if (i > 0) {
-                    final batch = batches[i - 1];
-                    return ListTile(
-                      leading: Text('#$i'),
-                      title: Text(batch.numbers.isEmpty ? strings.chooseTranslationBatch : batch.numbers),
-                      trailing: batch.count > 0 ? Text(strings.videosUnit(batch.count)) : null,
-                      onTap: () => Navigator.pop(ctx, (library: false, id: batch.id)),
-                    );
-                  }
-                  final theme = Theme.of(context);
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Text(count > 0 ? strings.translatePendingPlots : strings.noPendingPlots,
-                          style: theme.textTheme.titleLarge),
-                      const SizedBox(height: 10),
-                      Text(count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty,
-                          style: theme.textTheme.bodyMedium),
-                      if (protected + other + empty + unavailable > 0) ...[
-                        const SizedBox(height: 8),
-                        Text(strings.plotScanSkipped(protected, other, empty, unavailable),
-                            style: theme.textTheme.bodySmall?.copyWith(color: OpenAverPalette.of(ctx).textMuted)),
-                      ],
-                      const SizedBox(height: 18),
-                      if (count > 0)
-                        FilledButton.icon(
-                          key: const Key('translate-library-plots'),
-                          icon: const Icon(Icons.translate_rounded),
-                          label: Text(strings.translateAllPlots(count)),
-                          onPressed: () => Navigator.pop(ctx, (library: true, id: scope)),
-                        ),
-                      if (batches.isNotEmpty)
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(strings.chooseTranslationBatch),
-                          trailing: Icon(showBatches ? Icons.expand_less_rounded : Icons.expand_more_rounded),
-                          onTap: () => update(() => showBatches = !showBatches),
-                        ),
-                      if (!showBatches)
-                        TextButton(
-                          onPressed: () => Navigator.pop(ctx),
-                          child: Text(count > 0 ? strings.cancel : strings.close),
-                        ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(count > 0 ? strings.translatePendingPlots : strings.noPendingPlots,
+                        style: theme.textTheme.titleLarge),
+                    const SizedBox(height: 10),
+                    Text(count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty,
+                        style: theme.textTheme.bodyMedium),
+                    if (protected + other + empty + unavailable > 0) ...[
+                      const SizedBox(height: 8),
+                      Text(strings.plotScanSkipped(protected, other, empty, unavailable),
+                          style: theme.textTheme.bodySmall?.copyWith(color: OpenAverPalette.of(ctx).textMuted)),
                     ],
-                  );
-                },
+                    const SizedBox(height: 18),
+                    if (count > 0)
+                      FilledButton.icon(
+                        key: const Key('translate-library-plots'),
+                        icon: const Icon(Icons.translate_rounded),
+                        label: Text(strings.translateAllPlots(count)),
+                        onPressed: () => Navigator.pop(ctx, true),
+                      ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: Text(count > 0 ? strings.cancel : strings.close),
+                    ),
+                  ],
+                ),
               ),
             ),
-          ),
-        ),
+          );
+        },
       );
-      if (choice == null || !mounted || ref.read(apiClientProvider) != api || _runningTask) return;
+      if (confirmed != true || !mounted || ref.read(apiClientProvider) != api || _runningTask) return;
       setState(() => _loadingTranslation = false);
       await _runSseTask(
-        label: choice.library ? strings.translatePendingPlots : strings.chooseTranslationBatch,
-        path: choice.library ? '/api/gallery/translate-library-plots' : '/api/gallery/translate-backfilled-plots',
+        label: strings.translatePendingPlots,
+        path: '/api/gallery/translate-library-plots',
         method: 'POST',
-        data: choice.library ? {'scope_id': choice.id} : {'batch_id': choice.id},
+        data: {'scope_id': scope},
       );
     } catch (e) {
       if (mounted) _toast(strings.requestFailed('$e'));

@@ -198,8 +198,6 @@ def publish(movie, row, nfo, new_output, card, *, replace=False):
             _record_suggestions(movie, row, card, nfo, root, state, missing_plot)
             if missing_plot:
                 raise _FieldError('plots.error_no_summary')
-            if str(nfo) in movie.plot_targets:
-                movie.plot_targets[str(nfo)].append(row.path)
             if str(nfo) in movie.updated_plot_nfos:
                 movie.sync_mtime(row, nfo)
             return False
@@ -237,9 +235,6 @@ def publish(movie, row, nfo, new_output, card, *, replace=False):
             movie.plot_changed = True
             if replace or not original or original == plot:
                 movie.source_plot = plot
-                movie.plot_targets[str(nfo)] = [row.path]
-        elif str(nfo) in movie.plot_targets:
-            movie.plot_targets[str(nfo)].append(row.path)
         movie.details_filled.update(state.changed)
         if missing_plot:
             raise MissingPlot

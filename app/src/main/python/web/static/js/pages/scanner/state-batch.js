@@ -21,19 +21,10 @@ export function estimateEnrichMinutes(noNfoCount, coverOnlyCount) {
 }
 
 export function stateBatch() {
-    let pendingPlotTranslations = [];
-    try {
-        let saved = JSON.parse(localStorage.getItem('avlist_plot_translation_pending') || 'null');
-        if (saved && !Array.isArray(saved)) saved = [saved];
-        pendingPlotTranslations = (saved || []).filter(b=>/^[0-9a-f]{32}$/.test(b?.batch_id || '') && b.count > 0);
-    } catch { /* A damaged local draft must not block the scanner. */ }
     return {
-        pendingPlotTranslation: pendingPlotTranslations[0] || null,
-        pendingPlotTranslations,
         plotTranslationConfirmOpen: false,
         libraryPlotPreview: null,
         loadingLibraryPlots: false,
-        lastPlotWasLibrary: false,
         // ===== T10: Missing NFO/Cover Enrich =====
         missingPillVisible: false,
         missingBothCount: 0,
@@ -570,15 +561,6 @@ export function stateBatch() {
                 this.untranslatedTitleCount = d.untranslated_titles || 0;
                 this.missingSampleCount = d.missing_samples || 0;
                 this.missingPlotCount = d.missing_plots || 0;
-                if (Array.isArray(d.pending_plot_translations)) {
-                    this.pendingPlotTranslations = d.pending_plot_translations;
-                    this._savePendingPlotTranslations();
-                    const activeId = this.pendingPlotTranslation?.batch_id;
-                    const matched = activeId
-                        ? this.pendingPlotTranslations.find(b => b.batch_id === activeId)
-                        : null;
-                    this.pendingPlotTranslation = matched || this.pendingPlotTranslations[0] || null;
-                }
                 this.untranslatedTitleItems = Array.isArray(d.untranslated_title_items)
                     ? d.untranslated_title_items
                     : [];
@@ -628,7 +610,7 @@ export function stateBatch() {
             if (!dialog.open || this.isBusy || this.elementSourcesLoading || !Object.keys(sources).length) return;
             this.lastElementSources = {...sources};
             dialog.close();
-            const event = await this._runBackfillStream({
+            await this._runBackfillStream({
                 url: '/api/gallery/backfill-elements',
                 body: {sources},
                 taskState: 'elementBackfilling',
@@ -639,36 +621,10 @@ export function stateBatch() {
                 mixedToastKey: 'scanner.elements.summary',
                 errorText: window.t('scanner.task.failed'),
             });
-            if (event?.summary?.translation_batch && event.summary.translation_count > 0) {
-                this._setPendingPlotTranslation({batch_id:event.summary.translation_batch,count:event.summary.translation_count});
-                if (!event.cancelled) this.plotTranslationConfirmOpen = true;
-            }
-        },
-
-        _setPendingPlotTranslation(value, explicitBatchId = null) {
-            const batchId = value?.batch_id || explicitBatchId || this.pendingPlotTranslation?.batch_id;
-            if (value) value = {...this.pendingPlotTranslations.find(b=>b.batch_id === batchId), ...value};
-            this.pendingPlotTranslations = this.pendingPlotTranslations.filter(b=>b.batch_id !== batchId);
-            if (value) this.pendingPlotTranslations.unshift(value);
-            if (value) {
-                if (!explicitBatchId || !this.pendingPlotTranslation || this.pendingPlotTranslation.batch_id === batchId) {
-                    this.pendingPlotTranslation = value;
-                }
-            } else if (!batchId || this.pendingPlotTranslation?.batch_id === batchId) {
-                this.pendingPlotTranslation = null;
-            }
-            this._savePendingPlotTranslations();
-        },
-
-        _savePendingPlotTranslations() {
-            try {
-                if (this.pendingPlotTranslations.length) localStorage.setItem('avlist_plot_translation_pending', JSON.stringify(this.pendingPlotTranslations));
-                else localStorage.removeItem('avlist_plot_translation_pending');
-            } catch { /* The current in-memory batch is still usable. */ }
         },
 
         async previewLibraryPlots() {
-            if (this.isBusy || this.loadingLibraryPlots) return;
+            if (this.isBusy || this.loadingLibraryPlots || this.plotTranslationConfirmOpen) return;
             this.loadingLibraryPlots = true;
             try {
                 const response = await fetch('/api/gallery/plot-translation-preview', {cache: 'no-store'});
@@ -697,32 +653,21 @@ export function stateBatch() {
 
         async runPlotTranslation() {
             const plan = this.libraryPlotPreview;
-            const batch = this.pendingPlotTranslation;
-            if (this.isBusy || (!batch && !plan)) return;
-            const batchId = batch?.batch_id;
+            if (this.isBusy || !this.plotTranslationConfirmOpen || !plan?.scope_id || !plan.untranslated_plots) return;
             if (this.config?.translate?.enabled !== true) {
                 this.showToast(window.t('scanner.plot_flow.enable_translation'), 'warn');
                 return;
             }
             this.keepOriginalPlots();
-            this.lastPlotWasLibrary = !!plan;
-            const event = await this._runBackfillStream({
-                url: plan ? '/api/gallery/translate-library-plots' : '/api/gallery/translate-backfilled-plots',
-                body: plan ? {scope_id: plan.scope_id} : {batch_id: batchId},
+            await this._runBackfillStream({
+                url: '/api/gallery/translate-library-plots',
+                body: {scope_id: plan.scope_id},
                 taskState: 'plotTranslating', taskKind: 'plot-translate',
                 startStatus: window.t('scanner.plot_flow.translating'),
-                total: plan ? plan.untranslated_plots : batch.count,
+                total: plan.untranslated_plots,
                 doneToastKey: 'scanner.plot_flow.translated', mixedToastKey: 'scanner.plot_flow.translation_mixed',
                 errorText: window.t('scanner.plot_flow.translation_error'),
             });
-            // checkMissing() in the stream refreshes all saved batches. A library
-            // translation must never remove a previously selected, unrelated batch.
-            if (plan) return;
-            if (event?.code === 'batch_missing') this._setPendingPlotTranslation(null, batchId);
-            if (event?.type === 'done' && !event.cancelled) {
-                if (!event.summary?.failed) this._setPendingPlotTranslation(null, batchId);
-                else this._setPendingPlotTranslation({...batch, count: event.summary.failed}, batchId);
-            }
         },
 
         async _runBackfillStream({

@@ -103,25 +103,20 @@ def test_fast_scan_and_inflow_use_same_mixed_case_nfo(tmp_path, monkeypatch):
     assert 'Local title' in written.title
 
 
-def test_disappearing_batch_does_not_hide_newest_remaining_scope(tmp_path, monkeypatch):
+def test_legacy_batch_can_only_access_its_own_records(tmp_path, monkeypatch):
     db = tmp_path / 'library.db'
-    pending = []
-    for number, stamp in [('ABC-123', 100), ('ABC-456', 200), ('ABC-789', 300)]:
-        nfo = tmp_path / (number + '.nfo')
-        nfo.write_text('<movie><plot>source</plot><originalplot>source</originalplot></movie>')
-        candidate = plots.PlotBackfillCandidate(number, number, 'title', (number,), ((str(nfo), (number,)),))
-        batch = plots.PlotTranslationBatch(db)
-        batch.add(candidate, candidate.nfo_targets, 'source')
-        os.utime(batch.path, (stamp, stamp))
-        pending.append(batch)
+    nfo = tmp_path / 'ABC-123.nfo'
+    nfo.write_text('<movie><plot>source</plot><originalplot>source</originalplot></movie>')
+    candidate = plots.PlotBackfillCandidate('file', 'ABC-123', 'title', ('file',), ((str(nfo), ('file',)),))
+    batch = plots.PlotTranslationBatch(db)
+    batch.add(candidate, candidate.nfo_targets, 'source')
+    other = plots.PlotTranslationBatch(db)
+    other.path.write_text('incomplete')
     original_stat = Path.stat
 
-    def racing_stat(path, *args, **kwargs):
-        if path == pending[-1].path:
-            raise FileNotFoundError('batch removed after enumeration')
+    def guarded_stat(path, *args, **kwargs):
+        assert path != other.path, 'unrelated batches must not be inspected'
         return original_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, 'stat', racing_stat)
-    monkeypatch.setattr(plots, 'plot_needs_translation', lambda *a, **kw: True)
-    rows = plots.pending_plot_translation_batches(db, 'en')
-    assert [r['batch_id'] for r in rows] == [pending[1].id, pending[0].id]
+    monkeypatch.setattr(Path, 'stat', guarded_stat)
+    assert plots.PlotTranslationBatch(db, batch.id).pending()[1] == {'file': 'source'}

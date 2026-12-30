@@ -568,10 +568,7 @@ export function stateScan() {
                     this.untranslatedTitleItems = [];
                     this.missingSampleItems = [];
                     this.missingPlotItems = [];
-                    this.pendingPlotTranslation = null;
-                    this.pendingPlotTranslations = [];
                     this.libraryPlotPreview = null;
-                    this.lastPlotWasLibrary = false;
                     this.plotTranslationConfirmOpen = false;
                     this.missingItems = [];
                     this.missingCoverItems = [];
@@ -1108,8 +1105,7 @@ export function stateScan() {
                 return;
             }
             if (this.taskKind === 'plot-translate') {
-                if (this.lastPlotWasLibrary) this.previewLibraryPlots();
-                else this.runPlotTranslation();
+                this.previewLibraryPlots();
                 return;
             }
         },

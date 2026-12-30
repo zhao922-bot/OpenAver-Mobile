@@ -76,7 +76,7 @@ def test_m8_cover_backfill_resets_focal_invalidates_thumb_and_shared_nfo_syncs_c
 
     # Shared NFO with pre-existing different <originalplot>: CD2 must still sync nfo_mtime
     assert movie.fill_text("plot", cd1, nfo, {"_summary": "Translated summary"}) is True
-    assert str(nfo) not in movie.plot_targets
+    assert not movie.source_plot
     assert movie.fill_text("plot", cd2, nfo, {"_summary": "Translated summary"}) is False
     expected_mtime = nfo.stat().st_mtime
     assert repo.get_by_path(cd1_uri).nfo_mtime == expected_mtime

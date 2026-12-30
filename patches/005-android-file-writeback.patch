@@ -5207,7 +5207,7 @@
 +    return plan, signature, summary
 --- /dev/null
 +++ b/core/mobile_credits.py
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,241 @@
 +"""Fill only missing production credits from the selected synopsis card."""
 +from contextlib import closing
 +from dataclasses import dataclass, field
@@ -5408,8 +5408,6 @@
 +            _record_suggestions(movie, row, card, nfo, root, state, missing_plot)
 +            if missing_plot:
 +                raise _FieldError('plots.error_no_summary')
-+            if str(nfo) in movie.plot_targets:
-+                movie.plot_targets[str(nfo)].append(row.path)
 +            if str(nfo) in movie.updated_plot_nfos:
 +                movie.sync_mtime(row, nfo)
 +            return False
@@ -5447,9 +5445,6 @@
 +            movie.plot_changed = True
 +            if replace or not original or original == plot:
 +                movie.source_plot = plot
-+                movie.plot_targets[str(nfo)] = [row.path]
-+        elif str(nfo) in movie.plot_targets:
-+            movie.plot_targets[str(nfo)].append(row.path)
 +        movie.details_filled.update(state.changed)
 +        if missing_plot:
 +            raise MissingPlot
@@ -10741,7 +10736,7 @@
                  "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",
 --- /dev/null
 +++ b/core/element_backfill.py
-@@ -0,0 +1,991 @@
+@@ -0,0 +1,974 @@
 +"""Fill explicitly selected library fields from a single source per field."""
 +from collections import Counter
 +from concurrent.futures import ThreadPoolExecutor
@@ -10774,7 +10769,7 @@
 +from core.nfo_read import nfo_merged_tags
 +from core.nfo_updater import parse_nfo
 +from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
-+from core.plot_backfill import PlotBackfillCandidate, PlotTranslationBatch, candidate_number, clean_summary_text
++from core.plot_backfill import candidate_number, clean_summary_text
 +from core.plot_writeback import fill_empty_nfo_plot
 +from core.readonly_paths import _build_old_base, _resolve_movie_dir, _format_data, resolve_owning_output_root
 +from core.video_extensions import get_video_extensions
@@ -10930,7 +10925,6 @@
 +        self.sample_source = ''
 +        self.sample_attempts = set()
 +        self.recovered_samples = set()
-+        self.plot_targets = {}
 +        self.updated_plot_nfos = set()
 +        self.updated_tag_nfos = set()
 +        self.source_plot = ''
@@ -11046,9 +11040,7 @@
 +        existing, root = self._read_text(nfo)
 +        if element == 'plot':
 +            if root is not None and (root.findtext('plot') or '').strip():
-+                if str(nfo) in self.plot_targets:
-+                    self.plot_targets[str(nfo)].append(row.path)
-+                if str(nfo) in self.updated_plot_nfos or str(nfo) in self.plot_targets:
++                if str(nfo) in self.updated_plot_nfos:
 +                    self.sync_mtime(row, nfo)
 +                return False
 +            plot = _card_value(card, '_summary', 'plots.error_no_summary')
@@ -11059,7 +11051,6 @@
 +                self.updated_plot_nfos.add(str(nfo))
 +            if changed and (not original or original == plot):
 +                self.source_plot = plot
-+                self.plot_targets[str(nfo)] = [row.path]
 +            self.sync_mtime(row, nfo)
 +            return changed
 +
@@ -11440,15 +11431,6 @@
 +            raise card
 +        return self.apply(element, path, card)
 +
-+    def save_translation_scope(self, batch, locale):
-+        row = self.group.members[0]
-+        if not self.plot_targets or not plot_needs_translation(self.source_plot, locale, proper_terms=row.actresses or []):
-+            return
-+        targets = tuple(self.plot_targets.items())
-+        candidate = PlotBackfillCandidate(row.path, self.number, row.title,
-+            tuple(member.path for member in self.group.members), targets, tuple(row.actresses or []))
-+        batch.add(candidate, targets, self.source_plot)
-+
 +
 +class _PartialSamples(Exception):
 +    pass
@@ -11550,8 +11532,7 @@
 +def _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles):
 +    locale = get_config_locale(config)
 +    summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
-+               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_batch': '', 'translation_count': 0}
-+    batch = PlotTranslationBatch(db_path)
++               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
 +    groups = []
 +    if not db_path.exists() and not cancel.is_set():
 +        yield {'type': 'error', 'message': t('runtime.plots.db_missing', locale)}
@@ -11687,13 +11668,11 @@
 +                    changed = True
 +                if cancel.is_set():
 +                    break
-+            if element == 'plot':
-+                previous_batch_size = len(batch.items)
-+                try:
-+                    movie.save_translation_scope(batch, locale)
-+                except OSError:
-+                    del batch.items[previous_batch_size:]
-+                    failures.append(t('runtime.plots.error_db_write_failed', locale))
++            if element == 'plot' and movie.source_plot and plot_needs_translation(
++                movie.source_plot, locale, proper_terms=movie.group.members[0].actresses or [],
++            ):
++                # The library preview reads current NFOs. Never archive a second copy here.
++                summary['translation_count'] += 1
 +            if cancel.is_set() and not (changed or failures):
 +                break
 +            item = {**identity, 'element': element, 'source': source}
@@ -11729,13 +11708,12 @@
 +        logger.info('[Metadata] batch tags source=%s fetched=%s kept=%s failed=%s cancelled=%s',
 +                    sources['tags'].split(':', 1)[0], counts['fetched'], counts['kept'],
 +                    counts['failed'], cancel.is_set())
-+    summary.update(total=summary['success'] + summary['skipped'] + summary['failed'],
-+                   translation_batch=batch.id if batch.items else '', translation_count=len(batch.items))
++    summary['total'] = summary['success'] + summary['skipped'] + summary['failed']
 +    yield {'type': 'done', 'cancelled': cancel.is_set(), 'summary': summary,
 +           'message': t('runtime.scanner.done', locale)}
 --- /dev/null
 +++ b/core/element_rescrape.py
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,266 @@
 +"""Replace selected fields of one video, staging each field before publication."""
 +import os
 +from pathlib import Path
@@ -11992,7 +11970,6 @@
 +        movie.save_sample_plan(nfo.parent / 'extrafanart', pairs)
 +    if element == 'plot':
 +        movie.source_plot = value
-+        movie.plot_targets[str(nfo)] = [row.path]
 +    elif element == 'tags':
 +        movie.updated_tag_nfos.add(nfo)
 +    elif element == 'cover':
@@ -16878,7 +16855,7 @@
      except ValueError:
 --- /dev/null
 +++ b/core/plot_backfill.py
-@@ -0,0 +1,281 @@
+@@ -0,0 +1,245 @@
 +"""Helpers shared by the missing-plot check and batch backfill."""
 +
 +from __future__ import annotations
@@ -16896,7 +16873,7 @@
 +from core.nfo_locator import locate_nfo_for_video
 +from core.plot_writeback import read_nfo_plots
 +from core.scrapers.utils import extract_number
-+from core.title_language import is_untranslated_japanese_plot, plot_needs_translation
++from core.title_language import is_untranslated_japanese_plot
 +
 +
 +class PlotBackfillError(Exception):
@@ -16956,20 +16933,14 @@
 +            with atomic_write(self.path, mode='w', encoding='utf-8', suffix='.json.tmp') as handle:
 +                json.dump(self.items, handle, ensure_ascii=False)
 +
-+    def pending(self, *, known_plots=None):
++    def pending(self):
 +        result = []
 +        sources = {}
 +        for item in self.items:
 +            targets = []
 +            for path, owners in item['nfo_targets']:
 +                try:
-+                    if known_plots is None:
-+                        plot, original = read_nfo_plots(path)
-+                    else:
-+                        pair = known_plots.get(path)
-+                        if pair is None:
-+                            continue
-+                        plot, original = pair
++                    plot, original = read_nfo_plots(path)
 +                    if plot != item['source_plot'] or original != item['source_plot']:
 +                        continue
 +                except Exception:
@@ -16983,36 +16954,6 @@
 +                ))
 +                sources[item['file_path']] = item['source_plot']
 +        return result, sources
-+
-+
-+def pending_plot_translation_batches(db_path, locale: str, *, known_plots=None) -> list[dict]:
-+    """Recover saved scopes after a cancelled stream or a page/app restart."""
-+    directory = Path(db_path).parent / 'plot_translation_batches'
-+    found = []
-+    seen = set()
-+    dated_paths = []
-+    for path in directory.glob('*.json'):
-+        try:
-+            dated_paths.append((path.stat().st_mtime_ns, path))
-+        except OSError:
-+            continue  # A removed or unreadable batch must not hide its neighbors.
-+    for _, path in sorted(dated_paths, reverse=True):
-+        try:
-+            batch = PlotTranslationBatch(db_path, path.stem)
-+            candidates, sources = batch.pending(known_plots=known_plots)
-+            numbers = []
-+            for candidate in candidates:
-+                if not plot_needs_translation(sources[candidate.file_path], locale, proper_terms=candidate.actors):
-+                    continue
-+                paths = set(candidate.nfo_paths)
-+                if paths - seen:
-+                    numbers.append(candidate.number)
-+                    seen.update(paths)
-+            if numbers:
-+                found.append({'batch_id':batch.id,'count':len(numbers),'numbers':', '.join(numbers[:3])})
-+        except Exception:
-+            continue  # One damaged/obsolete record must not hide other saved batches.
-+    return found
 +
 +
 +def clean_summary_text(value: object) -> str:

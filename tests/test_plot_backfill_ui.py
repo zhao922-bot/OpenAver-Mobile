@@ -2,7 +2,7 @@ import subprocess
 from pathlib import Path
 
 
-def test_element_picker_submits_only_chosen_sources_then_offers_saved_plots_for_translation():
+def test_element_picker_submits_only_chosen_sources_and_translation_requires_library_preview():
     script = r'''
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
@@ -16,7 +16,13 @@ global.window = {t: key => key};
 const text = fs.readFileSync('app/src/main/python/web/static/js/pages/scanner/state-batch.js', 'utf8')
     .replace(/^import .*;$/mg, '').replace(/export /g, '');
 const make = new Function(text + ';return stateBatch;')();
+const oldKey = 'avlist_plot_translation_pending';
+const saved = JSON.stringify([{batch_id: 'a'.repeat(32), count: 1}]);
+stored.set(oldKey, saved);
 const vm = make();
+const template = fs.readFileSync('app/src/main/python/web/templates/scanner.html', 'utf8');
+assert.doesNotMatch(template, /pendingPlotTranslation|plot_flow\.pending/);
+assert.equal(vm.pendingPlotTranslation, undefined);
 const dialog = {open: false, showModal() {this.open = true}, close() {this.open = false}};
 vm.$refs = {elementPicker: dialog};
 vm.$nextTick = async () => {};
@@ -54,10 +60,8 @@ vm._runBackfillStream = async options => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, '/api/gallery/backfill-elements');
     assert.deepEqual(calls[0].body, {sources: {cover: 'cover-site', plot: 'plot-site'}});
-    assert.equal(vm.plotTranslationConfirmOpen, true);
-    vm.keepOriginalPlots();
     assert.equal(vm.plotTranslationConfirmOpen, false);
-    assert.equal(make().pendingPlotTranslation.batch_id, ids[0]);
+    assert.equal(stored.get(oldKey), saved);
 
     catalog.cover = [];
     await vm.openElementPicker(vm.lastElementSources);
@@ -67,16 +71,12 @@ vm._runBackfillStream = async options => {
     assert.deepEqual(vm.elementSelection, {cover: '', plot: '', samples: '', tags: ''});
     vm.elementSelection.plot = 'plot-site';
     await vm.runElementBackfill();
-    assert.deepEqual(make().pendingPlotTranslations.map(b => b.batch_id).sort(), ids);
+    assert.equal(vm.plotTranslationConfirmOpen, false);
     vm.config.translate.enabled = true;
     await vm.runPlotTranslation();
-    assert.equal(calls.length, 3);
-    assert.equal(calls[2].url, '/api/gallery/translate-backfilled-plots');
-    assert.deepEqual(calls[2].body, {batch_id: ids[1]});
-    assert.equal(vm.pendingPlotTranslation, null);
-    assert.equal(vm.pendingPlotTranslations[0].batch_id, ids[0]);
+    assert.equal(calls.length, 2);
 
-    // H17: checkMissing() syncs active pendingPlotTranslation from pending_plot_translations
+    // Old server responses must not reinstate saved-batch controls.
     global.fetch = async (url) => {
         if (url === '/api/gallery/missing-check') {
             return {
@@ -89,10 +89,10 @@ vm._runBackfillStream = async options => {
         return {};
     };
     await vm.checkMissing();
-    assert.equal(vm.pendingPlotTranslation?.batch_id, 'server-b2');
-    assert.equal(vm.pendingPlotTranslation?.count, 4);
+    assert.equal(vm.pendingPlotTranslation, undefined);
+    assert.equal(vm.plotTranslationConfirmOpen, false);
+    assert.equal(stored.get(oldKey), saved);
 
-    // Explicit library confirmation is independent of whichever old batch is selected.
     const plan = {scope_id: 'c'.repeat(64), untranslated_plots: 5};
     global.fetch = async url => {
         assert.equal(url, '/api/gallery/plot-translation-preview');
@@ -100,21 +100,21 @@ vm._runBackfillStream = async options => {
     };
     await vm.previewLibraryPlots();
     assert.equal(vm.plotTranslationConfirmOpen, true);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 2);
     vm.keepOriginalPlots();
     assert.equal(vm.libraryPlotPreview, null);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 2);
     await vm.previewLibraryPlots();
     await vm.runPlotTranslation();
-    assert.equal(calls[3].url, '/api/gallery/translate-library-plots');
-    assert.deepEqual(calls[3].body, {scope_id: plan.scope_id});
-    assert.equal(calls[3].total, 5);
-    assert.equal(vm.pendingPlotTranslation.batch_id, 'server-b2');
+    assert.equal(calls[2].url, '/api/gallery/translate-library-plots');
+    assert.deepEqual(calls[2].body, {scope_id: plan.scope_id});
+    assert.equal(calls[2].total, 5);
+    assert.equal(stored.get(oldKey), saved);
     assert.equal(vm.libraryPlotPreview, null);
     plan.untranslated_plots = 0;
     await vm.previewLibraryPlots();
     assert.equal(vm.plotTranslationConfirmOpen, false);
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 3);
 })().catch(error => {console.error(error); process.exitCode = 1});
 '''
     result = subprocess.run(

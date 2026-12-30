@@ -899,6 +899,79 @@ void main() {
   );
 
   testWidgets(
+    'AI plot retranslation keeps using the first source even while the translation is visible',
+    (tester) async {
+      const source = '港へ行きます。\n\n写真を撮りました。';
+      final inputs = <String>[];
+      final writes = <Map<String, dynamic>>[];
+      final api = _FixtureApi(
+        onRequest: (opts) {
+          if (opts.path == '/api/translate') {
+            inputs.add(opts.data['text'] as String);
+            return {'success': true, 'result': 'Translation ${inputs.length}'};
+          }
+          if (opts.path == '/api/showcase/video/plot') {
+            if (opts.method == 'POST') {
+              writes.add(Map<String, dynamic>.from(opts.data));
+              return {'success': true, ...writes.last};
+            }
+            return {'success': true, 'plot': source, 'original_plot': ''};
+          }
+          return _defaultResponse(opts);
+        },
+      );
+      await _startApp(tester, [
+        api,
+      ], _videoLauncher(onUpdated: (_) {}, onDeleted: (_) {}));
+      await _tapText(tester, 'Open video');
+      await _tapText(tester, _strings.translateAi);
+      expect(find.text('Translation 1'), findsOneWidget);
+      await _tapText(tester, _strings.translateAi);
+      expect(inputs, [source, source]);
+      expect(writes.map((w) => w['original_plot']), [source, source]);
+      expect(writes.first['expected_original_plot'], '');
+      expect(writes.last['expected_original_plot'], source);
+      expect(writes.last['expected_plot'], 'Translation 1');
+      expect(find.text('Translation 2'), findsOneWidget);
+      await _tapText(tester, _strings.showOriginal);
+      expect(find.text(source), findsOneWidget);
+    },
+  );
+
+  testWidgets('AI plot refusal keeps the existing translation and original', (
+    tester,
+  ) async {
+    const source = '港へ行きます。';
+    const previous = '以前的译文';
+    final inputs = <String>[];
+    final writes = <Object?>[];
+    final api = _FixtureApi(
+      onRequest: (opts) {
+        if (opts.path == '/api/translate') {
+          inputs.add(opts.data['text'] as String);
+          return {'success': false, 'message': 'Declined'};
+        }
+        if (opts.path == '/api/showcase/video/plot') {
+          if (opts.method == 'POST') writes.add(opts.data);
+          return {'success': true, 'plot': previous, 'original_plot': source};
+        }
+        return _defaultResponse(opts);
+      },
+    );
+    await _startApp(tester, [
+      api,
+    ], _videoLauncher(onUpdated: (_) {}, onDeleted: (_) {}));
+    await _tapText(tester, 'Open video');
+    await _tapText(tester, _strings.translateAi);
+    expect(inputs, [source]);
+    expect(writes, isEmpty);
+    expect(find.text('SYN-101 · Declined'), findsOneWidget);
+    expect(find.text(previous), findsOneWidget);
+    await _tapText(tester, _strings.showOriginal);
+    expect(find.text(source), findsOneWidget);
+  });
+
+  testWidgets(
     'AI retranslation uses the displayed original and reports plot write failure with ID',
     (tester) async {
       final requests = <Map<String, dynamic>>[];

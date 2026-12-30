@@ -44,53 +44,35 @@ function setupBrowserGlobals() {
     return store;
 }
 
-test('R2-H19(1): runPlotTranslation captures batchId before await so finishing batch A keeps batch B', async () => {
+test('R2-H19(1): a confirmed library preview is consumed once and cannot replace a newer preview', async () => {
     setupBrowserGlobals();
     const { stateBatch } = await import(jsRoot + 'pages/scanner/state-batch.js');
-    const batchA = { batch_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', count: 2 };
-    const batchB = { batch_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', count: 3 };
-
-    let releaseStream;
-    const streamGate = new Promise((resolve) => {
-        releaseStream = resolve;
-    });
-    let postedBatchId = null;
-
-    const state = {
-        ...stateBatch(),
+    const planA = { scope_id: 'a'.repeat(64), untranslated_plots: 2 };
+    const planB = { scope_id: 'b'.repeat(64), untranslated_plots: 3 };
+    let finish;
+    const gate = new Promise(resolve => { finish = resolve; });
+    const requests = [];
+    const state = stateBatch();
+    Object.assign(state, {
         isBusy: false,
-        pendingPlotTranslation: batchA,
-        pendingPlotTranslations: [batchA],
-        plotTranslationConfirmOpen: false,
+        libraryPlotPreview: planA,
+        plotTranslationConfirmOpen: true,
         config: { translate: { enabled: true } },
-        scanLog: [],
-        showToast() {},
-        loadStats() {
-            return Promise.resolve();
-        },
         async _runBackfillStream(options) {
-            postedBatchId = options.body.batch_id;
-            await streamGate;
+            requests.push(options.body);
+            await gate;
             return { type: 'done', cancelled: false, summary: { failed: 0 } };
         },
-    };
-
-    const runPromise = state.runPlotTranslation();
-    await new Promise((r) => setTimeout(r, 10));
-
-    // Simulate a newer backfill creating batch B while batch A is still translating.
-    state._setPendingPlotTranslation(batchB);
-    assert.deepEqual(state.pendingPlotTranslations.map((b) => b.batch_id), [
-        batchB.batch_id,
-        batchA.batch_id,
-    ]);
-
-    releaseStream();
-    await runPromise;
-
-    assert.equal(postedBatchId, batchA.batch_id);
-    assert.equal(state.pendingPlotTranslation?.batch_id, batchB.batch_id);
-    assert.deepEqual(state.pendingPlotTranslations.map((b) => b.batch_id), [batchB.batch_id]);
+    });
+    const first = state.runPlotTranslation();
+    const duplicate = state.runPlotTranslation();
+    assert.deepEqual(requests, [{ scope_id: planA.scope_id }]);
+    state.libraryPlotPreview = planB;
+    state.plotTranslationConfirmOpen = true;
+    finish();
+    await Promise.all([first, duplicate]);
+    assert.equal(state.libraryPlotPreview, planB);
+    assert.equal(state.plotTranslationConfirmOpen, true);
 });
 
 test('R2-H19(2): ai-faces allows pending state for openai without target_model and surfaces started:false error', async () => {

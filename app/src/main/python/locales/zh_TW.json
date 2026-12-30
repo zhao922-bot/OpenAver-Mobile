@@ -1541,11 +1541,7 @@
       "create_nfos": "建立缺少的 NFO 檔案"
     },
     "plot_flow": {
-      "title": "簡介已儲存",
-      "confirm": "本次已找到並儲存 {n} 部影片的簡介原文。是否依目前軟體語言翻譯這些簡介？翻譯失敗會保留原文。",
       "keep_original": "保留原文",
-      "translate": "翻譯這些簡介",
-      "pending": "翻譯本次簡介（{n} 部）",
       "enable_translation": "請先在設定中啟用並設定翻譯功能。簡介原文已儲存，可稍後繼續翻譯。",
       "translating": "正在翻譯簡介…",
       "translated": "簡介翻譯完成：成功 {success} 部",

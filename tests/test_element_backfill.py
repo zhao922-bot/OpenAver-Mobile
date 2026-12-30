@@ -15,7 +15,6 @@ from core import cf_handoff, element_backfill as fill, element_sources as catalo
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
 from core.database import Video, VideoRepository, init_db
 from core.path_utils import to_file_uri, uri_to_local_fs_path
-from core.plot_backfill import PlotTranslationBatch
 from web.routers import scanner
 
 
@@ -84,8 +83,8 @@ def test_four_choices_write_only_their_own_values_and_rerun_is_idle(library):
     assert 'Personal' in [node.text for node in root.iter()]
     assert root.findtext('genre') == 'dmm-tag'
     assert row.nfo_mtime == pytest.approx(nfo.stat().st_mtime)
-    batch = PlotTranslationBatch(library.db, summary['translation_batch'])
-    assert batch.pending()[1] == {uri: PLOT}
+    assert not summary.get('translation_batch')
+    assert not (library.db.parent / 'plot_translation_batches').exists()
     assert summary['translation_count'] == 1
     before = nfo.read_bytes()
     assert library.run(selected)[-1]['summary']['skipped'] == 4

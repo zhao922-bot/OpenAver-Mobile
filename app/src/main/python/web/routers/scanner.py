@@ -59,7 +59,7 @@ from core.nfo_updater import (
 )
 from core.plot_backfill import (
     PlotTranslationBatch, PlotBackfillError,
-    pending_plot_translation_batches, find_library_plot_translations,
+    find_library_plot_translations,
     clean_summary_text,
     find_missing_plot_candidates,
 )
@@ -2093,7 +2093,6 @@ def check_missing():
                     "untranslated_title_items": [],
                     "missing_sample_items": [],
                     "missing_plot_items": [],
-                    "pending_plot_translations": [],
                 },
             }
 
@@ -2243,7 +2242,6 @@ def check_missing():
                 "untranslated_title_items": untranslated_title_items,
                 "missing_sample_items": missing_sample_items,
                 "missing_plot_items": missing_plot_items,
-                "pending_plot_translations": pending_plot_translation_batches(db_path, locale),
             },
         }
     except Exception as e:
@@ -3741,9 +3739,6 @@ def plot_translation_preview():
         "unavailable_nfos": scan.unavailable_nfos,
         "protected_plots": scan.protected_plots,
         "other_plots": scan.other_plots,
-        "pending_plot_translations": pending_plot_translation_batches(
-            db_path, locale, known_plots=scan.plots,
-        ),
     }}
 
 

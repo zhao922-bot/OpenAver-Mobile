@@ -1541,11 +1541,7 @@
       "create_nfos": "Create missing NFO files"
     },
     "plot_flow": {
-      "title": "Synopses saved",
-      "confirm": "Found and saved original synopses for {n} videos. Translate these into the current app language? Originals are kept if translation fails.",
       "keep_original": "Keep originals",
-      "translate": "Translate these synopses",
-      "pending": "Translate this batch ({n} videos)",
       "enable_translation": "Enable and configure translation in Settings first. The originals are saved; you can translate them later.",
       "translating": "Translating synopses…",
       "translated": "Synopsis translation finished: {success} succeeded",

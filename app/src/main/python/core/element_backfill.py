@@ -30,7 +30,7 @@ from core.nfo_locator import locate_nfo_for_video, managed_output_peers
 from core.nfo_read import nfo_merged_tags
 from core.nfo_updater import parse_nfo
 from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
-from core.plot_backfill import PlotBackfillCandidate, PlotTranslationBatch, candidate_number, clean_summary_text
+from core.plot_backfill import candidate_number, clean_summary_text
 from core.plot_writeback import fill_empty_nfo_plot
 from core.readonly_paths import _build_old_base, _resolve_movie_dir, _format_data, resolve_owning_output_root
 from core.video_extensions import get_video_extensions
@@ -186,7 +186,6 @@ class _Movie:
         self.sample_source = ''
         self.sample_attempts = set()
         self.recovered_samples = set()
-        self.plot_targets = {}
         self.updated_plot_nfos = set()
         self.updated_tag_nfos = set()
         self.source_plot = ''
@@ -302,9 +301,7 @@ class _Movie:
         existing, root = self._read_text(nfo)
         if element == 'plot':
             if root is not None and (root.findtext('plot') or '').strip():
-                if str(nfo) in self.plot_targets:
-                    self.plot_targets[str(nfo)].append(row.path)
-                if str(nfo) in self.updated_plot_nfos or str(nfo) in self.plot_targets:
+                if str(nfo) in self.updated_plot_nfos:
                     self.sync_mtime(row, nfo)
                 return False
             plot = _card_value(card, '_summary', 'plots.error_no_summary')
@@ -315,7 +312,6 @@ class _Movie:
                 self.updated_plot_nfos.add(str(nfo))
             if changed and (not original or original == plot):
                 self.source_plot = plot
-                self.plot_targets[str(nfo)] = [row.path]
             self.sync_mtime(row, nfo)
             return changed
 
@@ -696,15 +692,6 @@ class _Movie:
             raise card
         return self.apply(element, path, card)
 
-    def save_translation_scope(self, batch, locale):
-        row = self.group.members[0]
-        if not self.plot_targets or not plot_needs_translation(self.source_plot, locale, proper_terms=row.actresses or []):
-            return
-        targets = tuple(self.plot_targets.items())
-        candidate = PlotBackfillCandidate(row.path, self.number, row.title,
-            tuple(member.path for member in self.group.members), targets, tuple(row.actresses or []))
-        batch.add(candidate, targets, self.source_plot)
-
 
 class _PartialSamples(Exception):
     pass
@@ -806,8 +793,7 @@ def backfill_events(db_path, config, sources, cancel, *, file_path=None, include
 def _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles):
     locale = get_config_locale(config)
     summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
-               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_batch': '', 'translation_count': 0}
-    batch = PlotTranslationBatch(db_path)
+               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
     groups = []
     if not db_path.exists() and not cancel.is_set():
         yield {'type': 'error', 'message': t('runtime.plots.db_missing', locale)}
@@ -943,13 +929,11 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
                     changed = True
                 if cancel.is_set():
                     break
-            if element == 'plot':
-                previous_batch_size = len(batch.items)
-                try:
-                    movie.save_translation_scope(batch, locale)
-                except OSError:
-                    del batch.items[previous_batch_size:]
-                    failures.append(t('runtime.plots.error_db_write_failed', locale))
+            if element == 'plot' and movie.source_plot and plot_needs_translation(
+                movie.source_plot, locale, proper_terms=movie.group.members[0].actresses or [],
+            ):
+                # The library preview reads current NFOs. Never archive a second copy here.
+                summary['translation_count'] += 1
             if cancel.is_set() and not (changed or failures):
                 break
             item = {**identity, 'element': element, 'source': source}
@@ -985,7 +969,6 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
         logger.info('[Metadata] batch tags source=%s fetched=%s kept=%s failed=%s cancelled=%s',
                     sources['tags'].split(':', 1)[0], counts['fetched'], counts['kept'],
                     counts['failed'], cancel.is_set())
-    summary.update(total=summary['success'] + summary['skipped'] + summary['failed'],
-                   translation_batch=batch.id if batch.items else '', translation_count=len(batch.items))
+    summary['total'] = summary['success'] + summary['skipped'] + summary['failed']
     yield {'type': 'done', 'cancelled': cancel.is_set(), 'summary': summary,
            'message': t('runtime.scanner.done', locale)}

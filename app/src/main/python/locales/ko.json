@@ -1541,11 +1541,7 @@
       "create_nfos": "누락된 NFO 파일 만들기"
     },
     "plot_flow": {
-      "title": "줄거리가 저장되었습니다",
-      "confirm": "이번 검색에서 영상 {n}편의 줄거리 원문을 찾아 저장했습니다. 현재 앱 언어로 번역할까요? 번역에 실패해도 원문은 유지됩니다.",
       "keep_original": "원문 유지",
-      "translate": "이 줄거리 번역",
-      "pending": "이번 줄거리 번역 ({n}편)",
       "enable_translation": "먼저 설정에서 번역을 활성화하고 연결을 구성하세요. 원문은 저장되어 나중에 번역할 수 있습니다.",
       "translating": "줄거리 번역 중…",
       "translated": "줄거리 번역 완료: {success}편 성공",

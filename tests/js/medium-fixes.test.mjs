@@ -251,8 +251,8 @@ test('M13.5 & M13.6: scanner preserves requires_cf / clears counts; showcase act
         untranslatedTitleItems: ['a'],
         missingSampleItems: ['b'],
         missingPlotItems: ['c'],
-        pendingPlotTranslation: {batch_id: '0123456789abcdef0123456789abcdef', count: 2},
-        pendingPlotTranslations: [{batch_id: '0123456789abcdef0123456789abcdef', count: 2}],
+        libraryPlotPreview: {scope_id: 'a'.repeat(64), untranslated_plots: 2},
+        plotTranslationConfirmOpen: true,
         showToast() {},
     });
     store.set('avlist_plot_translation_pending', '[{"batch_id":"abc"}]');
@@ -267,8 +267,8 @@ test('M13.5 & M13.6: scanner preserves requires_cf / clears counts; showcase act
     assert.equal(scan.untranslatedTitleCount, 0);
     assert.equal(scan.missingSampleCount, 0);
     assert.equal(scan.missingPlotCount, 0);
-    assert.equal(scan.pendingPlotTranslation, null);
-    assert.deepEqual(scan.pendingPlotTranslations, []);
+    assert.equal(scan.libraryPlotPreview, null);
+    assert.equal(scan.plotTranslationConfirmOpen, false);
     assert.equal(store.get('avlist_plot_translation_pending') ?? null, null);
 
     const videosMod = await import(jsRoot + 'pages/showcase/state-videos.js');

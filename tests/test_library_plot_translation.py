@@ -3,6 +3,7 @@
 import json
 import threading
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -100,12 +101,19 @@ def run(plan, cancel=None):
     return [json.loads(line[6:]) for line in events if line.startswith("data: ")]
 
 
-def test_library_unions_multiple_saved_batches_local_imports_and_no_number(library):
+def test_library_includes_prior_backfills_imports_and_no_number_without_reading_batches(library, monkeypatch):
     add, _, _, calls = library
     files = [add("SYN-101", JP, JP, saved=True), add("SYN-102", JP, JP, saved=True),
              add("SYN-103"), add("unnumbered", number=""), add("SYN-104", None, JP)]
+    old_glob = Path.glob
+
+    def guard_glob(path, *args, **kwargs):
+        assert path.name != "plot_translation_batches", "library scan should not enumerate old batches"
+        return old_glob(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "glob", guard_glob)
     plan = preview()
-    assert len(plan["pending_plot_translations"]) == 2
+    assert "pending_plot_translations" not in plan
     assert plan["untranslated_plots"] == 5
     assert JP[:5] not in str(plan) and str(files[0]) not in str(plan)
     assert not calls
@@ -117,7 +125,7 @@ def test_library_unions_multiple_saved_batches_local_imports_and_no_number(libra
         assert ET.parse(path).findtext("tag") == "Existing"
     done = preview()
     assert done["untranslated_plots"] == 0
-    assert done["pending_plot_translations"] == []
+    assert "pending_plot_translations" not in done
     assert run(done)[-1]["summary"]["success"] == 0
     assert len(calls) == 5
 

@@ -254,7 +254,6 @@ def publish_field(movie, row, element, value, card, nfo, new_output, *, backfill
         movie.save_sample_plan(nfo.parent / 'extrafanart', pairs)
     if element == 'plot':
         movie.source_plot = value
-        movie.plot_targets[str(nfo)] = [row.path]
     elif element == 'tags':
         movie.updated_tag_nfos.add(nfo)
     elif element == 'cover':

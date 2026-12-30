@@ -763,10 +763,10 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     final api = ref.read(apiClientProvider);
     final displayed = isPlot ? (_plotText ?? '').trim() : video.title;
     final original = isPlot ? (_originalPlot ?? '') : video.originalTitle;
-    // A repeat title translation always starts from the saved source. The
-    // currently displayed translation is still the value guarded at save time.
+    // The view toggle only changes what is shown. Translate the saved source
+    // and guard both stored values against concurrent edits when saving.
     final useOriginal = isPlot
-        ? _showOriginalPlot && original.isNotEmpty
+        ? original.trim().isNotEmpty
         : video.hasDistinctOriginalTitle;
     final source = useOriginal ? original : displayed;
     if (source.trim().isEmpty) return;
@@ -822,7 +822,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       final saved = await api.postJson('/api/showcase/video/plot', data: {
         'file_path': video.path,
         'plot': translated,
-        'original_plot': original.isEmpty ? source : original,
+        'original_plot': source,
         'expected_plot': displayed,
         'expected_original_plot': original,
       });
@@ -839,7 +839,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
         _plotLoading = false;
         _plotError = null;
         _plotText = (saved['plot'] as String?) ?? translated;
-        _originalPlot = (saved['original_plot'] as String?) ?? (original.isEmpty ? source : original);
+        _originalPlot = (saved['original_plot'] as String?) ?? source;
         _plotCtrl.text = _plotText!;
         _showOriginalPlot = false;
       });

@@ -581,6 +581,8 @@ void main() {
       expect(api.reads['/api/gallery/missing-check'], isNull);
       expect(api.streams, isEmpty);
       expect(find.textContaining('3 other or uncertain'), findsOneWidget);
+      expect(find.text('Translate a saved batch'), findsNothing);
+      expect(find.textContaining('SYN-001'), findsNothing);
       await tester.tap(find.text(_strings.cancel).last);
       await tester.pumpAndSettle();
       expect(api.streams, isEmpty);
@@ -610,13 +612,13 @@ void main() {
     });
   }
 
-  testWidgets('translation can choose an older pending synopsis batch', (tester) async {
+  testWidgets('obsolete batches cannot start a translation when the library is up to date', (tester) async {
     final api = _FakeApi()
-      ..plotCount = 4
+      ..plotCount = 0
       ..pendingPlots = [
-      {'batch_id': 'new', 'count': 1, 'numbers': 'RECENT-101'},
-      {'batch_id': 'previous', 'count': 2, 'numbers': 'OLD-102, OLD-103'},
-    ];
+        {'batch_id': 'new', 'count': 1, 'numbers': 'RECENT-101'},
+        {'batch_id': 'previous', 'count': 2, 'numbers': 'OLD-102, OLD-103'},
+      ];
     await tester.pumpWidget(ProviderScope(
       overrides: [
         apiClientProvider.overrideWithValue(api),
@@ -625,22 +627,18 @@ void main() {
       child: const MaterialApp(home: ScannerPage()),
     ));
     await tester.pumpAndSettle();
-    final tile = find.text(_strings.translatePendingPlots);
+    final tile = find.byKey(const Key('open-library-plot-translation'));
     await tester.ensureVisible(tile);
     await tester.tap(tile);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 450));
+    await tester.pumpAndSettle();
+    expect(find.text(_strings.noPendingPlots), findsOneWidget);
+    expect(find.text('Translate a saved batch'), findsNothing);
+    expect(find.textContaining('RECENT-101'), findsNothing);
+    expect(find.textContaining('OLD-102'), findsNothing);
+    expect(find.byKey(const Key('translate-library-plots')), findsNothing);
+    await tester.tap(find.text(_strings.close));
+    await tester.pumpAndSettle();
     expect(api.streams, isEmpty);
-    await tester.tap(find.text(_strings.chooseTranslationBatch));
-    await tester.pumpAndSettle();
-    await tester.ensureVisible(find.textContaining('OLD-102'));
-    await tester.tap(find.textContaining('OLD-102'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 450));
-    await tester.pump();
-    expect(api.streamRequests.single.$2, {'batch_id': 'previous'});
-    _finish(api.streams.single.$3, {'type': 'done', 'summary': {'success': 2}});
-    await tester.pumpAndSettle();
   });
 
   testWidgets('batch translation retires only successful title review paths', (tester) async {

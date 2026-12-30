@@ -260,11 +260,6 @@ class AppStrings {
     ja: '翻訳失敗の詳細（$count）', en: 'View translation failures ($count)',
     ko: '번역 실패 내역 보기 ($count)',
   );
-  String get chooseTranslationBatch => tr(
-    zhCn: '按补全批次翻译', zhTw: '按補全批次翻譯',
-    ja: '翻訳するあらすじのグループを選択', en: 'Translate a saved batch',
-    ko: '번역할 줄거리 묶음 선택',
-  );
   String get translateFailed => tr(zhCn: '翻译失败', zhTw: '翻譯失敗', ja: '翻訳失敗', en: 'Translation failed', ko: '번역 실패');
   String get aiAutoTag => tr(zhCn: 'AI 打标签', zhTw: 'AI 標籤', ja: 'AI タグ付け', en: 'AI Tags', ko: 'AI 태그');
   String get sampleImages => tr(zhCn: '剧照', zhTw: '劇照', ja: 'サンプル画像', en: 'Samples', ko: '샘플 이미지');

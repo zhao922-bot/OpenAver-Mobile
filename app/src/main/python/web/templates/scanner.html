@@ -493,12 +493,6 @@
                     :disabled="isBusy || loadingLibraryPlots"
                     @click="previewLibraryPlots()"
                     x-text="window.t('scanner.plot_flow.library_title')"></button>
-            <template x-for="batch in pendingPlotTranslations" :key="batch.batch_id">
-                <button type="button" class="btn btn-warning btn-sm"
-                        :disabled="isBusy" :title="batch.numbers || ''"
-                        @click="pendingPlotTranslation=batch; plotTranslationConfirmOpen = true"
-                        x-text="window.t('scanner.plot_flow.pending', {n:batch.count}) + (batch.numbers ? ' · '+batch.numbers : '')"></button>
-            </template>
         </div>
 
         <!-- Batch Structure & Full-Library Tools -->
@@ -1162,14 +1156,12 @@
             @cancel.prevent="keepOriginalPlots()" @click.self="keepOriginalPlots()"
             aria-labelledby="plotTranslationTitle">
         <div class="modal-box fluent-modal-box">
-            <h3 id="plotTranslationTitle" class="fluent-modal-title" x-text="window.t(libraryPlotPreview ? 'scanner.plot_flow.library_title' : 'scanner.plot_flow.title')"></h3>
-            <p class="fluent-modal-body" x-text="libraryPlotPreview
-               ? window.t('scanner.plot_flow.library_confirm', {n:libraryPlotPreview.untranslated_plots})
-               : window.t('scanner.plot_flow.confirm', {n:pendingPlotTranslation?.count || 0})"></p>
+            <h3 id="plotTranslationTitle" class="fluent-modal-title" x-text="window.t('scanner.plot_flow.library_title')"></h3>
+            <p class="fluent-modal-body" x-text="window.t('scanner.plot_flow.library_confirm', {n:libraryPlotPreview?.untranslated_plots || 0})"></p>
             <p class="fluent-modal-body" x-show="config?.translate?.enabled !== true" x-text="window.t('scanner.plot_flow.enable_translation')"></p>
             <div class="modal-action fluent-modal-actions">
                 <button type="button" class="btn btn-ghost" @click="keepOriginalPlots()" x-text="window.t('scanner.plot_flow.keep_original')"></button>
-                <button type="button" class="btn btn-warning" :disabled="isBusy || config?.translate?.enabled !== true" @click="runPlotTranslation()" x-text="window.t(libraryPlotPreview ? 'scanner.plot_flow.library_all' : 'scanner.plot_flow.translate')"></button>
+                <button type="button" class="btn btn-warning" :disabled="isBusy || config?.translate?.enabled !== true" @click="runPlotTranslation()" x-text="window.t('scanner.plot_flow.library_all')"></button>
             </div>
         </div>
     </dialog>
