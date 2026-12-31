@@ -472,3 +472,72 @@ def test_batch_concurrency_and_rate_limit_backoff(library, monkeypatch, kind, ex
     assert len(levels) == 7
     assert max(levels) == (1 if local else expected)
     assert max(levels[expected:]) == 1
+
+
+def test_detail_translation_cannot_replace_offline_title_edit(library):
+    client, path, nfo, repo, _ = library
+    doc = ET.parse(nfo)
+    doc.find("title").text = "外部校对"
+    doc.write(nfo, encoding="utf-8")
+    before = nfo.read_bytes()
+    reply = client.post("/api/showcase/video/title", json={
+        "file_path": path, "title": GOOD, "expected_title": TITLE, "expected_original_title": "",
+    }).json()
+    assert not reply["success"] and reply["error"] == "source_changed"
+    assert nfo.read_bytes() == before and repo.get_by_path(path).title == TITLE
+
+
+def test_title_slots_finish_sidecar_checks_before_a_fast_429(monkeypatch):
+    """Slow external storage must not leak already scheduled calls into backoff."""
+    import time
+    from threading import Lock
+
+    videos = [Video(path=f"file:///SYN-{i}.mp4", title=TITLE, number=f"SYN-{i}") for i in range(101, 108)]
+    prepared = set()
+    entered = []
+    lock = Lock()
+
+    def preflight(video):
+        if video.number == "SYN-103":
+            time.sleep(0.07)
+        with lock:
+            prepared.add(video.number)
+
+    class Model:
+        async def translate_or_raise(self, title, context):
+            with lock:
+                entered.append((context["number"], prepared.copy()))
+            if len(entered) == 1:
+                await asyncio.sleep(0)
+                raise TranslateError("rate_limited", 429, "", "mock rate limit")
+            await asyncio.sleep(0.005)
+            return GOOD
+
+    monkeypatch.setattr(scanner, "_TRANSLATION_BACKOFF_SECONDS", 0.001)
+    results = list(scanner._iter_title_translations(
+        Model(), videos, Event(), concurrency=3, locale="zh-CN", before_translate=preflight,
+    ))
+    assert len(results) == len(entered) == 7
+    assert all(row[1] == {"SYN-101", "SYN-102", "SYN-103"} for row in entered[:3])
+    assert sum(isinstance(error, TranslateError) for _, _, error in results) == 1
+
+
+def test_title_preflight_excludes_failed_work_without_blocking_the_other_requests():
+    videos = [Video(path=f"file:///SYN-{i}.mp4", title=TITLE, number=f"SYN-{i}") for i in range(101, 104)]
+    calls = []
+
+    def preflight(video):
+        if video.number == "SYN-102":
+            raise ValueError("invalid sidecar")
+
+    class Model:
+        async def translate_or_raise(self, title, context):
+            calls.append(context["number"])
+            return GOOD
+
+    results = list(scanner._iter_title_translations(
+        Model(), videos, Event(), concurrency=3, locale="zh-CN", before_translate=preflight,
+    ))
+    assert len(results) == 3
+    assert sorted(calls) == ["SYN-101", "SYN-103"]
+    assert sum(isinstance(error, ValueError) for _, _, error in results) == 1

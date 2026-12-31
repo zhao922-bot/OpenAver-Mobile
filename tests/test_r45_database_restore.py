@@ -343,3 +343,77 @@ def test_restore_can_retry_after_temp_directory_creation_fails(tmp_path, monkeyp
     assert VideoRepository(live_db).get_by_path("file:///library/live.mp4") is not None
     assert database_backup.import_database(_upload(backup_zip))["ok"] is True
     assert VideoRepository(live_db).get_by_path("file:///library/source.mp4") is not None
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "pausing", "removing", "indexing"])
+def test_restore_refuses_inflight_download_or_pending_ack(tmp_path, monkeypatch, state):
+    from core import mobile_download as dl
+
+    source, db, archive = tmp_path / "source.db", tmp_path / "live.db", tmp_path / "backup.zip"
+    _initialize_database(source, "file:///previous.mp4")
+    _initialize_database(db, "file:///download.mp4")
+    _make_backup(source, archive)
+    _patch_live_database(monkeypatch, db)
+    queue = dl.DownloadQueue(tmp_path)
+    queue.items["test"] = dict(state=state, received=42, mux_progress=99)
+    monkeypatch.setattr(dl, "_instance", queue)
+    with pytest.raises(HTTPException) as blocked:
+        database_backup.import_database(_upload(archive))
+    assert blocked.value.status_code == 409
+    assert VideoRepository(db).get_by_path("file:///download.mp4") is not None
+
+
+def test_restore_closes_the_last_admission_window_and_rechecks_done_paths(tmp_path, monkeypatch):
+    from core import mobile_download as dl
+
+    source, db, archive = tmp_path / "source.db", tmp_path / "live.db", tmp_path / "backup.zip"
+    _initialize_database(source, "file:///previous.mp4")
+    _initialize_database(db, "file:///download.mp4")
+    _make_backup(source, archive)
+    _patch_live_database(monkeypatch, db)
+    queue = dl.DownloadQueue(tmp_path)
+    queue.items["old"] = dict(id="old", state="done", path="file:///download.mp4", total=52, url="")
+    queue.items["paused"] = dict(state="paused", url="https://example.invalid/video")
+    monkeypatch.setattr(dl, "_instance", queue)
+    monkeypatch.setattr(queue, "_schedule", lambda: None)
+    restore = database_backup._restore_snapshot
+
+    def delayed(*args):
+        with pytest.raises(dl.DownloadError, match="busy"):
+            queue.command("resume", {"id": "paused"})
+        return restore(*args)
+
+    monkeypatch.setattr(database_backup, "_restore_snapshot", delayed)
+    assert database_backup.import_database(_upload(archive))["ok"]
+    assert queue.items["old"]["state"] == "unindexed"
+    assert queue.items["paused"]["state"] == "paused"
+    assert VideoRepository(db).get_by_path("file:///previous.mp4") is not None
+
+
+def test_restore_reconciles_a_persisted_queue_before_download_page_was_opened(tmp_path, monkeypatch):
+    from core import mobile_download as dl
+
+    source, db, archive = tmp_path / "source.db", tmp_path / "live.db", tmp_path / "backup.zip"
+    _initialize_database(source, "file:///previous.mp4")
+    _initialize_database(db, "file:///download.mp4")
+    VideoRepository(source).upsert(Video(path="file:///same.mp4", size_bytes=52, mtime=100))
+    _make_backup(source, archive)
+    _patch_live_database(monkeypatch, db)
+    private = tmp_path / "queue"
+    private.mkdir()
+    queue = dl.DownloadQueue(private)
+    for key, name, stamp in [("a", "download", 200), ("b", "same", 200), ("c", "same", 100)]:
+        queue.items[key * 32] = dict(
+            id=key * 32, state="done", path=f"file:///{name}.mp4", total=52, url="",
+            indexed_mtime=stamp, received=52, ext=".mp4", name=name, root=str(tmp_path),
+        )
+    queue._save()
+    monkeypatch.setattr(dl, "_instance", None)
+    monkeypatch.setenv("OPENAVER_DOWNLOAD_DIR", str(private))
+    monkeypatch.setenv("OPENAVER_MOBILE", "1")
+    assert database_backup.import_database(_upload(archive))["ok"]
+    rows = dl.DownloadQueue(private).items
+    assert rows["a" * 32]["state"] == rows["b" * 32]["state"] == "unindexed"
+    assert rows["a" * 32]["url"] == rows["b" * 32]["url"] == ""
+    assert rows["c" * 32]["state"] == "done"
+    assert dl._instance is None

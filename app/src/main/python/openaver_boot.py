@@ -106,6 +106,7 @@ def start_server(
     native_lib_path: str = "",
     cascade_path: str = "",
     mobile_version: str = "",
+    download_dir: str = "",
 ) -> int:
     global _server, _thread, _server_socket, _server_port, _server_error
     with _start_lock:
@@ -119,6 +120,10 @@ def start_server(
         os.environ["OPENAVER_DATA_DIR"] = data_dir
         os.environ["HOME"] = runtime_home
         os.environ["OPENAVER_MOBILE"] = "1"
+        if download_dir:
+            os.environ["OPENAVER_DOWNLOAD_DIR"] = download_dir
+        else:
+            os.environ.pop("OPENAVER_DOWNLOAD_DIR", None)
         if mobile_version:
             os.environ["OPENAVER_MOBILE_VERSION"] = mobile_version
         if native_lib_path:

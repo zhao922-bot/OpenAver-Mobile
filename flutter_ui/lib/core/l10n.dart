@@ -472,6 +472,32 @@ class AppStrings {
     en: 'Only existing NFO synopses are checked. Use Metadata Backfill for missing ones.',
     ko: 'NFO에 있는 줄거리만 확인합니다. 줄거리가 없으면 먼저 메타데이터를 채워 주세요.',
   );
+  String translationReview(int count) => tr(
+    zhCn: '有 $count 条内容疑似模型拒译，已跳过。请在影片详情页核对原文后重新翻译。',
+    zhTw: '有 $count 筆內容疑似模型拒譯，已略過。請在影片詳情頁核對原文後重新翻譯。',
+    en: 'Skipped $count possible model refusals. Check the originals in video details before translating again.',
+    ja: '翻訳が拒否された可能性がある $count 件を除外しました。作品の詳細で原文を確認して再翻訳してください。',
+    ko: '번역 거부로 의심되는 항목 $count개를 건너뛰었습니다. 영상 상세에서 원문을 확인한 후 다시 번역하세요.',
+  );
+  String shortPlotHint(int count) => tr(
+    zhCn: '$count 部影片的简介明显短于原文', zhTw: '$count 部影片的簡介明顯短於原文',
+    en: '$count films have much shorter synopses', ja: '$count 作品のあらすじが原文より大幅に短くなっています',
+    ko: '영상 $count개의 줄거리가 원문보다 훨씬 짧습니다',
+  );
+  String get shortPlotNote => tr(
+    zhCn: '这些简介可能经过手动精简，已保留。可在详情页核对是否漏译。',
+    zhTw: '這些簡介可能經過手動精簡，已保留。可在詳情頁核對是否漏譯。',
+    en: 'These may be manual edits. They are preserved. Check video details for omissions.',
+    ja: '手動で短くした可能性があるため変更しません。作品の詳細で訳抜けを確認できます。',
+    ko: '직접 줄인 내용일 수 있어 그대로 유지합니다. 상세 페이지에서 누락 여부를 확인하세요.',
+  );
+  String get plotCountNote => tr(
+    zhCn: '跳过项按 NFO 统计。分段影片的相同原文只翻译一次。',
+    zhTw: '略過項目按 NFO 統計。分段影片的相同原文只翻譯一次。',
+    en: 'Skipped entries are counted by NFO. Identical text across parts is translated once.',
+    ja: '除外数は NFO 単位です。分割作品の同じ原文は一度だけ翻訳します。',
+    ko: '건너뛴 항목은 NFO 단위입니다. 분할 영상에서 같은 원문은 한 번만 번역합니다.',
+  );
   String plotScanSkipped(int protected, int other, int empty, int unavailable) => tr(
     zhCn: '与原文不同 $protected · 其他语言或无法识别 $other\n无简介 $empty · 未找到或无法读取 NFO $unavailable',
     zhTw: '與原文不同 $protected · 其他語言或無法辨識 $other\n無簡介 $empty · 找不到或無法讀取 NFO $unavailable',

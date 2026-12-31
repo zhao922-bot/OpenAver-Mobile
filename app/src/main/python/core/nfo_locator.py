@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from core.config import iter_gallery_sources
-from core.multipart_group import part_token, resolve_group
+from core.multipart_group import part_token, resolve_group, shared_part_stems
 from core.multipart_tokens import strip_part_token
 from core.nfo_read import nfo_first_text
 from core.nfo_utils import sanitize_nfo_bytes
@@ -77,7 +78,7 @@ def _matching_sidecars(candidates: list[Path], stem: str) -> list[Path]:
 def writable_nfo(
     media: Path, root: Path, video_extensions: set[str], *,
     directory_index: dict[Path, dict[str, list[Path]]] | None = None,
-    video=None, repo=None, mappings=None, group=None,
+    video=None, repo=None, mappings=None, group=None, expected_number=None,
 ) -> tuple[Path | None, str | None]:
     """Return the existing sidecar, or the checked path at which one can be created."""
     try:
@@ -121,7 +122,12 @@ def writable_nfo(
     except OSError:
         return None, "nfo_unreadable"
     candidate = candidates[0] if candidates else media.with_suffix(".nfo")
-    return checked_nfo(candidate, root), None if candidates else "no_nfo"
+    candidate = checked_nfo(candidate, root)
+    if candidates and (video is not None or expected_number is not None):
+        number = expected_number or getattr(video, "number", "") or extract_number(media.name)
+        if nfo_conflicts(candidate, number):
+            return None, "nfo_ambiguous"
+    return candidate, None if candidates else "no_nfo"
 
 
 def _shared_part_nfo(media, root, shared, group, video_extensions):
@@ -130,17 +136,15 @@ def _shared_part_nfo(media, root, shared, group, video_extensions):
         return None, "nfo_ambiguous"
     target = checked_nfo(shared[0], root)
     extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
-    # A standalone copy can be present on the card but absent from the index.
-    if any(
-        peer.stem.casefold() == target.stem.casefold()
-        and peer.suffix.lower() in extensions and peer.is_file()
-        for peer in media.parent.iterdir()
-    ):
+    # A standalone copy or duplicate part can be present on the card but
+    # absent from the index. A DB group alone cannot authorize a shared edit.
+    names = [peer.name for peer in media.parent.iterdir()
+             if peer.suffix.lower() in extensions and peer.is_file()]
+    if media.name not in shared_part_stems(names):
         return None, "nfo_ambiguous"
-    number = next((m.number for m in group.members if m.number), None)
-    number = normalize_number_impl(number or extract_number(media.name) or "")
-    declared = _nfo_number(target, number)
-    if declared and number and declared != number:
+    numbers = {normalize_number_impl(m.number) for m in group.members if m.number}
+    number = next(iter(numbers), "") or extract_number(media.name)
+    if len(numbers) > 1 or nfo_conflicts(target, number):
         return None, "nfo_ambiguous"
     return target, None
 
@@ -162,17 +166,60 @@ def resolve_current_output_nfo_dir(output_dir: str, output_uri: str, mappings: d
     return resolve_output_nfo_dir(output_dir, (output_uri,), mappings)
 
 
+_CATALOGUE = re.compile(r"(?:[A-Z0-9]{1,14}-[0-9]{2,12}|[A-Z][0-9]{4}|[0-9]{6}[-_][0-9]{2,4})")
+
+
+def catalogue_conflict(expected: str | None, declared: str | None) -> bool:
+    """Missing or opaque provider IDs do not prove a conflict."""
+    if not expected or not declared:
+        return False
+    first = normalize_number_impl(expected).replace("_", "-")
+    second = normalize_number_impl(declared).replace("_", "-")
+    return bool(first != second and _CATALOGUE.fullmatch(first) and _CATALOGUE.fullmatch(second))
+
+
+class ConflictingCatalogueIds(ValueError):
+    """An NFO explicitly identifies more than one work."""
+
+
+def nfo_catalogue(root: ET.Element) -> str:
+    """Use the same explicit identifiers for scanning, previewing and publishing."""
+    preferred = known = ""
+    for node in root:
+        if node.tag != "num" and not (
+            node.tag == "uniqueid" and (node.get("type") or "").casefold() in ("num", "home")
+        ):
+            continue
+        value = (node.text or "").strip()
+        if not value or value == known:
+            continue
+        preferred = preferred or value
+        # Opaque provider IDs are not evidence of two different works.
+        if _CATALOGUE.fullmatch(normalize_number_impl(value).replace("_", "-")):
+            if catalogue_conflict(known, value):
+                raise ConflictingCatalogueIds("contradictory NFO catalogue IDs")
+            known = known or value
+    return known or preferred
+
+
+def nfo_conflicts(path: Path, expected: str | None) -> bool:
+    try:
+        return catalogue_conflict(expected, _nfo_number(path, expected or ''))
+    except ConflictingCatalogueIds:
+        return True
+
+
 def _nfo_number(path: Path, number: str) -> str:
     try:
         root = ET.fromstring(sanitize_nfo_bytes(path.read_bytes()))
     except (OSError, ET.ParseError):
         return ""
-    catalog = nfo_first_text(root, ("num", "uniqueid[@type='num']", "uniqueid[@type='home']"))
+    catalog = nfo_catalogue(root)
     if catalog:
         return normalize_number_impl(catalog)
-    # Other providers also use id, so only a matching value is evidence.
+    # Other providers use id for unrelated opaque keys.
     identifier = normalize_number_impl(nfo_first_text(root, ("id",)))
-    return identifier if identifier == number else ""
+    return identifier if identifier == number or _CATALOGUE.fullmatch(identifier) else ""
 
 
 def managed_output_peers(repo, video, folder: Path, mappings: dict, *, file_path="") -> list:
@@ -293,6 +340,7 @@ def locate_nfo_for_video(
         path, error = writable_nfo(
             media, root, get_video_extensions(config), directory_index=directory_index,
             video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,
+            expected_number=getattr(video, "number", "") or "",
         )
     except (ValueError, OSError, RuntimeError):
         return None, "invalid_path"

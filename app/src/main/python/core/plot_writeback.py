@@ -10,14 +10,23 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
+from core.android_storage import AndroidStoragePermissionError
 from core.atomic_write import atomic_write
+from core.logger import get_logger
+from core.nfo_journal import NfoJournal
+from core.nfo_locator import catalogue_conflict, locate_nfo_for_video
+from core.user_tags_write import hold_nfo_write
 from core.nfo_updater import set_element_text
 from core.nfo_utils import sanitize_nfo_bytes
 from core.title_writeback import (
     NfoNotFoundError,
     NfoParseError,
+    TitleSourceError,
     strip_illegal_xml_chars,
 )
+
+
+logger = get_logger(__name__)
 
 
 class PlotEmptyError(Exception):
@@ -51,6 +60,7 @@ def rewrite_nfo_plot(
     expected_source: Optional[str] = None,
     expected_plots: Optional[Tuple[str, str]] = None,
     allow_empty_existing: bool = False,
+    expected_bytes: bytes | None = None,
 ) -> bytes:
     """Rewrite plot fields and return the serialized XML.
 
@@ -65,7 +75,10 @@ def rewrite_nfo_plot(
     if new_original is not None:
         new_original = strip_illegal_xml_chars(new_original)
 
-    raw = sanitize_nfo_bytes(path.read_bytes())
+    raw = path.read_bytes()
+    if expected_bytes is not None and raw != expected_bytes:
+        raise PlotChangedError(str(nfo_path))
+    raw = sanitize_nfo_bytes(raw)
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:
@@ -132,6 +145,7 @@ def fill_empty_nfo_plot(
     *,
     new_plot: str,
     new_original: str,
+    expected_bytes: bytes | None = None,
 ) -> bool:
     """Fill ``<plot>`` only when it is missing or empty.
 
@@ -147,7 +161,10 @@ def fill_empty_nfo_plot(
     if not plot_text:
         raise PlotEmptyError(str(nfo_path))
 
-    raw = sanitize_nfo_bytes(path.read_bytes())
+    raw = path.read_bytes()
+    if expected_bytes is not None and raw != expected_bytes:
+        raise PlotChangedError(str(nfo_path))
+    raw = sanitize_nfo_bytes(raw)
     try:
         root = ET.fromstring(raw)
     except ET.ParseError as exc:
@@ -179,3 +196,68 @@ def fill_empty_nfo_plot(
     ) as handle:
         handle.write(out)
     return True
+
+
+def publish_plot_targets(repo, candidate, config, mappings, source, translated, translating, cancel):
+    """One result may have multiple owners or sidecars. Never publish just a prefix."""
+    journal = NfoJournal()
+    targets = []
+    mtimes = []
+    with hold_nfo_write():
+        try:
+            owners = repo.get_by_paths([path for _, paths in candidate.nfo_targets for path in paths])
+            for name, paths in candidate.nfo_targets:
+                if cancel.is_set():
+                    raise PlotChangedError()
+                file = Path(name)
+                for path in paths:
+                    video = owners.get(path)
+                    if not video or catalogue_conflict(candidate.number, video.number):
+                        raise PlotChangedError()
+                    current, error = locate_nfo_for_video(
+                        video, config, mappings, repo=repo, allow_shared_parts=True,
+                    )
+                    if error or not current or Path(current) != file:
+                        raise TitleSourceError(error or "nfo_ambiguous")
+                before = file.read_bytes()
+                if translating:
+                    expected = candidate.expected_plots.get(name, (source, source))
+                    out = rewrite_nfo_plot(
+                        name, new_plot=translated,
+                        new_original=None if expected[1] else source,
+                        expected_plots=expected, allow_empty_existing=not expected[0],
+                        expected_bytes=before,
+                    )
+                else:
+                    if not fill_empty_nfo_plot(
+                        name, new_plot=translated, new_original=source, expected_bytes=before,
+                    ):
+                        continue
+                    out = file.read_bytes()
+                journal.written[file] = (before, out)
+                targets.append((name, paths))
+                mtime = file.stat().st_mtime
+                mtimes.extend((path, mtime) for path in paths)
+            if cancel.is_set() or not journal.current():
+                raise PlotChangedError()
+            if mtimes:
+                try:
+                    if not repo.update_nfo_mtimes(mtimes):
+                        raise TitleSourceError("db_write_failed")
+                except Exception as exc:
+                    raise TitleSourceError("db_write_failed") from exc
+            return targets, ""
+        except PlotChangedError:
+            error = ""
+        except TitleSourceError as exc:
+            error = exc.code
+        except AndroidStoragePermissionError:
+            error = "storage_permission_required"
+        except (NfoNotFoundError, FileNotFoundError):
+            error = "no_nfo"
+        except NfoParseError:
+            error = "nfo_unreadable"
+        except Exception:
+            logger.warning("Failed to publish synopsis to sidecars", exc_info=True)
+            error = "nfo_write_failed"
+        return [], error if journal.rollback() else "nfo_rollback_failed"

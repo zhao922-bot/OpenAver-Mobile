@@ -157,6 +157,20 @@ def group_rows(rows: List[T], fs_path_of: Callable[[T], str]) -> List['VideoGrou
     return groups
 
 
+def shared_part_stems(names: list[str]) -> dict[str, str]:
+    """Index only unambiguous sidecar owners, including unindexed siblings."""
+    if len(names) < 2:
+        return {}
+    shared = {}
+    for group in group_rows(names, str):
+        if not group.part_tokens:
+            continue
+        stems = [strip_part_token(os.path.splitext(name)[0]) for name in group.members]
+        if stems[0] and len({s.casefold() for s in stems}) == 1:
+            shared.update(zip(group.members, stems))
+    return shared
+
+
 def logical_video_groups(
     rows: List[T],
     path_mappings: dict,

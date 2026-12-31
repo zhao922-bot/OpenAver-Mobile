@@ -497,6 +497,11 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           ? strings.libraryTitlesConfirm
           : count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty;
       final summary = _translationSummary(kind, data, strings);
+      final reviewCount = _taskInt(data['review_count']) ?? 0;
+      final numbers = (data['review_numbers'] as List?)?.whereType<String>().join('  ·  ') ?? '';
+      final shortNumbers = !titles && data['short_plot_numbers'] is List
+          ? (data['short_plot_numbers'] as List).whereType<String>().toList()
+          : const <String>[];
       setState(() => _loadingTranslation = null);
       final confirmed = await showModalBottomSheet<bool>(
         context: context,
@@ -519,10 +524,59 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                     Text(description, style: theme.textTheme.bodyMedium),
                     if (summary.isNotEmpty) ...[
                       const SizedBox(height: 8),
-                      Text(summary,
+                      Text(!titles && data['has_multipart'] == true
+                              ? '$summary\n${strings.plotCountNote}'
+                              : summary,
                           style: theme.textTheme.bodySmall?.copyWith(color: OpenAverPalette.of(ctx).textMuted)),
                     ],
-                    const SizedBox(height: 18),
+                    if (reviewCount > 0) ...[
+                      const SizedBox(height: 12),
+                      DecoratedBox(
+                        key: const Key('translation-review'),
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.info_outline_rounded, size: 20, color: theme.colorScheme.primary),
+                              const SizedBox(width: 10),
+                              Expanded(child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(strings.translationReview(reviewCount), style: theme.textTheme.bodySmall),
+                                  if (numbers.isNotEmpty) ...[
+                                    const SizedBox(height: 6),
+                                    SelectableText(numbers, minLines: 1, maxLines: 4, style: theme.textTheme.labelLarge),
+                                  ],
+                                ],
+                              )),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (shortNumbers.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      ExpansionTile(
+                        key: const Key('short-plot-hint'),
+                        tilePadding: EdgeInsets.zero,
+                        shape: const Border(),
+                        collapsedShape: const Border(),
+                        title: Text(strings.shortPlotHint(shortNumbers.length), style: theme.textTheme.bodyMedium),
+                        childrenPadding: const EdgeInsets.only(bottom: 8),
+                        expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(strings.shortPlotNote, style: theme.textTheme.bodySmall),
+                          const SizedBox(height: 8),
+                          SelectableText(shortNumbers.join('  ·  '), style: theme.textTheme.labelLarge),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 16),
                     if (count > 0)
                       FilledButton.icon(
                         key: Key(titles ? 'translate-library-titles' : 'translate-library-plots'),

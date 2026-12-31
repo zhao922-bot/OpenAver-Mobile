@@ -124,13 +124,22 @@ _MEDIA_SUFFIX = re.compile(
 )
 
 
+# Normalize only catalogue input. Never change a title, a path or a Japanese
+# long vowel mark, and don't turn enclosed numbers (e.g. ①) into ID digits.
+_CATALOGUE_CHARS = str.maketrans({
+    **{chr(n + 0xFEE0): chr(n) for n in range(33, 127) if chr(n).isalnum() or chr(n) == "_"},
+    **{ch: "-" for ch in "－﹣‐‑‒–—―−"},
+    "　": " ",
+})
+
+
 def catalogue_stem(stem: str) -> str:
     """Remove distribution prefixes and media hints for ID parsing only.
 
     A real leading ID is required. T28-103 and R18-123 are valid numbers.
     Keep the original stem for title parsing, grouping and any file operations.
     """
-    stem = _DOMAIN_PREFIX.sub('', stem, count=1)
+    stem = _DOMAIN_PREFIX.sub('', stem.translate(_CATALOGUE_CHARS), count=1)
     found = _CATALOGUE_IN_NAME.search(stem)
     if found:
         suffix = _MEDIA_SUFFIX.search(stem, found.end())
@@ -420,7 +429,7 @@ def normalize_number_impl(number: str) -> str:
         >>> normalize_number_impl("  SONE-103  ")
         'SONE-103'
     """
-    number = number.strip()
+    number = number.strip().translate(_CATALOGUE_CHARS)
     # 清理常見後綴（需有分隔符，避免誤刪 JUC-123 等合法前綴）
     number = re.sub(
         r'[-_](UC|UNCEN|UNCENSORED|LEAK|LEAKED)(?=[-_.\s]|$)',
@@ -659,5 +668,3 @@ def resolve_route_target(q: str) -> str:
     n = extract_number(q)
     candidate = n if (n and is_strict_number(n)) else None
     return candidate or q
-
-

@@ -14,16 +14,20 @@ from core.android_storage import (
     AndroidStorageWriteError,
 )
 from core.atomic_write import atomic_write
+from core.nfo_journal import NfoJournal
 from core.nfo_locator import (
+    ConflictingCatalogueIds,
+    catalogue_conflict,
     checked_nfo,
+    nfo_catalogue,
     locate_output_nfo,
     resolve_current_output_nfo_dir,
     resolve_library_media,
     writable_nfo,
 )
-from core.nfo_read import nfo_first_text
+from core.nfo_read import nfo_first_text, nfo_text, nfo_title_record
 from core.nfo_stat import nfo_mtime_or_none
-from core.nfo_title_format import build_display_title
+from core.nfo_title_format import build_display_title, resolve_title_body
 from core.nfo_updater import set_element_text
 from core.nfo_utils import sanitize_nfo_bytes
 from core.organizer import _strip_illegal_xml_chars
@@ -56,6 +60,7 @@ def rewrite_nfo_titles(
     maker,
     date,
     nfo_title_format,
+    expected_bytes=None,
 ) -> bytes:
     """改寫 NFO 的標題元素並回傳寫出的 bytes。
 
@@ -75,6 +80,8 @@ def rewrite_nfo_titles(
     actors = [_strip_illegal_xml_chars(a) for a in (actors or [])]
 
     raw = path.read_bytes()
+    if expected_bytes is not None and raw != expected_bytes:
+        raise TitleSourceError("source_changed")
     raw = sanitize_nfo_bytes(raw)
     try:
         root = ET.fromstring(raw)
@@ -201,6 +208,121 @@ def _target_nfo_path(video, config: dict, path_mappings: dict):
     return nfo_path
 
 
+class TitleSourceError(Exception):
+    """The checked sidecar cannot safely receive the pending translation."""
+
+    def __init__(self, code, member_path=""):
+        super().__init__(code)
+        self.code = code
+        self.member_path = member_path
+
+
+def _checked_source(path, video, fmt):
+    """Snapshot title fields only. Unrelated edits made during inference survive."""
+    if not path.exists():
+        return None, None
+    try:
+        raw = path.read_bytes()
+        doc = ET.fromstring(sanitize_nfo_bytes(raw))
+    except (OSError, ET.ParseError, ValueError) as exc:
+        raise TitleSourceError("nfo_unreadable", video.path) from exc
+    try:
+        number = nfo_catalogue(doc) or nfo_text(doc, "id")
+    except ConflictingCatalogueIds as exc:
+        raise TitleSourceError("nfo_ambiguous", video.path) from exc
+    if catalogue_conflict(video.number, number):
+        raise TitleSourceError("nfo_ambiguous", video.path)
+    title = nfo_text(doc, "title")
+    original = nfo_text(doc, "originaltitle")
+    record = nfo_title_record(doc)
+    body = resolve_title_body(
+        title, video.number or "", video.actresses, video.maker, video.release_date, fmt, record,
+    ) if title else ""
+    if ((title and (video.title or "").strip() not in (title, body))
+            or (original and original != (video.original_title or "").strip()
+                and original != (video.title or "").strip())):
+        raise TitleSourceError("source_changed", video.path)
+    return (number, title, original, nfo_text(doc, "sorttitle"), record), raw
+
+
+def capture_title_sources(repo, members, targets, config, mappings):
+    """Identify writable members before sending a request, outside the DB transaction."""
+    fmt = (config.get("scraper") or {}).get("nfo_title_format", _DEFAULT_FORMAT)
+    sources = {}
+    owners = set()
+    target_paths = {v.path for v in targets}
+    for member in members:
+        path, error = _locate_title_nfo(member, config, mappings, repo)
+        if member.path not in target_paths:
+            if path is not None:
+                owners.add(path)
+            continue
+        if path is None:
+            raise TitleSourceError(error or "invalid_path", member.path)
+        fields, _ = _checked_source(path, member, fmt)
+        sources[member.path] = (path, fields)
+    for member_path, (path, _) in sources.items():
+        if path in owners:
+            raise TitleSourceError("source_changed", member_path)
+    return sources
+
+
+class TitleWriteBatch(NfoJournal):
+    """One logical work. Validate all members, then commit their rows together."""
+
+    def __init__(self, repo, sources):
+        self.repo = repo
+        self.sources = sources
+        super().__init__()
+        self.updates = []
+
+    def validate(self, video, path, fmt):
+        expected_path, expected = self.sources[video.path]
+        if path != expected_path:
+            raise TitleSourceError("source_changed", video.path)
+        if path in self.written:
+            # A shared sidecar is published once, with one cached mtime.
+            if path.read_bytes() != self.written[path][1]:
+                raise TitleSourceError("source_changed", video.path)
+            return None
+        current, before = _checked_source(path, video, fmt)
+        if current != expected:
+            raise TitleSourceError("source_changed", video.path)
+        return before
+
+    def publish(self, members, targets, config, mappings, write_one):
+        # No AI call or network operation runs while holding the NFO lock.
+        with hold_nfo_write():
+            try:
+                current = capture_title_sources(self.repo, members, targets, config, mappings)
+                if current != self.sources:
+                    raise TitleSourceError("source_changed")
+                results = []
+                for member in targets:
+                    result = write_one(self, member)
+                    if not result.get("success"):
+                        raise TitleSourceError(result.get("error") or "nfo_write_failed", member.path)
+                    results.append(result)
+                if not self.current():
+                    raise TitleSourceError("source_changed")
+                if self.updates:
+                    try:
+                        ok = self.repo.update_title_group(self.updates)
+                    except Exception as exc:
+                        raise TitleSourceError("db_write_failed") from exc
+                    if not ok:
+                        raise TitleSourceError("source_changed")
+                return results[0]
+            except TitleSourceError as exc:
+                if not self.rollback():
+                    return {"success": False, "error": "nfo_rollback_failed"}
+                return {"success": False, "error": exc.code, "failed_member_path": exc.member_path}
+            except Exception:
+                if not self.rollback():
+                    return {"success": False, "error": "nfo_rollback_failed"}
+                raise
+
+
 def apply_title_writeback(
     repo,
     video,
@@ -222,13 +344,18 @@ def apply_title_writeback(
     clean_title = strip_illegal_xml_chars(title).strip()
     if not clean_title:
         return {"success": False, "error": "title_empty"}
+    batch = repo if isinstance(repo, TitleWriteBatch) else None
+    if batch is not None:
+        repo = batch.repo
     with hold_nfo_write():
+        selected = video
         video = repo.get_by_path(video.path)
         if video is None:
             return {"success": False, "error": "not_found"}
         # Check inside the write lock. A model reply can arrive after a manual
         # edit, a different translation, or a batch update of the same title.
-        if ((expected_title is not None and (video.title or "") != expected_title)
+        if ((batch is not None and (video.id, video.number) != (selected.id, selected.number))
+                or (expected_title is not None and (video.title or "") != expected_title)
                 or (expected_original_title is not None
                     and (video.original_title or "") != expected_original_title)):
             return {"success": False, "error": "source_changed"}
@@ -257,6 +384,13 @@ def apply_title_writeback(
             return {"success": False, "error": locate_error}
         try:
             nfo_path = checked_nfo(nfo_path, nfo_path.parent)
+            shared = batch is not None and nfo_path in batch.written
+            guarded = expected_title is not None or expected_original_title is not None
+            before = None
+            if batch is not None:
+                before = batch.validate(video, nfo_path, fmt)
+            elif guarded:
+                _, before = _checked_source(nfo_path, video, fmt)
             created = locate_error == "no_nfo" and not nfo_path.exists()
             if created:
                 try:
@@ -265,11 +399,20 @@ def apply_title_writeback(
                     elif not create_nfo(nfo_path, video, body, new_original, config):
                         return {"success": False, "error": "nfo_write_failed"}
                 except FileExistsError:
+                    if guarded or batch is not None:
+                        return {"success": False, "error": "source_changed"}
                     # A sidecar that appeared after discovery still needs a surgical edit.
                     nfo_path = checked_nfo(nfo_path, nfo_path.parent)
                     created = False
-            if not created:
-                rewrite_nfo_titles(nfo_path, **title_fields)
+            if not shared:
+                if not created:
+                    out = rewrite_nfo_titles(nfo_path, expected_bytes=before, **title_fields)
+                elif batch is not None:
+                    out = nfo_path.read_bytes()
+                if batch is not None:
+                    batch.written[nfo_path] = (before, out)
+        except TitleSourceError as exc:
+            return {"success": False, "error": exc.code}
         except (ValueError, RuntimeError):
             return {"success": False, "error": "invalid_path"}
         except NfoNotFoundError:
@@ -285,7 +428,11 @@ def apply_title_writeback(
         if new_mtime is None:
             new_mtime = video.nfo_mtime
         try:
-            written = repo.update_titles(video.path, body, new_original, new_mtime)
+            if batch is None:
+                written = repo.update_titles(video.path, body, new_original, new_mtime)
+            else:
+                batch.updates.append((video.path, body, new_original, new_mtime, video))
+                written = True
         except Exception:
             return {"success": False, "error": "db_write_failed"}
         if not written:

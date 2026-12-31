@@ -511,6 +511,56 @@ class VideoRepository:
         finally:
             conn.close()
 
+    def refresh_download(self, video: Video, *, supplied_title=False) -> bool:
+        """Reconcile a reused path only when its previous owner can be identified."""
+        from core.scrapers.utils import normalize_number_impl
+
+        conn = self._get_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM videos WHERE path = ?", (video.path,)).fetchone()
+            if row is None:
+                return False
+            old = Video.from_row(row, self._get_columns(conn))
+            previous = normalize_number_impl(old.number or "")
+            current = normalize_number_impl(video.number or "")
+            if previous and current and previous != current:
+                return False
+            if old.size_bytes == video.size_bytes and abs((old.mtime or 0) - video.mtime) < 0.00001:
+                # A retry after a lost acknowledgement must not redo metadata edits.
+                return True
+            if not previous or not current:
+                return False
+
+            # Do not run a general upsert here. In particular, preserve personal
+            # tags, rating, cover crop, cast edits and a translated or edited title.
+            data = video.to_dict()
+            fields = ["size_bytes", "mtime"]
+            if (supplied_title or not old.title) and not (old.original_title or old.nfo_mtime):
+                fields.extend(("title", "original_title"))
+            if not getattr(old, "_cast_edited", False) and video.actresses:
+                fields.extend(("actresses", "cast_source"))
+            for key in ("maker", "director", "series", "label", "duration",
+                        "release_date", "cover_path", "sample_images", "tags"):
+                if getattr(video, key) and not getattr(old, key):
+                    fields.append(key)
+            assignments = ", ".join(f"{key} = ?" for key in fields)
+            updated = conn.execute(
+                f"UPDATE videos SET {assignments}, updated_at=CURRENT_TIMESTAMP WHERE id = ?",
+                [data[key] for key in fields] + [old.id],
+            )
+            if updated.rowcount != 1:
+                return False
+            conn.commit()
+        finally:
+            conn.close()
+        try:
+            from core.similar.ranker_cache import SimilarRankerCache
+            SimilarRankerCache.invalidate()
+        except Exception:
+            logger.exception("SimilarRankerCache invalidate failed (non-fatal)")
+        return True
+
     def insert_if_ignore(self, video: Video) -> bool:
         """新增影片，path 已存在時不覆蓋任何既有欄位（TASK-89b-T1）。
 
@@ -2065,32 +2115,44 @@ class VideoRepository:
         Returns:
             bool: path 是否命中（rowcount > 0）。path 不存在時回 False，不拋例外。
         """
+        return self.update_title_group([(path, title, original_title, nfo_mtime, expected)])
+
+    def update_title_group(self, updates) -> bool:
+        """Publish all members of one translated work in the same transaction."""
         conn = self._get_connection()
-        cursor = conn.cursor()
         try:
-            sql = ("UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, "
-                   "updated_at = CURRENT_TIMESTAMP WHERE path = ?")
-            args = [title, original_title, nfo_mtime, path]
-            if expected is not None:
-                sql += " AND id = ? AND number IS ? AND title IS ? AND original_title IS ?"
-                args.extend([expected.id, expected.number, expected.title, expected.original_title])
-            cursor.execute(sql, args)
+            for path, title, original, mtime, expected in updates:
+                sql = ("UPDATE videos SET title = ?, original_title = ?, nfo_mtime = ?, "
+                       "updated_at = CURRENT_TIMESTAMP WHERE path = ?")
+                args = [title, original, mtime, path]
+                if expected is not None:
+                    sql += " AND id = ? AND number IS ? AND title IS ? AND original_title IS ?"
+                    args.extend([expected.id, expected.number, expected.title, expected.original_title])
+                if conn.execute(sql, args).rowcount != 1:
+                    conn.rollback()
+                    return False
             conn.commit()
-            return cursor.rowcount > 0
+            return True
         finally:
             conn.close()
 
     def update_nfo_mtime(self, path: str, nfo_mtime: float) -> bool:
         """Refresh only the cached sidecar mtime after a non-title NFO write."""
+        return self.update_nfo_mtimes([(path, nfo_mtime)])
+
+    def update_nfo_mtimes(self, updates) -> bool:
+        """Refresh every owner of a shared sidecar or leave the cache untouched."""
         conn = self._get_connection()
-        cursor = conn.cursor()
         try:
-            cursor.execute(
-                "UPDATE videos SET nfo_mtime = ?, updated_at = CURRENT_TIMESTAMP WHERE path = ?",
-                (nfo_mtime, path),
-            )
+            for path, mtime in updates:
+                if conn.execute(
+                    "UPDATE videos SET nfo_mtime = ?, updated_at = CURRENT_TIMESTAMP WHERE path = ?",
+                    (mtime, path),
+                ).rowcount != 1:
+                    conn.rollback()
+                    return False
             conn.commit()
-            return cursor.rowcount > 0
+            return True
         finally:
             conn.close()
 

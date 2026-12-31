@@ -28,7 +28,9 @@ from core.title_language import (
     title_needs_translation as _title_needs_translation,
     translation_result_issue,
 )
-from core.title_writeback import apply_title_writeback
+from core.title_writeback import (
+    TitleSourceError, TitleWriteBatch, apply_title_writeback, capture_title_sources,
+)
 from core.translate_service import create_translate_service
 from core.user_tags_write import hold_nfo_write
 
@@ -255,6 +257,15 @@ def _row_stale(fresh, row) -> bool:
 
 def _job_translate(ctx: IngestContext) -> Optional[str]:
     locale = (ctx.cfg.get("general") or {}).get("locale") or "zh-CN"
+    repo = VideoRepository()
+    mappings = _path_mappings(ctx.cfg)
+    targets = [member for member in ctx.members if _decide_translate(ctx.cfg, member).run]
+    if not targets:
+        return None
+    try:
+        sources = capture_title_sources(repo, ctx.members, targets, ctx.cfg, mappings)
+    except TitleSourceError as exc:
+        return exc.code
     service = create_translate_service(ctx.cfg.get("translate") or {}, locale)
     translated = asyncio.run(
         service.translate_or_raise(
@@ -274,31 +285,25 @@ def _job_translate(ctx: IngestContext) -> Optional[str]:
     if issue is not None:
         return issue
 
-    orig_by_path = {member.path: member for member in ctx.members}
-    mappings = _path_mappings(ctx.cfg)
+    def write_member(batch, member):
+        return apply_title_writeback(
+            batch, member, translated, None, ctx.cfg, mappings,
+            expected_title=member.title or "",
+            expected_original_title=member.original_title or "",
+        )
+
     with hold_nfo_write():
-        repo = VideoRepository()
         fresh_group = _group_members(repo, ctx.row, ctx.cfg)
         if tuple(member.path for member in fresh_group) != tuple(
             member.path for member in ctx.members
         ):
             return "stale_group"
-        for member in fresh_group:
-            fresh = repo.get_by_path(member.path)
-            orig = orig_by_path.get(member.path)
-            if orig is None or _row_stale(fresh, orig):
-                return "stale_row"
-            result = apply_title_writeback(
-                repo,
-                fresh,
-                translated,
-                None,
-                ctx.cfg,
-                mappings,
-            )
-            if not result.get("success"):
-                return result.get("error") or "write_failed"
-    return None
+        if any(_row_stale(repo.get_by_path(member.path), member) for member in ctx.members):
+            return "stale_row"
+        result = TitleWriteBatch(repo, sources).publish(
+            ctx.members, targets, ctx.cfg, mappings, write_member,
+        )
+        return None if result.get("success") else result.get("error") or "write_failed"
 
 
 def _job_similar(ctx: IngestContext) -> Optional[str]:

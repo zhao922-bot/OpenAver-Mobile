@@ -15,6 +15,7 @@ import re
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from itertools import chain
@@ -30,7 +31,7 @@ from core.config import iter_gallery_sources, load_config
 from core.video_extensions import SAFE_PROXY_EXTENSIONS
 from core.mobile_transfer import (
     DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
-    TransferEstimate, resumed_ranges, settings, split_ranges,
+    SPEED_IDLE_SECONDS, TransferEstimate, resumed_ranges, settings, split_ranges,
 )
 
 _CHUNK = 256 * 1024
@@ -280,6 +281,7 @@ def _index(path: Path, meta: dict):
         path_mappings=config.get('gallery', {}).get('path_mappings', {}),
         nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'),
     )
+    stat = path.stat()
     row = scanner.scan_file(str(path))
     if not row.size:
         raise DownloadError('changed')
@@ -299,6 +301,7 @@ def _index(path: Path, meta: dict):
                 row.cast_source = credit_source('search', meta.get('actor_source'))
     repo = VideoRepository(get_db_path())
     candidate = Video.from_video_info(row)
+    candidate.mtime = stat.st_mtime
     if meta.get('import_tags'):
         from core.cover_attributes import effective_tags
         from core.nfo_utils import find_sidecar_nfos
@@ -306,7 +309,19 @@ def _index(path: Path, meta: dict):
         # should coexist with an explicitly requested set of search tags.
         if not candidate.tags or not find_sidecar_nfos(path):
             candidate.tags = effective_tags(path.name, meta['import_tags'])
-    repo.insert_if_ignore(candidate)
+    if (candidate.size_bytes != stat.st_size or path.is_symlink()
+            or path.stat().st_mtime_ns != stat.st_mtime_ns):
+        raise DownloadError("changed")
+    if not repo.insert_if_ignore(candidate) and not repo.refresh_download(
+        candidate, supplied_title=bool(meta.get("title")),
+    ):
+        raise DownloadError("index_conflict")
+    indexed = repo.get_by_path(candidate.path)
+    final = path.stat()
+    if (not indexed or indexed.size_bytes != final.st_size
+            or final.st_mtime_ns != stat.st_mtime_ns
+            or abs((indexed.mtime or 0) - final.st_mtime) >= 0.00001):
+        raise DownloadError("index_conflict")
     return row.path
 
 
@@ -395,6 +410,7 @@ class DownloadQueue:
         self.lock = threading.RLock()
         self.workers = {}
         self.estimates = {}
+        self.last_progress = {}
         # Progress for the screen only. Never persist a resume cursor before fsync.
         self.live_segments = {}
         self.settings = DEFAULTS.copy()
@@ -459,7 +475,7 @@ class DownloadQueue:
 
     def _public(self):
         fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
-                  'speed', 'ext', 'resumable')
+                  'ext', 'resumable')
         items = []
         for row in reversed(self.items.values()):
             total = row.get('segments_total', 0)
@@ -469,15 +485,23 @@ class DownloadQueue:
             saved = row.get('segments_done', 0)
             live = self.live_segments.get(row['id'], saved) if row['state'] == 'running' else saved
             parts_done = max(0, live - init)
+            now = time.monotonic()
+            last = self.last_progress.get(row["id"])
+            stalled = last is not None and now - last >= SPEED_IDLE_SECONDS
+            active = (row["state"] == "running" and row.get("mux_progress") is None
+                      and not row.get("publishing") and row.get("retry_until", 0) <= now)
+            if stalled or not active:
+                self.estimates.pop(row["id"], None)
             items.append(dict(
                 {key: row[key] for key in fields}, path=row.get('path', ''),
+                speed=row["speed"] if active and not stalled else 0,
                 folder_name=row.get('folder_name',row['name']),
                 connections=row.get('connections', 0),
                 retries=row.get('retries', 0), network_reason=row.get('network_reason', ''),
                 retry_seconds=max(0, math.ceil(row.get('retry_until', 0)-time.monotonic())),
                 thread_limit=row.get('thread_limit', 0),
                 hls=_is_hls(row), hls_format=row.get('hls_format', 'auto'),
-                download_eta=self._remaining(row, init, time.monotonic(), parts_done),
+                download_eta=None if stalled or not active else self._remaining(row, init, now, parts_done),
                 inline_mux=row.get('inline_mux', False),
                 private_stage=bool(row.get('private_stage')),
                 space_required=row.get('space_required', 0), space_free=row.get('space_free', 0),
@@ -521,7 +545,7 @@ class DownloadQueue:
         with self.lock:
             if op == 'list':
                 return self._reply()
-            if self.closed:
+            if self.closed or _restoring_database:
                 raise DownloadError('busy')
             key = args.get('id')
             if op in ('create', 'replace', 'output'):
@@ -675,6 +699,7 @@ class DownloadQueue:
         with self.lock:
             self.workers.pop(item['id'], None)
             self.estimates.pop(item['id'], None)
+            self.last_progress.pop(item['id'], None)
             item.update(speed=0, connections=0, mux_progress=None, inline_mux=False,
                         retry_until=0, thread_limit=0)
             if item.get('hls_id') and item['state'] in ('running', 'pausing'):
@@ -687,7 +712,7 @@ class DownloadQueue:
             elif item['state'] == 'pausing' or (self.closed and item['state'] == 'running'):
                 item.update(state='paused', error='')
             elif item['state'] == 'indexing':
-                item.update(state='unindexed', error='index')
+                item.update(state='unindexed', error=code if code == 'index_conflict' else 'index')
             elif item['state'] == 'running':
                 item.update(state='failed', error=code or 'io', cipher=cipher)
             try:
@@ -881,8 +906,10 @@ class DownloadQueue:
         started = time.monotonic()
         path = self.index(final, item['meta'])
         mobile_http_diagnostics.pipeline('indexed', item, started)
+        indexed_mtime = final.stat().st_mtime
         with self.lock:
-            item.update(state='done', meta={}, error='', path=str(path or ''), publishing=False, ranges=[])
+            item.update(state='done', meta={}, error='', path=str(path or ''), publishing=False,
+                        indexed_mtime=indexed_mtime, ranges=[])
 
     def _chunk_size(self, threads):
         rate = self.bandwidth.rate
@@ -1291,6 +1318,78 @@ class DownloadQueue:
 
 _instance = None
 _init = threading.Lock()
+_restoring_database = False
+
+
+def _downloads_active():
+    """Called under _init. Contended publication locks count as busy, not idle."""
+    queue = _instance
+    if queue is None:
+        return False
+    if not queue.lock.acquire(blocking=False):
+        return True
+    try:
+        return bool(queue.workers) or any(row["state"] in _ACTIVE for row in queue.items.values())
+    finally:
+        queue.lock.release()
+
+
+def downloads_active():
+    with _init:
+        return _restoring_database or _downloads_active()
+
+
+@contextmanager
+def reserve_database_restore():
+    """Close admission before checking the queue, including direct bridge calls."""
+    global _restoring_database
+    with _init:
+        admitted = not _restoring_database
+        if admitted:
+            _restoring_database = True
+            if _downloads_active():
+                _restoring_database = admitted = False
+    try:
+        yield admitted
+    finally:
+        if admitted:
+            with _init:
+                _restoring_database = False
+
+
+def reconcile_restored_downloads(db_path):
+    """Do not claim a completed download is indexed in an older, restored DB."""
+    with _init:
+        queue = _instance
+        if queue is None:
+            # The bridge may never have been opened in this process. Check its
+            # private journal while first-time activation is still excluded.
+            private = os.environ.get("OPENAVER_DOWNLOAD_DIR")
+            if (os.environ.get("OPENAVER_MOBILE") == "1" and private
+                    and (Path(private) / "video-downloads.json").is_file()):
+                _reconcile_completed(DownloadQueue(Path(private)), db_path)
+            return
+    _reconcile_completed(queue, db_path)
+
+
+def _reconcile_completed(queue, db_path):
+    from core.database import VideoRepository
+
+    with queue.lock:
+        completed = [row for row in queue.items.values() if row["state"] == "done" and row.get("path")]
+        if not completed:
+            return
+        rows = VideoRepository(db_path).get_by_paths([row["path"] for row in completed])
+        changed = False
+        for row in completed:
+            video = rows.get(row["path"])
+            mtime = row.get("indexed_mtime")
+            if (video is None or video.size_bytes != row["total"]
+                    or (mtime is not None and abs((video.mtime or 0) - mtime) >= 0.00001)):
+                row.update(state="unindexed", error="index", path="")
+                changed = True
+        if changed:
+            queue._save()
 
 
 def with_renamed_downloads(plan, execute):

@@ -2867,6 +2867,7 @@
       "done": "標題補齊完成：成功 {success}，失敗 {failed}",
       "unexpected_error": "標題補齊失敗，請查閱日誌",
       "error_not_found": "找不到影片",
+      "error_nfo_rollback_failed": "未能復原所有變更，請先檢查這部影片的 NFO 檔案。",
       "error_source_changed": "翻譯期間原文已變更，已保留新內容。",
       "error_title_empty": "標題不可為空",
       "error_no_nfo": "找不到 NFO",

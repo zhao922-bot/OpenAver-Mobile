@@ -2867,6 +2867,7 @@
       "done": "タイトル補完完了：成功 {success}、失敗 {failed}",
       "unexpected_error": "タイトル補完に失敗しました。ログを確認してください",
       "error_not_found": "動画が見つかりません",
+      "error_nfo_rollback_failed": "すべての変更を元に戻せませんでした。作品の NFO ファイルを確認してください。",
       "error_source_changed": "翻訳中に原文が変更されたため、新しい内容を保持しました。",
       "error_title_empty": "タイトルを空にはできません",
       "error_no_nfo": "NFO が見つかりません",

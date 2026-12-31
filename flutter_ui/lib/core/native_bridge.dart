@@ -221,6 +221,18 @@ class NativeBridge {
     return BootstrapInfo.fromMap(raw ?? const {});
   }
 
+  Future<bool?> playbackHasAudio(String path) async {
+    try {
+      return await _channel.invokeMethod<bool>(
+        'playbackHasAudio',
+        {'path': path},
+      ).timeout(const Duration(milliseconds: 350));
+    } catch (_) {
+      // A slow card must not delay the first frame indefinitely.
+      return null;
+    }
+  }
+
   Future<Duration> readPlaybackPosition(String path) async {
     try {
       final milliseconds = await _channel.invokeMethod<int>(

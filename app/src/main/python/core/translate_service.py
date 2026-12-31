@@ -17,6 +17,8 @@
     results = await service.translate_batch(["標題1", "標題2", ...])
 """
 
+import asyncio
+import json
 from abc import ABC, abstractmethod
 from core.logger import get_logger
 
@@ -242,10 +244,89 @@ def build_ollama_plot_prompts(
     return system_msg, prompt
 
 
+_FENCE = re.compile(r"\x60{3}(?:text|plaintext|json)?[ \t]*\n([^\x60]+)\n\x60{3}", re.I)
+_CONTAINER_LABEL = re.compile(
+    r"^(?:\*\*(?:译文|譯文|翻译|翻譯|翻訳|번역|translation)\s*[:：]?\*\*[:：]?"
+    r"|(?:以下是|以下為|以下为)(?:翻译结果|翻譯結果|译文|譯文)\s*[:：]"
+    r"|here is the translation:)\s*", re.I,
+)
+
+
+def _translation_body(text: str) -> str:
+    """Accept one complete, unambiguous envelope. Never select from multiple answers."""
+    value = text.strip().replace("\r\n", "\n")
+    if (match := _FENCE.fullmatch(value)):
+        value = match.group(1).strip()
+    if value.startswith("{"):
+        try:
+            fields = json.loads(value, object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            fields = []
+        if (len(fields) != 1 or fields[0][0] not in {"translation", "translated_text", "result"}
+                or not isinstance(fields[0][1], str)):
+            raise build_error("Translation", "invalid_response", None, "explanatory_response",
+                              "ambiguous translation envelope")
+        value = fields[0][1].strip()
+    value = _CONTAINER_LABEL.sub("", value, count=1).strip()
+    if "\x60\x60\x60" in value or value.startswith(("{", '["', "[{")):
+        raise build_error("Translation", "invalid_response", None, "explanatory_response",
+                          "unexpected translation envelope")
+    return normalize_translation_text(value)
+
+
+# The repair message contains no raw model output, API keys, names or local paths.
+_REPAIR = {
+    "zh-CN": ("保留原文中的番号、集数、年份和其他数字，逐项核对。",
+              "请将原文完整译成简体中文，保留专名，不要重复原文。",
+              "按原文顺序逐句完整翻译，保留每一段，不要概括。"),
+    "zh-TW": ("保留原文的番號、集數、年份和其他數字，逐項核對。",
+              "請將原文完整譯為繁體中文，保留專名，請勿重複原文。",
+              "依原文順序逐句完整翻譯，保留每一段，請勿概括。"),
+    "en": ("Check every catalogue ID, episode, year and other number against the source.",
+           "Translate the entire source into English, preserving proper names without repeating the source.",
+           "Translate every sentence in order. Keep each paragraph and omit nothing."),
+    "ja": ("品番、話数、年、その他の数字を原文と照合してください。",
+           "固有名詞を保ち、原文を繰り返さずに全文を日本語に訳してください。",
+           "各段落を残し、すべての文を順番に訳してください。"),
+    "ko": ("품번, 회차, 연도 등 숫자가 원문과 일치하는지 확인하세요.",
+           "고유명사를 보존하고 원문을 반복하지 말고 전체를 한국어로 번역하세요.",
+           "각 문단을 유지하고 모든 문장을 순서대로 빠짐없이 번역하세요."),
+}
+
+
+def _repair_message(locale, issue):
+    hints = _REPAIR.get(locale, _REPAIR["zh-CN"])
+    index = {"number_mismatch": 0, "source_echo": 1, "wrong_target_language": 1,
+             "incomplete": 2}.get(issue)
+    instruction = LANGUAGE_PROMPTS.get(locale, LANGUAGE_PROMPTS["zh-CN"])["retry_instruction"]
+    return f"{hints[index]}\n{instruction}" if index is not None else instruction
+
+
+def _plot_parts(text: str, limit: int = 1800, maximum: int = 6):
+    """Preserve every separator. Never cut through words, IDs or a sentence."""
+    parts = []
+    rest = text.strip().replace("\r\n", "\n").replace("\r", "\n")
+    limit = max(limit, (len(rest) + maximum - 1) // maximum)
+    while len(rest) > limit and len(parts) < maximum - 1:
+        boundary = None
+        for pattern in (r"\n[ \t]*\n\s*", r"\n\s*", r"(?<=[。！？!?])\s*|(?<=\.)\s+"):
+            candidates = [m for m in re.finditer(pattern, rest)
+                          if limit // 3 <= m.start() <= limit and len(rest) - m.end() >= 60]
+            if candidates:
+                boundary = candidates[-1]
+                break
+        if not boundary:
+            break
+        parts.append((rest[:boundary.start()], boundary.group()))
+        rest = rest[boundary.end():]
+    parts.append((rest, ""))
+    return parts
+
+
 def validated_translation(source: str, result: str, locale: str, context: Optional[Dict] = None,
                           *, plot: bool = False) -> str:
     """Check provider output, including custom services, before returning or writing it."""
-    cleaned = normalize_translation_text(result if isinstance(result, str) else "")
+    cleaned = _translation_body(result if isinstance(result, str) else "")
     check = plot_translation_result_issue if plot else translation_result_issue
     context = context or {}
     issue = check(source, cleaned, locale, proper_terms=context.get("actors") or (),
@@ -282,79 +363,84 @@ class TranslateService(ABC):
         pass
 
     async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
-        """翻譯單個標題；失敗拋 TranslateError（供 API 層分辨原因）。
+        return await self._translate_checked(title, context, plot=False)
 
-        預設實作包 translate_single：回空字串視為 empty_response。
-        """
-        result = await self.translate_single(title, context)
-        if not result:
-            raise TranslateError("empty_response", None, "", "translation is empty")
-        return self._validate_result(title, result, context)
-
-    async def translate_plot_or_raise(
-        self,
-        plot: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Translate a full synopsis with a larger output budget."""
-        system_msg, prompt = build_ollama_plot_prompts(
-            plot,
-            self.target_language,
-        )
+    async def translate_plot_or_raise(self, plot: str, context: Optional[Dict] = None) -> str:
+        """Deliver one complete translation or no result, within the UI request timeout."""
         try:
-            async with httpx.AsyncClient(
-                timeout=PLOT_TRANSLATE_TIMEOUT
-            ) as client:
-                resp = await client.post(
-                    f"{self.ollama_url}/api/chat",
-                    **({"headers": {"Authorization": f"Bearer {self.api_key}"}} if self.api_key else {}),
-                    json={
-                        "model": self.model,
-                        "messages": [
-                            {"role": "system", "content": system_msg},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "stream": False,
-                        "options": {
-                            "num_predict": PLOT_MAX_TOKENS,
-                            "temperature": 0.2,
-                        },
-                    },
-                )
-            if resp.status_code != 200:
-                raise Exception(f"Ollama API error: {resp.status_code}")
-            result = self._clean_output(_ollama_translation_content(resp.json()))
-        except TranslateError:
-            raise
-        except (httpx.LocalProtocolError, UnicodeEncodeError):
-            raise build_error(
-                "Ollama", "auth_failed", None, "invalid_api_key_format", "API Key has an invalid format"
-            ) from None
-        except httpx.TimeoutException as e:
-            raise build_error(
-                "Ollama",
-                "connection_timeout",
-                None,
-                type(e).__name__,
-                "request timed out",
-            ) from None
-        except httpx.ConnectError as e:
-            raise build_error(
-                "Ollama",
-                "connection_failed",
-                None,
-                type(e).__name__,
-                "cannot connect",
-            ) from None
-        except Exception as e:
-            raise build_error(
-                "Ollama",
-                "api_error",
-                None,
-                type(e).__name__,
-                str(e),
-            ) from None
-        return self._validate_plot_result(plot, result, context)
+            return await asyncio.wait_for(self._translate_checked(plot, context, plot=True), 270)
+        except asyncio.TimeoutError:
+            raise build_error("Translation", "connection_timeout", None, "timeout",
+                              "translation timed out") from None
+
+    async def _request_text(self, text, *, plot, feedback):
+        if plot:
+            raise NotImplementedError()
+        return await self.translate_single(text)
+
+    async def _translate_checked(self, source, context, *, plot):
+        cancel = (context or {}).get("cancel_event")
+        check = self._validate_plot_result if plot else self._validate_result
+        repair_available = True
+
+        def ensure_active():
+            if cancel is not None and cancel.is_set():
+                raise TranslateError("cancelled", None, "cancelled", "translation cancelled")
+
+        async def one(text, *, may_split=False):
+            nonlocal repair_available
+            feedback = ""
+            while True:
+                ensure_active()
+                result = ""
+                try:
+                    result = await self._request_text(text, plot=plot, feedback=feedback)
+                    ensure_active()
+                    return check(text, result, context)
+                except TranslateError as exc:
+                    # Provider blocks, transport failures and explicit refusals are terminal.
+                    raw = result if isinstance(result, str) else ""
+                    if not repair_available or is_explicit_translation_block(raw):
+                        raise
+                    if exc.kind == "refused" and (
+                        not raw or is_explicit_translation_block(_translation_body(raw))
+                    ):
+                        raise
+                    length_stop = exc.kind == "truncated" and exc.error_type in {
+                        "length", "MAX_TOKENS", "max_tokens", "model_context_window_exceeded",
+                    }
+                    omitted = exc.kind == "invalid_response" and exc.error_type == "incomplete"
+                    if may_split and len(text) >= 180 and (length_stop or omitted):
+                        halves = _plot_parts(text, limit=len(text) * 2 // 3, maximum=2)
+                        if len(halves) == 2:
+                            repair_available = False
+                            return await assemble(halves)
+                    if exc.kind != "invalid_response" and not (
+                        self.retry_plain_decline and exc.kind == "refused"
+                    ):
+                        raise
+                    repair_available = False
+                    feedback = _repair_message(self.target_language, exc.error_type)
+
+        async def assemble(parts):
+            translated = []
+            for part, separator in parts:
+                translated.append(await one(part))
+                translated.append(separator)
+            ensure_active()
+            return check(source, "".join(translated), context)
+
+        parts = _plot_parts(source) if plot else [(source, "")]
+        if len(parts) == 1:
+            return await one(source, may_split=plot)
+        return await assemble(parts)
+
+    retry_plain_decline = False
+
+    def _cloud_prompt(self, text, plot, feedback):
+        build = build_cloud_plot_translate_prompt if plot else build_cloud_translate_prompt
+        prompt = build(text, self.target_language)
+        return prompt if not feedback else f"{prompt}\n{feedback}"
 
     @abstractmethod
     async def translate_batch(self, titles: List[str], context: Optional[Dict] = None) -> List[str]:
@@ -391,15 +477,13 @@ class OllamaTranslateService(TranslateService):
         self.model = config.get("model") or "qwen3:8b"
         self.target_language = target_language
 
-    async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
-        """Translate one title; failures raise TranslateError."""
-        system_msg, prompt = build_ollama_prompts(
-            title,
-            self.target_language,
-        )
-
+    async def _request_text(self, text, *, plot, feedback):
+        build = build_ollama_plot_prompts if plot else build_ollama_prompts
+        system_msg, prompt = build(text, self.target_language)
+        if feedback:
+            system_msg += "\n" + feedback
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            async with httpx.AsyncClient(timeout=PLOT_TRANSLATE_TIMEOUT if plot else 30.0) as client:
                 resp = await client.post(
                     f"{self.ollama_url}/api/chat",
                     **({"headers": {"Authorization": f"Bearer {self.api_key}"}} if self.api_key else {}),
@@ -407,20 +491,19 @@ class OllamaTranslateService(TranslateService):
                         "model": self.model,
                         "messages": [
                             {"role": "system", "content": system_msg},
-                            {"role": "user", "content": prompt}
+                            {"role": "user", "content": prompt},
                         ],
                         "stream": False,
                         "options": {
-                            "num_predict": 500,
-                            "temperature": 0.3
-                        }
-                    }
+                            "num_predict": PLOT_MAX_TOKENS if plot else 500,
+                            "temperature": 0.2 if plot else 0.3,
+                        },
+                    },
                 )
-
             if resp.status_code != 200:
-                raise Exception(f"Ollama API error: {resp.status_code}")
-
-            result = self._clean_output(_ollama_translation_content(resp.json()))
+                raise build_error("Ollama", "rate_limited" if resp.status_code == 429 else "api_error",
+                                  resp.status_code, "http", "translation request failed")
+            return _ollama_translation_content(resp.json())
         except TranslateError:
             raise
         except (httpx.LocalProtocolError, UnicodeEncodeError):
@@ -428,19 +511,11 @@ class OllamaTranslateService(TranslateService):
                 "Ollama", "auth_failed", None, "invalid_api_key_format", "API Key has an invalid format"
             ) from None
         except httpx.TimeoutException as e:
-            raise build_error(
-                "Ollama", "connection_timeout", None, type(e).__name__, "request timed out"
-            ) from None
+            raise build_error("Ollama", "connection_timeout", None, type(e).__name__, "request timed out") from None
         except httpx.ConnectError as e:
-            raise build_error(
-                "Ollama", "connection_failed", None, type(e).__name__, "cannot connect"
-            ) from None
+            raise build_error("Ollama", "connection_failed", None, type(e).__name__, "cannot connect") from None
         except Exception as e:
-            raise build_error(
-                "Ollama", "api_error", None, type(e).__name__, str(e)
-            ) from None
-
-        return self._validate_result(title, result, context)
+            raise build_error("Ollama", "api_error", None, type(e).__name__, "translation request failed") from None
 
     async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
         """
@@ -519,55 +594,18 @@ class GeminiTranslateService(TranslateService):
         if not self.api_key and requires_api_key("gemini", self.base_url):
             raise ValueError("Gemini API Key is required")
 
-    async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
-        """Translate one title; failures raise TranslateError."""
-        prompt = build_cloud_translate_prompt(title, self.target_language)
-
+    async def _request_text(self, text, *, plot, feedback):
+        prompt = self._cloud_prompt(text, plot, feedback)
         try:
-            result = await gemini_client.request_translation(
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=CLOUD_TRANSLATE_TIMEOUT,
-                base_url=self.base_url,
+            return await gemini_client.request_translation(
+                self.api_key, self.model, prompt, base_url=self.base_url,
+                timeout=PLOT_TRANSLATE_TIMEOUT if plot else CLOUD_TRANSLATE_TIMEOUT,
             )
-            return self._validate_result(title, result, context)
         except TranslateError:
             raise
-        except Exception as e:
-            # 只記型別名：例外字串可能含金鑰
+        except Exception as exc:
             raise build_error(
-                "Gemini", "api_error", None, type(e).__name__, "translation request failed"
-            ) from None
-
-    async def translate_plot_or_raise(
-        self,
-        plot: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Translate a full synopsis; failures raise TranslateError."""
-        prompt = build_cloud_plot_translate_prompt(
-            plot,
-            self.target_language,
-        )
-        try:
-            result = await gemini_client.request_translation(
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=PLOT_TRANSLATE_TIMEOUT,
-                base_url=self.base_url,
-            )
-            return self._validate_plot_result(plot, result, context)
-        except TranslateError:
-            raise
-        except Exception as e:
-            raise build_error(
-                "Gemini",
-                "api_error",
-                None,
-                type(e).__name__,
-                "plot translation request failed",
+                "Gemini", "api_error", None, type(exc).__name__, "translation request failed"
             ) from None
 
     async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
@@ -620,99 +658,20 @@ class OpenAICompatibleTranslateService(TranslateService):
         self.model = config.get("model") or "gpt-4o-mini"
         self.target_language = target_language
 
-    async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
-        """Translate one title; failures raise TranslateError."""
-        prompt = build_cloud_translate_prompt(title, self.target_language)
-        lang_data = LANGUAGE_PROMPTS.get(
-            self.target_language,
-            LANGUAGE_PROMPTS["zh-CN"],
-        )
+    retry_plain_decline = True
 
+    async def _request_text(self, text, *, plot, feedback):
+        prompt = self._cloud_prompt(text, plot, feedback)
         try:
-            result = await openai_client.request_translation(
-                self.base_url,
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=CLOUD_TRANSLATE_TIMEOUT,
+            return await openai_client.request_translation(
+                self.base_url, self.api_key, self.model, prompt,
+                timeout=PLOT_TRANSLATE_TIMEOUT if plot else CLOUD_TRANSLATE_TIMEOUT,
             )
-            try:
-                return self._validate_result(title, result, context)
-            except TranslateError as first_error:
-                if (first_error.kind not in ("refused", "invalid_response")
-                        or is_explicit_translation_block(result)):
-                    raise
-                retry_prompt = (
-                    f"{prompt}\n"
-                    f"{lang_data['retry_instruction']}\n"
-                    f"{refusal_rule(self.target_language)}"
-                )
-                retried = await openai_client.request_translation(
-                    self.base_url,
-                    self.api_key,
-                    self.model,
-                    retry_prompt,
-                    timeout=CLOUD_TRANSLATE_TIMEOUT,
-                )
-                return self._validate_result(title, retried, context)
         except TranslateError:
             raise
-        except Exception as e:
-            # 只記型別名：例外字串可能含金鑰
+        except Exception as exc:
             raise build_error(
-                "OpenAI", "api_error", None, type(e).__name__, "translation request failed"
-            ) from None
-
-    async def translate_plot_or_raise(
-        self,
-        plot: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Translate a full synopsis and retry one rejected/invalid response."""
-        prompt = build_cloud_plot_translate_prompt(
-            plot,
-            self.target_language,
-        )
-        lang_data = LANGUAGE_PROMPTS.get(
-            self.target_language,
-            LANGUAGE_PROMPTS["zh-CN"],
-        )
-        try:
-            result = await openai_client.request_translation(
-                self.base_url,
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=PLOT_TRANSLATE_TIMEOUT,
-            )
-            try:
-                return self._validate_plot_result(plot, result, context)
-            except TranslateError as first_error:
-                if (first_error.kind not in ("refused", "invalid_response")
-                        or is_explicit_translation_block(result)):
-                    raise
-                retry_prompt = (
-                    f"{prompt}\n"
-                    f"{lang_data['retry_instruction']}\n"
-                    f"{refusal_rule(self.target_language)}"
-                )
-                retried = await openai_client.request_translation(
-                    self.base_url,
-                    self.api_key,
-                    self.model,
-                    retry_prompt,
-                    timeout=PLOT_TRANSLATE_TIMEOUT,
-                )
-                return self._validate_plot_result(plot, retried, context)
-        except TranslateError:
-            raise
-        except Exception as e:
-            raise build_error(
-                "OpenAI",
-                "api_error",
-                None,
-                type(e).__name__,
-                "plot translation request failed",
+                "OpenAI", "api_error", None, type(exc).__name__, "translation request failed"
             ) from None
 
     async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:
@@ -774,56 +733,19 @@ class ClaudeTranslateService(TranslateService):
         if not self.api_key and requires_api_key("claude", self.base_url):
             raise ValueError("Claude API Key is required")
 
-    async def translate_or_raise(self, title: str, context: Optional[Dict] = None) -> str:
-        """Translate one title; failures raise TranslateError."""
-        prompt = build_cloud_translate_prompt(title, self.target_language)
-
+    async def _request_text(self, text, *, plot, feedback):
+        prompt = self._cloud_prompt(text, plot, feedback)
         try:
-            result = await request_translation(
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=30,
-                base_url=self.base_url,
+            return await request_translation(
+                self.api_key, self.model, prompt, base_url=self.base_url,
+                timeout=PLOT_TRANSLATE_TIMEOUT if plot else 30,
+                **({"max_tokens": PLOT_MAX_TOKENS} if plot else {}),
             )
-            return self._validate_result(title, result, context)
         except TranslateError:
             raise
-        except Exception as e:
-            # 只記型別名：例外字串可能含金鑰
+        except Exception as exc:
             raise build_error(
-                "Claude", "api_error", None, type(e).__name__, "translation request failed"
-            ) from None
-
-    async def translate_plot_or_raise(
-        self,
-        plot: str,
-        context: Optional[Dict] = None,
-    ) -> str:
-        """Translate a full synopsis with a synopsis-specific token budget."""
-        prompt = build_cloud_plot_translate_prompt(
-            plot,
-            self.target_language,
-        )
-        try:
-            result = await request_translation(
-                self.api_key,
-                self.model,
-                prompt,
-                timeout=PLOT_TRANSLATE_TIMEOUT,
-                base_url=self.base_url,
-                max_tokens=PLOT_MAX_TOKENS,
-            )
-            return self._validate_plot_result(plot, result, context)
-        except TranslateError:
-            raise
-        except Exception as e:
-            raise build_error(
-                "Claude",
-                "api_error",
-                None,
-                type(e).__name__,
-                "plot translation request failed",
+                "Claude", "api_error", None, type(exc).__name__, "translation request failed"
             ) from None
 
     async def translate_single(self, title: str, context: Optional[Dict] = None) -> str:

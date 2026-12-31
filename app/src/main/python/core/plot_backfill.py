@@ -15,7 +15,9 @@ from core.atomic_write import atomic_write
 from core.nfo_locator import locate_nfo_for_video
 from core.plot_writeback import read_nfo_plots
 from core.scrapers.utils import extract_number
-from core.title_language import is_untranslated_japanese_plot
+from core.title_language import (
+    is_untranslated_japanese_plot, looks_like_saved_refusal, looks_like_short_saved_plot,
+)
 
 
 class PlotBackfillError(Exception):
@@ -193,6 +195,9 @@ class LibraryPlotScan:
     empty_plots: int = 0
     unavailable_nfos: int = 0
     protected_plots: int = 0
+    review_numbers: list[str] = field(default_factory=list)
+    short_plot_numbers: set[str] = field(default_factory=set)
+    has_multipart: bool = False
     other_plots: int = 0
 
     @property
@@ -217,6 +222,8 @@ def find_library_plot_translations(
     ):
         # A work can have a shared NFO or several part-specific ones. Only
         # share a model response within a work when the source text is the same.
+        if len(group.members) > 1:
+            scan.has_multipart = True
         by_source = {}
         actors = tuple(dict.fromkeys(name for row in group.members for name in (row.actresses or ())))
         for path, owners in targets.items():
@@ -228,8 +235,19 @@ def find_library_plot_translations(
             if not source:
                 scan.empty_plots += 1
                 continue
+            if plot and looks_like_saved_refusal(plot):
+                # A user can check the source on the detail page. Do not auto-replace it.
+                scan.review_numbers.append(next((
+                    candidate_number(m) for m in group.members if m.path in owners
+                ), ""))
+                scan.protected_plots += 1
+                continue
             if plot and original and "".join(plot.split()) != "".join(original.split()):
                 # This may be a translation or a manual edit, including in Japanese.
+                if looks_like_short_saved_plot(original, plot, locale, actors):
+                    number = next((candidate_number(m) for m in group.members if m.path in owners), "")
+                    if number:
+                        scan.short_plot_numbers.add(number)
                 scan.protected_plots += 1
                 continue
             if not is_untranslated_japanese_plot(source, locale, actors):

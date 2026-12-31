@@ -182,3 +182,203 @@ def test_multipart_must_not_adopt_an_ambiguous_or_foreign_sidecar(library, tmp_p
     assert not calls
     drain(scanner._title_backfill_generator(Event()))
     assert nfo.read_bytes() == before
+
+
+def _set_element(file, field, text):
+    doc = ET.parse(file)
+    elem = doc.find(field)
+    if elem is None:
+        elem = ET.SubElement(doc.getroot(), field)
+    elem.text = text
+    doc.write(file, encoding="utf-8")
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_title_batch_never_replaces_a_protected_member(library, tmp_path, shared):
+    add, repo, calls, _ = library
+    first = add("SYN-123-CD1", title="手动确认的小镇故事", original=TITLE)
+    second = add("SYN-123-CD2")
+    protected = sidecar(tmp_path, "SYN-123" if shared else "SYN-123-CD1")
+    _set_element(protected, "title", "手动确认的小镇故事")
+    _set_element(protected, "originaltitle", TITLE)
+    before = protected.read_bytes()
+    if not shared:
+        sidecar(tmp_path, "SYN-123-CD2")
+    events = drain(scanner._title_backfill_generator(Event()))
+    assert protected.read_bytes() == before
+    assert repo.get_by_path(first).title == "手动确认的小镇故事"
+    if shared:
+        assert not calls and events[-1]["summary"]["failed"] == 1
+        assert repo.get_by_path(second).title == TITLE
+    else:
+        result = next(e for e in events if e["type"] == "result-item")
+        assert result["updated_member_count"] == 1 and result["member_paths"] == [second]
+        assert repo.get_by_path(second).title == GOOD
+
+
+@pytest.mark.parametrize("field", ["title", "originaltitle", "num", "new_file", "tag"])
+def test_title_batch_checks_disk_again_and_preserves_unrelated_changes(
+    library, tmp_path, monkeypatch, field,
+):
+    add, repo, _, _ = library
+    path = add("SYN-123")
+    target = tmp_path / "SYN-123.nfo"
+    if field != "new_file":
+        sidecar(tmp_path, "SYN-123")
+
+    class Late:
+        async def translate_or_raise(self, title, context):
+            if field == "new_file":
+                sidecar(tmp_path, "SYN-123")
+            _set_element(target, "title" if field == "new_file" else field,
+                         "SYN-777" if field == "num" else "外部编辑")
+            return GOOD
+
+    monkeypatch.setattr(translate, "get_translate_service", Late)
+    summary = drain(scanner._title_backfill_generator(Event()))[-1]["summary"]
+    assert ("SYN-777" if field == "num" else "外部编辑") in target.read_text(encoding="utf-8")
+    assert summary["success"] == int(field == "tag")
+    assert repo.get_by_path(path).title == (GOOD if field == "tag" else TITLE)
+
+
+@pytest.mark.parametrize("problem", ["parse", "write", "database", "create"])
+def test_group_write_preflights_and_rolls_back(library, tmp_path, monkeypatch, problem):
+    from core import title_writeback
+
+    add, repo, calls, _ = library
+    media = [add(f"SYN-123-CD{i}") for i in (1, 2)]
+    if problem != "create":
+        first = sidecar(tmp_path, "SYN-123-CD1")
+    else:
+        first = tmp_path / "SYN-123-CD1.nfo"
+    second = sidecar(tmp_path, "SYN-123-CD2")
+    if problem == "parse":
+        second.write_bytes(b"malformed")
+    elif problem in ("write", "create"):
+        real_write = title_writeback.rewrite_nfo_titles
+
+        def fail_second(path, **kwargs):
+            if path == second:
+                raise OSError("write refused")
+            return real_write(path, **kwargs)
+
+        monkeypatch.setattr(title_writeback, "rewrite_nfo_titles", fail_second)
+    else:
+        from contextlib import closing
+        with closing(repo._get_connection()) as db:
+            db.execute("CREATE TRIGGER fail_second BEFORE UPDATE OF title ON videos "
+                       "WHEN OLD.path LIKE '%CD2.mp4' BEGIN SELECT RAISE(ABORT, 'db'); END")
+            db.commit()
+    before = {p: p.read_bytes() for p in tmp_path.glob("*.nfo")}
+    summary = drain(scanner._title_backfill_generator(Event()))[-1]["summary"]
+    assert summary["failed"] == 1
+    if problem == "parse":
+        assert not calls
+    assert {p: p.read_bytes() for p in tmp_path.glob("*.nfo")} == before
+    assert all(repo.get_by_path(p).title == TITLE for p in media)
+
+
+@pytest.mark.parametrize("field", ["num", "uniqueid", "id"])
+def test_exact_stem_cannot_override_a_contradictory_catalogue_id(library, tmp_path, field):
+    add, repo, calls, _ = library
+    path = add("SYN-123")
+    nfo = sidecar(tmp_path, "SYN-123")
+    doc = ET.parse(nfo)
+    elem = doc.find("num")
+    elem.tag, elem.text = field, "SYN-777"
+    if field == "uniqueid":
+        elem.set("type", "num")
+    doc.write(nfo, encoding="utf-8")
+    before = nfo.read_bytes()
+    assert scanner.plot_translation_preview()["data"]["untranslated_plots"] == 0
+    summary = drain(scanner._title_backfill_generator(Event()))[-1]["summary"]
+    assert summary["failed"] == 1 and not calls
+    assert before == nfo.read_bytes() and repo.get_by_path(path).title == TITLE
+
+
+
+@pytest.mark.parametrize("failure", ["late_number", "late_edit", "write", "database"])
+def test_plot_targets_commit_together_and_recheck_identity(library, tmp_path, monkeypatch, failure):
+    from contextlib import closing
+
+    add, repo, _, _ = library
+    paths = [add(f"SYN-123-CD{i}") for i in (1, 2)]
+    first, second = [sidecar(tmp_path, f"SYN-123-CD{i}") for i in (1, 2)]
+    before = first.read_bytes()
+    other = second.read_bytes()
+    if failure == "database":
+        with closing(repo._get_connection()) as db:
+            db.execute("CREATE TRIGGER fail_mtime BEFORE UPDATE OF nfo_mtime ON videos "
+                       "WHEN OLD.path LIKE '%CD2.mp4' BEGIN SELECT RAISE(ABORT, 'db'); END")
+            db.commit()
+    if failure == "write":
+        from core import plot_writeback
+        real = plot_writeback.rewrite_nfo_plot
+        def fail(path, **kwargs):
+            if str(path) == str(second):
+                raise OSError("read only")
+            return real(path, **kwargs)
+        monkeypatch.setattr(plot_writeback, "rewrite_nfo_plot", fail)
+
+    class Model:
+        async def translate_plot_or_raise(self, source, context):
+            if failure == "late_number":
+                _set_element(second, "num", "SYN-777")
+            if failure == "late_edit":
+                _set_element(second, "plot", "手工订正")
+            return ZH
+
+    monkeypatch.setattr(translate, "get_translate_service", Model)
+    plan = scanner.plot_translation_preview()["data"]
+    result = drain(scanner._plot_backfill_generator(Event(), library_scope=plan["scope_id"]))
+    assert result[-1]["summary"]["success"] == 0 and first.read_bytes() == before
+    if failure.startswith("late_"):
+        assert "SYN-777" in second.read_text(encoding="utf-8") or "手工订正" in second.read_text(encoding="utf-8")
+    else:
+        assert second.read_bytes() == other
+    assert all(not repo.get_by_path(p).nfo_mtime for p in paths)
+
+
+
+def test_existing_declines_are_flagged_for_review_but_never_overwritten(library, tmp_path):
+    add, repo, calls, _ = library
+    refusal = "谢谢你的信任。关于这份材料，我无法处理这项翻译请求。如果你有其他问题，可以继续告诉我。"
+    add("SYN-123", title=refusal, original=TITLE)
+    file = sidecar(tmp_path, "SYN-123")
+    _set_element(file, "plot", refusal)
+    _set_element(file, "title", refusal)
+    _set_element(file, "originaltitle", TITLE)
+    before = file.read_bytes()
+    for kind in ("title", "plot"):
+        data = getattr(scanner, f"{kind}_translation_preview")()["data"]
+        assert data["review_numbers"] == ["SYN-123"] and data["review_count"] == 1
+        assert refusal not in str(data) and str(tmp_path) not in str(data)
+        assert data[f"untranslated_{kind}s"] == 0
+        drain(getattr(scanner, f"_{kind}_backfill_generator")(Event(), library_scope=data["scope_id"]))
+    assert file.read_bytes() == before and not calls
+
+
+def test_conflicting_explicit_catalogue_fields_protect_scan_and_write(library, tmp_path):
+    from core.gallery_scanner import VideoScanner
+
+    add, repo, calls, _ = library
+    uri = add("SYN-123")
+    nfo = sidecar(tmp_path, "SYN-123")
+    doc = ET.parse(nfo)
+    ET.SubElement(doc.getroot(), "uniqueid", type="num").text = "OTHER-999"
+    doc.write(nfo, encoding="utf-8")
+    before = nfo.read_bytes()
+    assert VideoScanner().parse_nfo(str(nfo)) is None
+    assert scanner.plot_translation_preview()["data"]["untranslated_plots"] == 0
+    summary = drain(scanner._title_backfill_generator(Event()))[-1]["summary"]
+    assert summary["failed"] == 1 and not calls
+    assert nfo.read_bytes() == before and repo.get_by_path(uri).title == TITLE
+
+
+def test_unique_catalogue_id_beats_unrelated_site_id_when_scanning(tmp_path):
+    from core.gallery_scanner import VideoScanner
+
+    path = tmp_path / "clip.nfo"
+    path.write_text("<movie><uniqueid type='num'>SYN-123</uniqueid>"
+                    "<id>provider_lookup_key</id></movie>", encoding="utf-8")
+    assert VideoScanner().parse_nfo(str(path)).num == "SYN-123"

@@ -60,7 +60,8 @@ def _sha256_file(path: Path) -> str:
 
 def _has_active_db_writer() -> bool:
     """Return True if any background job or rename transaction can write to SQLite."""
-    if is_generate_in_progress():
+    from core.mobile_download import downloads_active
+    if downloads_active() or is_generate_in_progress():
         return True
     try:
         from core import auto_organize_state
@@ -415,7 +416,17 @@ def import_database(file: UploadFile = File(...)) -> dict:
         if _has_active_db_writer():
             raise _backup_error(409, "runtime.database.import_task_running")
 
-        backup_name = _restore_snapshot(db_path, new_db)
+        from core.mobile_download import reconcile_restored_downloads, reserve_database_restore
+        with reserve_database_restore() as admitted:
+            if not admitted:
+                raise _backup_error(409, "runtime.database.import_task_running")
+            backup_name = _restore_snapshot(db_path, new_db)
+            try:
+                reconcile_restored_downloads(db_path)
+            except Exception:
+                # The database is already restored. Never report a failed import
+                # because the separate download journal could not be persisted.
+                logger.warning("Could not refresh restored download records", exc_info=True)
         logger.info(
             "database restored from %s (backup=%s)",
             manifest.get("created_at") or "unknown",

@@ -1120,7 +1120,8 @@ class DownloadCard extends ConsumerWidget {
                 ),
               ),
             ],
-            if (job.error.isNotEmpty && state == 'failed') ...[
+            if (job.error.isNotEmpty && (state == 'failed' ||
+                (state == 'unindexed' && job.error == 'index_conflict'))) ...[
               const SizedBox(height: 8),
               Text(
                 job.networkReason.isNotEmpty &&

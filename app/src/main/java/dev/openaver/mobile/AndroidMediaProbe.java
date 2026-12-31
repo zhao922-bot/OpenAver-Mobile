@@ -5,6 +5,8 @@ import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.os.Process;
+import android.net.Uri;
+import android.util.LruCache;
 
 import org.json.JSONObject;
 
@@ -16,6 +18,53 @@ import java.util.Locale;
 /** Called by the private Chaquopy library worker. Never accepts a network URL. */
 public final class AndroidMediaProbe {
     private AndroidMediaProbe() {}
+
+    // Reuse the library probe when available. Never open a URL or run the
+    // extractor on the UI thread. An incomplete track list is not proof of silence.
+    private static final class AudioCache {
+        static final LruCache<String, Boolean> values = new LruCache<>(128);
+    }
+
+    private static String audioKey(File file) {
+        return file.getPath() + "\n" + file.length() + ":" + file.lastModified();
+    }
+
+    static Boolean playbackHasAudio(String uri) {
+        if (uri == null) return null;
+        try {
+            Uri local = Uri.parse(uri);
+            if (!"file".equals(local.getScheme()) || local.getPath() == null
+                    || (local.getAuthority() != null && !local.getAuthority().isEmpty())) return null;
+            File file = new File(local.getPath());
+            if (!file.isAbsolute() || !file.isFile() || file.length() < 8
+                    || !file.equals(file.getCanonicalFile())) return null;
+            String key = audioKey(file);
+            Boolean known = AudioCache.values.get(key);
+            if (known != null) return known;
+            try (FileInputStream input = new FileInputStream(file)) {
+                MediaExtractor extractor = new MediaExtractor();
+                try {
+                    extractor.setDataSource(input.getFD());
+                    int count = extractor.getTrackCount();
+                    if (count <= 0 || count > 128) return null;
+                    boolean video = false, audio = false;
+                    for (int i = 0; i < count; i++) {
+                        String mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME);
+                        if (mime == null) return null;
+                        if (mime.startsWith("audio/")) audio = true;
+                        if (mime.startsWith("video/")) video = true;
+                    }
+                    if (!video || !key.equals(audioKey(file))) return null;
+                    AudioCache.values.put(key, audio);
+                    return audio;
+                } finally {
+                    extractor.release();
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
 
     private static double number(MediaFormat format, String key) {
         if (!format.containsKey(key)) return 0;
@@ -142,6 +191,7 @@ public final class AndroidMediaProbe {
             int audioTracks = 0, channels = 0;
             int subtitleTracks = 0;
             boolean inspectedTracks = false;
+            String trackKey = audioKey(file);
             String audioCodec = "";
             long best = 0;
             try (FileInputStream input = new FileInputStream(file)) {
@@ -171,6 +221,9 @@ public final class AndroidMediaProbe {
                         }
                     }
                     inspectedTracks = track != null && count == extractor.getTrackCount();
+                    if (inspectedTracks && trackKey.equals(audioKey(file))) {
+                        AudioCache.values.put(trackKey, audioTracks > 0);
+                    }
                 } finally {
                     extractor.release();
                 }

@@ -1474,3 +1474,104 @@ def test_multibyte_download_keeps_suffix_and_full_title(env):
     actual = root / name / (name + '.mp4')
     assert item['name'] == name and actual.is_file()
     assert indexed == [(actual, {'title': full})]
+
+
+@pytest.mark.parametrize("hls", [False, True])
+def test_speed_and_eta_expire_on_byte_silence_not_on_queue_polls(tmp_path, monkeypatch, hls):
+    from types import SimpleNamespace
+    from core import mobile_download, mobile_transfer
+
+    now = [100.0]
+    for module in (mobile_download, mobile_transfer):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    queue = DownloadQueue(tmp_path)
+    row = dict(id="one", name="Movie", root="", state="running", speed=0,
+               total=0 if hls else 10000, received=5000, error="", ext=".mp4",
+               hls_ext=".mp4", hls_id="x" if hls else "", resumable=True,
+               segments_total=101 if hls else 0, segments_done=51 if hls else 0)
+    queue.items["one"] = row
+    writer = mobile_transfer.TransferWriter(queue, row, None, None)
+
+    def sample(t, delta=0):
+        now[0] = 100 + t
+        row["received"] += delta
+        if hls:
+            row["segments_done"] += delta // 100
+        writer.observe(delta)
+        item, = queue.command("list", {})["items"]
+        return item["speed"], item["download_eta"]
+
+    sample(0, 100)
+    speed, eta = sample(2, 1000)
+    assert speed > 0 and eta
+    now[0] += 1
+    assert queue.command("list", {})["items"][0]["speed"] == speed
+    now[0] += 4
+    stalled = queue.command("list", {})["items"][0]
+    assert stalled["speed"] == 0 and stalled["download_eta"] is None
+    assert sample(8) == (0, None)
+    assert sample(10, 200)[1] is None
+    speed, eta = sample(12, 1000)
+    assert speed > 0 and eta
+    row['mux_progress'] = 7
+    assert sample(13) == (0, None)
+    queue._save()
+    assert "last_progress" not in queue.journal.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("old_number,manual", [("SYN-450", False), ("syn450", True), ("SYN-999", False), ("", False)])
+def test_reused_media_path_refreshes_facts_without_overwriting_manual_fields(tmp_path, monkeypatch, old_number, manual):
+    from core import database, mobile_download
+    from core.path_utils import to_file_uri
+
+    db = tmp_path / "library.db"
+    database.init_db(db)
+    repo = database.VideoRepository(db)
+    monkeypatch.setattr(database, "get_db_path", lambda: db)
+    monkeypatch.setattr(mobile_download, "load_config", lambda: {"gallery": {"directories": [str(tmp_path)]}})
+    file = tmp_path / "SYN-450.mp4"
+    uri = to_file_uri(str(file))
+    old = database.Video(path=uri, number=old_number, title="Previous", size_bytes=456,
+                         original_title="Original" if manual else "", actresses=["Previous cast"],
+                         user_tags=["Keep"], mtime=100.0)
+    repo.upsert(old)
+    repo.set_user_rating(uri, 2)
+    if manual:
+        from contextlib import closing
+        with closing(repo._get_connection()) as conn:
+            conn.execute("UPDATE videos SET cast_original='[]' WHERE path=?", (uri,))
+            conn.commit()
+    file.write_bytes(MOVIE)
+    meta = {"title": "New copy", "number": "SYN-450", "actor": "New cast"}
+    if old_number in ("SYN-999", ""):
+        with pytest.raises(DownloadError, match="index_conflict"):
+            mobile_download._index(file, meta)
+        assert repo.get_by_path(uri).size_bytes == 456
+    else:
+        assert mobile_download._index(file, meta) == uri
+        fresh = repo.get_by_path(uri)
+        assert fresh.size_bytes == len(MOVIE)
+        assert fresh.mtime == pytest.approx(file.stat().st_mtime, abs=.001)
+        assert fresh.title == ("Previous" if manual else "New copy")
+        assert fresh.actresses == (["Previous cast"] if manual else ["New cast"])
+        assert fresh.original_title == old.original_title
+        # Repeated indexing of the exact same file is idempotent.
+        assert mobile_download._index(file, dict(meta, title="Late search result")) == uri
+        assert repo.get_by_path(uri).title == fresh.title
+    saved = repo.get_by_path(uri)
+    assert saved.user_rating == 2 and saved.user_tags == ["Keep"]
+    assert file.read_bytes() == MOVIE
+
+
+def test_identifier_conflict_marks_saved_file_for_review_without_retransfer(env, origin):
+    root, _, _, queue, create, _ = env
+    def conflict(path, meta):
+        raise DownloadError("index_conflict")
+    queue.index = conflict
+    create()
+    job = wait(queue, "unindexed")
+    assert job["error"] == "index_conflict" and (root / "Fixture/Fixture.mp4").is_file()
+    queue.index = lambda path, meta: "file:///verified.mp4"
+    queue.command("resume", job)
+    assert wait(queue, "done")["path"] == "file:///verified.mp4"
+    assert len(origin[1]) == 1

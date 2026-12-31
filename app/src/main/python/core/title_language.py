@@ -144,19 +144,91 @@ _REFUSAL_RE = re.compile(
 )
 
 
+# A short greeting or a topic qualifier can precede the actual decline.
+# Match a request to the assistant, not ordinary dialogue about a character.
+_SERVICE_INTRO = re.compile(
+    r"^(?:感谢|感謝|谢谢|謝謝|多谢|多謝|非常感[謝谢]|很高[兴興]|你好|您好|"
+    r"thank(?:s| you)\b|i appreciate\b|ありがとうございます|ご依頼|감사|문의)",
+    re.IGNORECASE,
+)
+_TOPIC_PREFIX = re.compile(
+    r"^(?:(?:关于|關於|对于|對於|针对|針對|有关|有關|就).{1,40}?[，,：:]\s*|"
+    r"(?:unfortunately|regrettably|however|i regret to inform you that)[, ]+\s*)",
+    re.IGNORECASE,
+)
+_REQUEST_DECLINE = re.compile(
+    r"^(?:我(?:们|們)?)?(?:暂时|暫時|目前)?(?:无法|無法|不能|不便|不支持|拒绝|拒絕)"
+    r"(?:(?:为|為|给|給)[您你])?(?:处理|處理|完成|提供|接受|响应|回應|满足|滿足|执行|執行|协助|協助)?"
+    r"(?:这|這|此|该|該|您的|你的|以上|上述|所提供的)?(?:个|個|项|項|段|份|类|類|次)?"
+    r"(?:翻[译譯](?:请求|請求|服务|服務)|[请請]求|[译譯]文|翻[译譯](?:这|這|此|该|該|您|你|内容|原文|[。！.!]|$))"
+)
+_SERVICE_END = re.compile(
+    r"(?:其他|其它|别的|別的|另外).{0,12}(?:[问問][题題]|[请請]求|[帮幫]助|[标標][题題]|内容|內容)|"
+    r"(?:[请請]|可以).{0,12}(?:[换換]|提供其他|再[问問])|another (?:question|request)|anything else",
+    re.IGNORECASE,
+)
+
+
+# A denial of a *type* of translation can start without an apology. Require a
+# second, independent service cue so that a narrator's occupation is preserved.
+_DECLINES_CATEGORY = re.compile(
+    r"^(?:我(?:们|們)?(?:不|不予|无法|無法|不能|不会|不會)(?:提供|进行|進行)?翻[译譯]"
+    r"(?:这|這|此|该|該|那)(?:一|种|種|类|類|些|种类|種類)"
+    r"|(?:i|we) (?:do not|don't|cannot|can't|won't) translate (?:this kind|that kind|such|these|those)\b)",
+    re.IGNORECASE,
+)
+_MORE_ASSISTANCE = re.compile(
+    r"(?:无法|無法|不能)(?:为您|為您)?(?:翻[译譯]|[处處]理|提供)(?:这|這|此|该|該|您|你|所提供)"
+    r"|(?:我|我们|我們)(?:可以|能|很[乐樂]意).{0,18}(?:翻[译譯]|[帮幫]助)"
+    r"|(?:i|we) (?:can|could|would be happy to) (?:help|translate|assist)\b",
+    re.IGNORECASE,
+)
+
+
+def _qualified_decline(text: str) -> bool:
+    for line in text.replace("’", "'").splitlines():
+        sample = line.strip(" \t#*")[:650]
+        if not sample:
+            continue
+        greeting = _SERVICE_INTRO.search(sample)
+        alternative = _SERVICE_END.search(sample)
+        if _DECLINES_CATEGORY.search(sample) and (alternative or _MORE_ASSISTANCE.search(sample)):
+            return True
+        separators = r"(?<=[。！？.!?，,])\s*" if greeting else r"(?<=[。！？.!?])\s*"
+        for i, sentence in enumerate(re.split(separators, sample, maxsplit=5)):
+            body = _TOPIC_PREFIX.sub("", sentence).strip()
+            # Even without a greeting, an explicit first-person denial of a
+            # translation request is stronger than a bare "cannot translate".
+            if (body.startswith("我") and re.search(r"翻[译譯][请請]求", body[:40])
+                    and _REQUEST_DECLINE.search(body)):
+                return True
+            if not (greeting or alternative or body != sentence
+                    or sample.startswith(("翻译结果", "翻譯結果", "译文如下", "譯文如下"))):
+                continue
+            if _REQUEST_DECLINE.search(body) or ((i or body != sentence) and _REFUSAL_RE.search(body)):
+                return True
+    return False
+
+
 def is_explicit_translation_block(text: str) -> bool:
     """Do not retry an explicit provider marker or policy refusal."""
-    if TRANSLATION_REFUSAL_MARKER.casefold() in text.casefold():
+    if TRANSLATION_REFUSAL_MARKER.casefold() in text.casefold() or _qualified_decline(text):
         return True
     return any(_POLICY_RE.search(line) and _DECLINE_RE.search(line)
                for line in text.replace("’", "'").splitlines())
 
 
 def _is_refusal_text(text: str) -> bool:
+    text = normalize("NFKC", text)
     if is_explicit_translation_block(text):
         return True
     lines = text.replace("’", "'").splitlines()
     return any(_REFUSAL_RE.search(line.lstrip(" \t#*\"'")[:280]) for line in lines)
+
+
+def looks_like_saved_refusal(text: str) -> bool:
+    """Flag likely model messages for review without editing older library entries."""
+    return bool(text and _is_refusal_text(normalize_translation_text(text)))
 
 
 def _comparison_key(text: str) -> str:
@@ -422,6 +494,17 @@ def is_untranslated_japanese_plot(
     return True
 
 
+def looks_like_short_saved_plot(
+    source: str, saved: str, locale: str | None, proper_terms: Iterable[str] | None = None,
+) -> bool:
+    """Flag only clear size/sentence discrepancies. Never schedule a protected edit."""
+    return bool(
+        saved and len(source) >= 120 and len(saved) < len(source) * 0.6
+        and is_untranslated_japanese_plot(source, locale, proper_terms)
+        and _incomplete(source, saved, plot=True)
+    )
+
+
 def plot_needs_translation(
     text: str,
     locale: str | None,
@@ -437,6 +520,17 @@ def plot_needs_translation(
         locale,
         proper_terms,
     )
+
+
+_QUOTED_KATAKANA_NAME = re.compile(r"(?:『[ァ-ヺー][ァ-ヺー・ \u3000]{1,39}』|《[ァ-ヺー][ァ-ヺー・ \u3000]{1,39}》)")
+
+
+def _plot_language_sample(source: str, translation: str) -> str:
+    """Keep quoted work names in the result, excluding exact copies only from script counts."""
+    names = set(_QUOTED_KATAKANA_NAME.findall(source))
+    if not names:
+        return translation
+    return _QUOTED_KATAKANA_NAME.sub(lambda m: "" if m[0] in names else m[0], translation)
 
 
 def plot_translation_result_issue(
@@ -462,7 +556,8 @@ def plot_translation_result_issue(
         return "explanatory_response"
     if _comparison_key(normalize("NFKC", result)) == _comparison_key(normalize("NFKC", source_text)):
         return "source_echo"
-    language_sample = re.sub(r"\s+", " ", result).strip()
+    prose = _plot_language_sample(source_text, result)
+    language_sample = re.sub(r"\s+", " ", prose).strip()
     if not title_matches_target_language(
         language_sample,
         locale,
@@ -470,7 +565,7 @@ def plot_translation_result_issue(
     ):
         return "wrong_target_language"
     if any(len(part) >= 24 and not title_matches_target_language(part, locale, proper_terms)
-           for part in result.splitlines() if part.strip()):
+           for part in prose.splitlines() if part.strip()):
         return "wrong_target_language"
     if _incomplete(source_text, result, plot=True):
         return "incomplete"

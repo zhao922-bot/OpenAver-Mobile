@@ -63,12 +63,52 @@ class SurfaceStart {
   void cancel() => _next = null;
 }
 
+/// Only local media is passed through the authenticated loopback server.
+/// Some Android decoders reset the clock of a video-only MP4 when the
+/// network demuxer cache fills. Re-evaluate for each part of a playlist.
+@visibleForTesting
+String androidPlaybackCache({required bool? hasAudio, required String path}) {
+  final mp4 = RegExp(r'\.(mp4|m4v|mov)$', caseSensitive: false).hasMatch(path);
+  return hasAudio == false || (hasAudio == null && mp4) ? 'no' : 'auto';
+}
+
+@visibleForTesting
+class PlaybackProgress {
+  Duration _saved = Duration.zero;
+  Duration? _requested;
+
+  void reset(Duration position) {
+    _saved = position;
+    _requested = null;
+  }
+
+  void seek(Duration position) {
+    _requested = position < _saved ? position : null;
+  }
+
+  bool record(Duration position) {
+    if (position <= Duration.zero || position == _saved) return false;
+    if (position < _saved) {
+      final target = _requested;
+      if (target == null || position < target - const Duration(seconds: 1)) {
+        return false;
+      }
+    }
+    reset(position);
+    return true;
+  }
+}
+
 class _LocalPlayer extends Player {
+  final progress = PlaybackProgress();
   final surfaceStart = SurfaceStart();
 
   @override
-  Future<void> seek(Duration duration) =>
-      super.seek(surfaceStart.target(duration, state.duration));
+  Future<void> seek(Duration duration) async {
+    final target = surfaceStart.target(duration, state.duration);
+    await super.seek(target);
+    progress.seek(target);
+  }
 }
 
 class BuiltInPlayerPage extends ConsumerStatefulWidget {
@@ -113,7 +153,6 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   int _loadGeneration = 0;
   int _orientationEpoch = 0;
   String? _loadedPath;
-  Duration _lastSavedPosition = Duration.zero;
   Duration _resumeFloor = Duration.zero;
 
   @override
@@ -195,9 +234,23 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _diagnostics?.start();
 
     final path = widget.partPaths[index];
+    final native = _player.platform;
+    final audio = defaultTargetPlatform == TargetPlatform.android && native is NativePlayer
+        ? NativeBridge.instance.playbackHasAudio(path)
+        : null;
     var savedPosition = await NativeBridge.instance.readPlaybackPosition(path);
     await _playbackSetup;
     if (!_ownsLoad(generation)) return;
+    if (audio != null && native is NativePlayer) {
+      final cache = androidPlaybackCache(hasAudio: await audio, path: path);
+      if (!_ownsLoad(generation)) return;
+      try {
+        await native.setProperty('cache', cache);
+      } catch (_) {
+        if (!_disposed) _diagnostics?.error('player_option');
+      }
+      if (!_ownsLoad(generation)) return;
+    }
 
     final streamUrl = widget.api.resolveUrl(
       '/api/gallery/video?path=${Uri.encodeQueryComponent(path)}',
@@ -241,7 +294,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         debugPrint('Could not restore playback position.');
       }
       _loadedPath = path;
-      _lastSavedPosition = savedPosition;
+      _player.progress.reset(savedPosition);
       _resumeFloor = restored ? Duration.zero : savedPosition;
       if (_player.state.completed) {
         _onCompleted(true);
@@ -329,8 +382,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     // Keep an unrestored bookmark until playback reaches it.
     if (position <= Duration.zero || position < _resumeFloor) return;
     _resumeFloor = Duration.zero;
-    if (position == _lastSavedPosition) return;
-    _lastSavedPosition = position;
+    if (!_player.progress.record(position)) return;
     unawaited(
       NativeBridge.instance.savePlaybackPosition(
         path,
@@ -353,7 +405,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         _playbackFailed) {
       return;
     }
-    _lastSavedPosition = Duration.zero;
+    _player.progress.reset(Duration.zero);
     _diagnostics?.finish('completed');
     unawaited(NativeBridge.instance.savePlaybackPosition(path, Duration.zero));
     if (_currentPart + 1 < widget.partPaths.length) {

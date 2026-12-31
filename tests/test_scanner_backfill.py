@@ -149,18 +149,18 @@ def test_title_backfill_generator_processes_only_missing_candidates(
     db_path.write_bytes(b"")
     candidates = [
         Video(
-            path="file:///ABC-202.mp4",
+            path=to_file_uri(str(tmp_path / "ABC-202.mp4")),
             number="ABC-202",
             title="これは未翻訳です",
         ),
         Video(
-            path="file:///ABC-203.mp4",
+            path=to_file_uri(str(tmp_path / "ABC-203.mp4")),
             number="ABC-203",
             title="这是已翻译的标题",
             original_title="前一次保存的原文",
         ),
         Video(
-            path="file:///ABC-204.mp4",
+            path=to_file_uri(str(tmp_path / "ABC-204.mp4")),
             number="ABC-204",
             title="English title",
         ),
@@ -213,9 +213,10 @@ def test_title_backfill_generator_processes_only_missing_candidates(
         scanner_router._title_backfill_generator(threading.Event())  # noqa: SLF001
     )
 
-    assert translated_paths == [
-        "file:///ABC-202.mp4",
-        "file:///ABC-204.mp4",
+    # Concurrent file preflight may finish in either order.
+    assert sorted(translated_paths) == [
+        to_file_uri(str(tmp_path / "ABC-202.mp4")),
+        to_file_uri(str(tmp_path / "ABC-204.mp4")),
     ]
     translation_logs = [
         event for event in events
@@ -236,7 +237,7 @@ def test_title_backfill_rejects_model_refusal_without_writing_nfo(
     db_path = tmp_path / "db.sqlite"
     db_path.write_bytes(b"")
     candidate = Video(
-        path="file:///ABC-207.mp4",
+        path=to_file_uri(str(tmp_path / "ABC-207.mp4")),
         number="ABC-207",
         title=(
             "あの美術の先生が僕らのチ○ポをこんなに下品にしゃぶってくれる"
@@ -310,7 +311,7 @@ def test_title_backfill_translates_concurrently_and_reports_progress(
     db_path.write_bytes(b"")
     candidates = [
         Video(
-            path=f"file:///ABC-{index}.mp4",
+            path=to_file_uri(str(tmp_path / f"ABC-{index}.mp4")),
             number=f"ABC-{index}",
             title=f"日本語タイトル{index}",
         )

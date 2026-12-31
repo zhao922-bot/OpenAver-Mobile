@@ -83,6 +83,10 @@ def settings(raw):
     return result
 
 
+# Do not keep a previous high rate or ETA visible during silent stalls.
+SPEED_IDLE_SECONDS = 4.0
+
+
 class TransferEstimate:
     """Recent progress on the current connection, in bytes or media segments.
 
@@ -210,9 +214,18 @@ class TransferWriter:
         self.saved = time.monotonic()
 
     def observe(self, count):
+        if count <= 0:
+            return
         with self.queue.lock:
-            self.bytes += count
             now = time.monotonic()
+            key = self.item["id"]
+            previous = self.queue.last_progress.get(key, self.start)
+            self.queue.last_progress[key] = now
+            if now - previous >= SPEED_IDLE_SECONDS:
+                self.start, self.bytes = now, 0
+                self.item["speed"] = 0
+                self.queue.estimates.pop(key, None)
+            self.bytes += count
             if now - self.start >= .65:
                 self.item['speed'] = int(self.bytes / (now - self.start))
                 self.bytes = 0

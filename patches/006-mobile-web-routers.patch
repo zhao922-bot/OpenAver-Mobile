@@ -1310,7 +1310,7 @@
      except UnicodeDecodeError:
 --- /dev/null
 +++ b/web/routers/database_backup.py
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,500 @@
 +"""Consistent SQLite snapshot export for OpenAver Mobile."""
 +
 +from __future__ import annotations
@@ -1373,7 +1373,8 @@
 +
 +def _has_active_db_writer() -> bool:
 +    """Return True if any background job or rename transaction can write to SQLite."""
-+    if is_generate_in_progress():
++    from core.mobile_download import downloads_active
++    if downloads_active() or is_generate_in_progress():
 +        return True
 +    try:
 +        from core import auto_organize_state
@@ -1728,7 +1729,17 @@
 +        if _has_active_db_writer():
 +            raise _backup_error(409, "runtime.database.import_task_running")
 +
-+        backup_name = _restore_snapshot(db_path, new_db)
++        from core.mobile_download import reconcile_restored_downloads, reserve_database_restore
++        with reserve_database_restore() as admitted:
++            if not admitted:
++                raise _backup_error(409, "runtime.database.import_task_running")
++            backup_name = _restore_snapshot(db_path, new_db)
++            try:
++                reconcile_restored_downloads(db_path)
++            except Exception:
++                # The database is already restored. Never report a failed import
++                # because the separate download journal could not be persisted.
++                logger.warning("Could not refresh restored download records", exc_info=True)
 +        logger.info(
 +            "database restored from %s (backup=%s)",
 +            manifest.get("created_at") or "unknown",
@@ -2849,7 +2860,7 @@
 +    return dict(success=True, labels=labels)
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
-@@ -17,46 +17,119 @@
+@@ -17,46 +17,124 @@
  
  import asyncio
  import base64
@@ -2905,7 +2916,7 @@
 +    clean_summary_text,
 +    find_missing_plot_candidates,
 +)
-+from core.plot_writeback import fill_empty_nfo_plot, rewrite_nfo_plot, PlotChangedError
++from core.plot_writeback import publish_plot_targets
 +from core.android_storage import AndroidStoragePermissionError
  from core.database import VideoRepository, Video, init_db, get_db_path, migrate_json_to_sqlite
  from core.focal import requires_face_detection
@@ -2947,6 +2958,7 @@
 +    group_rows,
 +    logical_video_count,
 +    logical_video_groups,
++    part_token,
 +    resolve_groups_bulk,
 +    resolve_logical_video_groups,
 +)
@@ -2962,11 +2974,15 @@
 +from core.translate_service import OllamaTranslateService, validated_translation
 +from core.user_tags_write import hold_nfo_write
 +from core.title_language import (
++    looks_like_saved_refusal,
 +    normalize_translation_text,
 +    plot_needs_translation,
 +    title_needs_translation,
 +)
-+from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
++from core.title_writeback import (
++    TitleSourceError, TitleWriteBatch,
++    capture_title_sources, strip_illegal_xml_chars,
++)
 +from core.source_config import get_manual_only_sources, validate_source_id
 +from pydantic import BaseModel, Field, StrictBool
  from core.logger import get_logger
@@ -2979,7 +2995,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +138,50 @@
+@@ -65,11 +143,50 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -3030,7 +3046,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +209,36 @@
+@@ -97,21 +214,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -3079,7 +3095,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +269,7 @@
+@@ -142,7 +274,7 @@
          summary["partial"] += 1
  
  
@@ -3088,7 +3104,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +280,39 @@
+@@ -153,25 +285,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -3134,7 +3150,7 @@
              })
  
  
-@@ -188,6 +329,7 @@
+@@ -188,6 +334,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -3142,7 +3158,7 @@
  
      def _work():
          try:
-@@ -206,39 +348,58 @@
+@@ -206,39 +353,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -3212,7 +3228,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +407,423 @@
+@@ -246,29 +412,423 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -3646,7 +3662,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +842,12 @@
+@@ -287,7 +847,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3660,7 +3676,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,34 +855,89 @@
+@@ -295,34 +860,89 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3758,7 +3774,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +984,39 @@
+@@ -369,161 +989,39 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3946,7 +3962,7 @@
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1039,48 @@
+@@ -546,13 +1044,48 @@
              except ValueError:
                  continue
  
@@ -3999,7 +4015,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1090,7 @@
+@@ -562,6 +1095,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -4007,7 +4023,7 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -573,8 +1102,9 @@
+@@ -573,8 +1107,9 @@
          if session_added_paths:
              # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
              session_cache = {}
@@ -4018,7 +4034,7 @@
                  if video:
                      session_cache[path] = {
                          'nfo_mtime': video.nfo_mtime,
-@@ -593,19 +1123,57 @@
+@@ -593,19 +1128,57 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -4081,7 +4097,7 @@
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1183,16 @@
+@@ -615,7 +1188,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -4099,7 +4115,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1204,9 @@
+@@ -627,7 +1209,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -4110,7 +4126,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1220,13 @@
+@@ -641,12 +1225,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -4126,7 +4142,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1284,7 @@
+@@ -704,7 +1289,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -4135,7 +4151,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1303,73 @@
+@@ -723,28 +1308,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -4217,7 +4233,7 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1379,7 @@
+@@ -754,6 +1384,7 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
@@ -4225,7 +4241,7 @@
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1398,15 @@
+@@ -772,10 +1403,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -4243,7 +4259,7 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -788,67 +1419,195 @@
+@@ -788,67 +1424,195 @@
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
  
  
@@ -4482,7 +4498,7 @@
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1620,7 @@
+@@ -861,6 +1625,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -4490,7 +4506,7 @@
      return response
  
  
-@@ -874,7 +1634,15 @@
+@@ -874,7 +1639,15 @@
              return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
  
          repo = VideoRepository(db_path)
@@ -4507,7 +4523,7 @@
  
          return {
              "success": True,
-@@ -887,7 +1655,10 @@
+@@ -887,7 +1660,10 @@
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -4519,7 +4535,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1668,21 @@
+@@ -897,9 +1673,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4542,7 +4558,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1690,17 @@
+@@ -907,10 +1695,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4562,7 +4578,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1749,184 @@
+@@ -959,6 +1754,184 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -4747,7 +4763,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +1939,296 @@
+@@ -971,73 +1944,296 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -4815,8 +4831,8 @@
 +                ):
 +                    return True
 +        if video_path_accessible:
-+            if scan_index is not None:
-+                return bool(scan_index.nfos(Path(video_path)))
++            if scan_index is not None or part_token(video_path):
++                return bool((scan_index or ScanDirectoryIndex()).nfos(Path(video_path)))
 +            return bool(get_nfo_path_from_video(video.path, path_mappings))
 +    except (OSError, ValueError, TypeError):
 +        pass
@@ -5076,7 +5092,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2237,2543 @@
+@@ -1046,125 +2242,2534 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -5115,6 +5131,7 @@
 +    "not_found": "error_not_found",
 +    "title_empty": "error_title_empty",
 +    "source_changed": "error_source_changed",
++    "nfo_rollback_failed": "error_nfo_rollback_failed",
 +    "no_nfo": "error_no_nfo",
 +    "nfo_ambiguous": "error_nfo_ambiguous",
 +    "nfo_unreadable": "error_nfo_unreadable",
@@ -5208,6 +5225,8 @@
 +    *,
 +    number: str = "",
 +) -> str:
++    if error_code in ("nfo_ambiguous", "nfo_rollback_failed", "invalid_path"):
++        return _localized_title_error(locale, error_code)
 +    key = _PLOT_ERROR_KEYS.get(error_code)
 +    if key:
 +        return _runtime_text(
@@ -5256,18 +5275,40 @@
 +    cancel_event: threading.Event,
 +    concurrency: int = _TITLE_BACKFILL_CONCURRENCY,
 +    locale: str | None = None,
++    before_translate=None,
 +) -> Generator[tuple[Video, Optional[str], Optional[Exception]], None, None]:
 +    """Translate candidates concurrently and yield results as they finish."""
 +    loop = asyncio.new_event_loop()
 +    window = _BatchWindow(candidates, concurrency, translate_service, cancel_event)
 +    pending: dict[asyncio.Task[str], tuple[int, Video]] = {}
 +
-+    async def translate_one(video: Video) -> str:
-+        if cancel_event.is_set():
-+            raise asyncio.CancelledError()
-+        context = {"actors": video.actresses or [], "number": _candidate_number(video)}
-+        result = await translate_service.translate_or_raise(video.title, context)
-+        return validated_translation(video.title, result, locale or _active_locale(), context)
++    def schedule(entries):
++        # Finish this window's concurrent disk checks before dispatch. Otherwise
++        # a fast 429 can arrive while other slots are still reading sidecars.
++        remaining = len(entries)
++        ready = asyncio.Event()
++
++        async def translate_one(video: Video) -> str:
++            nonlocal remaining
++            if cancel_event.is_set():
++                raise asyncio.CancelledError()
++            if before_translate is not None:
++                try:
++                    await asyncio.to_thread(before_translate, video)
++                finally:
++                    remaining -= 1
++                    if not remaining:
++                        ready.set()
++                await ready.wait()
++                if cancel_event.is_set():
++                    raise asyncio.CancelledError()
++            context = {"actors": video.actresses or [], "number": _candidate_number(video),
++                       "cancel_event": cancel_event}
++            result = await translate_service.translate_or_raise(video.title, context)
++            return validated_translation(video.title, result, locale or _active_locale(), context)
++
++        for order, video in entries:
++            pending[loop.create_task(translate_one(video))] = (order, video)
 +
 +    async def drain_pending() -> None:
 +        if pending:
@@ -5275,9 +5316,8 @@
 +
 +    try:
 +        while window.remaining or pending:
-+            for order, video in window.take(len(pending)):
-+                task = loop.create_task(translate_one(video))
-+                pending[task] = (order, video)
++            if entries := list(window.take(len(pending))):
++                schedule(entries)
 +            if cancel_event.is_set() or not pending:
 +                return
 +
@@ -5313,11 +5353,17 @@
 +    candidates = []
 +    groups = {}
 +    matched = empty = multipart = 0
++    review_numbers = []
 +    digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
 +    for group in logical_video_groups(rows, path_mappings):
-+        candidate = next((member for member in group.members
-+                          if _is_untranslated_title_candidate(member, locale)), None)
-+        if candidate is None:
++        pending_review = [m for m in group.members if looks_like_saved_refusal(m.title or "")]
++        if pending_review:
++            review_numbers.append(_candidate_number(pending_review[0]))
++        targets = [m for m in group.members if m not in pending_review
++                   and _is_untranslated_title_candidate(m, locale)]
++        if not targets:
++            if pending_review:
++                continue
 +            if any((m.title or "").strip() for m in group.members):
 +                matched += 1
 +            else:
@@ -5325,8 +5371,9 @@
 +            continue
 +        if len(group.members) > 1:
 +            multipart += 1
++        candidate = targets[0]
 +        candidates.append(candidate)
-+        groups[candidate.path] = group
++        groups[candidate.path] = (group.members, targets)
 +        # Count alone cannot distinguish a changed title, original or member.
 +        fields = [(m.path, m.number, m.title, m.original_title, m.actresses)
 +                  for m in group.members]
@@ -5337,6 +5384,8 @@
 +        "matched_titles": matched,
 +        "empty_titles": empty,
 +        "multipart_titles": multipart,
++        "review_count": len(review_numbers),
++        "review_numbers": sorted({number for number in review_numbers if number}),
 +    }
 +
 +
@@ -5442,51 +5491,49 @@
 +        })
 +
 +        processed_count = 0
++        pending_sources = {}
++
++        def prepare(video):
++            members, targets = group_by_candidate_path[video.path]
++            pending_sources[video.path] = capture_title_sources(
++                repo, members, targets, config, path_mappings,
++            )
++
 +        for video, translated, translation_error in _iter_title_translations(
 +            translate_service,
 +            candidates,
 +            cancel_event,
 +            locale=locale,
++            before_translate=prepare,
 +        ):
 +            number = _candidate_number(video)
-+            group = group_by_candidate_path.get(video.path)
-+            group_members = (
-+                group.members if group is not None else [video]
-+            )
++            members, group_members = group_by_candidate_path[video.path]
++            sources = pending_sources.pop(video.path, None)
 +            try:
 +                if translation_error is not None:
 +                    raise translation_error
 +                if not translated:
 +                    raise ValueError("empty translation")
-+                member_results = []
-+                result = None
-+                for member in group_members:
-+                    member_result = _apply_title_writeback(
-+                        repo,
-+                        member,
++                if cancel_event.is_set():
++                    break
++
++                def write_member(batch, member):
++                    return _apply_title_writeback(
++                        batch, member,
 +                        TitleWritebackRequest(
 +                            file_path=member.path,
 +                            title=translated,
 +                            expected_title=member.title or "",
 +                            expected_original_title=member.original_title or "",
 +                        ),
-+                        config,
-+                        path_mappings,
++                        config, path_mappings,
 +                    )
-+                    member_results.append((member, member_result))
-+                    if not member_result.get("success"):
-+                        result = dict(member_result)
-+                        result["failed_member_path"] = member.path
-+                        break
-+                if result is None:
-+                    result = next(
-+                        (
-+                            member_result
-+                            for member, member_result in member_results
-+                            if member.path == video.path
-+                        ),
-+                        member_results[0][1],
-+                    )
++
++                result = TitleWriteBatch(repo, sources).publish(
++                    members, group_members, config, path_mappings, write_member,
++                )
++            except TitleSourceError as exc:
++                result = {"success": False, "error": exc.code, "failed_member_path": exc.member_path}
 +            except TranslateError as exc:
 +                logger.warning(
 +                    "批次補齊標題翻譯失敗: %s kind=%s status=%s",
@@ -6134,6 +6181,7 @@
 +                        translate_service.translate_plot_or_raise(
 +                            source_plot,
 +                            {
++                                "cancel_event": cancel_event,
 +                                "actors": list(candidate.actors),
 +                                "number": number,
 +                            },
@@ -6169,65 +6217,20 @@
 +                    "error_code": "translation_empty",
 +                }
 +
-+            updated_nfos = []
-+            updated_targets = []
-+            write_error = ""
-+            for nfo_path, owner_paths in candidate.nfo_targets:
-+                if cancel_event.is_set():
-+                    break
-+                try:
-+                    with hold_nfo_write():
-+                        if translating:
-+                            expected = candidate.expected_plots.get(nfo_path, (source_plot, source_plot))
-+                            rewrite_nfo_plot(
-+                                nfo_path, new_plot=translated_plot,
-+                                new_original=None if expected[1] else source_plot,
-+                                expected_plots=expected, allow_empty_existing=not expected[0],
-+                            )
-+                            changed = True
-+                        else:
-+                            changed = fill_empty_nfo_plot(
-+                                nfo_path,
-+                                new_plot=translated_plot,
-+                                new_original=source_plot,
-+                            )
-+                        if not changed:
-+                            continue
-+                        updated_nfos.append(nfo_path)
-+                        updated_targets.append((nfo_path, owner_paths))
-+                        nfo_mtime = os.stat(nfo_path).st_mtime
-+                        for owner_path in owner_paths:
-+                            if not repo.update_nfo_mtime(
-+                                owner_path,
-+                                nfo_mtime,
-+                            ):
-+                                write_error = "db_write_failed"
-+                except PlotChangedError:
-+                    continue
-+                except AndroidStoragePermissionError:
-+                    write_error = "storage_permission_required"
-+                except NfoNotFoundError:
-+                    write_error = "no_nfo"
-+                except NfoParseError:
-+                    write_error = "nfo_unreadable"
-+                except Exception:
-+                    logger.warning(
-+                        "批次补简介写入 NFO 失败: %s",
-+                        nfo_path,
-+                        exc_info=True,
-+                    )
-+                    write_error = "nfo_write_failed"
-+
++            updated_targets, write_error = publish_plot_targets(
++                repo, candidate, config, path_mappings, source_plot, translated_plot,
++                translating, cancel_event,
++            )
 +            if not translating and updated_targets:
 +                batch.add(candidate, updated_targets, source_plot)
 +
 +            return {
-+                "success": bool(updated_nfos) and not write_error,
-+                "skipped": not updated_nfos and not write_error,
++                "success": bool(updated_targets) and not write_error,
++                "skipped": not updated_targets and not write_error,
 +                "error_code": write_error or (
-+                    "" if updated_nfos else "already_filled"
++                    "" if updated_targets else "already_filled"
 +                ),
-+                "updated_nfo_count": len(updated_nfos),
++                "updated_nfo_count": len(updated_targets),
 +                "translated_plot": translated_plot,
 +                "source_plot": source_plot,
 +            }
@@ -6630,6 +6633,10 @@
 +        "empty_plots": scan.empty_plots,
 +        "unavailable_nfos": scan.unavailable_nfos,
 +        "protected_plots": scan.protected_plots,
++        "review_count": len(scan.review_numbers),
++        "review_numbers": sorted({number for number in scan.review_numbers if number}),
++        "short_plot_numbers": sorted(scan.short_plot_numbers),
++        "has_multipart": scan.has_multipart,
 +        "other_plots": scan.other_plots,
 +    }}
 +
@@ -7691,7 +7698,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +4786,25 @@
+@@ -1177,12 +4782,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7719,7 +7726,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +4813,43 @@
+@@ -1191,30 +4809,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7781,7 +7788,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +4859,29 @@
+@@ -1224,17 +4855,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7813,7 +7820,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +4893,31 @@
+@@ -1246,13 +4889,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7847,7 +7854,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +4926,129 @@
+@@ -1261,45 +4922,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7994,7 +8001,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5092,13 @@
+@@ -1343,6 +5088,13 @@
      return result
  
  
@@ -8008,7 +8015,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5115,37 @@
+@@ -1359,348 +5111,37 @@
  
  
  @router.get("/jellyfin-update")

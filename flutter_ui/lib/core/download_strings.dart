@@ -410,6 +410,13 @@ extension DownloadText on AppStrings {
       ja: '失敗',
       ko: '다운로드 실패',
     ),
+    'indexConflict' => tr(
+      zhCn: '同一路径已有其他片库记录。请核对番号并重新扫描片库，文件已保留。',
+      zhTw: '同一路徑已有其他片庫記錄。請核對番號並重新掃描片庫，檔案已保留。',
+      en: 'This path has a different library record. Check the ID and rescan. The file was kept.',
+      ja: '同じパスに別の登録があります。品番を確認して再スキャンしてください。ファイルは保存済みです。',
+      ko: '이 경로에 다른 기록이 있습니다. 품번을 확인하고 다시 스캔하세요. 파일은 보존되었습니다.',
+    ),
     'unindexed' => tr(
       zhCn: '文件已保存，入库失败',
       zhTw: '檔案已儲存，入庫失敗',
@@ -789,6 +796,7 @@ extension DownloadText on AppStrings {
       );
     }
     return dl(switch (code) {
+      'index_conflict' => 'indexConflict',
       'settings' => 'badLimit',
       'output' => 'badOutput',
       'remux' => 'remux',

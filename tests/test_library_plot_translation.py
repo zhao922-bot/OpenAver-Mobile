@@ -262,3 +262,24 @@ def test_plot_directory_index_keeps_ambiguity_and_exact_name_rules(tmp_path, mon
     entries.append(exact)
     assert nfo_locator.writable_nfo(media, tmp_path, {".mp4"}, directory_index={}) == (exact, None)
     assert len(seen) == 2
+
+
+def test_short_existing_synopses_are_advisory_and_never_translated(library):
+    add, _, _, calls = library
+    source = "二人は町に着きました。丘の上で古い写真を見つけました。" * 7
+    short = "他们在小镇相遇。"
+    originals = [
+        add("SYN-661-CD1", short, source, number="SYN-661"),
+        add("SYN-661-CD2", short, source, number="SYN-661"),
+        add("SYN-662", "我不翻译这类稿件。请换一段原文。", source),
+        add("SYN-663", short, "短い原文。"),
+        add("SYN-664", short, "This is an English synopsis. " * 10),
+        add("SYN-665", short),
+    ]
+    before = [path.read_bytes() for path in originals]
+    plan = preview()
+    assert plan["short_plot_numbers"] == ["SYN-661"]
+    assert plan["review_numbers"] == ["SYN-662"]
+    assert plan["untranslated_plots"] == 0
+    assert source not in json.dumps(plan, ensure_ascii=False)
+    assert not calls and before == [p.read_bytes() for p in originals]

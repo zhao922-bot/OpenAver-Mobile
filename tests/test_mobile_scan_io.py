@@ -179,3 +179,79 @@ def test_scan_drops_only_a_confirmed_missing_local_cover(tmp_path):
     assert scanned().title == "Already edited"
     original.cover_path = to_file_uri(str(tmp_path / "offline" / "poster.jpg"))
     assert scanned().cover_path == original.cover_path
+
+
+def _parts(tmp_path, number="QAT-137"):
+    paths = [tmp_path / f"QAT-137-CD{i}.mp4" for i in (1, 2)]
+    for path in paths:
+        path.write_bytes(b"fixture")
+    nfo = tmp_path / "QAT-137.NFO"
+    nfo.write_text(
+        f"<movie><num>{number}</num><title>小さな港町の冒険</title>"
+        "<actor><name>Tester</name></actor><genre>Report</genre><studio>Studio</studio></movie>",
+        encoding="utf-8",
+    )
+    return paths, nfo
+
+
+def test_shared_part_sidecars_match_in_fast_scan_index_and_missing_check(tmp_path):
+    from core.gallery_scanner import fast_scan_directory
+
+    paths, nfo = _parts(tmp_path)
+    image = tmp_path / "QAT-137.JPG"
+    image.write_bytes(b"art")
+    own = paths[0].with_suffix(".nfo")
+    own.write_text("<movie><title>Part one</title></movie>")
+    os.utime(own, (1_700_000_000, 1_700_000_000))
+    first = paths[0].with_suffix(".png")
+    first.write_bytes(b"own")
+    (tmp_path / "poster.jpg").write_bytes(b"fallback")
+    index = ScanDirectoryIndex()
+    videos = VideoScanner(scan_index=index)
+    observed = {Path(f["path"]): f["nfo_mtime"] for f in fast_scan_directory(str(tmp_path), {".mp4"})}
+    assert observed == {paths[0]: own.stat().st_mtime, paths[1]: nfo.stat().st_mtime}
+    assert index.nfos(paths[0]) == [own]
+    assert index.nfos(paths[1]) == [nfo]
+    assert videos.scan_file(paths[0]).img == to_file_uri(str(first))
+    for v in (videos, VideoScanner()):
+        row = v.scan_file(paths[1])
+        assert row.title == "小さな港町の冒険" and row.actor == "Tester"
+        assert row.maker == "Studio" and "Report" in row.genre
+        assert row.img == to_file_uri(str(image))
+    video = Video(path=to_file_uri(str(paths[1])), number="QAT-137")
+    for idx in (index, None):
+        assert scanner._video_has_nfo(video, {}, scan_index=idx)
+    os.utime(nfo, (1_705_000_000, 1_705_000_000))
+    assert {Path(f["path"]): f["nfo_mtime"] for f in fast_scan_directory(
+        str(tmp_path), {".mp4"}
+    )} == {paths[0]: own.stat().st_mtime, paths[1]: nfo.stat().st_mtime}
+
+
+def test_only_unambiguous_parts_can_use_shared_metadata(tmp_path):
+    paths, nfo = _parts(tmp_path, number="QAT-999")
+    image = tmp_path / "QAT-137.jpg"
+    image.write_bytes(b"cover")
+    assert not ScanDirectoryIndex().nfos(paths[0])
+    assert not VideoScanner().scan_file(paths[0]).actor
+    nfo.write_text("<movie><num>QAT-137</num><title>Shared</title></movie>")
+    for other in ("QAT-137.mkv", "QAT-137-pt1.mp4"):
+        standalone = tmp_path / other
+        standalone.touch()
+        assert not ScanDirectoryIndex().nfos(paths[0])
+        assert not VideoScanner().scan_file(paths[0]).img
+        standalone.unlink()
+    paths[1].unlink()
+    assert not ScanDirectoryIndex().nfos(paths[0])
+
+
+def test_full_width_number_is_only_normalized_for_lookup(tmp_path):
+    from core.scrapers.utils import extract_number, normalize_number_impl
+
+    for i, name in enumerate(("ＱＡＴ－２０１", "QAT–201", "ＱＡＴ＿201", "QAT‑201", "QAT−201", "QAT—201")):
+        path = tmp_path / f"{name} 作品{i}.mp4"
+        path.touch()
+        info = VideoScanner().scan_file(path)
+        assert info.title == path.stem and path.exists()
+        assert info.num == extract_number(path.name) == normalize_number_impl(name) == "QAT-201"
+    assert extract_number("ＦＣ２－ＰＰＶ－１２３４５６.mkv") == "FC2-123456"
+    assert not extract_number("映画ー2026 夏")

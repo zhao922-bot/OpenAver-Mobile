@@ -29,6 +29,8 @@ class _FakeApi extends ApiClient {
   final posts = <String>[];
   final titleSaves = <Object?>[];
   int plotCount = 0;
+  List<String> reviewNumbers = [];
+  List<String> shortNumbers = [];
   int titleCount = 3;
   bool titlePreviewInvalid = false;
   List<Map<String, dynamic>> pendingPlots = [];
@@ -51,6 +53,7 @@ class _FakeApi extends ApiClient {
     reads.update(path, (value) => value + 1, ifAbsent: () => 1);
     if (path == '/api/gallery/title-translation-preview') {
       return {'success': true, 'data': {
+        'review_numbers': reviewNumbers, 'review_count': reviewNumbers.length,
         'untranslated_titles': titleCount,
         if (!titlePreviewInvalid) 'scope_id': 'titles-$titleCount',
         'matched_titles': 4, 'empty_titles': 2, 'multipart_titles': titleCount > 0 ? 1 : 0,
@@ -58,6 +61,8 @@ class _FakeApi extends ApiClient {
     }
     if (path == '/api/gallery/plot-translation-preview') {
       return {'success': true, 'data': {
+        'review_numbers': reviewNumbers, 'review_count': reviewNumbers.length,
+        'short_plot_numbers': shortNumbers,
         'untranslated_plots': plotCount, 'scope_id': 'preview-$plotCount',
         'protected_plots': 2, 'empty_plots': 1, 'unavailable_nfos': 2, 'other_plots': 3,
         'pending_plot_translations': pendingPlots,
@@ -170,6 +175,67 @@ void main() {
       (_) {},
     );
   }
+
+  for (final type in ['title', 'plot']) {
+    testWidgets('flags possible old declines without starting a $type task', (tester) async {
+      final api = _FakeApi()
+        ..plotCount = 0
+        ..titleCount = 0
+        ..reviewNumbers = ['SYN-455'];
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(api),
+          stringsProvider.overrideWithValue(_strings),
+        ],
+        child: const MaterialApp(home: ScannerPage()),
+      ));
+      await tester.pumpAndSettle();
+      final tile = find.byKey(Key('open-library-$type-translation'));
+      await tester.ensureVisible(tile);
+      await tester.tap(tile);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('translation-review')), findsOneWidget);
+      expect(find.textContaining('SYN-455'), findsOneWidget);
+      expect(api.streams, isEmpty);
+      await tester.tap(find.text(_strings.close));
+      await tester.pumpAndSettle();
+      expect(api.posts, isEmpty);
+    });
+  }
+
+  testWidgets('short plot hints expand locally without altering the pending selection', (tester) async {
+    final api = _FakeApi()
+      ..plotCount = 7
+      ..reviewNumbers = ['SYN-455']
+      ..shortNumbers = ['SYN-661', 'SYN-662'];
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 720);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final tile = find.byKey(const Key('open-library-plot-translation'));
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('SYN-661'), findsNothing);
+    expect(tester.getSize(find.byKey(const Key('translation-review'))).height, lessThan(146));
+    final disclosure = find.byKey(const Key('short-plot-hint'));
+    await tester.ensureVisible(disclosure);
+    await tester.tap(disclosure);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('SYN-661'), findsOneWidget);
+    expect(find.text(_strings.translateAllPlots(7)), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    expect(api.streams, isEmpty);
+    expect(api.posts, isEmpty);
+  });
 
   testWidgets('cold and warm task taps select Tasks in both layouts', (
     tester,

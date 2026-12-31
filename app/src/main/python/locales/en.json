@@ -2867,6 +2867,7 @@
       "done": "Title backfill complete: {success} succeeded, {failed} failed",
       "unexpected_error": "Title backfill failed; check the log",
       "error_not_found": "Video not found",
+      "error_nfo_rollback_failed": "Could not undo all changes. Check the affected NFO files before trying again.",
       "error_source_changed": "The text changed during translation. Your changes were kept.",
       "error_title_empty": "Title cannot be empty",
       "error_no_nfo": "NFO not found",

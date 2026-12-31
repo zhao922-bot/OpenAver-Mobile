@@ -187,6 +187,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/media_io.py",
             "core/multipart_group.py",
             "core/multipart_tokens.py",
+            "core/nfo_journal.py",
             "core/nfo_locator.py",
             "core/nfo_utils.py",
             "core/nfo_updater.py",

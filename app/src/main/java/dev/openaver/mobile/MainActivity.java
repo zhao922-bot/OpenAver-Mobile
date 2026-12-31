@@ -143,6 +143,7 @@ public final class MainActivity extends Activity {
     private boolean runtimeReady;
     private boolean runtimeFailed;
     private boolean taskCenterRequested;
+    private final FlutterLaunchGate flutterLaunch = new FlutterLaunchGate();
     private volatile int localPort = LOCAL_PORT;
     private volatile String localAuthToken = "";
     private volatile String localAuthCookieName = "";
@@ -174,9 +175,9 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         boolean fromNotification = OpenAverFlutterActivity.takeTaskCenterRequest(getIntent());
-        taskCenterRequested = shouldLaunchFlutterUi() && (savedInstanceState == null
-                ? fromNotification
-                : savedInstanceState.getBoolean(OpenAverFlutterActivity.STATE_TASK_CENTER_REQUESTED));
+        taskCenterRequested = shouldLaunchFlutterUi() && (fromNotification
+                || (savedInstanceState != null
+                    && savedInstanceState.getBoolean(OpenAverFlutterActivity.STATE_TASK_CENTER_REQUESTED)));
         setContentView(R.layout.activity_main);
         StorageBridge.initialize(this);
 
@@ -494,7 +495,7 @@ public final class MainActivity extends Activity {
                 int serverPort = boot.callAttr(
                         "start_server", LOCAL_HOST, LOCAL_PORT, dataDir,
                         getApplicationInfo().nativeLibraryDir + "/libopenaver_mobile.so",
-                        cascadePath, BuildConfig.VERSION_NAME
+                        cascadePath, BuildConfig.VERSION_NAME, getNoBackupFilesDir().getAbsolutePath()
                 ).toInt();
                 localPort = serverPort;
                 localAuthToken = boot.callAttr("server_token").toString();
@@ -1045,7 +1046,8 @@ public final class MainActivity extends Activity {
     }
 
     private void launchFlutterUi() {
-        if (!MobileRuntimeSession.isReady()) {
+        if (isFinishing() || destroying || !flutterLaunch.begin(
+                runtimeReady && MobileRuntimeSession.isReady(), taskCenterRequested)) {
             return;
         }
         TaskKeepAliveService.stop(this);
@@ -1760,6 +1762,18 @@ public final class MainActivity extends Activity {
             return;
         }
         if (requestCode == REQUEST_FLUTTER_UI) {
+            if (resultCode == OpenAverFlutterActivity.RESULT_RESTORE_RUNTIME) {
+                // The restored child came back before the local server. onResume
+                // starts it and the ready callback opens Flutter exactly once.
+                taskCenterRequested |= OpenAverFlutterActivity.takeTaskCenterRequest(data);
+                if (runtimeReady && shouldLaunchFlutterUi()) launchFlutterUi();
+                return;
+            }
+            if (resultCode == RESULT_CANCELED
+                    && !flutterLaunch.acceptCancel(runtimeReady && MobileRuntimeSession.isReady())) {
+                return;
+            }
+            flutterLaunch.returned();
             if (resultCode == OpenAverFlutterActivity.RESULT_EXIT_APP) {
                 finish();
                 return;
@@ -1995,4 +2009,3 @@ public final class MainActivity extends Activity {
         }
     }
 }
-

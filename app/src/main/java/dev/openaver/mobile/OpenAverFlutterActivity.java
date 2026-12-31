@@ -50,6 +50,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
     public static final String CHANNEL_NAME = "dev.openaver.mobile/bridge";
     public static final int RESULT_EXIT_APP = 1001;
     public static final int RESULT_SWITCH_CLASSIC_WEB = 1002;
+    static final int RESULT_RESTORE_RUNTIME = 1003;
     public static final String EXTRA_TARGET_PATH = "target_path";
     static final String ACTION_OPEN_TASK_CENTER = "dev.openaver.mobile.action.OPEN_TASK_CENTER";
     static final String STATE_TASK_CENTER_REQUESTED = "task_center_requested";
@@ -80,14 +81,23 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         boolean fromNotification = takeTaskCenterRequest(getIntent());
-        taskCenterRequested = savedInstanceState == null ? fromNotification
-                : savedInstanceState.getBoolean(STATE_TASK_CENTER_REQUESTED);
+        taskCenterRequested = fromNotification || (savedInstanceState != null
+                && savedInstanceState.getBoolean(STATE_TASK_CENTER_REQUESTED));
         super.onCreate(savedInstanceState);
         NativeUiTheme.launchBars(this);
         boolean classicSelected = "web".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getString(PREF_UI_MODE, "flutter"));
         // MainActivity owns the runtime and receives the UI switch and exit results.
         boolean needsLauncher = taskCenterRequested && (classicSelected || getCallingActivity() == null);
+        if (!MobileRuntimeSession.isReady() && getCallingActivity() != null) {
+            // Return to our existing parent. CLEAR_TOP would cancel the original
+            // request before the parent can distinguish a restore from Back.
+            Intent result = new Intent();
+            if (taskCenterRequested && !classicSelected) result.setAction(ACTION_OPEN_TASK_CENTER);
+            setResult(RESULT_RESTORE_RUNTIME, result);
+            finish();
+            return;
+        }
         if (!MobileRuntimeSession.isReady() || needsLauncher) {
             Intent intent = new Intent(this, MainActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -306,6 +316,11 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
             }
             case "hasStorageAccess": {
                 result.success(hasStorageAccess());
+                break;
+            }
+            case "playbackHasAudio": {
+                String path = call.argument("path");
+                readStorageInfo(() -> AndroidMediaProbe.playbackHasAudio(path), result);
                 break;
             }
             case "getStorageTreeInfo": {

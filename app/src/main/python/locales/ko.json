@@ -2867,6 +2867,7 @@
       "done": "제목 채우기 완료: {success} 성공, {failed} 실패",
       "unexpected_error": "제목 채우기에 실패했습니다. 로그를 확인하세요",
       "error_not_found": "동영상을 찾을 수 없습니다",
+      "error_nfo_rollback_failed": "모든 변경 사항을 되돌리지 못했습니다. 이 작품의 NFO 파일을 확인하세요.",
       "error_source_changed": "번역 중 원문이 변경되어 새 내용을 유지했습니다.",
       "error_title_empty": "제목은 비워둘 수 없습니다.",
       "error_no_nfo": "NFO를 찾을 수 없습니다",

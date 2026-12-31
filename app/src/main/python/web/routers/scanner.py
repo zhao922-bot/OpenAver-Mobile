@@ -64,7 +64,7 @@ from core.plot_backfill import (
     clean_summary_text,
     find_missing_plot_candidates,
 )
-from core.plot_writeback import fill_empty_nfo_plot, rewrite_nfo_plot, PlotChangedError
+from core.plot_writeback import publish_plot_targets
 from core.android_storage import AndroidStoragePermissionError
 from core.database import VideoRepository, Video, init_db, get_db_path, migrate_json_to_sqlite
 from core.focal import requires_face_detection
@@ -102,6 +102,7 @@ from core.multipart_group import (
     group_rows,
     logical_video_count,
     logical_video_groups,
+    part_token,
     resolve_groups_bulk,
     resolve_logical_video_groups,
 )
@@ -116,11 +117,15 @@ from core.cloud_translate import TranslateError, translation_error_key
 from core.translate_service import OllamaTranslateService, validated_translation
 from core.user_tags_write import hold_nfo_write
 from core.title_language import (
+    looks_like_saved_refusal,
     normalize_translation_text,
     plot_needs_translation,
     title_needs_translation,
 )
-from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
+from core.title_writeback import (
+    TitleSourceError, TitleWriteBatch,
+    capture_title_sources, strip_illegal_xml_chars,
+)
 from core.source_config import get_manual_only_sources, validate_source_id
 from pydantic import BaseModel, Field, StrictBool
 from core.logger import get_logger
@@ -1989,8 +1994,8 @@ def _video_has_nfo(video: Video, path_mappings: dict, *,
                 ):
                     return True
         if video_path_accessible:
-            if scan_index is not None:
-                return bool(scan_index.nfos(Path(video_path)))
+            if scan_index is not None or part_token(video_path):
+                return bool((scan_index or ScanDirectoryIndex()).nfos(Path(video_path)))
             return bool(get_nfo_path_from_video(video.path, path_mappings))
     except (OSError, ValueError, TypeError):
         pass
@@ -2264,6 +2269,7 @@ _TITLE_ERROR_KEYS = {
     "not_found": "error_not_found",
     "title_empty": "error_title_empty",
     "source_changed": "error_source_changed",
+    "nfo_rollback_failed": "error_nfo_rollback_failed",
     "no_nfo": "error_no_nfo",
     "nfo_ambiguous": "error_nfo_ambiguous",
     "nfo_unreadable": "error_nfo_unreadable",
@@ -2357,6 +2363,8 @@ def _localized_plot_error(
     *,
     number: str = "",
 ) -> str:
+    if error_code in ("nfo_ambiguous", "nfo_rollback_failed", "invalid_path"):
+        return _localized_title_error(locale, error_code)
     key = _PLOT_ERROR_KEYS.get(error_code)
     if key:
         return _runtime_text(
@@ -2405,18 +2413,40 @@ def _iter_title_translations(
     cancel_event: threading.Event,
     concurrency: int = _TITLE_BACKFILL_CONCURRENCY,
     locale: str | None = None,
+    before_translate=None,
 ) -> Generator[tuple[Video, Optional[str], Optional[Exception]], None, None]:
     """Translate candidates concurrently and yield results as they finish."""
     loop = asyncio.new_event_loop()
     window = _BatchWindow(candidates, concurrency, translate_service, cancel_event)
     pending: dict[asyncio.Task[str], tuple[int, Video]] = {}
 
-    async def translate_one(video: Video) -> str:
-        if cancel_event.is_set():
-            raise asyncio.CancelledError()
-        context = {"actors": video.actresses or [], "number": _candidate_number(video)}
-        result = await translate_service.translate_or_raise(video.title, context)
-        return validated_translation(video.title, result, locale or _active_locale(), context)
+    def schedule(entries):
+        # Finish this window's concurrent disk checks before dispatch. Otherwise
+        # a fast 429 can arrive while other slots are still reading sidecars.
+        remaining = len(entries)
+        ready = asyncio.Event()
+
+        async def translate_one(video: Video) -> str:
+            nonlocal remaining
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
+            if before_translate is not None:
+                try:
+                    await asyncio.to_thread(before_translate, video)
+                finally:
+                    remaining -= 1
+                    if not remaining:
+                        ready.set()
+                await ready.wait()
+                if cancel_event.is_set():
+                    raise asyncio.CancelledError()
+            context = {"actors": video.actresses or [], "number": _candidate_number(video),
+                       "cancel_event": cancel_event}
+            result = await translate_service.translate_or_raise(video.title, context)
+            return validated_translation(video.title, result, locale or _active_locale(), context)
+
+        for order, video in entries:
+            pending[loop.create_task(translate_one(video))] = (order, video)
 
     async def drain_pending() -> None:
         if pending:
@@ -2424,9 +2454,8 @@ def _iter_title_translations(
 
     try:
         while window.remaining or pending:
-            for order, video in window.take(len(pending)):
-                task = loop.create_task(translate_one(video))
-                pending[task] = (order, video)
+            if entries := list(window.take(len(pending))):
+                schedule(entries)
             if cancel_event.is_set() or not pending:
                 return
 
@@ -2462,11 +2491,17 @@ def _title_translation_plan(rows, path_mappings: dict, locale: str):
     candidates = []
     groups = {}
     matched = empty = multipart = 0
+    review_numbers = []
     digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
     for group in logical_video_groups(rows, path_mappings):
-        candidate = next((member for member in group.members
-                          if _is_untranslated_title_candidate(member, locale)), None)
-        if candidate is None:
+        pending_review = [m for m in group.members if looks_like_saved_refusal(m.title or "")]
+        if pending_review:
+            review_numbers.append(_candidate_number(pending_review[0]))
+        targets = [m for m in group.members if m not in pending_review
+                   and _is_untranslated_title_candidate(m, locale)]
+        if not targets:
+            if pending_review:
+                continue
             if any((m.title or "").strip() for m in group.members):
                 matched += 1
             else:
@@ -2474,8 +2509,9 @@ def _title_translation_plan(rows, path_mappings: dict, locale: str):
             continue
         if len(group.members) > 1:
             multipart += 1
+        candidate = targets[0]
         candidates.append(candidate)
-        groups[candidate.path] = group
+        groups[candidate.path] = (group.members, targets)
         # Count alone cannot distinguish a changed title, original or member.
         fields = [(m.path, m.number, m.title, m.original_title, m.actresses)
                   for m in group.members]
@@ -2486,6 +2522,8 @@ def _title_translation_plan(rows, path_mappings: dict, locale: str):
         "matched_titles": matched,
         "empty_titles": empty,
         "multipart_titles": multipart,
+        "review_count": len(review_numbers),
+        "review_numbers": sorted({number for number in review_numbers if number}),
     }
 
 
@@ -2589,51 +2627,49 @@ def _title_backfill_generator(
         })
 
         processed_count = 0
+        pending_sources = {}
+
+        def prepare(video):
+            members, targets = group_by_candidate_path[video.path]
+            pending_sources[video.path] = capture_title_sources(
+                repo, members, targets, config, path_mappings,
+            )
+
         for video, translated, translation_error in _iter_title_translations(
             translate_service,
             candidates,
             cancel_event,
             locale=locale,
+            before_translate=prepare,
         ):
             number = _candidate_number(video)
-            group = group_by_candidate_path.get(video.path)
-            group_members = (
-                group.members if group is not None else [video]
-            )
+            members, group_members = group_by_candidate_path[video.path]
+            sources = pending_sources.pop(video.path, None)
             try:
                 if translation_error is not None:
                     raise translation_error
                 if not translated:
                     raise ValueError("empty translation")
-                member_results = []
-                result = None
-                for member in group_members:
-                    member_result = _apply_title_writeback(
-                        repo,
-                        member,
+                if cancel_event.is_set():
+                    break
+
+                def write_member(batch, member):
+                    return _apply_title_writeback(
+                        batch, member,
                         TitleWritebackRequest(
                             file_path=member.path,
                             title=translated,
                             expected_title=member.title or "",
                             expected_original_title=member.original_title or "",
                         ),
-                        config,
-                        path_mappings,
+                        config, path_mappings,
                     )
-                    member_results.append((member, member_result))
-                    if not member_result.get("success"):
-                        result = dict(member_result)
-                        result["failed_member_path"] = member.path
-                        break
-                if result is None:
-                    result = next(
-                        (
-                            member_result
-                            for member, member_result in member_results
-                            if member.path == video.path
-                        ),
-                        member_results[0][1],
-                    )
+
+                result = TitleWriteBatch(repo, sources).publish(
+                    members, group_members, config, path_mappings, write_member,
+                )
+            except TitleSourceError as exc:
+                result = {"success": False, "error": exc.code, "failed_member_path": exc.member_path}
             except TranslateError as exc:
                 logger.warning(
                     "批次補齊標題翻譯失敗: %s kind=%s status=%s",
@@ -3281,6 +3317,7 @@ def _plot_backfill_generator(
                         translate_service.translate_plot_or_raise(
                             source_plot,
                             {
+                                "cancel_event": cancel_event,
                                 "actors": list(candidate.actors),
                                 "number": number,
                             },
@@ -3316,65 +3353,20 @@ def _plot_backfill_generator(
                     "error_code": "translation_empty",
                 }
 
-            updated_nfos = []
-            updated_targets = []
-            write_error = ""
-            for nfo_path, owner_paths in candidate.nfo_targets:
-                if cancel_event.is_set():
-                    break
-                try:
-                    with hold_nfo_write():
-                        if translating:
-                            expected = candidate.expected_plots.get(nfo_path, (source_plot, source_plot))
-                            rewrite_nfo_plot(
-                                nfo_path, new_plot=translated_plot,
-                                new_original=None if expected[1] else source_plot,
-                                expected_plots=expected, allow_empty_existing=not expected[0],
-                            )
-                            changed = True
-                        else:
-                            changed = fill_empty_nfo_plot(
-                                nfo_path,
-                                new_plot=translated_plot,
-                                new_original=source_plot,
-                            )
-                        if not changed:
-                            continue
-                        updated_nfos.append(nfo_path)
-                        updated_targets.append((nfo_path, owner_paths))
-                        nfo_mtime = os.stat(nfo_path).st_mtime
-                        for owner_path in owner_paths:
-                            if not repo.update_nfo_mtime(
-                                owner_path,
-                                nfo_mtime,
-                            ):
-                                write_error = "db_write_failed"
-                except PlotChangedError:
-                    continue
-                except AndroidStoragePermissionError:
-                    write_error = "storage_permission_required"
-                except NfoNotFoundError:
-                    write_error = "no_nfo"
-                except NfoParseError:
-                    write_error = "nfo_unreadable"
-                except Exception:
-                    logger.warning(
-                        "批次补简介写入 NFO 失败: %s",
-                        nfo_path,
-                        exc_info=True,
-                    )
-                    write_error = "nfo_write_failed"
-
+            updated_targets, write_error = publish_plot_targets(
+                repo, candidate, config, path_mappings, source_plot, translated_plot,
+                translating, cancel_event,
+            )
             if not translating and updated_targets:
                 batch.add(candidate, updated_targets, source_plot)
 
             return {
-                "success": bool(updated_nfos) and not write_error,
-                "skipped": not updated_nfos and not write_error,
+                "success": bool(updated_targets) and not write_error,
+                "skipped": not updated_targets and not write_error,
                 "error_code": write_error or (
-                    "" if updated_nfos else "already_filled"
+                    "" if updated_targets else "already_filled"
                 ),
-                "updated_nfo_count": len(updated_nfos),
+                "updated_nfo_count": len(updated_targets),
                 "translated_plot": translated_plot,
                 "source_plot": source_plot,
             }
@@ -3777,6 +3769,10 @@ def plot_translation_preview():
         "empty_plots": scan.empty_plots,
         "unavailable_nfos": scan.unavailable_nfos,
         "protected_plots": scan.protected_plots,
+        "review_count": len(scan.review_numbers),
+        "review_numbers": sorted({number for number in scan.review_numbers if number}),
+        "short_plot_numbers": sorted(scan.short_plot_numbers),
+        "has_multipart": scan.has_multipart,
         "other_plots": scan.other_plots,
     }}
 

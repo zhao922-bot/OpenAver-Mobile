@@ -22,7 +22,8 @@ from core.cover_attributes import effective_tags
 from core.focal import requires_face_detection
 from core.focal_trigger import maybe_submit_video_focal
 from core.logger import get_logger
-from core.multipart_group import logical_video_count
+from core.multipart_group import logical_video_count, part_token, shared_part_stems
+from core.nfo_locator import catalogue_conflict, nfo_catalogue, nfo_conflicts
 from core.maker_mapping import load_name_mapping, load_prefix_mapping
 from core.nfo_read import (
     nfo_actor_names,
@@ -44,7 +45,7 @@ from core.path_utils import (
     uri_to_fs_path,
     uri_to_local_fs_path,
 )
-from core.scrapers.utils import FC2_TOKEN_PATTERN, catalogue_stem, normalize_number_impl
+from core.scrapers.utils import FC2_TOKEN_PATTERN, catalogue_stem, extract_number, normalize_number_impl
 from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, ZERO_SIZE_EXTENSIONS
 
 logger = get_logger(__name__)
@@ -327,6 +328,7 @@ def fast_scan_directory(
             with os.scandir(path) as entries:
                 dir_files = []
                 dir_nfos = {}
+                media_names = []
 
                 for entry in entries:
                     if should_abort and should_abort():
@@ -341,6 +343,8 @@ def fast_scan_directory(
                             ext = os.path.splitext(entry.name)[1].lower()
                             stem = os.path.splitext(entry.name)[0]
 
+                            if ext in extensions or ext in DEFAULT_VIDEO_EXTENSIONS:
+                                media_names.append(entry.name)
                             if ext == '.nfo':
                                 # 記錄 NFO 的 mtime
                                 _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
@@ -372,11 +376,18 @@ def fast_scan_directory(
                     extrafanart_image_count = _count_extrafanart_images(path)
 
                 # 將 NFO mtime 加入對應的影片資訊
+                shared = shared_part_stems(media_names) if dir_nfos else {}
                 for f in dir_files:
                     if should_abort and should_abort():
                         return
                     stem = f['stem']
                     candidates = dir_nfos.get(stem.casefold(), ())
+                    if not candidates and shared:
+                        common = shared.get(os.path.basename(f['path']))
+                        if common:
+                            matches = dir_nfos.get(common.casefold(), ())
+                            if len(matches) == 1:
+                                candidates = matches
                     # Match find_sidecar_nfos without enumerating the directory per video.
                     selected = min(candidates, default=None, key=lambda item: (
                         item[1] != stem, not item[0].endswith('.nfo'), item[0].casefold(),
@@ -408,6 +419,7 @@ class ScanDirectoryIndex:
     def _read(parent: Path, stamp: tuple):
         names: dict[str, list[str]] = {}
         nfos: dict[str, list[Path]] = {}
+        media_names = []
         with os.scandir(parent) as entries:
             for entry in entries:
                 stem, ext = os.path.splitext(entry.name)
@@ -415,7 +427,9 @@ class ScanDirectoryIndex:
                     nfos.setdefault(stem.casefold(), []).append(Path(entry.path))
                 elif ext.lower() in IMAGE_EXTENSIONS:
                     names.setdefault(entry.name.casefold(), []).append(entry.name)
-        return names, nfos
+                elif ext.lower() in DEFAULT_VIDEO_EXTENSIONS and entry.is_file(follow_symlinks=False):
+                    media_names.append(entry.name)
+        return names, nfos, shared_part_stems(media_names)
 
     def _lookup(self, parent: Path):
         info = parent.stat()
@@ -423,16 +437,30 @@ class ScanDirectoryIndex:
         stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
         return self._cached(parent, stamp)
 
+    def shared_stem(self, video: Path) -> str:
+        try:
+            return self._lookup(video.parent)[2].get(video.name, "")
+        except OSError:
+            return ""
+
     def nfos(self, video_path: Path) -> list[Path]:
         try:
-            _, by_stem = self._lookup(video_path.parent)
+            _, by_stem, parts = self._lookup(video_path.parent)
         except OSError:
             return find_sidecar_nfos(video_path)
         matches = []
-        for candidate in by_stem.get(video_path.stem.casefold(), ()):
+        candidates = by_stem.get(video_path.stem.casefold(), ())
+        common = parts.get(video_path.name) if not candidates else None
+        if common:
+            candidates = by_stem.get(common.casefold(), ())
+            if len(candidates) != 1:
+                return []
+        for candidate in candidates:
             # Never follow an entry that has been replaced with a symlink.
             try:
                 if stat.S_ISREG(candidate.lstat().st_mode):
+                    if common and nfo_conflicts(candidate, extract_number(video_path.name)):
+                        continue
                     matches.append(candidate)
             except OSError:
                 continue
@@ -458,16 +486,21 @@ class ScanDirectoryIndex:
 def _named_cover(video: Path, index: Optional[ScanDirectoryIndex]) -> Optional[Path]:
     """Prefer the video's own artwork, then shared standard filenames."""
     parent = video.parent
+    if index is None and part_token(video.name):
+        index = ScanDirectoryIndex()
     names = index.image_names(parent) if index else None
     stem = video.stem
-    for base in (stem, f"{stem}-fanart", f"{stem}-poster", "fanart", "poster", "cover", "folder"):
+    bases = [stem, f"{stem}-fanart", f"{stem}-poster"]
+    if index and part_token(video.name) and (common := index.shared_stem(video)):
+        bases.extend((common, f"{common}-fanart", f"{common}-poster"))
+    for base in (*bases, "fanart", "poster", "cover", "folder"):
         for ext in IMAGE_EXTENSIONS:
             name = base + ext
             matches = names.get(name.casefold()) if names is not None else None
             if names is not None and not matches:
                 continue
             path = parent / name
-            if path.is_file():
+            if (not matches or name in matches) and path.is_file():
                 return path
             # On case-sensitive storage accept .JPG / .Png without ever
             # borrowing the artwork of a differently cased video stem.
@@ -596,7 +629,7 @@ class VideoScanner:
             info.originaltitle = nfo_text(root, 'originaltitle')
 
             # 番號
-            info.num = nfo_first_text(root, ('num', 'id'))
+            info.num = nfo_catalogue(root) or nfo_text(root, 'id')
 
             # 片商
             info.maker = nfo_first_text(root, ('maker', 'studio'))
@@ -807,8 +840,10 @@ class VideoScanner:
             pass
 
         # 嘗試讀取 NFO（副檔名大小寫不敏感，兼容 Windows 拷入的 .NFO）
-        nfo_candidates = (self.scan_index.nfos(video_path) if self.scan_index
-                          else find_sidecar_nfos(video_path))
+        index = self.scan_index
+        if index is None and part_token(video_path.name):
+            index = ScanDirectoryIndex()
+        nfo_candidates = index.nfos(video_path) if index else find_sidecar_nfos(video_path)
         nfo_path = nfo_candidates[0] if nfo_candidates else None
         t_nfo_check = time.time()
         if nfo_path is not None:
@@ -816,7 +851,7 @@ class VideoScanner:
             nfo_info = self.parse_nfo(str(nfo_path))
             t_parse = time.time()
             logger.debug(f"[Scan]   parse_nfo: {t_parse - t_nfo_check:.2f}s")
-            if nfo_info:
+            if nfo_info and not catalogue_conflict(extract_number(video_path.name), nfo_info.num):
                 info.title = nfo_info.title or info.title
                 info.originaltitle = nfo_info.originaltitle or info.originaltitle
                 if nfo_info.actor:

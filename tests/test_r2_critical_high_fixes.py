@@ -671,9 +671,9 @@ def test_r2_h14_generate_state_mutual_exclusion_and_disconnect_lock():
     asyncio.run(scenario())
 
 
-def test_r2_h15_post_ingest_translate_compares_against_orig_by_path(monkeypatch):
+def test_r2_h15_post_ingest_translate_compares_against_orig_by_path(monkeypatch, tmp_path):
     orig_row = SimpleNamespace(
-        path="file:///lib/ABC-123.mp4",
+        path=(tmp_path / "ABC-123.mp4").as_uri(),
         title="Original Title",
         original_title="Original Title",
         nfo_mtime=1.0,
@@ -682,7 +682,7 @@ def test_r2_h15_post_ingest_translate_compares_against_orig_by_path(monkeypatch)
         number="ABC-123",
     )
     fresh_row = SimpleNamespace(
-        path="file:///lib/ABC-123.mp4",
+        path=(tmp_path / "ABC-123.mp4").as_uri(),
         title="Original Title",
         original_title="Original Title",
         nfo_mtime=1.0,
@@ -716,7 +716,7 @@ def test_r2_h15_post_ingest_translate_compares_against_orig_by_path(monkeypatch)
     )
 
     ctx = post_ingest.IngestContext(
-        video_uri="file:///lib/ABC-123.mp4",
+        video_uri=(tmp_path / "ABC-123.mp4").as_uri(),
         route="organize",
         notify=False,
         cfg={"translate": {"enabled": True}},
