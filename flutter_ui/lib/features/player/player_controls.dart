@@ -222,6 +222,8 @@ MaterialVideoControlsThemeData playbackControls(
       bottom: _actionSize + rowGap,
     ),
     seekBarContainerHeight: seekTarget,
+    // Keep both sides of the visible track inside the drag target.
+    seekBarAlignment: Alignment.center,
   );
 }
 

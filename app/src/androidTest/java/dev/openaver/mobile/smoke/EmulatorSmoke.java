@@ -40,7 +40,7 @@ import java.util.regex.Pattern;
 public final class EmulatorSmoke extends Instrumentation {
     private static final long UI_TIMEOUT_MS = 20_000;
     private static final String MOVIE = "TST-12400";
-    private static final Pattern PLAYER_TIME = Pattern.compile("(\\d{2}):(\\d{2}) / 02:00");
+    private static final Pattern PLAYER_TIME = Pattern.compile("(\\d{2}):(\\d{2}) / (\\d{2}:\\d{2})");
 
     private UiAutomation automation;
     private boolean launcherRecovered;
@@ -392,23 +392,30 @@ public final class EmulatorSmoke extends Instrumentation {
     private int awaitPlaybackTime(int minimum, long timeout) {
         long deadline = SystemClock.uptimeMillis() + timeout;
         long lastReveal = 0;
+        String lastClock = "hidden";
         while (SystemClock.uptimeMillis() < deadline) {
             AccessibilityNodeInfo timer = find(node -> PLAYER_TIME.matcher(label(node)).find());
             if (timer != null) {
                 Matcher match = PLAYER_TIME.matcher(label(timer));
                 if (match.find()) {
-                    int seconds = 60 * Integer.parseInt(match.group(1))
-                            + Integer.parseInt(match.group(2));
-                    if (seconds >= minimum) return seconds;
+                    lastClock = match.group();
+                    // A visible 00:00 / 00:00 clock is still loading. Wait for the fixture.
+                    if ("02:00".equals(match.group(3))) {
+                        int seconds = 60 * Integer.parseInt(match.group(1))
+                                + Integer.parseInt(match.group(2));
+                        if (seconds >= minimum) return seconds;
+                    }
                 }
             } else if (SystemClock.uptimeMillis() - lastReveal > 600) {
                 Rect screen = screenBounds();
-                tap(screen.centerX(), screen.top + screen.height() * 0.43f);
+                // If accessibility lags behind the overlay, another tap near the
+                // center can press pause. Reveal in empty space above the controls.
+                tap(screen.left + screen.width() * 0.24f, screen.top + screen.height() * 0.32f);
                 lastReveal = SystemClock.uptimeMillis();
             }
             SystemClock.sleep(100);
         }
-        throw new AssertionError("Playback did not reach " + minimum + " seconds");
+        throw new AssertionError("Playback did not reach " + minimum + " seconds, last clock " + lastClock);
     }
 
     private void scrollTo(String... labels) {

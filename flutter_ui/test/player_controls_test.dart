@@ -124,6 +124,7 @@ void main() {
             layout.buttonBarHeight + layout.bottomButtonBarMargin.bottom;
         expect(layout.seekBarMargin.bottom - occupied, greaterThanOrEqualTo(8));
         expect(layout.seekBarContainerHeight, greaterThanOrEqualTo(40));
+        expect(layout.seekBarAlignment, Alignment.center);
         expect(layout.seekBarPositionColor, Colors.white);
         expect(layout.seekBarThumbColor, Colors.white);
         expect(layout.buttonBarButtonColor, Colors.white);
