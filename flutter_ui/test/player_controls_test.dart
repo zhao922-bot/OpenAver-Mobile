@@ -160,9 +160,10 @@ void main() {
         expect(part, findsOneWidget);
         expect(
           tester.getSemantics(part),
-          containsSemantics(
+          isSemantics(
             label: label,
             isButton: true,
+            hasSelectedState: true,
             isSelected: selected,
             hasTapAction: true,
           ),
