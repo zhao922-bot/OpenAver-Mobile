@@ -7,11 +7,12 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
-import '../../core/app_theme.dart';
+import '../../core/player_strings.dart';
 import '../shared/thumbnail_warmup.dart';
 import '../shared/frame_search.dart';
 import '../../core/native_bridge.dart';
 import '../../core/performance_metrics.dart';
+import 'player_controls.dart';
 import 'player_diagnostics.dart';
 import 'player_subtitles.dart';
 import 'subtitle_button.dart';
@@ -446,25 +447,40 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       if (resume) await _player.pause();
       if (!mounted || !_ownsLoad(generation)) return;
       _savePosition();
-      await findByFrame(context, widget.api, ref.read(stringsProvider), widget.partPaths,
-        initialPart: _currentPart, position: _player.state.position,
+      await findByFrame(
+        context,
+        widget.api,
+        ref.read(stringsProvider),
+        widget.partPaths,
+        initialPart: _currentPart,
+        position: _player.state.position,
         capture: () async {
           if (!_ownsLoad(generation)) return null;
           final video = _player.state;
           // Prefer the decoder's current image. For 4K or larger use the
           // platform's scaled timestamp path to avoid a large RGBA buffer.
-          if ((video.width ?? 0) * (video.height ?? 0) > 2560 * 1440) return null;
-          return _player.screenshot(format: 'image/jpeg', includeLibassSubtitles: false);
+          if ((video.width ?? 0) * (video.height ?? 0) > 2560 * 1440) {
+            return null;
+          }
+          return _player.screenshot(
+            format: 'image/jpeg',
+            includeLibassSubtitles: false,
+          );
         },
       );
-      if (mounted && resume && _ownsLoad(generation) && !_playbackFailed &&
+      if (mounted &&
+          resume &&
+          _ownsLoad(generation) &&
+          !_playbackFailed &&
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
           ModalRoute.of(context)?.isCurrent == true) {
         await _player.play();
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ref.read(stringsProvider).frameFail)));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(ref.read(stringsProvider).frameFail)),
+        );
       }
     } finally {
       _choosingFrame = false;
@@ -534,113 +550,32 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   Widget build(BuildContext context) {
     final strings = ref.watch(stringsProvider);
     final isMultipart = widget.partPaths.length > 1;
-    final palette = OpenAverPalette.of(context);
-    final accent = palette.overVideo;
-    final videoSurface = Color.alphaBlend(
-      accent.withValues(alpha: .10),
-      Colors.black,
+    final controlsTheme = playbackControls(
+      context,
+      landscape:
+          _landscape ||
+          MediaQuery.orientationOf(context) == Orientation.landscape,
+      frameLabel: strings.frameTitle,
+      onIdentify: _identifyFrame,
+      subtitles: SubtitleButton(subtitles: _subtitles, strings: strings),
     );
-    final selectedSurface = Color.alphaBlend(
-      accent.withValues(alpha: .22),
-      Colors.black,
-    );
-    final activeText = readableAccent(accent, selectedSurface);
-    final controlsTheme = MaterialVideoControlsThemeData(
-      seekBarPositionColor: accent,
-      seekBarThumbColor: accent,
-      seekBarBufferColor: accent.withValues(alpha: .4),
-      buttonBarButtonColor: accent,
-      shiftSubtitlesOnControlsVisibilityChange: true,
-      bottomButtonBar: [
-        const Expanded(
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: MaterialPositionIndicator(),
-            ),
-          ),
-        ),
-        IconButton(
-          tooltip: strings.frameTitle,
-          onPressed: _identifyFrame,
-          icon: Icon(Icons.image_search_rounded, color: accent),
-        ),
-        SubtitleButton(subtitles: _subtitles, strings: strings, color: accent),
-        const MaterialFullscreenButton(),
-      ],
-      displaySeekBar: true,
-      volumeGesture: true,
-      brightnessGesture: true,
-      seekGesture: true,
-      seekOnDoubleTap: true,
-      speedUpOnLongPress: true,
-      padding: EdgeInsets.only(bottom: _landscape ? 8.0 : 24.0),
-      bottomButtonBarMargin: EdgeInsets.only(
-        left: 16.0,
-        right: 8.0,
-        bottom: _landscape ? 8.0 : 12.0,
-      ),
-      seekBarMargin: EdgeInsets.only(
-        left: 16.0,
-        right: 16.0,
-        bottom: _landscape ? 48.0 : 54.0,
-      ),
-      seekBarContainerHeight: 36.0,
-    );
-
     final page = Scaffold(
       backgroundColor: Colors.black,
       appBar: _landscape
           ? null
-          : AppBar(
-              backgroundColor: Colors.black,
-              foregroundColor: Colors.white,
-              iconTheme: IconThemeData(color: accent),
-              actionsIconTheme: IconThemeData(color: accent),
-              title: Text(
-                widget.title.isEmpty ? 'OpenAver Player' : widget.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 15, color: Colors.white),
-              ),
-              actions: [
-                PopupMenuButton<double>(
-                  initialValue: _rate,
-                  icon: Text(
-                    '${_rate}x',
-                    style: TextStyle(
-                      color: accent,
-                      fontWeight: FontWeight.w600,
-                      fontSize: 13,
-                    ),
-                  ),
-                  onSelected: (value) {
-                    setState(() => _rate = value);
-                    _player.setRate(value);
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 0.75, child: Text('0.75x')),
-                    PopupMenuItem(value: 1.0, child: Text('1.0x')),
-                    PopupMenuItem(value: 1.25, child: Text('1.25x')),
-                    PopupMenuItem(value: 1.5, child: Text('1.5x')),
-                    PopupMenuItem(value: 2.0, child: Text('2.0x')),
-                  ],
-                ),
-                IconButton(
-                  color: accent,
-                  icon: const Icon(Icons.screen_rotation_rounded),
-                  onPressed: _toggleLandscape,
-                ),
-                IconButton(
-                  color: accent,
-                  tooltip: strings.externalPlayer,
-                  icon: const Icon(Icons.open_in_new_rounded),
-                  onPressed: _externalHandoffPending
-                      ? null
-                      : _openInExternalPlayer,
-                ),
-              ],
+          : playerAppBar(
+              context,
+              title: widget.title,
+              rate: _rate,
+              strings: strings,
+              onSpeed: (value) {
+                setState(() => _rate = value);
+                _player.setRate(value);
+              },
+              onRotate: _toggleLandscape,
+              onExternal: _externalHandoffPending
+                  ? null
+                  : _openInExternalPlayer,
             ),
       body: SafeArea(
         top: _landscape,
@@ -656,6 +591,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                       fullscreen: controlsTheme,
                       child: Video(
                         controller: _controller,
+                        controls: playerVideoControls,
                         subtitleViewConfiguration:
                             const SubtitleViewConfiguration(
                               textScaler: TextScaler.noScaling,
@@ -675,7 +611,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                   if (_playbackFailed)
                     Center(
                       child: Card(
-                        color: videoSurface,
+                        color: playerSurface,
                         margin: const EdgeInsets.all(24),
                         child: Padding(
                           padding: const EdgeInsets.all(16),
@@ -689,7 +625,15 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                               ),
                               if (widget.partPaths.isNotEmpty) ...[
                                 const SizedBox(height: 8),
-                                FilledButton.icon(
+                                OutlinedButton.icon(
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: Colors.white,
+                                    iconColor: Colors.white,
+                                    side: const BorderSide(
+                                      color: Colors.white54,
+                                    ),
+                                    minimumSize: const Size(96, 48),
+                                  ),
                                   onPressed: () => _loadPart(_currentPart),
                                   icon: const Icon(Icons.refresh_rounded),
                                   label: Text(strings.retry),
@@ -707,8 +651,9 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                       child: IconButton.filled(
                         style: IconButton.styleFrom(
                           backgroundColor: Colors.black87,
-                          foregroundColor: accent,
+                          foregroundColor: Colors.white,
                         ),
+                        tooltip: strings.leaveLandscape,
                         icon: const Icon(Icons.fullscreen_exit_rounded),
                         onPressed: _toggleLandscape,
                       ),
@@ -717,44 +662,12 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
               ),
             ),
             if (isMultipart)
-              SizedBox(
-                height: 54,
-                child: ListView.separated(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 8,
-                  ),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: widget.partPaths.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 8),
-                  itemBuilder: (_, index) {
-                    final active = index == _currentPart;
-                    final label =
-                        index < widget.partTokens.length &&
-                            widget.partTokens[index].isNotEmpty
-                        ? widget.partTokens[index].toUpperCase()
-                        : 'Part ${index + 1}';
-                    return ChoiceChip(
-                      label: Text(label),
-                      backgroundColor: videoSurface,
-                      selectedColor: selectedSurface,
-                      side: BorderSide(
-                        color: active
-                            ? accent.withValues(alpha: .6)
-                            : Colors.white24,
-                      ),
-                      checkmarkColor: activeText,
-                      labelStyle: TextStyle(
-                        color: active ? activeText : Colors.white70,
-                        fontSize: 13,
-                      ),
-                      selected: active,
-                      onSelected: (selected) {
-                        if (selected) unawaited(_loadPart(index));
-                      },
-                    );
-                  },
-                ),
+              playerParts(
+                context,
+                count: widget.partPaths.length,
+                tokens: widget.partTokens,
+                currentPart: _currentPart,
+                onSelect: (index) => unawaited(_loadPart(index)),
               ),
           ],
         ),
@@ -764,7 +677,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) _finishPlayback();
       },
-      child: page,
+      child: Theme(data: playerTheme, child: page),
     );
   }
 }

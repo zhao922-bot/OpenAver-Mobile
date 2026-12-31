@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/l10n.dart';
 import '../../core/player_strings.dart';
+import 'player_controls.dart';
 import 'player_subtitles.dart';
 
 class SubtitleButton extends StatelessWidget {
@@ -9,27 +10,28 @@ class SubtitleButton extends StatelessWidget {
     super.key,
     required this.subtitles,
     required this.strings,
-    required this.color,
   });
 
   final PlayerSubtitles subtitles;
   final AppStrings strings;
-  final Color color;
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: subtitles,
     builder: (context, _) => subtitles.options.isEmpty
         ? const SizedBox.shrink()
-        : IconButton(
-            tooltip: strings.subtitles,
-            color: color,
-            icon: Icon(
-              subtitles.selected?.id == 'no'
-                  ? Icons.subtitles_off_rounded
-                  : Icons.subtitles_rounded,
+        : Padding(
+            padding: EdgeInsets.only(left: playerActionGap(context)),
+            child: IconButton(
+              tooltip: strings.subtitles,
+              color: Colors.white,
+              icon: Icon(
+                subtitles.selected?.id == 'no'
+                    ? Icons.subtitles_off_rounded
+                    : Icons.subtitles_rounded,
+              ),
+              onPressed: () => _showOptions(context),
             ),
-            onPressed: () => _showOptions(context),
           ),
   );
 
@@ -44,28 +46,34 @@ class SubtitleButton extends StatelessWidget {
       constraints: BoxConstraints(
         maxHeight: MediaQuery.sizeOf(context).height * .78,
       ),
-      builder: (sheet) => SafeArea(
-        top: false,
-        child: ListenableBuilder(
-          listenable: subtitles,
-          builder: (context, _) => ListView(
-            shrinkWrap: true,
-            padding: const EdgeInsets.only(bottom: 12),
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 20,
-                  vertical: 4,
+      backgroundColor: playerSurface,
+      builder: (sheet) => Theme(
+        data: playerTheme,
+        child: SafeArea(
+          top: false,
+          child: ListenableBuilder(
+            listenable: subtitles,
+            builder: (context, _) => ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.only(bottom: 12),
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    strings.subtitles,
+                    style: playerTheme.textTheme.titleLarge?.copyWith(
+                      color: Colors.white,
+                    ),
+                  ),
                 ),
-                child: Text(
-                  strings.subtitles,
-                  style: Theme.of(sheet).textTheme.titleLarge,
-                ),
-              ),
-              if (subtitles.options.isEmpty)
-                ListTile(title: Text(strings.noSubtitles)),
-              for (final option in subtitles.options) _tile(sheet, option),
-            ],
+                if (subtitles.options.isEmpty)
+                  ListTile(title: Text(strings.noSubtitles)),
+                for (final option in subtitles.options) _tile(sheet, option),
+              ],
+            ),
           ),
         ),
       ),

@@ -337,16 +337,39 @@ void main() {
   );
 
   Widget control(String locale) => MaterialApp(
+    theme: ThemeData(colorSchemeSeed: const Color(0xFFA78BFA)),
     home: Scaffold(
       body: Center(
         child: SubtitleButton(
           subtitles: subtitles,
           strings: AppStrings(locale),
-          color: Colors.white,
         ),
       ),
     ),
   );
+
+  testWidgets('subtitle sheet does not inherit the app accent', (tester) async {
+    await tester.pumpWidget(control('zh-CN'));
+    await tester.runAsync(() => subtitles.openPart(_first));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('字幕'));
+    await tester.pumpAndSettle();
+    final mark = find.byIcon(Icons.check_rounded);
+    final icon = tester.widget<Icon>(mark);
+    expect(
+      icon.color ?? IconTheme.of(tester.element(mark)).color,
+      Colors.white,
+    );
+    final sheet = tester.element(find.text('关闭字幕'));
+    expect(Theme.of(sheet).brightness, Brightness.dark);
+    expect(
+      Theme.of(tester.element(find.byType(Scaffold))).brightness,
+      Brightness.light,
+    );
+    await tester.tap(find.text('关闭字幕'));
+    await tester.pumpAndSettle();
+    expect(subtitles.selected?.id, 'no');
+  });
 
   testWidgets(
     'narrow player hides unavailable controls, switches Chinese and turns off',

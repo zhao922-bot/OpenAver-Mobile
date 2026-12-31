@@ -22,6 +22,30 @@ String? subtitleLanguageName(String? code) => switch (code) {
 };
 
 extension PlayerText on AppStrings {
+  String get playbackSpeed => tr(
+    zhCn: '播放速度',
+    zhTw: '播放速度',
+    ja: '再生速度',
+    en: 'Playback speed',
+    ko: '재생 속도',
+  );
+
+  String get rotatePlayer => tr(
+    zhCn: '切换横屏',
+    zhTw: '切換橫向顯示',
+    ja: '横向きに切り替え',
+    en: 'Switch to landscape',
+    ko: '가로 모드로 전환',
+  );
+
+  String get leaveLandscape => tr(
+    zhCn: '退出横屏',
+    zhTw: '退出橫向顯示',
+    ja: '横向きを終了',
+    en: 'Exit landscape',
+    ko: '가로 모드 종료',
+  );
+
   String get subtitles =>
       tr(zhCn: '字幕', zhTw: '字幕', ja: '字幕', en: 'Subtitles', ko: '자막');
 
