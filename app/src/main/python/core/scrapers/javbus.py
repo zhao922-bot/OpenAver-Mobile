@@ -2,7 +2,7 @@
 import re
 from typing import Optional
 from typing import NamedTuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -10,7 +10,8 @@ from bs4 import BeautifulSoup
 from .base import BaseScraper
 from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress
-from .utils import rate_limit, strip_number_prefix
+from . import source_health
+from .utils import leading_catalogue_number, rate_limit, same_catalogue_number, strip_number_prefix
 from core.logger import get_logger
 from core.name_match import fold
 from core.source_probe import ProbePlan, ProbeTarget
@@ -47,6 +48,30 @@ _STAR_HREF_RE = re.compile(r"^(?:https?://[^/]+)?(?:/(?:ja|en))?(/uncensored)?/s
 _ENTITY_HREF_RE = re.compile(r"^(?:https?://[^/]+)?(?:/(?:ja|en))?/(series|director|label)/([0-9A-Za-z]+)/?(?:[?#].*)?$")
 # fetch_entity_link 的搜尋 type：series 走一般搜尋（type=5 對系列名實測全 404，175c-T3 活站探針 G1 負例）、director 2、label 4
 _ENTITY_SEARCH_TYPE = {"series": 0, "director": 2, "label": 4}
+
+
+def _image_url(base: str, href: str) -> str:
+    if not href or not href.strip() or href.startswith('#'):
+        return ''
+    url = urljoin(base, href.strip())
+    parts = urlparse(url)
+    return url if parts.scheme in ('http', 'https') and parts.netloc else ''
+
+
+def _detail_labels(info, preferred):
+    """Language redirects can switch the entire set of labels."""
+    identifiers = []
+    selected = preferred
+    for paragraph in info.find_all('p'):
+        line = paragraph.get_text(' ', strip=True)
+        for labels in FIELD_LABELS.values():
+            label = labels['number']
+            if line.startswith(label):
+                selected = labels
+                declared = line[len(label):].lstrip(' :：')
+                if declared:
+                    identifiers.append(declared)
+    return selected, identifiers
 
 
 class StudioVote(NamedTuple):
@@ -186,57 +211,59 @@ class JavBusScraper(BaseScraper):
         prefix = self._get_lang_prefix()
         url = f"{self.BASE_URL}{prefix}/{number}"
 
+        source_health.require('javbus')
         try:
             resp = self._session.get(url, timeout=self.config.timeout)
-        except (requests.Timeout, requests.ConnectionError) as e:
+        except requests.ConnectionError as e:
+            raise SourceUnreachable('JavBus connection failed') from e
+        except requests.Timeout as e:
             raise TimeoutError(f"Request timed out for {number}") from e
 
-        if resp.status_code != 200:
-            if title_only and resp.status_code in (403, 429, 503):
-                raise SourceBlocked(f"JavBus detail HTTP {resp.status_code}")
-            if title_only and resp.status_code != 404:
-                raise SourceUnreachable("JavBus detail unavailable")
+        status = resp.status_code
+        source_health.observe('javbus', status)
+        if status == 404:
             return None
+        if status in (403, 429, 503):
+            raise SourceBlocked(f"JavBus detail HTTP {status}", status_code=status)
+        if status != 200:
+            raise SourceUnreachable(f"JavBus detail HTTP {status}")
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        # Both a full card and a title check must refer to the requested ID.
         info = soup.select_one('div.col-md-3.info')
         if info is None:
             return None
-        label = self._get_labels()['number']
-        declared = next((
-            line[len(label):].lstrip(' :：')
-            for p in info.find_all('p')
-            if (line := p.get_text(strip=True)).startswith(label)
-        ), '')
-        if declared and self.normalize_number(declared) != number:
-            return None
-        japanese = (self.lang == 'ja' and
-                    urlparse(getattr(resp, 'url', '') or '').path.rstrip('/').casefold()
-                    == urlparse(url).path.casefold())
-        if title_only:
-            if not japanese:
+        labels, declared = _detail_labels(info, self._get_labels())
+        heading = soup.find('h3')
+        image = soup.select_one('.bigImage img[title]')
+        title = heading.get_text(strip=True) if heading else ''
+        image_title = image.get('title', '') if image else ''
+        final_path = urlparse(getattr(resp, 'url', '') or '').path.rstrip('/')
+        for evidence in (title, image_title, final_path.rsplit('/', 1)[-1]):
+            code = leading_catalogue_number(evidence)
+            if code and not same_catalogue_number(number, code):
                 return None
-            heading = soup.find('h3')
-            image = soup.select_one('.bigImage img[title]')
-            value = heading.get_text(strip=True) if heading else ''
-            if not value and image:
-                value = image.get('title', '')
+        if any(not same_catalogue_number(number, value) for value in declared):
+            return None
+        japanese = (self.lang == 'ja' and labels == FIELD_LABELS['ja'] and
+                    final_path.casefold() == urlparse(url).path.casefold())
+        if title_only:
+            if not japanese or not (title or image_title):
+                return None
             return Video(
                 number=number, source=self.source_name,
-                title=strip_number_prefix(value, number), title_is_original=bool(declared),
+                title=strip_number_prefix(title or image_title, number), title_is_original=bool(declared),
             )
-        video = self._parse_detail_page(soup, number, url)
+        video = self._parse_detail_page(soup, number, url, labels=labels)
         return video.model_copy(update={'title_is_original': True}) if video and japanese and declared else video
 
-    def _parse_detail_page(self, soup, number: str, detail_url: str) -> Optional[Video]:
+    def _parse_detail_page(self, soup, number: str, detail_url: str, *, labels=None) -> Optional[Video]:
         """解析詳情頁 HTML，回傳 Video 物件。"""
         # 驗證是詳情頁（必須有 info 區塊）
-        info = soup.find(class_="col-md-3 info")
+        info = soup.select_one("div.col-md-3.info")
         if not info:
             return None
 
-        labels = self._get_labels()
+        labels = labels or self._get_labels()
 
         # Title — 優先用 h3，次用 bigImage img title
         title_elem = soup.find("h3")
@@ -254,9 +281,7 @@ class JavBusScraper(BaseScraper):
         big_image = soup.find(class_="bigImage")
         cover_url = ""
         if big_image:
-            cover_url = big_image.get("href", "")
-            if cover_url and not cover_url.startswith("http"):
-                cover_url = self.BASE_URL + cover_url
+            cover_url = _image_url(self.BASE_URL, big_image.get("href", ""))
 
         # Parse info <p> tags
         paragraphs = info.find_all("p")
@@ -285,10 +310,11 @@ class JavBusScraper(BaseScraper):
         sample_images = []
         if sample_section:
             for a in sample_section.find_all("a", href=True):
-                img_url = a["href"]
-                if not img_url.startswith("http"):
-                    img_url = self.BASE_URL + img_url
-                sample_images.append(img_url)
+                img_url = _image_url(self.BASE_URL, a["href"])
+                if img_url and img_url not in sample_images:
+                    sample_images.append(img_url)
+        if not (title or cover_url or sample_images or any(parsed.values())):
+            return None
 
         video = Video(
             number=number,
@@ -323,52 +349,28 @@ class JavBusScraper(BaseScraper):
             "label": "", "series": "", "tags": [], "actresses": [],
         }
 
-        i = 0
-        while i < len(paragraphs):
-            p = paragraphs[i]
+        for i, p in enumerate(paragraphs):
             text = p.get_text(strip=True)
+            field = next((key for key, label in labels.items() if text.startswith(label)), None)
+            if field not in result:
+                continue
+            if field not in ('tags', 'actresses'):
+                link = p.find("a")
+                result[field] = (link.get_text(strip=True) if link else
+                                 text[len(labels[field]):].lstrip(' :：'))
+                continue
 
-            # 單值欄位：找到 label 後，取 <a> 文字或剝除 label 前綴
-            for field in ("date", "director", "maker", "label", "series"):
-                lbl = labels[field]
-                if lbl in text:
-                    a = p.find("a")
-                    if a:
-                        result[field] = a.get_text(strip=True)
-                    else:
-                        value = text
-                        for char in (lbl, ":", "："):
-                            value = value.replace(char, "")
-                        result[field] = value.strip()
-                    break
-
-            # Duration — 保留整段文字（供後續 regex 提取數字）
-            if labels["duration"] in text:
-                result["duration"] = text
-
-            # Tags — 在同 <p> 或下一個 <p> 找 <a>
-            if labels["tags"] in text:
-                tag_links = p.find_all("a")
-                if not tag_links and i + 1 < len(paragraphs):
-                    tag_links = paragraphs[i + 1].find_all("a")
-                    i += 1  # skip next
-                result["tags"] = [
-                    a.get_text(strip=True) for a in tag_links
-                    if a.get_text(strip=True)
-                ]
-
-            # Actresses — 同 tags，fallback 到下一個 <p>
-            if labels["actresses"] in text:
-                actress_links = p.find_all("a")
-                if not actress_links and i + 1 < len(paragraphs):
-                    actress_links = paragraphs[i + 1].find_all("a")
-                    i += 1
-                result["actresses"] = [
-                    a.get_text(strip=True) for a in actress_links
-                    if a.get_text(strip=True)
-                ]
-
-            i += 1
+            # An empty field can continue in an unlabelled paragraph. Never
+            # consume the next labelled field, even when the current one is empty.
+            links = p.find_all('a')
+            if not links and i + 1 < len(paragraphs):
+                following = paragraphs[i + 1]
+                if not (following.select_one('.header') or
+                        following.get_text(strip=True).startswith(tuple(labels.values()))):
+                    links = following.find_all('a')
+            other = '/star/' if field == 'tags' else '/genre/'
+            result[field] = [a.get_text(strip=True) for a in links
+                             if other not in (a.get('href') or '') and a.get_text(strip=True)]
 
         return result
 

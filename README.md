@@ -37,7 +37,7 @@
 | **截图识别** | 在影片详情或内置播放器中预览、切换画面，点“发送此帧识别”后将所选一帧交给 avscan.cc 查询番号 |
 | **元数据补全与重刮** | r106 起，批量补全按 NFO 判断标签是否缺失。选择标签来源后，缺项从该来源获取，已有的 NFO 标签保留。“跳过”保留原值。要替换已有标签，可在详情页重刮时只选标签来源 |
 | **原名与评分检查** | 对照文件名、目录和本地 NFO，按需选择联网来源。先预览差异，再决定是否改名或修复 NFO。历史评分检查只读 |
-| **多源聚合搜索** | 流式搜索与翻页加载、片商与常收女优胶囊、批量搜番号、以图查番、愿望单书签；内置 WebView Cloudflare 验证通路（JavLibrary / FC2-javten / Jable）与 Metatube 扩展 |
+| **多源聚合搜索** | 流式搜索与翻页加载、片商与常收女优胶囊、批量搜番号、以图查番、愿望单书签；支持 Metatube 扩展。JavLibrary、FC2-javten 和 Jable 可复用有效的 WebView 验证，按网站要求弹窗。可在「设置 → 搜索、代理与来源 → 片源验证」查看最近状态 |
 | **内置与外置播放** | 内置播放器支持独立版本进度、同名 SRT 字幕、分段续播、倍速记忆和本地 HTTP Range 拖动，也可调用外部播放器 |
 | **片库维护与 AI** | 后台扫描、补齐 NFO 和剧照、规范文件名与目录、分析片库健康、修复异常番号。支持 Ollama / Gemini / Claude / OpenAI 批量翻译标题和简介，可在整个片库查找未翻译的日文简介。翻译前能核对疑似拒译和明显偏短的简介，已有译文保留。另有封面相似度、远端人脸和 AI 视觉标签功能 |
 | **任务中心** | 查看任务进度和失败明细。最近任务可单条移除、清空或自动清理。上限可设为 1–200 条，默认 20 条。按时间清理可选 1 小时、6 小时、1 天、3 天、7 天或 30 天 |
@@ -48,12 +48,12 @@
 
 ## 📦 下载与安装
 
-> 移动版沿用 `v0.18.17` 版本线。详见 [r116 更新说明](docs/releases/v0.18.17-android-r116.md)。请使用同一签名的 APK 覆盖升级。
+> 移动版沿用 `v0.18.17` 版本线。详见 [r117 更新说明](docs/releases/v0.18.17-android-r117.md)。请使用同一签名的 APK 覆盖升级。
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **直接下载** | [`openaver-v0.18.17-android-r116-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r116/openaver-v0.18.17-android-r116-arm64-v8a.apk) |
-| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r116` (`versionCode 18116`) |
+| **直接下载** | [`openaver-v0.18.17-android-r117-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r117/openaver-v0.18.17-android-r117-arm64-v8a.apk) |
+| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r117` (`versionCode 18117`) |
 | **系统与架构要求** | Android 10+ (API 29+) · 仅 `arm64-v8a` |
 | **校验文件** | 见 Release 附件中的 `SHA256SUMS.txt` |
 

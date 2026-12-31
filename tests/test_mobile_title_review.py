@@ -249,3 +249,14 @@ def test_matching_original_does_not_hide_a_genuinely_clipped_display_title(libra
     item, = check(review_all=True)
     assert item['suspect'] and item['suggested_title'] == full
     assert not item['suggested_original']
+
+
+def test_verified_title_can_be_reviewed_with_typed_number_and_opaque_id(movie):
+    _, _, nfo, full, _, check, post = movie
+    original = nfo.read_text(encoding='utf8').replace(
+        '<num>ABC-123</num>', '<uniqueid type="num">ABC-123</uniqueid><id>7654321</id>')
+    nfo.write_text(original, encoding='utf8')
+    item, = check()
+    assert post(item, original=True)['success']
+    assert ET.parse(nfo).findtext('originaltitle') == full
+    assert ET.parse(nfo).findtext('id') == '7654321'

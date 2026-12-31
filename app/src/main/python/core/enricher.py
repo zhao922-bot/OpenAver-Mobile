@@ -44,6 +44,7 @@ from core.nfo_stat import NFO_MTIME_FILL_MISSING, NFO_MTIME_REFRESH, nfo_mtime_o
 from core.nfo_title_format import resolve_preserved_title_for_write, resolve_title_body
 from core.nfo_updater import parse_nfo
 from core.organizer import (
+    ImageTargetChanged,
     _strip_num_prefixes,
     crop_to_poster,
     download_image,
@@ -343,6 +344,7 @@ def _write_cover(
     overwrite_existing: bool,
     external_manager: str = "off",
     preview_cover_url: str = "",
+    *, target_valid=None,
 ) -> bool:
     # write_cover=False 先短路，避免對「不寫封面」的片多做一次 os.path.exists
     # （逐位元組對齊 T2 前行為）；exists/overwrite 保留判斷仍走共用 should_preserve_cover。
@@ -366,10 +368,11 @@ def _write_cover(
     # **preview 為空時連 kwarg 都不傳**（不是傳 fallback_url=""）：AC-5 要求非 metatube
     # 來源「逐字元相同」，而既有測試的 stub 簽名就是 (url, dest)——多一個 kwarg 會讓
     # 它們 TypeError。這不是為了配合測試，是那些測試正確地把 AC-5 焊死了。
+    options = dict(target_valid=target_valid) if target_valid else {}
     if preview_cover_url:
-        written = download_image(cover_url, cover_path, fallback_url=preview_cover_url)
+        written = download_image(cover_url, cover_path, fallback_url=preview_cover_url, **options)
     else:
-        written = download_image(cover_url, cover_path)
+        written = download_image(cover_url, cover_path, **options)
     return written and _is_valid_sample_file(cover_path)
 
 
@@ -543,11 +546,12 @@ def _write_extrafanart(
 
 
 def _write_sample_pairs(fs_path, pairs, path_mappings, base_url='', cancel_event=None,
-                        *, existing_slots=None, on_download=None) -> ExtrafanartResult:
+                        *, existing_slots=None, on_download=None, target_valid=None) -> ExtrafanartResult:
     extrafanart_dir = Path(fs_path).parent / 'extrafanart'
     if extrafanart_dir.is_symlink():
         raise OSError('Unsafe sample directory')
     ensure_directory(extrafanart_dir)
+    options = dict(target_valid=target_valid) if target_valid else {}
     uris: List[str] = []
     downloaded = 0
     skipped_existing = 0
@@ -595,12 +599,12 @@ def _write_sample_pairs(fs_path, pairs, path_mappings, base_url='', cancel_event
             ok = (
                 download_image(
                     primary_url, dest, referer=base_url,
-                    fallback_url=fallback, diagnostics=diagnostics,
+                    fallback_url=fallback, diagnostics=diagnostics, **options,
                 )
                 if fallback
                 else download_image(
                     primary_url, dest, referer=base_url,
-                    diagnostics=diagnostics,
+                    diagnostics=diagnostics, **options,
                 )
             )
             if ok and _is_valid_sample_file(dest):
@@ -633,7 +637,7 @@ def _write_sample_pairs(fs_path, pairs, path_mappings, base_url='', cancel_event
                         ),
                         "http_status": last.get("http_status"),
                     })
-        except SampleBackfillCancelled:
+        except (SampleBackfillCancelled, ImageTargetChanged):
             raise
         except Exception as e:
             from core.android_storage import AndroidStorageError

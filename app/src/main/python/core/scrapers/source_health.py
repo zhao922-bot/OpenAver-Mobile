@@ -10,7 +10,9 @@ import time
 from functools import wraps
 from pathlib import Path
 
-from core.scrapers.errors import SourceUnreachable
+from requests.exceptions import Timeout
+
+from core.scrapers.errors import SourceBlocked, SourceParseEmpty, SourceUnreachable
 
 COOLDOWN = 6 * 60 * 60
 _now = time.time
@@ -41,6 +43,25 @@ _CODES = frozenset(
 
 class VersionRejected(SourceUnreachable):
     """A version refusal is definitive for this channel, including mirrors."""
+
+
+def failure_key(exc: Exception) -> str:
+    """Classify transport evidence without leaking requests or response text."""
+    if isinstance(exc, VersionRejected):
+        return 'scanner.source_version_rejected'
+    if isinstance(exc, SourceBlocked):
+        return {
+            403: 'scanner.source_access_denied',
+            429: 'scanner.source_rate_limited',
+            503: 'scanner.source_temporarily_unavailable',
+        }.get(exc.status_code, 'source.blocked')
+    if isinstance(exc, SourceParseEmpty):
+        return 'scanner.source_parse_failed'
+    if isinstance(exc, (TimeoutError, Timeout)) or isinstance(exc.__cause__, (TimeoutError, Timeout)):
+        return 'scanner.source_request_timeout'
+    if isinstance(exc, SourceUnreachable):
+        return 'source.unreachable'
+    return 'plots.error_search_failed'
 
 
 def _path():

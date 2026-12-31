@@ -258,7 +258,7 @@ class FC2OfficialScraper(BaseScraper):
         if resp.status_code == 404:
             return None
         if resp.status_code in (403, 429, 503):
-            raise SourceBlocked('fc2: access denied')
+            raise SourceBlocked('fc2: access denied', status_code=resp.status_code)
         if resp.status_code != 200:
             raise SourceUnreachable(f'fc2: HTTP {resp.status_code}')
 

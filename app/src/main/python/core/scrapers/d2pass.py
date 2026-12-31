@@ -133,7 +133,7 @@ class D2PassScraper(BaseScraper):
         try:
             resp = self._session.get(url, timeout=self.config.timeout)
             if resp.status_code in (403, 429, 503):
-                raise SourceBlocked('d2pass: access denied')
+                raise SourceBlocked('d2pass: access denied', status_code=resp.status_code)
             if resp.status_code == 404:
                 logger.debug(f"D2Pass {site}: 404 for {movie_id}")
                 return None
@@ -281,7 +281,7 @@ class D2PassScraper(BaseScraper):
         try:
             resp = self._session.get(html_url, timeout=self.config.timeout)
             if resp.status_code in (403, 429, 503):
-                raise SourceBlocked('d2pass: page access denied')
+                raise SourceBlocked('d2pass: page access denied', status_code=resp.status_code)
             if resp.status_code != 200:
                 logger.debug(f"D2Pass caribbeancom HTML fallback: HTTP {resp.status_code} for {movie_id}")
                 return None

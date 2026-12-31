@@ -435,6 +435,26 @@ void main() {
     },
   );
 
+  testWidgets('source-specific failures only name the selected site once', (tester) async {
+    final server = await _detail(tester);
+    await _open(tester);
+    await _select(tester, 'tags', 'Jable');
+    expect(find.byKey(const Key('metadata-verify-jable')), findsNothing);
+    await _submit(tester);
+    server.finish(
+      success: 0,
+      failed: 1,
+      filled: {},
+      failures: [
+        {'element': 'tags', 'source': 'jable', 'error': 'Jable denied access (HTTP 403).'},
+      ],
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Tags · Jable denied access (HTTP 403).'), findsOneWidget);
+    expect(find.textContaining('Jable · Jable'), findsNothing);
+    expect(find.text('Existing tag'), findsOneWidget);
+  });
+
   testWidgets('changing tags back to Skip submits the plot alone', (
     tester,
   ) async {

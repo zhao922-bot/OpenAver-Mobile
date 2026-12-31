@@ -36,6 +36,8 @@ class SearchPageState extends ConsumerState<SearchPage> {
   bool _inResultsMode = false;
   String _activeSearchLabel = '';
   String? _searchError;
+  final _batchMissing = <String>[];
+  final _batchFailures = <String, String>{};
   String _searchMode = '';
   final Map<String, String> _sourceStatuses = {};
   List<SearchResultItem> _results = const [];
@@ -101,6 +103,8 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _inResultsMode = false;
       _activeSearchLabel = '';
       _searchError = null;
+      _batchMissing.clear();
+      _batchFailures.clear();
       _searchMode = '';
       _sourceStatuses.clear();
       _results = const [];
@@ -130,6 +134,8 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _inResultsMode = true;
       _activeSearchLabel = label;
       _searchError = null;
+      _batchMissing.clear();
+      _batchFailures.clear();
       _searchMode = mode;
       _sourceStatuses.clear();
       _results = const [];
@@ -360,6 +366,85 @@ class SearchPageState extends ConsumerState<SearchPage> {
     }
   }
 
+  bool get _hasBatchReport => _batchMissing.isNotEmpty || _batchFailures.isNotEmpty;
+
+  Widget _batchSummary() {
+    final strings = ref.watch(stringsProvider);
+    final label = Text(
+      strings.batchSearchSummary(_results.length, _batchMissing.length, _batchFailures.length),
+      style: const TextStyle(fontSize: 13),
+    );
+    if (_results.isEmpty) return label;
+    return TextButton(
+      onPressed: _showBatchReport,
+      child: Row(
+        children: [
+          Flexible(child: label),
+          const Icon(Icons.expand_more_rounded, size: 18),
+        ],
+      ),
+    );
+  }
+
+  Widget _batchReport({bool sheet = false}) {
+    final strings = ref.read(stringsProvider);
+    final grouped = <String, List<String>>{};
+    for (final entry in _batchFailures.entries) {
+      grouped.putIfAbsent(entry.value, () => []).add(entry.key);
+    }
+    final text = Theme.of(context).textTheme;
+    final palette = OpenAverPalette.of(context);
+    final numbers = text.bodyLarge?.copyWith(fontWeight: FontWeight.w600);
+    Widget heading(IconData icon, String label, Color color) => Row(
+          children: [
+            Icon(icon, size: 19, color: color),
+            const SizedBox(width: 8),
+            Flexible(child: Text(label, style: text.titleMedium)),
+          ],
+        );
+    return ListView(
+      shrinkWrap: sheet,
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      children: [
+        if (sheet) Text(strings.batchSearch, style: text.titleLarge),
+        if (grouped.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          heading(Icons.error_outline_rounded, strings.batchFailed, palette.warning),
+          for (final group in grouped.entries) ...[
+            const SizedBox(height: 12),
+            SelectableText(group.value.join(' · '), style: numbers),
+            const SizedBox(height: 4),
+            Text(group.key, style: text.bodyMedium?.copyWith(color: palette.textSecondary, height: 1.5)),
+          ],
+        ],
+        if (_batchMissing.isNotEmpty) ...[
+          if (grouped.isNotEmpty) Divider(height: 32, color: palette.stroke)
+          else const SizedBox(height: 16),
+          heading(Icons.search_off_rounded, strings.batchNoMatch, palette.textMuted),
+          const SizedBox(height: 12),
+          SelectableText(_batchMissing.join(' · '), style: numbers),
+        ],
+      ],
+    );
+  }
+
+  Future<void> _showBatchReport() {
+    final report = _batchReport(sheet: true);
+    return showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * .65),
+          child: report,
+        ),
+      ),
+    );
+  }
+
   Future<void> _openBatchSearchDialog() async {
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
@@ -378,15 +463,18 @@ class SearchPageState extends ConsumerState<SearchPage> {
       _toast(strings.dl('singleLink'));
       return;
     }
-    final numbers = submitted
-        .split(RegExp(r'[\s,;\n\r]+'))
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
+    // Keep spaces inside a complete ID, but never join across separate lines.
+    // The middle dot is also used by the selectable failure report.
+    final tokens = RegExp(
+      r'(?:FC2[ \t　_-]*(?:PPV[ \t　_-]*)?|[a-zＡ-Ｚａ-ｚ]+[ \t　]+)[0-9０-９]{3,}(?=$|[\s,;，；、·])'
+      r'|[^\s,;，；、·]+',
+      caseSensitive: false,
+    );
+    final numbers = tokens.allMatches(submitted).map((match) => match[0]!).toList();
     if (numbers.isEmpty) return;
 
     final cancel = _beginSearch(
-      label: '${strings.batchSearch} (${numbers.length})',
+      label: strings.batchSearch,
       mode: 'batch',
     );
 
@@ -403,12 +491,25 @@ class SearchPageState extends ConsumerState<SearchPage> {
         return;
       }
       final items = <SearchResultItem>[];
-      rawResults.forEach((_, val) {
+      final found = <String>{};
+      final missing = <String>[];
+      final failures = <String, String>{};
+      rawResults.forEach((number, val) {
         if (val is Map && val['found'] == true) {
-          items.add(SearchResultItem.fromJson(Map<String, dynamic>.from(val)));
+          final item = SearchResultItem.fromJson(Map<String, dynamic>.from(val));
+          if (found.add(item.number.trim().toUpperCase())) items.add(item);
+        } else if (val is Map && val['found'] == false && val['error'] == null) {
+          missing.add(number.toString());
+        } else {
+          final reason = val is Map ? val['error']?.toString().trim() : null;
+          failures[number.toString()] = reason == null || reason.isEmpty ? strings.taskFailed : reason;
         }
       });
-      setState(() => _results = items);
+      setState(() {
+        _results = items;
+        _batchMissing.addAll(missing);
+        _batchFailures.addAll(failures);
+      });
       unawaited(_checkLocalStatus(items.map((item) => item.number), cancel, api));
     } catch (e) {
       if (!_ownsSearch(cancel)) return;
@@ -889,13 +990,27 @@ class SearchPageState extends ConsumerState<SearchPage> {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
                 child: Row(
                   children: [
-                    ActionChip(
-                      avatar: const Icon(Icons.home_outlined, size: 16),
-                      label: Text(strings.backToSearchHome),
-                      onPressed: _returnToHome,
-                    ),
+                    if (MediaQuery.sizeOf(context).width < 420)
+                      IconButton(
+                        tooltip: strings.backToSearchHome,
+                        onPressed: _returnToHome,
+                        icon: const Icon(Icons.home_outlined),
+                      )
+                    else
+                      Flexible(
+                        child: ActionChip(
+                          avatar: const Icon(Icons.home_outlined, size: 16),
+                          label: Text(strings.backToSearchHome, overflow: TextOverflow.ellipsis),
+                          onPressed: _returnToHome,
+                        ),
+                      ),
                     const SizedBox(width: 8),
-                    if (_activeSearchLabel.isNotEmpty)
+                    if (_hasBatchReport)
+                      Expanded(
+                        flex: 2,
+                        child: _batchSummary(),
+                      )
+                    else if (_activeSearchLabel.isNotEmpty)
                       Expanded(
                         child: Text(
                           '$_activeSearchLabel (${_results.length})',
@@ -937,7 +1052,9 @@ class SearchPageState extends ConsumerState<SearchPage> {
                 child: Text(_searchError!, style: TextStyle(color: palette.danger)),
               ),
 
-            Expanded(
+            if (_results.isEmpty && _hasBatchReport)
+              Expanded(child: _batchReport())
+            else Expanded(
               child: _inResultsMode
                   ? (_results.isEmpty && !_searching && _searchError == null
                       ? Center(

@@ -151,8 +151,8 @@ def test_dmm_preflight_includes_cached_only_not_local_or_unselected(library, mon
     assert len(prefetches) == 1 and len(library.calls) == 2
 
 
-@pytest.mark.parametrize('explicit', [True, False])
-def test_first_detail_jable_tags_can_verify_without_another_movie(library, monkeypatch, explicit):
+@pytest.mark.parametrize('challenge', [True, False])
+def test_first_detail_jable_tags_can_verify_without_another_movie(library, monkeypatch, challenge):
     file, uri = library.add('SSIS-448', number='SSIS-448')
     calls = []
 
@@ -166,7 +166,7 @@ def test_first_detail_jable_tags_can_verify_without_another_movie(library, monke
 
         def fetch(self, url, cache_key):
             calls.append(('fetch', url))
-            if len(calls) == 1:
+            if challenge and len(calls) == 1:
                 return '<title>Waiting</title><form id="challenge-form"></form>'
             return DETAIL_HTML
 
@@ -176,9 +176,9 @@ def test_first_detail_jable_tags_can_verify_without_another_movie(library, monke
     monkeypatch.setattr('core.scrapers.jable.get_cf_transport', lambda: transport)
     monkeypatch.setattr('core.source_activity.record_detail', lambda source: None)
     events = list(fill.backfill_events(library.db, library.config, {'tags': 'jable'}, threading.Event(),
-                                       file_path=uri, verify_jable=explicit))
+                                       file_path=uri))
     url = 'https://jable.tv/videos/ssis-448/'
-    assert calls == [('fetch', url)] * int(not explicit) + [('show', url), ('ready', 'jable'), ('fetch', url)]
+    assert calls == [('fetch', url)] + ([('show', url), ('ready', 'jable'), ('fetch', url)] if challenge else [])
     assert events[-1]['summary']['success'] == 1
     assert nfo_merged_tags(ET.parse(file.with_suffix('.nfo')).getroot()) == ['Tag A', 'Tag B']
 

@@ -265,31 +265,27 @@ def valid_movie_info(info: dict | None, provider: str) -> bool:
                for value in (info.get('id'), info.get('number'), info.get('title')))
 
 
-def pick_movie_result(results: list, *, provider: str | None = None) -> dict | None:
+def pick_movie_result(results: list, *, provider: str | None = None,
+                      number: str | None = None) -> dict | None:
+    """Prefer the requested work, then its streaming edition, then provider order.
+
+    Some providers return only opaque IDs. Treat those as unverified candidates
+    when nothing better exists. The caller must validate the detail response.
     """
-    Disambiguate multiple search results for a movie number.
+    from core.scrapers.utils import same_catalogue_number
 
-    Rules (CD-63a-8):
-      1. Empty list → None.
-      2. Find first result whose 'homepage' contains 'video.dmm.co.jp'
-         (FANZA streaming version preferred over DVD/Blu-ray variants).
-      3. No match → return results[0] (metatube already sorts by priority).
-
-    Args:
-        results: List of movie search result dicts from search().
-        provider: Ignore results explicitly attributed to another provider.
-
-    Returns:
-        Best matching dict, or None for empty input.
-    """
-    first = None
+    best = None
+    best_rank = None
     for result in results:
-        if not isinstance(result, dict) or not result.get("id"):
+        if not isinstance(result, dict) or not result.get('id'):
             continue
         if provider is not None and result.get('provider', provider) != provider:
             continue
-        if first is None:
-            first = result
-        if "video.dmm.co.jp" in (result.get("homepage") or ""):
-            return result
-    return first
+        declared = result.get('number')
+        if number and declared and not same_catalogue_number(number, declared):
+            continue
+        streaming = 'video.dmm.co.jp' in str(result.get('homepage') or '')
+        rank = (bool(number and declared), streaming)
+        if best_rank is None or rank > best_rank:
+            best, best_rank = result, rank
+    return best

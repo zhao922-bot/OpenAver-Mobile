@@ -353,7 +353,7 @@ class HEYZOScraper(BaseScraper):
             if resp.status_code == 404:
                 return None
             if resp.status_code in (403, 429, 503):
-                raise SourceBlocked('heyzo: access denied')
+                raise SourceBlocked('heyzo: access denied', status_code=resp.status_code)
             if resp.status_code != 200:
                 raise SourceUnreachable(f'heyzo: HTTP {resp.status_code}')
             if getattr(resp, 'url', ja_url).split('?')[0].rstrip('/') != ja_url:

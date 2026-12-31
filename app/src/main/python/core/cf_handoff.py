@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
 from core.logger import get_logger
+from core.mobile_cf_sessions import Sessions, failure_label, failure_state
 from core.proxy_policy import (
     ProxySettings,
     cf_window_proxy,
@@ -55,6 +56,8 @@ CF_SITE_NETLOCS = {
 TIMEOUTS = {
     'is_ready': (10, 10),
     'begin_solve': (10, 15),
+    'cancel_solve': (10, 5),
+    'check_site': (10, 65),
     # The mobile client can need view creation, navigation and a subsequent
     # fetch. Let it report its actual error instead of expiring a live job.
     'navigate_and_settle': (10, 75),
@@ -105,6 +108,7 @@ class Broker:
         self._jobs: dict[str, _Job] = {}
         self.shells: dict[str, dict] = {}
         self.last_failure: dict[str, str] = {}
+        self.sessions = Sessions()
 
     # ---- 註冊表 ----
     def register_shell(self, key, sites, applied_proxy=None, shell='windows', server_remote=False,
@@ -255,6 +259,11 @@ def get_broker() -> Broker:
     return _broker
 
 
+def verification(transport, site, origin, **kwargs):
+    dialog = transport.dialog if isinstance(transport, HandoffCfTransport) else transport
+    return _broker.sessions.begin(current_key.get(), site, dialog, origin, **kwargs)
+
+
 def consume_failure_here(key) -> Optional[str]:
     return _broker.consume_failure(key)
 
@@ -266,14 +275,37 @@ def _require_key() -> str:
     return key
 
 
-class HandoffCfTransport:
-    """``CfTransport`` 實作：把呼叫轉成 job 交給 ``current_key`` 的殼。"""
+class _ShellDialog:
+    """Low-level jobs for the one active verification worker."""
+    def check_site(self, origin_url, cache_key):
+        return _broker.submit(_require_key(), 'check_site', {'origin_url': origin_url, 'cache_key': cache_key})
+
+    def cancel_solve(self, cache_key):
+        _broker.submit(_require_key(), 'cancel_solve', {'cache_key': cache_key})
 
     def begin_solve(self, origin_url: str, cache_key: str) -> None:
         _broker.submit(_require_key(), 'begin_solve', {'origin_url': origin_url, 'cache_key': cache_key})
 
     def is_ready(self, cache_key: str) -> bool:
         return bool(_broker.submit(_require_key(), 'is_ready', {'cache_key': cache_key}))
+
+class HandoffCfTransport:
+    """Share the mobile dialog across foreground, settings and legacy callers."""
+    dialog = _ShellDialog()
+
+    def begin_solve(self, origin_url: str, cache_key: str) -> None:
+        key = _require_key()
+        if cache_key not in _broker.sites_for(key):
+            raise CfTransportUnavailable('Verification unavailable')
+        _broker.sessions.begin(key, cache_key, self.dialog, origin_url, detached=True)
+
+    def is_ready(self, cache_key: str) -> bool:
+        state = _broker.sessions.status(_require_key(), cache_key)['state']
+        if state in ('checking', 'verifying', 'queued', 'unknown', 'required'):
+            return False
+        if state != 'ready':
+            raise CfTransportUnavailable('Verification closed')
+        return True
 
     def available_sites(self) -> list[str]:
         key = current_key.get()
@@ -289,11 +321,28 @@ class HandoffCfTransport:
             return False
         return _broker.fresh(key)
 
+    @staticmethod
+    def _request(kind, url, site):
+        key = _require_key()
+        sessions = _broker.sessions
+        before = sessions.generation(key, site)
+        if sessions.checking(key, site):
+            # Navigating the active page could interrupt a human verification.
+            raise CfChallengeRequired('Verification already in progress')
+        try:
+            value = _broker.submit(key, kind, {'url': url, 'cache_key': site})
+        except Exception as exc:
+            sessions.observe(key, site, failure_state(exc), generation=before)
+            raise
+        if value and value != '<title>404</title>':
+            sessions.observe(key, site, 'ready', generation=before)
+        return value
+
     def fetch(self, url: str, cache_key: str) -> str:
-        return _broker.submit(_require_key(), 'fetch', {'url': url, 'cache_key': cache_key})
+        return self._request('fetch', url, cache_key)
 
     def navigate_and_settle(self, url: str, cache_key: str) -> str:
-        return _broker.submit(_require_key(), 'navigate_and_settle', {'url': url, 'cache_key': cache_key})
+        return self._request('navigate_and_settle', url, cache_key)
 
 
 _transport = HandoffCfTransport()

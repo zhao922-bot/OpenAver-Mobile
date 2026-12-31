@@ -92,6 +92,19 @@ class DetailMovie(_Movie):
     def _fs(self, uri):
         return Path(uri_to_local_fs_path(uri, self.mappings))
 
+    def paths(self, row, element, card, *, defer_output=False, directory_index=None):
+        nfo, readonly = super().paths(row, element, card, defer_output=defer_output,
+                                      directory_index=directory_index)
+        self.shared_seed = None
+        if not readonly and element in ('plot', 'tags'):
+            own = self._fs(row.path).with_suffix('.nfo')
+            if nfo.stem.casefold() != own.stem.casefold():
+                # Editing one part must not replace the shared file. Stage a
+                # complete copy so its other fields remain visible on rescan.
+                self.shared_seed = nfo
+                nfo = own
+        return nfo, readonly
+
     def _check_ownership(self, row, element, nfo, readonly):
         video = self._fs(row.path)
         if not video.is_file():
@@ -151,7 +164,7 @@ class DetailMovie(_Movie):
 
 def _text(movie, row, element, value, nfo, temp):
     staged = temp / nfo.name
-    existing = _existing_nfo(nfo)
+    existing, _ = movie._read_text(nfo)
     if existing.exists():
         copy2(existing, staged)
     else:
@@ -238,6 +251,8 @@ def publish_field(movie, row, element, value, card, nfo, new_output, *, backfill
             if backfill:
                 value.extend(movie._local_samples(row, nfo.parent / 'extrafanart').values())
 
+        if element in ('cover', 'samples') and not movie.image_target_valid(row.path):
+            raise _FieldError('scanner.source_number_changed')
         # A first managed write was allocated an unused folder. Do not replace
         # user files that appeared while this field was being staged.
         if new_output and (nfo.parent.exists() or nfo.parent.is_symlink()):
@@ -245,7 +260,7 @@ def publish_field(movie, row, element, value, card, nfo, new_output, *, backfill
 
         def commit():
             mtime = nfo.stat().st_mtime if element in ('plot', 'tags') else None
-            movie.repo.replace_detail_element(row.path, element, value, mtime, new_output)
+            movie.repo.replace_detail_element(row.path, element, value, mtime, new_output, expected=row)
 
         _publish(files, temp, movie.cancel, commit)
     if element in ('cover', 'samples'):

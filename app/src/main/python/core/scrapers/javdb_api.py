@@ -14,7 +14,7 @@ from core.image_host_policy import proxy_verdict
 from core.logger import get_logger
 from core.scrapers.errors import SourceBlocked, SourceUnreachable
 from core.scrapers.models import Actress, Video
-from core.scrapers.utils import strip_number_prefix
+from core.scrapers.utils import leading_catalogue_number, same_catalogue_number, strip_number_prefix
 from . import source_health
 
 logger = get_logger(__name__)
@@ -148,7 +148,7 @@ def api_get(path: str, params: Optional[dict] = None, proxies: Optional[dict] = 
             source_health.observe_response(CHANNEL, resp)
         if status in (403, 429, 503):
             logger.warning("JavDB API blocked (%s) for %s", status, url)
-            raise SourceBlocked(f"blocked {status} for {url}")
+            raise SourceBlocked(f"JavDB API HTTP {status}", status_code=status)
 
         if status != 200:
             logger.warning("JavDB API non-200 for %s: %s", url, status)
@@ -230,10 +230,6 @@ def api_movie_detail(movie_id: str, proxies: Optional[dict] = None) -> dict:
     return movie
 
 
-def _norm(v: Any) -> str:
-    return str(v or "").upper().replace("-", "").strip()
-
-
 def _s(v: Any) -> str:
     return str(v).strip() if v is not None else ""
 
@@ -242,27 +238,19 @@ def _parse_rating(score: Any) -> Optional[float]:
     if score is None:
         return None
     try:
-        return float(str(score).strip())
+        value = float(str(score).strip())
+        return value if 0 <= value <= 5 else None
     except (ValueError, TypeError):
         return None
 
 
-def _parse_duration(duration: Any) -> Optional[int]:
-    if duration is None:
+def _parse_count(value: Any, *, minimum: int) -> Optional[int]:
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
         return None
     try:
-        d = int(duration)
-        return d if d > 0 else None
-    except (ValueError, TypeError):
-        return None
-
-
-def _parse_votes(reviews_count: Any) -> Optional[int]:
-    if reviews_count is None:
-        return None
-    try:
-        return int(reviews_count)
-    except (ValueError, TypeError):
+        count = int(value)
+        return count if count >= minimum else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -323,21 +311,19 @@ def to_video(detail: dict, number: str) -> Video:
         source="javdb",
         detail_url=detail_url,
         director=_s(detail.get("director_name")),
-        duration=_parse_duration(detail.get("duration")),
+        duration=_parse_count(detail.get("duration"), minimum=1),
         label=_s(detail.get("publisher_name")),
         series=_s(detail.get("series_name")),
         sample_images=sample_images,
         preview_sample_images=[],
         rating=_parse_rating(detail.get("score")),
-        votes=_parse_votes(detail.get("reviews_count")),
+        votes=_parse_count(detail.get("reviews_count"), minimum=0),
         summary="",
     )
 
 
 def _match_movie(movie: dict, number: str) -> bool:
-    if _norm(movie.get("number")) != _norm(number):
-        return False
-    return True
+    return same_catalogue_number(number, movie.get("number"))
 
 
 def _assert_image_urls_proxyable(video: Video, *, resolve_dns: bool = True) -> None:
@@ -371,17 +357,26 @@ def fetch_video(number: str, proxies: Optional[dict] = None, *, title_only: bool
     _pk = {"proxies": proxies} if proxies else {}
     movies = api_search(number, **_pk)
     movie = None
-    for m in (movies or [])[:5]:
-        if isinstance(m, dict) and _match_movie(m, number):
+    for m in movies or []:
+        if isinstance(m, dict) and m.get("id") and _match_movie(m, number):
             movie = m
             break
 
-    if not movie or not movie.get("id"):
+    if not movie:
         return None
 
-    detail = api_movie_detail(str(movie["id"]), **_pk)
-    if not isinstance(detail, dict) or (detail.get('number') and not _match_movie(detail, number)):
+    key = str(movie["id"])
+    detail = api_movie_detail(key, **_pk)
+    if not isinstance(detail, dict) or not (detail.get('number') or detail.get('id')):
         return None
+    if detail.get('id') and str(detail['id']) != key:
+        return None
+    if detail.get('number') and not _match_movie(detail, number):
+        return None
+    for field in ('title', 'origin_title'):
+        prefix = leading_catalogue_number(_s(detail.get(field)))
+        if prefix and not same_catalogue_number(number, prefix):
+            return None
     if title_only:
         # Do not resolve artwork hosts, or discard the origin_title provenance.
         original = _s(detail.get("origin_title")).strip()

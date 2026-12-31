@@ -15,6 +15,7 @@ import '../shared/thumbnail_warmup.dart';
 import 'accent_picker.dart';
 import 'ai_backfill_bar.dart';
 import 'source_feedback.dart';
+import 'site_verification.dart';
 
 class SettingsPage extends ConsumerStatefulWidget {
   const SettingsPage({super.key});
@@ -1791,6 +1792,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                               ],
                             ),
                           ),
+                          const Divider(height: 1),
+                          const SiteVerificationTile(),
                           const Divider(height: 1),
                           Padding(
                             padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),

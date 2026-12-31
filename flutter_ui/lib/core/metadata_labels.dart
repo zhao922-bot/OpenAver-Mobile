@@ -1,20 +1,12 @@
 import 'l10n.dart';
 
 extension MetadataLabels on AppStrings {
-  String get verifyJableFirst => tr(
-    zhCn: '本次先打开 Jable 验证页',
-    zhTw: '這次先開啟 Jable 驗證頁',
-    en: 'Open Jable verification first this time',
-    ja: '今回は先に Jable の認証画面を開く',
-    ko: '이번에는 Jable 인증 화면 먼저 열기',
-  );
-
-  String get jableCheckHint => tr(
-    zhCn: '首次获取失败或没有弹出验证时可勾选。验证后自动继续当前影片。',
-    zhTw: '首次取得失敗或未顯示驗證時可勾選。完成後自動繼續目前影片。',
-    en: 'Use this if the first attempt failed or no prompt appeared. This movie will resume automatically.',
-    ja: '初回の取得に失敗したり認証が表示されない場合に使います。認証後にこの作品の取得を再開します。',
-    ko: '첫 시도에 실패했거나 인증 화면이 뜨지 않았다면 선택하세요. 인증 후 이 작품을 계속 처리합니다.',
+  String get sourceTemporarilySkipped => tr(
+    zhCn: '上次选择的片源暂不可用，本次跳过，保留原选择。',
+    zhTw: '上次選擇的來源暫時無法使用，本次略過，保留原選擇。',
+    en: 'Your saved source is unavailable. This field will be skipped for now.',
+    ja: '前回の取得元は現在利用できません。選択を保ったまま今回はスキップします。',
+    ko: '선택한 소스를 사용할 수 없어 이번에는 건너뜁니다. 기존 선택은 유지됩니다.',
   );
 
   String get includeFilmDetails => tr(

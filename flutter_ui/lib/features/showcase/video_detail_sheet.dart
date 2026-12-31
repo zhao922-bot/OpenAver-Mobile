@@ -1151,7 +1151,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
       if (reason == null || reason.isEmpty) return;
       final field = MetadataField.values.asNameMap()[item['element']];
       final source = sources[field]?.label ?? item['source'];
-      failures.add([field?.label(strings), source, reason].whereType<String>().join(' · '));
+      failures.add([
+        if (field != null) field.label(strings),
+        if (source is String && source.isNotEmpty && !reason.contains(source)) source,
+        reason,
+      ].join(' · '));
     }
     try {
       await for (final event in api.streamSse(

@@ -214,6 +214,11 @@ def _nfo_number(path: Path, number: str) -> str:
         root = ET.fromstring(sanitize_nfo_bytes(path.read_bytes()))
     except (OSError, ET.ParseError):
         return ""
+    return catalogue_from_root(root, number)
+
+
+def catalogue_from_root(root: ET.Element, number: str = "") -> str:
+    """An untyped provider ID is only a fallback when it is a catalogue number."""
     catalog = nfo_catalogue(root)
     if catalog:
         return normalize_number_impl(catalog)

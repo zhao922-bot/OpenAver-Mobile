@@ -69,6 +69,15 @@
  
  
  class Named(NamedTuple):
+@@ -66,7 +105,7 @@
+ def _http_error(status: int) -> Exception:
+     """非 200 的分類：403／429／503＝連得上但被擋；其他＝連不上（BE-PY-03：不得當成查無）。"""
+     if status in _BLOCKED_STATUS:
+-        return SourceBlocked(f"DMM: HTTP {status}")
++        return SourceBlocked(f"DMM: HTTP {status}", status_code=status)
+     return SourceUnreachable(f"DMM: HTTP {status}")
+ 
+ 
 @@ -254,8 +293,8 @@
              # 判定 3：正常回應 → schema 支援（即使此片 tags 為空）
              _genres_supported = True
@@ -145,6 +154,15 @@
      def _search_content_id(self, number: str) -> Optional[str]:
          """
          用搜索 API 查找正確的 content_id（MDCX 方法）
+@@ -580,7 +638,7 @@
+             resp = self._session.post(self.API_URL, json=payload, timeout=10)
+ 
+             if resp.status_code != 200:
+-                raise SourceBlocked(f"DMM: HTTP {resp.status_code}")
++                raise SourceBlocked(f"DMM: HTTP {resp.status_code}", status_code=resp.status_code)
+ 
+             data = resp.json()
+             if not data.get('data') or not data['data'].get('legacySearchPPV'):
 @@ -590,21 +648,7 @@
              if not contents:
                  return None
@@ -240,10 +258,20 @@
      def _fetch_by_id(self, content_id: str) -> Optional[Video]:
          """用 content_id 取得影片詳細資訊"""
          if not content_id:
-@@ -642,15 +751,6 @@
+@@ -633,7 +742,7 @@
+             )
+ 
+             if response.status_code != 200:
+-                raise SourceBlocked(f"DMM: HTTP {response.status_code}")
++                raise SourceBlocked(f"DMM: HTTP {response.status_code}", status_code=response.status_code)
+ 
+             data = response.json()
+ 
+@@ -641,15 +750,6 @@
+                 return None
  
              item = data['data']['ppvContent']
- 
+-
 -            actresses = [
 -                Actress(name=_actress_main_name(a['name']))
 -                for a in item.get('actresses', [])
@@ -252,10 +280,9 @@
 -            release_date = item.get('makerReleasedAt') or ''
 -            if release_date and 'T' in release_date:
 -                release_date = release_date.split('T')[0]
--
+ 
              # T5a: GraphQL probe → T5b: HTML fallback
              tags, label = self._probe_genres(content_id)
-             if not tags:
 @@ -659,47 +759,9 @@
              sample_images = self._probe_sample_images(content_id)
  
@@ -306,7 +333,7 @@
  
          except (SourceBlocked, SourceUnreachable):
              raise
-@@ -736,6 +798,12 @@
+@@ -736,6 +798,14 @@
          # 不支援 FC2
          if 'FC2' in number_upper:
              return None
@@ -314,12 +341,14 @@
 +        found, outcome = dmm_prefetched.lookup(number_upper)
 +        if found:
 +            if isinstance(outcome, type) and issubclass(outcome, (SourceBlocked, SourceUnreachable)):
++                if issubclass(outcome, SourceBlocked):
++                    raise outcome('DMM: batch lookup failed', status_code=dmm_prefetched.blocked_status())
 +                raise outcome('DMM: batch lookup failed')
 +            return outcome
  
          # 1. 用前綴映射轉換（快）
          converted_cid = self._convert_with_hints(number)
-@@ -790,16 +858,121 @@
+@@ -790,16 +860,123 @@
          # 4. 完全失敗
          return None
  
@@ -366,7 +395,7 @@
 +            key for raw in numbers
 +            if (key := self.normalize_number(raw)) and 'FC2' not in key and self._parse_number(key)[0]
 +        ))
-+        results = {}
++        results = dmm_prefetched.Outcomes()
 +        sent = False
 +
 +        def before_request():
@@ -426,6 +455,8 @@
 +            except (_BatchCancelled, _BatchUnsupported):
 +                break
 +            except (SourceBlocked, SourceUnreachable) as exc:
++                if isinstance(exc, SourceBlocked):
++                    results.blocked_status = exc.status_code
 +                for key in keys[start:]:
 +                    results.setdefault(key, type(exc))
 +                break
@@ -448,7 +479,7 @@
          if resp.status_code != 200:
              raise _http_error(resp.status_code)
          try:
-@@ -808,9 +981,13 @@
+@@ -808,9 +985,13 @@
              raise SourceUnreachable("DMM: non-JSON response") from e
          if not isinstance(body, dict):
              raise SourceUnreachable("DMM: unexpected response body")
@@ -463,7 +494,7 @@
  
      def list_contents(self, query_word: Optional[str] = None, filter: Optional[dict] = None, *,
                        limit: int, offset: int) -> ListResult:
-@@ -872,15 +1049,104 @@
+@@ -872,15 +1053,104 @@
              item = data.get(f"a{i}")
              if not isinstance(item, dict):
                  continue
@@ -576,7 +607,7 @@
  
      def search_by_keyword(self, keyword: str, limit: int = 20, offset: int = 0) -> list[Video]:
          """關鍵字搜尋（女優名、片商名等日文關鍵字）"""
-@@ -911,35 +1177,34 @@
+@@ -911,35 +1181,34 @@
              if not contents:
                  return []
  
@@ -879,7 +910,7 @@
 +        if resp.status_code == 404:
 +            return None
 +        if resp.status_code in (403, 429, 503):
-+            raise SourceBlocked('fc2: access denied')
++            raise SourceBlocked('fc2: access denied', status_code=resp.status_code)
          if resp.status_code != 200:
 -            logger.debug("FC2 official non-200 for %s: %s", fc2_number, resp.status_code)
 -            return None
@@ -1128,7 +1159,7 @@
              if resp.status_code == 404:
                  return None
 +            if resp.status_code in (403, 429, 503):
-+                raise SourceBlocked('heyzo: access denied')
++                raise SourceBlocked('heyzo: access denied', status_code=resp.status_code)
              if resp.status_code != 200:
 -                logger.debug(f"HEYZO EN page: HTTP {resp.status_code} for {heyzo_num}")
 +                raise SourceUnreachable(f'heyzo: HTTP {resp.status_code}')

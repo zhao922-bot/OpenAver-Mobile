@@ -263,17 +263,17 @@ void main() {
     await tap(tester, find.text(label).last);
   }
 
-  testWidgets('Jable verification only applies to this detail operation', (tester) async {
+  testWidgets('Jable uses the normal verification flow and keeps the selected source', (tester) async {
     final check = find.byKey(const Key('metadata-verify-jable'));
     await sheet(tester, single: true);
     expect(check, findsNothing);
     await choose(tester, 'tags', 'Jable');
-    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
-    await tap(tester, check);
+    expect(check, findsNothing);
     await tap(tester, find.text(strings.replaceSelectedFields));
-    expect(submitted!.request, {'sources': {'tags': 'jable'}, 'verify_jable': true});
+    expect(submitted!.request, {'sources': {'tags': 'jable'}});
     await sheet(tester, single: true);
-    expect(tester.widget<CheckboxListTile>(check).value, isFalse);
+    expect(value(tester, 'tags'), 'jable');
+    expect(check, findsNothing);
     await choose(tester, 'tags', 'DMM');
     expect(check, findsNothing);
   });
@@ -323,6 +323,21 @@ void main() {
     expect(submitted!.request, {'sources': {'plot': 'dmm'}, 'include_details': true});
   });
 
+  testWidgets('a saved source can be cleared explicitly even while unavailable', (tester) async {
+    await sheet(tester, single: true);
+    await choose(tester, 'tags', 'Jable');
+    await tap(tester, find.text('Save choices only'));
+    api.jableAvailable = false;
+    await sheet(tester, single: true);
+    expect(find.textContaining('Your saved source is unavailable'), findsOneWidget);
+    await choose(tester, 'tags', strings.skipField);
+    expect(find.textContaining('Your saved source is unavailable'), findsNothing);
+    await tap(tester, find.text('Save choices only'));
+    api.jableAvailable = true;
+    await sheet(tester, single: true);
+    expect(value(tester, 'tags'), '');
+  });
+
   testWidgets('can save defaults without applying any operation, including skip all', (tester) async {
     await sheet(tester);
     await choose(tester, 'tags', 'Jable');
@@ -360,8 +375,11 @@ void main() {
       await sheet(tester);
       expect(value(tester, 'tags'), '');
       expect(value(tester, 'cover'), 'dmm');
+      await tap(tester, find.text(strings.runMetadataBackfill));
+      expect(submitted!.request, {'sources': {'cover': 'dmm'}});
       api.jableAvailable = true;
       await sheet(tester);
+      expect(value(tester, 'tags'), 'jable');
       await choose(tester, 'tags', strings.skipField);
       await tap(tester, find.text(strings.runMetadataBackfill));
       await sheet(tester);

@@ -345,6 +345,15 @@ class AppStrings {
         en: 'Enter up to 50 numbers separated by spaces, commas, or newlines',
         ko: '쉼표/줄바꿈으로 최대 50개 품번 입력',
       );
+  String batchSearchSummary(int found, int missing, int failed) => tr(
+        zhCn: '找到 $found · 未找到 $missing · 失败 $failed',
+        zhTw: '找到 $found · 未找到 $missing · 失敗 $failed',
+        ja: '一致 $found · 該当なし $missing · 失敗 $failed',
+        en: 'Found $found · No match $missing · Failed $failed',
+        ko: '발견 $found · 결과 없음 $missing · 실패 $failed',
+      );
+  String get batchNoMatch => tr(zhCn: '未找到', zhTw: '未找到', ja: '該当なし', en: 'No match', ko: '결과 없음');
+  String get batchFailed => tr(zhCn: '查询失败', zhTw: '查詢失敗', ja: '検索失敗', en: 'Search failed', ko: '검색 실패');
   String get startBatchSearch => tr(zhCn: '开始批量搜索', zhTw: '開始批次搜尋', ja: '一括検索開始', en: 'Search All', ko: '일괄 검색 시작');
   String get imageSearch => tr(zhCn: '以图搜番', zhTw: '以圖搜番', ja: '画像検索', en: 'Image Search', ko: '이미지 검색');
   String get imageSearching => tr(zhCn: '正在以图搜番…', zhTw: '正在以圖搜番…', ja: '画像で検索中…', en: 'Searching by image…', ko: '이미지로 검색 중…');
@@ -646,7 +655,7 @@ class AppStrings {
   String get apiVerified => tr(zhCn: 'API 响应已验证', zhTw: 'API 回應已驗證', ja: 'API 応答を確認済み', en: 'API response verified', ko: 'API 응답 확인됨');
   String get siteReachable => tr(zhCn: '站点可达', zhTw: '網站可連線', ja: 'サイトに接続可能', en: 'Site reachable', ko: '사이트 연결 가능');
   String get responseUnverified => tr(zhCn: '未验证（响应被截断）', zhTw: '未驗證（回應被截斷）', ja: '未検証（応答が途中で切れました）', en: 'Unverified (truncated response)', ko: '미확인 (응답 잘림)');
-  String get manualNotTested => tr(zhCn: '未测试（移动端需手动验证）', zhTw: '未測試（行動裝置需手動驗證）', ja: '未テスト（モバイルでは手動確認が必要）', en: 'Not tested (manual verification on mobile)', ko: '미테스트 (모바일에서 수동 확인 필요)');
+  String get manualNotTested => tr(zhCn: '未测速，可在「片源验证」检查', zhTw: '未測速，可在「來源驗證」檢查', ja: '未テスト。「サイト認証」で確認できます', en: 'Not tested. Check in Site verification.', ko: '미테스트. 사이트 인증에서 확인하세요.');
   String get sourceNotTested => tr(zhCn: '未测试', zhTw: '未測試', ja: '未テスト', en: 'Not tested', ko: '테스트하지 않음');
   String get metatubeSeparateTest => tr(zhCn: '未测试，请在 MetaTube 下重新探测', zhTw: '未測試，請在 MetaTube 下重新探測', ja: '未テスト。MetaTube で再テストしてください', en: 'Not tested here. Use Retest under MetaTube.', ko: '미테스트. MetaTube에서 다시 테스트하세요.');
   String get customSeparateTest => tr(zhCn: '未测试（自定义来源需单独验证）', zhTw: '未測試（自訂來源需個別驗證）', ja: '未テスト（カスタムソースは個別に確認）', en: 'Not tested (verify custom sources separately)', ko: '미테스트 (사용자 지정 소스는 별도 확인 필요)');

@@ -105,7 +105,7 @@ class ListResult(NamedTuple):
 def _http_error(status: int) -> Exception:
     """非 200 的分類：403／429／503＝連得上但被擋；其他＝連不上（BE-PY-03：不得當成查無）。"""
     if status in _BLOCKED_STATUS:
-        return SourceBlocked(f"DMM: HTTP {status}")
+        return SourceBlocked(f"DMM: HTTP {status}", status_code=status)
     return SourceUnreachable(f"DMM: HTTP {status}")
 
 
@@ -638,7 +638,7 @@ class DMMScraper(BaseScraper):
             resp = self._session.post(self.API_URL, json=payload, timeout=10)
 
             if resp.status_code != 200:
-                raise SourceBlocked(f"DMM: HTTP {resp.status_code}")
+                raise SourceBlocked(f"DMM: HTTP {resp.status_code}", status_code=resp.status_code)
 
             data = resp.json()
             if not data.get('data') or not data['data'].get('legacySearchPPV'):
@@ -742,7 +742,7 @@ class DMMScraper(BaseScraper):
             )
 
             if response.status_code != 200:
-                raise SourceBlocked(f"DMM: HTTP {response.status_code}")
+                raise SourceBlocked(f"DMM: HTTP {response.status_code}", status_code=response.status_code)
 
             data = response.json()
 
@@ -802,6 +802,8 @@ class DMMScraper(BaseScraper):
         found, outcome = dmm_prefetched.lookup(number_upper)
         if found:
             if isinstance(outcome, type) and issubclass(outcome, (SourceBlocked, SourceUnreachable)):
+                if issubclass(outcome, SourceBlocked):
+                    raise outcome('DMM: batch lookup failed', status_code=dmm_prefetched.blocked_status())
                 raise outcome('DMM: batch lookup failed')
             return outcome
 
@@ -895,7 +897,7 @@ class DMMScraper(BaseScraper):
             key for raw in numbers
             if (key := self.normalize_number(raw)) and 'FC2' not in key and self._parse_number(key)[0]
         ))
-        results = {}
+        results = dmm_prefetched.Outcomes()
         sent = False
 
         def before_request():
@@ -955,6 +957,8 @@ class DMMScraper(BaseScraper):
             except (_BatchCancelled, _BatchUnsupported):
                 break
             except (SourceBlocked, SourceUnreachable) as exc:
+                if isinstance(exc, SourceBlocked):
+                    results.blocked_status = exc.status_code
                 for key in keys[start:]:
                     results.setdefault(key, type(exc))
                 break

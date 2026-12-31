@@ -14,7 +14,8 @@ from core.gallery_scanner import VideoScanner
 from core.i18n import get_config_locale
 from core.mobile_name_check import CheckError, _title, gallery_scope, remote_title
 from core.multipart_group import VideoGroup
-from core.nfo_read import nfo_first_text, nfo_text
+from core.nfo_locator import catalogue_from_root
+from core.nfo_read import nfo_text
 from core.nfo_title_format import build_display_title
 from core.nfo_updater import parse_nfo, set_element_text
 from core.path_utils import uri_to_local_fs_path
@@ -78,7 +79,7 @@ def _disk(root):
     if root.tag != 'movie' or any(len(root.findall(t)) > 1 for t in ('title', 'originaltitle')):
         raise CheckError('changed')
     return (nfo_text(root, 'title'), nfo_text(root, 'originaltitle'),
-            nfo_first_text(root, ('num', 'id')))
+            catalogue_from_root(root))
 
 
 def _clip(value):
@@ -243,7 +244,7 @@ def apply(db, config, key, *, title, original):
         if not media.is_file() or media.is_symlink() or _stamp(media) != proof.media:
             raise CheckError('changed')
         nfo, readonly = movie.paths(row, 'plot', None, defer_output=True)
-        if nfo != proof.nfo_path or (readonly and not row.output_dir):
+        if proof.nfo_path not in (nfo, movie.shared_seed) or (readonly and not row.output_dir):
             raise CheckError('changed')
         movie._check_ownership(row, 'plot', nfo, readonly)
         _, root = movie._read_text(nfo)

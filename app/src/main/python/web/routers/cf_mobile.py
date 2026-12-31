@@ -39,6 +39,7 @@ class PollBody(BaseModel):
     sites: list[str] = Field(default_factory=list)
     preparing: list[str] = Field(default_factory=list)
     hold: int = Field(0, ge=0, le=20)
+    undelivered: Optional[str] = Field(None, max_length=64)
 
 
 class ResultBody(BaseModel):
@@ -63,6 +64,11 @@ async def poll(body: PollBody, request: Request) -> dict:
         server_remote=False,
         preparing=preparing,
     )
+    if body.undelivered:
+        # Only resolve a still-claimed job from the same shell. A lost ACK
+        # cannot overwrite an already accepted result.
+        broker.complete(key, body.undelivered, False, error='unavailable',
+                        message='Result delivery failed')
     if body.hold <= 0:
         return {"ok": True, "job": None}
 
@@ -89,3 +95,45 @@ async def result(body: ResultBody, request: Request) -> dict:
         message=body.message,
     )
     return {"ok": True, "accepted": accepted}
+
+
+class VerifyBody(BaseModel):
+    site: Literal['javlibrary', 'fc-javten', 'jable']
+
+
+def _mobile_sites(key):
+    broker = cf_handoff.get_broker()
+    if (broker.shell_info(key) or {}).get('shell') != 'mobile':
+        return set()
+    return set(broker.sites_for(key)) - set(broker.preparing_for(key))
+
+
+@router.get('/sessions', dependencies=[Depends(_reject_browser_request)])
+async def sessions(request: Request) -> dict:
+    """Passive last observations only. Opening settings never contacts a provider."""
+    key = _require_key(request)
+    available = _mobile_sites(key)
+    pool = cf_handoff.get_broker().sessions
+    return {'sites': {
+        site: {**pool.status(key, site), 'available': site in available}
+        for site in cf_handoff.CF_SITE_ORIGINS
+    }}
+
+
+@router.post('/verify', dependencies=[Depends(_reject_browser_request)])
+async def verify(body: VerifyBody, request: Request) -> dict:
+    """Check only a built-in origin. Let WebView request user interaction if needed."""
+    key = _require_key(request)
+    if body.site not in _mobile_sites(key) or key != cf_handoff.current_key.get():
+        raise HTTPException(status_code=409, detail='Verification unavailable')
+    ticket = cf_handoff.verification(
+        cf_handoff.transport(), body.site, cf_handoff.CF_SITE_ORIGINS[body.site], check=True,
+    )
+    try:
+        while not ticket.done.is_set():
+            if await request.is_disconnected():
+                return {'state': 'closed'}
+            await asyncio.sleep(.15)
+        return cf_handoff.get_broker().sessions.status(key, body.site)
+    finally:
+        ticket.release()

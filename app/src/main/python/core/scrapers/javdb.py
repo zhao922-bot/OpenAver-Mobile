@@ -15,7 +15,7 @@ from bs4 import BeautifulSoup
 from .base import BaseScraper
 from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress
-from .utils import rate_limit, strip_number_prefix
+from .utils import leading_catalogue_number, rate_limit, same_catalogue_number, strip_number_prefix
 from . import javdb_api, source_health
 from core.source_probe import ProbePlan, ProbeTarget
 
@@ -55,15 +55,13 @@ def _is_sane_free_text(text: str) -> bool:
 
 def _parse_rating_votes(text: str) -> tuple[Optional[float], Optional[int]]:
     """'4.58分, 由48人評價' → (4.58, 48)。抽不到的那一半回 None，不拋。"""
-    rating: Optional[float] = None
-    votes: Optional[int] = None
-    m = re.search(r'([0-9.]+)\s*分', text)
-    if m:
-        rating = float(m.group(1))
-    vm = re.search(r'由(\d+)人', text)
-    if vm:
-        votes = int(vm.group(1))
-    return rating, votes
+    score = re.search(
+        r'(?<![\d./+-])(-?\d+(?:\.\d+)?)\s*(?:分|点|(?=from\b|by\b|/\s*5\b))', text, re.I,
+    )
+    count = re.search(r'(?<![\d.])(\d{1,3}(?:,\d{3})+|\d+)\s*(?:人|users?\b|votes?\b|ratings?\b)', text, re.I)
+    rating = float(score.group(1)) if score else None
+    votes = int(count.group(1).replace(',', '')) if count else None
+    return rating if rating is not None and 0 <= rating <= 5 else None, votes
 
 
 _LABELS = {
@@ -334,7 +332,7 @@ class JavDBScraper(BaseScraper):
             if response.status_code in (403, 429, 503):
                 logger.warning("JavDB blocked (%s) for %s", response.status_code, url)
                 raise SourceBlocked(
-                    f"javdb: HTTP {response.status_code} for {url}"
+                    f"javdb: HTTP {response.status_code}", status_code=response.status_code
                 )
 
             if response.status_code != 404:
@@ -366,11 +364,12 @@ class JavDBScraper(BaseScraper):
                 allow_redirects=True,
                 **({"proxies": proxies} if proxies else {}),
             )
+            source_health.observe(self.source_name, resp.status_code)
             if resp.status_code == 200:
                 return _check_web_page(resp.text)
             if resp.status_code in (403, 429, 503):
                 logger.warning("JavDB blocked (%s) for %s", resp.status_code, url)
-                raise SourceBlocked(f"javdb: HTTP {resp.status_code} for {url}")
+                raise SourceBlocked(f"javdb: HTTP {resp.status_code}", status_code=resp.status_code)
             if resp.status_code != 404:
                 raise SourceUnreachable(f'javdb: HTTP {resp.status_code}')
             return None
@@ -410,14 +409,11 @@ class JavDBScraper(BaseScraper):
 
             # 找到精確匹配的番號
             detail_path = None
-            number_upper = number.upper().replace('-', '')
 
-            for item in soup.select('.movie-list .item')[:5]:
+            for item in soup.select('.movie-list .item'):
                 uid_elem = item.select_one('.video-title strong')
                 uid = uid_elem.text.strip() if uid_elem else ''
-                uid_normalized = uid.upper().replace('-', '')
-
-                if uid_normalized == number_upper:
+                if same_catalogue_number(number, uid):
                     link_elem = item.select_one('a[href^="/v/"]')
                     if link_elem:
                         detail_path = str(link_elem['href'])
@@ -438,7 +434,7 @@ class JavDBScraper(BaseScraper):
                 if _label(key) != '番號':
                     continue
                 value = key.find_next_sibling(class_='value')
-                if value and re.sub(r'[-_ ]', '', value.get_text(strip=True).upper()) != re.sub(r'[-_ ]', '', number.upper()):
+                if value and not same_catalogue_number(number, value.get_text(strip=True)):
                     return None
 
             # 標題：日文原標題節點 → strong.current-title → 整段文字（避免混入按鈕與隱藏原文）

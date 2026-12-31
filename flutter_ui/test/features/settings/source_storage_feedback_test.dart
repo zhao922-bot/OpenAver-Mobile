@@ -125,7 +125,128 @@ _Json _results(String state) => {
   },
 };
 
+class _VerificationApi extends _Api {
+  final checks = <Map>[];
+  final completed = Completer<_Json>();
+  CancelToken? transferred;
+  int reads = 0;
+  bool broken = false;
+  String state = 'required';
+
+  @override
+  Future<_Json> getJson(String path, {
+    Map<String, dynamic>? queryParameters,
+    CancelToken? cancelToken,
+  }) async {
+    if (path != '/api/cf/mobile/sessions') return super.getJson(path);
+    reads++;
+    if (broken) throw StateError('private debug text');
+    return {
+      'sites': {
+        'jable': {'state': state, 'available': true, 'checked_at': 1780000000},
+        'javlibrary': {'state': 'unknown', 'available': true},
+        'fc-javten': {'state': 'unknown', 'available': false},
+        'invalid': {'state': 'secret', 'available': true},
+      },
+    };
+  }
+
+  @override
+  Future<_Json> postJson(String path, {
+    Object? data,
+    Map<String, dynamic>? queryParameters,
+    CancelToken? cancelToken,
+  }) {
+    if (path != '/api/cf/mobile/verify') return super.postJson(path, data: data);
+    transferred = cancelToken;
+    checks.add(data as Map);
+    return completed.future;
+  }
+}
+
 void main() {
+  testWidgets('site verification stays passive and checks just the tapped site', (tester) async {
+    final api = _VerificationApi();
+    final config = api.config.toString();
+    await _open(tester, api);
+    expect(api.reads, 0);
+    await _press(tester, find.byKey(const Key('site-verification')));
+    await tester.pumpAndSettle();
+    expect(api.reads, 1);
+    expect(api.checks, isEmpty);
+    expect(find.text('Jable'), findsOneWidget);
+    expect(find.text('JavLibrary'), findsOneWidget);
+    expect(find.text('FC2-javten'), findsOneWidget);
+    expect(find.text('Verification required'), findsOneWidget);
+    expect(find.text('secret'), findsNothing);
+    expect(find.byKey(const Key('verify-fc-javten')), findsNothing);
+    final control = find.byKey(const Key('verify-jable'));
+    await _press(tester, control);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(api.checks, [{'site': 'jable'}]);
+    expect(tester.widget<FilledButton>(control).onPressed, isNull);
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('verify-javlibrary'))).onPressed,
+      isNull,
+    );
+    api.state = 'ready';
+    api.completed.complete({'state': 'ready', 'checked_at': 1780000000});
+    await tester.pumpAndSettle();
+    expect(find.text('Previously available'), findsOneWidget);
+    expect(find.text('Verify again'), findsOneWidget);
+    expect(api.config.toString(), config);
+    expect(api.sent, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a lost verification service offers passive refresh, never a second check', (tester) async {
+    final api = _VerificationApi();
+    await _open(tester, api, width: 360);
+    await _press(tester, find.byKey(const Key('site-verification')));
+    await tester.pumpAndSettle();
+    await _press(tester, find.byKey(const Key('verify-jable')));
+    api.completed.completeError(StateError('private debug text'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('private debug'), findsNothing);
+    await _press(tester, find.byKey(const Key('retry-verifications')));
+    await tester.pumpAndSettle();
+    expect(api.reads, 2);
+    expect(api.checks, [{'site': 'jable'}]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('site verification cancels an unfinished check when its sheet closes', (tester) async {
+    final api = _VerificationApi();
+    await _open(tester, api);
+    await _press(tester, find.byKey(const Key('site-verification')));
+    await tester.pumpAndSettle();
+    await _press(tester, find.byKey(const Key('verify-javlibrary')));
+    expect(api.checks, [{'site': 'javlibrary'}]);
+    Navigator.of(tester.element(find.text('JavLibrary'))).pop();
+    await tester.pumpAndSettle();
+    expect(api.transferred!.isCancelled, isTrue);
+    api.completed.complete({'state': 'ready'});
+    await tester.pump(const Duration(seconds: 6));
+    expect(find.text('Previously available'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('site verification can retry an unavailable panel and fits a narrow phone', (tester) async {
+    final api = _VerificationApi()..broken = true;
+    await _open(tester, api);
+    await _press(tester, find.byKey(const Key('site-verification')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('private debug'), findsNothing);
+    api.broken = false;
+    await _press(tester, find.byKey(const Key('retry-verifications')));
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(320, 680);
+    await tester.pumpAndSettle();
+    expect(find.text('JavLibrary'), findsOneWidget);
+    expect(api.checks, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   test('reconnecting preserves draft priority and renumbers new providers', () {
     final result = mergeConnectedSources(
       [

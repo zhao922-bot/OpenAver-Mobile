@@ -3658,7 +3658,7 @@ def get_element_backfill_sources(request: Request):
 
 
 def _element_backfill_generator(cancel_event, sources, shell, file_path=None, *, include_details=False,
-                                verify_jable=False, review_all_titles=False):
+                                review_all_titles=False):
     from core.element_backfill import backfill_events
     from core.element_sources import element_sources
 
@@ -3673,7 +3673,7 @@ def _element_backfill_generator(cancel_event, sources, shell, file_path=None, *,
                 "scanner", "batch_unknown_source", _active_locale(config))})
             return
         for event in backfill_events(get_db_path(), config, sources, cancel_event, file_path=file_path,
-                                     include_details=include_details, verify_jable=verify_jable,
+                                     include_details=include_details,
                                      review_all_titles=review_all_titles):
             yield _sse_event(event)
     except Exception:
@@ -3696,7 +3696,6 @@ async def backfill_elements(request: Request, body: ElementBackfillRequest):
 
 class ElementRescrapeRequest(ElementBackfillRequest):
     file_path: str = Field(min_length=1)
-    verify_jable: StrictBool = False
 
 
 @router.post("/rescrape-elements")
@@ -3706,8 +3705,7 @@ async def rescrape_elements(request: Request, body: ElementRescrapeRequest):
     shell = cf_availability_here(request)
     return await _cancelable_sse_response(
         request, lambda cancel: _element_backfill_generator(cancel, body.sources, shell, body.file_path,
-                                                          include_details=body.include_details,
-                                                          verify_jable=body.verify_jable),
+                                                          include_details=body.include_details),
     )
 
 

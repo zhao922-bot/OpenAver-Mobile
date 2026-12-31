@@ -23,7 +23,7 @@ def _check_source_response(source_id, response):
     if source_id:
         source_health.observe_response(source_id, response)
         if response.status_code in (403, 429, 503):
-            raise SourceBlocked(f'{source_id}: access denied')
+            raise SourceBlocked(f'{source_id}: access denied', status_code=response.status_code)
         if response.status_code not in (200, 404):
             raise SourceUnreachable(f'{source_id}: HTTP {response.status_code}')
 
@@ -452,6 +452,45 @@ def normalize_number_impl(number: str) -> str:
     if match:
         return f"{match.group(1)}-{match.group(2)}"
     return number
+
+
+def same_catalogue_number(expected: str, found: str, *, padded: bool = False) -> bool:
+    """Compare entire identifiers, never a keyword, prefix or embedded serial."""
+    def key(value):
+        if not isinstance(value, str):
+            return ''
+        normalized = normalize_number_impl(value).replace('_', '-')
+        if padded:
+            # Some catalogues display ABC-123 but use abc00123 in detail URLs.
+            normalized = re.sub(r'^([A-Z]+-)0+(?=\d+$)', r'\1', normalized)
+        return normalized
+
+    first = key(expected)
+    return bool(first and first == key(found))
+
+
+def matches_source_number(number: str, declared: str, source: str) -> bool:
+    """Keep provider-specific aliases out of unrelated catalogues."""
+    if same_catalogue_number(number, declared, padded=source in ('dmm', 'jav321')):
+        return True
+    if source == 'dmm' and isinstance(declared, str):
+        # DMM may declare a part or edition (MCSR-042-01, OLM-343M).
+        base = re.fullmatch(r'([a-z]+-?\d+)(?:-\d{2}|[a-z])', declared.strip(), re.I)
+        return bool(base and same_catalogue_number(number, base.group(1), padded=True))
+    return False
+
+
+_HEADER_NUMBER = re.compile(
+    r'^\s*[\[【(（]?\s*(' + FC2_TOKEN_PATTERN + r'|\d{6}[-_]\d{2,}|'
+    r'(?:\d{1,4}[A-Z]+|[A-Z]+\d+)[-_]\d{3,}|[A-Z]+[-_]\d{2,}|[A-Z]+\d{3,})'
+    r'(?![A-Z0-9]|[-_]\d)', re.I,
+)
+
+
+def leading_catalogue_number(text: str) -> str:
+    """A strong leading ID in a title/URL. Don't scan the synopsis for other IDs."""
+    match = _HEADER_NUMBER.match((text or '').translate(_CATALOGUE_CHARS))
+    return match.group(1) if match else ''
 
 
 # ============================================================

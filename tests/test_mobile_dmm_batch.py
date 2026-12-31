@@ -666,3 +666,15 @@ def test_batch_credits_request_includes_real_fields_only_when_selected(api, fiel
         assert len(calls) == 1
     else:
         assert not row.actresses and not row.maker and 'title_candidates' not in summary
+
+
+def test_field_backfill_keeps_rate_limit_status_across_windows(api, field_library, monkeypatch):
+    calls, replies, _ = api
+    paths, run, _, _ = field_library
+    monkeypatch.setattr(fields, '_MAX_DETAILS', 2)
+    replies.append((429, {}))
+    result = run({'tags': 'dmm'})[-1]['summary']
+    assert len(calls) == 1
+    assert result['failed'] == len(paths)
+    assert all('429' in item['error'] for item in result['failed_items'])
+    assert all(not path.with_suffix('.nfo').exists() for path in paths.values())

@@ -5306,7 +5306,7 @@
 +    return plan, signature, summary
 --- /dev/null
 +++ b/core/mobile_credits.py
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,239 @@
 +"""Fill only missing production credits from the selected synopsis card."""
 +from contextlib import closing
 +from dataclasses import dataclass, field
@@ -5324,7 +5324,7 @@
 +from core.nfo_read import nfo_actor_names, nfo_first_text, nfo_series_name, nfo_text
 +from core.nfo_updater import add_actor, set_element_text, parse_nfo
 +from core.plot_backfill import clean_summary_text
-+from core.scraper import normalize_number
++from core.scrapers.utils import matches_source_number
 +from core.title_writeback import strip_illegal_xml_chars
 +from core.user_tags_write import hold_nfo_write
 +
@@ -5490,14 +5490,12 @@
 +
 +    if card is not None:
 +        number = _text(card.get('number'))
-+        if not number or normalize_number(number) != normalize_number(movie.number):
++        if not matches_source_number(movie.number, number, movie.plot_source):
 +            raise _FieldError('plots.error_not_found')
 +    with hold_nfo_write():
 +        existing, root = movie._read_text(nfo)
-+        if root is not None:
-+            local_id = nfo_first_text(root, ('num', 'id'))
-+            if local_id and normalize_number(local_id) != normalize_number(movie.number):
-+                raise _FieldError('scanner.shared_detail_asset')
++        # paths() already applies the scanner's identifier precedence,
++        # including typed unique IDs and provider-specific opaque <id>s.
 +        state = plan(movie, row, root, card, replace=replace)
 +        if card is None and state.requires_card:
 +            raise _NeedCard
@@ -5534,7 +5532,7 @@
 +
 +            def commit():
 +                mtime = (nfo if files else existing).stat().st_mtime
-+                movie.repo.replace_detail_element(row.path, 'plot', plot, mtime, new_output, details=state.index)
++                movie.repo.replace_detail_element(row.path, 'plot', plot, mtime, new_output, details=state.index, expected=row)
 +
 +            _publish(files, temp, movie.cancel, commit)
 +        _record_suggestions(movie, row, card, nfo, root, state, missing_plot)
@@ -5550,7 +5548,7 @@
 +        return True
 --- /dev/null
 +++ b/core/mobile_title_review.py
-@@ -0,0 +1,265 @@
+@@ -0,0 +1,266 @@
 +"""Short-lived, local suggestions. Only a user's checked fields can be written."""
 +from collections import OrderedDict
 +from dataclasses import dataclass
@@ -5567,7 +5565,8 @@
 +from core.i18n import get_config_locale
 +from core.mobile_name_check import CheckError, _title, gallery_scope, remote_title
 +from core.multipart_group import VideoGroup
-+from core.nfo_read import nfo_first_text, nfo_text
++from core.nfo_locator import catalogue_from_root
++from core.nfo_read import nfo_text
 +from core.nfo_title_format import build_display_title
 +from core.nfo_updater import parse_nfo, set_element_text
 +from core.path_utils import uri_to_local_fs_path
@@ -5631,7 +5630,7 @@
 +    if root.tag != 'movie' or any(len(root.findall(t)) > 1 for t in ('title', 'originaltitle')):
 +        raise CheckError('changed')
 +    return (nfo_text(root, 'title'), nfo_text(root, 'originaltitle'),
-+            nfo_first_text(root, ('num', 'id')))
++            catalogue_from_root(root))
 +
 +
 +def _clip(value):
@@ -5796,7 +5795,7 @@
 +        if not media.is_file() or media.is_symlink() or _stamp(media) != proof.media:
 +            raise CheckError('changed')
 +        nfo, readonly = movie.paths(row, 'plot', None, defer_output=True)
-+        if nfo != proof.nfo_path or (readonly and not row.output_dir):
++        if proof.nfo_path not in (nfo, movie.shared_seed) or (readonly and not row.output_dir):
 +            raise CheckError('changed')
 +        movie._check_ownership(row, 'plot', nfo, readonly)
 +        _, root = movie._read_text(nfo)
@@ -10638,7 +10637,7 @@
          finally:
              conn.close()
  
-@@ -1289,6 +2246,75 @@
+@@ -1289,6 +2246,79 @@
          finally:
              conn.close()
  
@@ -10667,7 +10666,7 @@
 +        finally:
 +            conn.close()
 +
-+    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None, *, details=None):
++    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None, *, details=None, expected=None):
 +        """Index the selected field and its output binding in one transaction."""
 +        assignments = {
 +            'plot': ('nfo_mtime = ?', [nfo_mtime]),
@@ -10699,8 +10698,12 @@
 +                        columns += ', actresses = ?, cast_source = ?'
 +                        values.extend([json.dumps(details['actresses'], ensure_ascii=False), details['cast_source']])
 +                        guard += " AND cast_original IS NULL AND coalesce(actresses, '') IN ('', '[]', 'null')"
++                params = [*values, path]
++                if expected is not None:
++                    guard += " AND id = ? AND coalesce(number, '') = ?"
++                    params.extend([expected.id, expected.number or ''])
 +                sql = f'UPDATE videos SET {columns}, updated_at = CURRENT_TIMESTAMP WHERE path = ?{guard}'
-+                if conn.execute(sql, [*values, path]).rowcount != 1:
++                if conn.execute(sql, params).rowcount != 1:
 +                    raise RuntimeError('Selected video changed during rescrape')
 +        finally:
 +            conn.close()
@@ -10714,7 +10717,7 @@
      def set_output_dir_if_empty(self, path: str, output_dir: str) -> bool:
          """安全設定 output_dir 欄位，僅在既有值為空時寫入（P2-B parity closeout）。
  
-@@ -1343,7 +2369,13 @@
+@@ -1343,7 +2373,13 @@
          finally:
              conn.close()
  
@@ -10729,7 +10732,7 @@
          """安全更新 auto_focal 欄位（不碰其他欄位，CD-98a-6 mutator，鏡射 update_user_tags）。
  
          同時蓋章 focal_attempted_at = CURRENT_TIMESTAMP（單條 UPDATE 原子寫，Codex PR#105
-@@ -1383,13 +2415,57 @@
+@@ -1383,13 +2419,57 @@
          cursor = conn.cursor()
          try:
              cursor.execute(
@@ -10789,7 +10792,7 @@
          finally:
              conn.close()
  
-@@ -1459,8 +2535,26 @@
+@@ -1459,8 +2539,26 @@
          try:
              cursor.execute(
                  "UPDATE videos SET cover_path = ?, updated_at = CURRENT_TIMESTAMP "
@@ -10817,7 +10820,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1533,16 +2627,18 @@
+@@ -1533,16 +2631,18 @@
          folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
          """
          assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
@@ -10840,7 +10843,7 @@
              ).fetchone()
              return row[0] if row else 0
          finally:
-@@ -1552,21 +2648,23 @@
+@@ -1552,21 +2652,23 @@
          """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
          分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
          例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
@@ -10929,9 +10932,9 @@
                  "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",
 --- /dev/null
 +++ b/core/element_backfill.py
-@@ -0,0 +1,974 @@
+@@ -0,0 +1,1073 @@
 +"""Fill explicitly selected library fields from a single source per field."""
-+from collections import Counter
++from collections import Counter, OrderedDict
 +from concurrent.futures import ThreadPoolExecutor
 +from contextlib import closing
 +from contextvars import copy_context
@@ -10941,7 +10944,6 @@
 +import re
 +import sqlite3
 +from threading import RLock
-+import time
 +from typing import NamedTuple
 +
 +from core import cf_handoff, dmm_prefetched, enricher, mobile_credits, thumbnail_cache
@@ -10958,7 +10960,10 @@
 +from core.media_io import ensure_directory, write_bytes
 +from core.logger import get_logger
 +from core.multipart_group import VideoGroup, logical_video_groups
-+from core.nfo_locator import locate_nfo_for_video, managed_output_peers
++from core.nfo_locator import (
++    ConflictingCatalogueIds, catalogue_conflict, catalogue_from_root, locate_nfo_for_video,
++    managed_output_peers,
++)
 +from core.nfo_read import nfo_merged_tags
 +from core.nfo_updater import parse_nfo
 +from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
@@ -10969,6 +10974,8 @@
 +from core.scraper import normalize_number, search_jav_single_source, source_display_name
 +from core.scrapers.dmm import DMMScraper, _MAX_DETAILS
 +from core.scrapers.models import Video
++from core.scrapers.source_health import failure_key
++from core.scrapers.utils import matches_source_number, same_catalogue_number
 +from core.source_activity import record_detail, record_image
 +from core.title_language import plot_needs_translation
 +from core.title_writeback import strip_illegal_xml_chars
@@ -11044,18 +11051,56 @@
 +        card = search_jav_single_source(number, source=source, surface_access_errors=True)
 +    except (CfChallengeRequired, CfTransportUnavailable):
 +        raise
-+    except TimeoutError as exc:
-+        raise _FieldError('scanner.source_request_timeout') from exc
 +    except Exception as exc:
-+        logger.warning('Element lookup failed for %s at %s (%s)', number, source, type(exc).__name__)
-+        raise _FieldError('plots.error_search_failed') from exc
++        logger.warning('Element lookup failed at %s (%s)', source, type(exc).__name__)
++        raise _FieldError(failure_key(exc)) from exc
 +    if not card:
 +        raise _FieldError('plots.error_not_found')
 +    ids = {card[key] for key in ('source', '_source') if card.get(key)}
 +    if ids != {source}:
 +        raise _FieldError('scanner.batch_unknown_source')
++    # Guard every field before downloading artwork or writing even a partial NFO.
++    if card.get('number') and not matches_source_number(number, card['number'], source):
++        raise _FieldError('scanner.source_number_mismatch')
 +    record_detail(source)
 +    return card
++
++
++class _JobLookups:
++    """Bounded, task-local cache. The prefetch pair can use two different sites."""
++    def __init__(self):
++        self._lock = RLock()
++        self._cards = OrderedDict()
++        self._limited = set()
++
++    def paused(self, source):
++        with self._lock:
++            return source in self._limited
++
++    def __call__(self, number, source):
++        key = (normalize_number(number), source)
++        # DMM's projected fields belong only to their current prefetch window.
++        projected = source == 'dmm' and dmm_prefetched.lookup(key[0])[0]
++        cacheable = not projected and not source.startswith(('custom:', 'metatube:'))
++        with self._lock:
++            if cacheable and key in self._cards:
++                self._cards.move_to_end(key)
++                return self._cards[key]
++            if source in self._limited and not projected:
++                raise _FieldError('scanner.source_rate_limited')
++        try:
++            card = _lookup(number, source)
++        except _FieldError as exc:
++            if str(exc) == 'scanner.source_rate_limited':
++                with self._lock:
++                    self._limited.add(source)
++            raise
++        if cacheable:
++            with self._lock:
++                self._cards[key] = card
++                if len(self._cards) > 64:
++                    self._cards.popitem(last=False)
++        return card
 +
 +
 +def _existing_nfo(nfo):
@@ -11103,10 +11148,12 @@
 +
 +class _Movie:
 +    def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False,
-+                 plot_source='', checks=None, review_all_titles=False):
++                 plot_source='', checks=None, review_all_titles=False, lookups=None):
 +        self.repo = repo
 +        self.config = config
 +        self.group = group
++        self.owners = {row.path: (row.id, candidate_number(row)) for row in group.members}
++        self.shared_seed = None
 +        self.number = next(filter(None, map(candidate_number, group.members)), '')
 +        self.mappings = config.get('gallery', {}).get('path_mappings', {})
 +        self.manager = config.get('scraper', {}).get('external_manager', 'off')
@@ -11115,6 +11162,7 @@
 +        self.backfill_tags = backfill_tags
 +        self.cancel = cancel
 +        self.cards = {}
++        self.lookups = lookups or _JobLookups()
 +        self.sample_source = ''
 +        self.sample_attempts = set()
 +        self.recovered_samples = set()
@@ -11150,7 +11198,38 @@
 +            return  # A synopsis card can supply credits even if its plot is empty.
 +        _card_value(card, *_FIELD_VALUES[element])
 +
-+    def paths(self, row, element, card, *, defer_output=False):
++    def image_target_valid(self, path):
++        # Artwork can finish well after the metadata lookup. Check again
++        # before publishing its bytes to a library path.
++        current = self.repo.get_by_path(path)
++        if current is None:
++            return False
++        try:
++            self._validate_owner(current)
++        except _FieldError:
++            return False
++        return True
++
++    def _validate_owner(self, row):
++        # A rescan/edit can replace a row at the same path during the lookup.
++        expected_id, expected_number = self.owners[row.path]
++        current = candidate_number(row)
++        if (row.id != expected_id or
++                (current != expected_number and not same_catalogue_number(current, expected_number)) or
++                (current and self.number and not same_catalogue_number(current, self.number))):
++            raise _FieldError('scanner.source_number_changed')
++
++    def _validate_shared_owners(self):
++        # A provider lookup may outlive a rescan of a different part. A valid
++        # current row alone no longer authorizes writing the common sidecar.
++        peers = self.repo.get_by_paths(list(self.owners))
++        if len(peers) != len(self.owners):
++            raise _FieldError('scanner.source_number_changed')
++        for peer in peers.values():
++            self._validate_owner(peer)
++
++    def paths(self, row, element, card, *, defer_output=False, directory_index=None):
++        self._validate_owner(row)
 +        video = Path(uri_to_local_fs_path(row.path, self.mappings))
 +        owning = resolve_owning_output_root(row.path, self.config)
 +        stem = video.stem
@@ -11181,9 +11260,20 @@
 +            folder = video.parent
 +        nfo = folder / (stem + '.nfo')
 +        if element != 'samples':
-+            located, error = locate_nfo_for_video(row, self.config, self.mappings, repo=self.repo)
-+            if error and error != 'no_nfo' and (defer_output or element != 'cover'):
++            allow_shared = element in ('plot', 'tags')
++            located, error = locate_nfo_for_video(
++                row, self.config, self.mappings, repo=self.repo, allow_shared_parts=allow_shared,
++                group=self.group if self.group.part_tokens else None, directory_index=directory_index,
++            )
++            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error == 'nfo_ambiguous'):
 +                raise _FieldError('plots.error_nfo_unreadable')
++            if (allow_shared and located and not owning and
++                    Path(located).stem.casefold() != video.stem.casefold()):
++                if _existing_nfo(nfo) != nfo:
++                    # A legacy private sidecar takes precedence over the shared one.
++                    located = None
++                elif self.group.part_tokens:
++                    self._validate_shared_owners()
 +            if located:
 +                nfo = Path(located)
 +        if (element != 'samples' and nfo.is_symlink()) or nfo.parent.resolve() != folder.resolve():
@@ -11219,14 +11309,25 @@
 +        if row.nfo_mtime != mtime and not self.repo.update_nfo_mtime(row.path, mtime):
 +            raise _FieldError('plots.error_db_write_failed')
 +
-+    @staticmethod
-+    def _read_text(nfo):
-+        root = None
++    def text_input(self, nfo):
 +        existing = _existing_nfo(nfo)
++        return self.shared_seed if self.shared_seed and not existing.exists() else existing
++
++    def _read_text(self, nfo):
++        root = None
++        existing = self.text_input(nfo)
 +        if existing.is_file():
 +            _, root = parse_nfo(str(existing))
 +            if root is None:
 +                raise _FieldError('plots.error_nfo_unreadable')
++            # The file may have changed since it was located. Verify the
++            # document actually used by the writer, including legacy files.
++            try:
++                declared = catalogue_from_root(root, self.number)
++            except ConflictingCatalogueIds as exc:
++                raise _FieldError('scanner.source_number_mismatch') from exc
++            if catalogue_conflict(self.number, declared):
++                raise _FieldError('scanner.source_number_mismatch')
 +        return existing, root
 +
 +    def fill_text(self, element, row, nfo, card):
@@ -11302,7 +11403,8 @@
 +            url = _card_value(card, 'cover', 'api.cover_not_found')
 +            cover = resolve_cover_target(str(nfo.with_suffix('')), self.manager)
 +            if (Path(cover).is_symlink() or not enricher._write_cover(str(nfo), url, True, False,
-+                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', ''))
++                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', ''),
++                    target_valid=lambda: self.image_target_valid(row.path))
 +                    or not Path(cover).is_file() or not Path(cover).stat().st_size):
 +                raise _FieldError('api.cover_not_found')
 +            downloaded = True
@@ -11457,11 +11559,14 @@
 +        try:
 +            result = enricher._write_sample_pairs(str(nfo), pairs, self.mappings,
 +                base_url=card.get('url', ''), cancel_event=self.cancel,
-+                existing_slots=slots, on_download=downloaded.add)
++                existing_slots=slots, on_download=downloaded.add,
++                target_valid=lambda: self.image_target_valid(row.path))
 +        finally:
 +            # Cancellation or a storage error may follow a successful write.
 +            # Index those files and stamp only confirmed, still-visible downloads.
 +            if downloaded:
++                if not self.image_target_valid(row.path):
++                    raise enricher.ImageTargetChanged
 +                published = self._local_samples(row, folder)
 +                self._sync_samples(row, published, recovering=any(i > len(pairs) for i in missing))
 +                if downloaded.intersection(published):
@@ -11481,7 +11586,7 @@
 +            changed |= self._sync_samples(row, images)
 +        return changed
 +
-+    def prepare(self, sources):
++    def prepare(self, sources, directory_index=None):
 +        # The batch query has already loaded these rows. Only take a fresh row
 +        # and re-read files under the write lock for fields that may change.
 +        if len(self.group.members) != 1:
@@ -11494,7 +11599,7 @@
 +            if not selected:
 +                return
 +            try:
-+                nfo, _ = self.paths(row, selected[0], None, defer_output=True)
++                nfo, _ = self.paths(row, selected[0], None, defer_output=True, directory_index=directory_index)
 +            except _NeedCard:
 +                self.preflight.update(dict.fromkeys(selected, 'fetch'))
 +                return
@@ -11531,7 +11636,7 @@
 +            if self.cancel.is_set():
 +                return None
 +            try:
-+                return _lookup(self.number, sid)
++                return self.lookups(self.number, sid)
 +            except (_FieldError, CfChallengeRequired, CfTransportUnavailable) as exc:
 +                return exc
 +
@@ -11613,7 +11718,7 @@
 +            raise enricher.SampleBackfillCancelled()
 +        if source not in self.cards:
 +            try:
-+                self.cards[source] = _lookup(self.number, source)
++                self.cards[source] = self.lookups(self.number, source)
 +            except _FieldError as exc:
 +                self.cards[source] = exc
 +        card = self.cards[source]
@@ -11629,55 +11734,42 @@
 +    pass
 +
 +
-+def _transport_failure_key(exc):
-+    # Only translate the transport's own fixed codes. Never expose a URL or
-+    # a WebView error containing request data to the event stream.
-+    return {
-+        'HTTP 403': 'source_access_denied',
-+        'HTTP 503': 'source_temporarily_unavailable',
-+        'Verification closed': 'source_verification_closed',
-+    }.get(str(exc), 'tag_source_cf_unavailable')
++def _verification_message(state, source, locale):
++    key = cf_handoff.failure_label(state)
++    return t('runtime.scanner.' + key, locale, source=source_display_name(source))
 +
 +
-+def _wait_for_cf(source, index, total, identity, cancel, locale):
-+    """Trigger the CF solve overlay and wait until ready, unavailable, timed out, or cancelled."""
++def _wait_for_cf(source, index, total, identity, cancel, locale, generation=None):
++    """Join the shell's outstanding verification for this site, if any."""
 +    name = source_display_name(source)
 +    transport = get_cf_transport()
 +    origin = cf_handoff.CF_SITE_ORIGINS.get(source)
 +    if transport is None or origin is None:
-+        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
++        return False, _verification_message('unavailable', source, locale)
 +    if source == 'jable':
 +        from core.scrapers.jable import detail_url_for
 +        try:
 +            origin = detail_url_for(identity['number'])
 +        except ValueError:
 +            return False, t('runtime.scanner.source_rename_missing_number', locale)
++    if cancel.is_set():
++        return False, ''
 +    try:
-+        transport.begin_solve(origin, source)
-+    except Exception:
-+        logger.exception('Element backfill CF begin_solve failed for %s', source)
-+        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
-+
-+    cf_status = t('runtime.scanner.tag_source_cf_required', locale, source=name)
-+    yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': cf_status, 'cf_wait': True}
-+    yield {'type': 'log', 'level': 'info', 'message': cf_status}
-+    deadline = time.monotonic() + _CF_WAIT_SECONDS
-+    ready = False
-+    while time.monotonic() < deadline:
-+        if cancel.is_set():
-+            return False, ''
-+        try:
-+            ready = bool(transport.is_ready(source))
-+        except CfTransportUnavailable as exc:
-+            return False, t('runtime.scanner.' + _transport_failure_key(exc), locale, source=name)
-+        except Exception:
-+            logger.warning('Element backfill CF readiness check failed for %s', source, exc_info=True)
-+        if ready:
-+            yield {'type': 'log', 'level': 'info', 'message': t('runtime.scanner.tag_source_cf_ready', locale, source=name)}
-+            return True, ''
-+        if cancel.wait(timeout=min(_CF_POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
-+            return False, ''
-+    return False, t('runtime.scanner.tag_source_cf_timeout', locale, source=name)
++        ticket = cf_handoff.verification(transport, source, origin, poll=_CF_POLL_SECONDS,
++                                         timeout=_CF_WAIT_SECONDS, generation=generation)
++    except CfTransportUnavailable:
++        return False, _verification_message('unavailable', source, locale)
++    try:
++        message = t('runtime.scanner.tag_source_cf_required', locale, source=name)
++        yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': message, 'cf_wait': True}
++        yield {'type': 'log', 'level': 'info', 'message': message}
++        outcome = ticket.wait(cancel)
++    finally:
++        ticket.release()
++    if outcome == 'ready':
++        yield {'type': 'log', 'level': 'info', 'message': t('runtime.scanner.tag_source_cf_ready', locale, source=name)}
++        return True, ''
++    return False, '' if outcome == 'cancelled' else _verification_message(outcome, source, locale)
 +
 +
 +def _prefetch_dmm_fields(movies, elements, cancel):
@@ -11710,19 +11802,21 @@
 +    # A schema downgrade may have removed a selected field. Keep the regular
 +    # per-title lookup in that case, including its HTML tag fallback.
 +    attrs = {'cover': 'cover_url', 'samples': 'sample_images', 'plot': 'summary', 'tags': 'tags'}
-+    return {
++    filtered = dmm_prefetched.Outcomes({
 +        key: video for key, video in outcomes.items()
 +        if not isinstance(video, Video) or all(getattr(video, attrs[f]) for f in required[key] if f in attrs)
-+    }
++    })
++    filtered.blocked_status = getattr(outcomes, 'blocked_status', None)
++    return filtered
 +
 +
 +def backfill_events(db_path, config, sources, cancel, *, file_path=None, include_details=False,
-+                    verify_jable=False, review_all_titles=False):
++                    review_all_titles=False):
 +    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='metadata-site') as pool:
-+        yield from _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles)
++        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles)
 +
 +
-+def _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles):
++def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles):
 +    locale = get_config_locale(config)
 +    summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
 +               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
@@ -11748,7 +11842,6 @@
 +    folders = Counter(group.members[0].path.rsplit('/', 1)[0] for group in groups)
 +    total = len(groups)
 +    failed_cf_sources = {}
-+    verified_jable = False
 +    plot_source = sources.get('plot') if include_details else ''
 +    checks = mobile_credits.RecentChecks(db_path) if plot_source and groups else None
 +    if plot_source:
@@ -11759,11 +11852,22 @@
 +    if backfill_tags:
 +        summary['tag_results'] = dict(source=source_display_name(sources['tags']), fetched=0, kept=0, failed=0)
 +
++    lookups = _JobLookups()
++
 +    def make_movie(group):
 +        folder = group.members[0].path.rsplit('/', 1)[0]
 +        return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner,
-+                          backfill_tags=backfill_tags, plot_source=plot_source, checks=checks,
++                          backfill_tags=backfill_tags, plot_source=plot_source, checks=checks, lookups=lookups,
 +                          review_all_titles=bool(review_all_titles and plot_source and file_path is None))
++
++    # Only read-only planning may reuse a directory listing. apply() must
++    # locate the current sidecar again after any network round trip.
++    directories_seen = OrderedDict()
++
++    def prepare(movie):
++        movie.prepare(sources, directories_seen)
++        if len(directories_seen) > 16:
++            directories_seen.popitem(last=False)
 +
 +    prepared = {}
 +    for index, group in enumerate(groups, 1):
@@ -11775,12 +11879,12 @@
 +        label = number or path.rsplit('/', 1)[-1]
 +        yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': label}
 +        if dmm_fields and total > 1 and (index - 1) % _MAX_DETAILS == 0:
-+            window = groups[index - 1:index - 1 + _MAX_DETAILS]
++            window = [] if lookups.paused('dmm') else groups[index - 1:index - 1 + _MAX_DETAILS]
 +            for offset, selected_group in enumerate(window, index):
 +                if cancel.is_set():
 +                    break
 +                prepared[offset] = make_movie(selected_group)
-+                prepared[offset].prepare(sources)
++                prepare(prepared[offset])
 +            outcomes = _prefetch_dmm_fields(prepared.values(), dmm_fields, cancel)
 +            if cancel.is_set():
 +                break
@@ -11788,7 +11892,7 @@
 +        if movie is None:
 +            movie = make_movie(group)
 +            if file_path is None:
-+                movie.prepare(sources)
++                prepare(movie)
 +        if total > 1:
 +            movie.prefetch_pair(sources, pool)
 +        for element, source in sources.items():
@@ -11798,17 +11902,10 @@
 +                if cancel.is_set():
 +                    break
 +                retried_after_cf = False
-+                if (file_path is not None and verify_jable and source == 'jable' and
-+                        not verified_jable and source not in failed_cf_sources):
-+                    verified_jable = True
-+                    ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
-+                    if not ready:
-+                        if cf_msg:
-+                            failed_cf_sources[source] = cf_msg
-+                            failures.append(cf_msg)
-+                        break
-+                    retried_after_cf = True
++                sessions = cf_handoff.get_broker().sessions if source in cf_handoff.CF_SITE_ORIGINS else None
++                shell_key = cf_handoff.current_key.get()
 +                while True:
++                    generation = sessions.generation(shell_key, source) if sessions else None
 +                    try:
 +                        with dmm_prefetched.bound(outcomes if source == 'dmm' else {}):
 +                            changed |= movie.fill_member(element, source, row.path,
@@ -11828,30 +11925,35 @@
 +                        failures.append(f'{row.path}: {exc} × ' + t('runtime.samples.error_sample_write_failed', locale))
 +                        break
 +                    except CfTransportUnavailable as exc:
-+                        key = _transport_failure_key(exc)
-+                        msg = t('runtime.scanner.' + key, locale, source=source_display_name(source))
++                        msg = _verification_message(cf_handoff.failure_state(exc), source, locale)
 +                        failed_cf_sources[source] = msg
 +                        failures.append(msg)
 +                        break
 +                    except CfChallengeRequired:
++                        if sessions:
++                            sessions.observe(shell_key, source, 'required', generation=generation)
 +                        if retried_after_cf:
 +                            msg = t('runtime.scanner.tag_source_cf_rejected', locale, source=source_display_name(source))
 +                            failed_cf_sources[source] = msg
 +                            failures.append(msg)
 +                            break
 +                        retried_after_cf = True
-+                        ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
++                        ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale, generation)
 +                        if ready:
 +                            continue
 +                        if cf_msg:
 +                            failed_cf_sources[source] = cf_msg
 +                            failures.append(cf_msg)
 +                        break
++                    except enricher.ImageTargetChanged:
++                        failures.append(t('runtime.scanner.source_number_changed', locale, number=movie.number))
++                        break
 +                    except (OSError, _FieldError) as exc:
 +                        key = str(exc) if isinstance(exc, _FieldError) else 'scanner.generate_failed'
 +                        if isinstance(exc, AndroidStoragePermissionError):
 +                            key = 'samples.error_storage_permission_required'
-+                        failures.append(t('runtime.' + key, locale, number=movie.number))
++                        name = source_display_name(source)
++                        failures.append(t('runtime.' + key, locale, number=movie.number, name=name, source=name))
 +                        break
 +                    except Exception:
 +                        logger.exception('Failed to fill %s for %s', element, row.path)
@@ -11906,7 +12008,7 @@
 +           'message': t('runtime.scanner.done', locale)}
 --- /dev/null
 +++ b/core/element_rescrape.py
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,281 @@
 +"""Replace selected fields of one video, staging each field before publication."""
 +import os
 +from pathlib import Path
@@ -12001,6 +12103,19 @@
 +    def _fs(self, uri):
 +        return Path(uri_to_local_fs_path(uri, self.mappings))
 +
++    def paths(self, row, element, card, *, defer_output=False, directory_index=None):
++        nfo, readonly = super().paths(row, element, card, defer_output=defer_output,
++                                      directory_index=directory_index)
++        self.shared_seed = None
++        if not readonly and element in ('plot', 'tags'):
++            own = self._fs(row.path).with_suffix('.nfo')
++            if nfo.stem.casefold() != own.stem.casefold():
++                # Editing one part must not replace the shared file. Stage a
++                # complete copy so its other fields remain visible on rescan.
++                self.shared_seed = nfo
++                nfo = own
++        return nfo, readonly
++
 +    def _check_ownership(self, row, element, nfo, readonly):
 +        video = self._fs(row.path)
 +        if not video.is_file():
@@ -12060,7 +12175,7 @@
 +
 +def _text(movie, row, element, value, nfo, temp):
 +    staged = temp / nfo.name
-+    existing = _existing_nfo(nfo)
++    existing, _ = movie._read_text(nfo)
 +    if existing.exists():
 +        copy2(existing, staged)
 +    else:
@@ -12147,6 +12262,8 @@
 +            if backfill:
 +                value.extend(movie._local_samples(row, nfo.parent / 'extrafanart').values())
 +
++        if element in ('cover', 'samples') and not movie.image_target_valid(row.path):
++            raise _FieldError('scanner.source_number_changed')
 +        # A first managed write was allocated an unused folder. Do not replace
 +        # user files that appeared while this field was being staged.
 +        if new_output and (nfo.parent.exists() or nfo.parent.is_symlink()):
@@ -12154,7 +12271,7 @@
 +
 +        def commit():
 +            mtime = nfo.stat().st_mtime if element in ('plot', 'tags') else None
-+            movie.repo.replace_detail_element(row.path, element, value, mtime, new_output)
++            movie.repo.replace_detail_element(row.path, element, value, mtime, new_output, expected=row)
 +
 +        _publish(files, temp, movie.cancel, commit)
 +    if element in ('cover', 'samples'):
@@ -12290,13 +12407,14 @@
  from core.nfo_read import (
      nfo_actor_names,
      nfo_first_text,
-@@ -35,14 +43,61 @@
+@@ -35,14 +43,62 @@
  from core.nfo_stat import NFO_MTIME_FILL_MISSING, NFO_MTIME_REFRESH, nfo_mtime_or_none
  from core.nfo_title_format import resolve_preserved_title_for_write, resolve_title_body
  from core.nfo_updater import parse_nfo
 -from core.organizer import crop_to_poster, download_image, find_subtitle_files, generate_nfo, _strip_num_prefixes
 -from core.path_utils import to_file_uri, uri_to_fs_path, uri_to_local_fs_path
 +from core.organizer import (
++    ImageTargetChanged,
 +    _strip_num_prefixes,
 +    crop_to_poster,
 +    download_image,
@@ -12354,7 +12472,7 @@
  
  
  _FILL_MISSING_REQUIRED = ["title", "actresses", "maker", "director", "series", "label", "tags", "release_date"]
-@@ -111,24 +166,6 @@
+@@ -111,24 +167,6 @@
      return has_subtitle, effective_tags(basename, base_tags)
  
  
@@ -12379,7 +12497,7 @@
  def _pick_row_for_path(videos: list, path_uri: str) -> Video:
      """同番號可能有多列（cd1/cd2、-4k/-uc 變體；見 config 的 suffix_keywords 預設值），
      優先挑路徑與當前檔案相符的那一列，挑不到才退回第一列。
-@@ -215,7 +252,9 @@
+@@ -215,7 +253,9 @@
      """合併 base + supplement，回傳 (merged, fields_filled)"""
      merged = dict(base)
      filled = []
@@ -12390,7 +12508,7 @@
          if not merged.get(key) and supplement.get(key):
              merged[key] = supplement[key]
              filled.append(key)
-@@ -253,54 +292,48 @@
+@@ -253,54 +293,48 @@
      has_fanart: bool = False,
      fs_path_for_db: str = None,
      nfo_title_format: str = '[{num}]{title}',
@@ -12483,7 +12601,15 @@
  
  
  def _write_cover(
-@@ -319,7 +352,12 @@
+@@ -310,6 +344,7 @@
+     overwrite_existing: bool,
+     external_manager: str = "off",
+     preview_cover_url: str = "",
++    *, target_valid=None,
+ ) -> bool:
+     # write_cover=False 先短路，避免對「不寫封面」的片多做一次 os.path.exists
+     # （逐位元組對齊 T2 前行為）；exists/overwrite 保留判斷仍走共用 should_preserve_cover。
+@@ -319,7 +354,12 @@
          return False
  
      cover_path = resolve_cover_target(str(Path(fs_path).with_suffix("")), external_manager)
@@ -12497,20 +12623,22 @@
          return False
  
      # CD-126-3／10：原址優先，取不到才退代理。gate **只看 preview 非空**，
-@@ -329,8 +367,10 @@
+@@ -328,9 +368,12 @@
+     # **preview 為空時連 kwarg 都不傳**（不是傳 fallback_url=""）：AC-5 要求非 metatube
      # 來源「逐字元相同」，而既有測試的 stub 簽名就是 (url, dest)——多一個 kwarg 會讓
      # 它們 TypeError。這不是為了配合測試，是那些測試正確地把 AC-5 焊死了。
++    options = dict(target_valid=target_valid) if target_valid else {}
      if preview_cover_url:
 -        return download_image(cover_url, cover_path, fallback_url=preview_cover_url)
 -    return download_image(cover_url, cover_path)
-+        written = download_image(cover_url, cover_path, fallback_url=preview_cover_url)
++        written = download_image(cover_url, cover_path, fallback_url=preview_cover_url, **options)
 +    else:
-+        written = download_image(cover_url, cover_path)
++        written = download_image(cover_url, cover_path, **options)
 +    return written and _is_valid_sample_file(cover_path)
  
  
  def _write_external_images(
-@@ -390,7 +430,9 @@
+@@ -390,7 +433,9 @@
              fanart_ok = certain
          else:
              try:
@@ -12521,7 +12649,7 @@
                  fanart_ok = True
              except shutil.SameFileError:
                  fanart_ok = True
-@@ -423,6 +465,65 @@
+@@ -423,6 +468,65 @@
      uris: List[str]
      downloaded: int
      skipped_existing: int
@@ -12587,7 +12715,7 @@
  
  
  def _write_extrafanart(
-@@ -431,42 +532,132 @@
+@@ -431,42 +535,133 @@
      write_extrafanart: bool,
      path_mappings: dict = None,
      preview_sample_images: List[str] = None,
@@ -12611,11 +12739,12 @@
 +
 +
 +def _write_sample_pairs(fs_path, pairs, path_mappings, base_url='', cancel_event=None,
-+                        *, existing_slots=None, on_download=None) -> ExtrafanartResult:
++                        *, existing_slots=None, on_download=None, target_valid=None) -> ExtrafanartResult:
 +    extrafanart_dir = Path(fs_path).parent / 'extrafanart'
 +    if extrafanart_dir.is_symlink():
 +        raise OSError('Unsafe sample directory')
 +    ensure_directory(extrafanart_dir)
++    options = dict(target_valid=target_valid) if target_valid else {}
      uris: List[str] = []
      downloaded = 0
      skipped_existing = 0
@@ -12669,13 +12798,13 @@
 -                download_image(url, dest, fallback_url=fallback)
 +                download_image(
 +                    primary_url, dest, referer=base_url,
-+                    fallback_url=fallback, diagnostics=diagnostics,
++                    fallback_url=fallback, diagnostics=diagnostics, **options,
 +                )
                  if fallback
 -                else download_image(url, dest)
 +                else download_image(
 +                    primary_url, dest, referer=base_url,
-+                    diagnostics=diagnostics,
++                    diagnostics=diagnostics, **options,
 +                )
              )
 -            if ok:
@@ -12709,7 +12838,7 @@
 +                        ),
 +                        "http_status": last.get("http_status"),
 +                    })
-+        except SampleBackfillCancelled:
++        except (SampleBackfillCancelled, ImageTargetChanged):
 +            raise
          except Exception as e:
 +            from core.android_storage import AndroidStorageError
@@ -12738,7 +12867,7 @@
  
  
  def _preserve_nfo_only_fields(meta: dict, scraper_data: dict, fs_path: str) -> None:
-@@ -475,7 +666,7 @@
+@@ -475,7 +670,7 @@
      原地修改 meta，無回傳值。"""
      if "_summary" in scraper_data and "_rating" in scraper_data and "url" in scraper_data:
          return
@@ -12747,7 +12876,7 @@
      if not nfo_p.exists():
          return
      _, root = parse_nfo(str(nfo_p))
-@@ -519,7 +710,7 @@
+@@ -519,7 +714,7 @@
      if not preserve_title:
          return None
      try:
@@ -12756,7 +12885,7 @@
          if nfo_p.exists():
              _, root = parse_nfo(str(nfo_p))
              if root is not None:
-@@ -547,7 +738,10 @@
+@@ -547,7 +742,10 @@
      scraper_data: Optional[dict] = None,
      path_mappings: dict = None,
      preserve_title: bool = False, nfo_title_format: str = '[{num}]{title}',
@@ -12767,7 +12896,7 @@
      _empty = EnrichResult(
          success=False,
          nfo_written=False,
-@@ -559,12 +753,12 @@
+@@ -559,12 +757,12 @@
      )
  
      if not number:
@@ -12782,7 +12911,7 @@
          _empty.reason = "error"
          return _empty
  
-@@ -575,7 +769,7 @@
+@@ -575,7 +773,7 @@
      fs_path_for_db = uri_to_fs_path(file_path)  # uri-no-reverse: DB key must stay in DB's stored namespace; disk I/O uses fs_path
  
      if not os.path.exists(fs_path):
@@ -12791,7 +12920,7 @@
          _empty.reason = "error"
          return _empty
  
-@@ -589,10 +783,12 @@
+@@ -589,10 +787,12 @@
      if mode == "refresh_full":
          if scraper_data is None:
              scraper_data = search_jav(number,
@@ -12806,7 +12935,7 @@
              _empty.reason = "not_found"
              return _empty
          meta = _scraper_to_meta(scraper_data)
-@@ -603,7 +799,7 @@
+@@ -603,7 +803,7 @@
          db_hits = repo.get_by_numbers([number])
          videos = db_hits.get(number, [])
          if not videos:
@@ -12815,7 +12944,7 @@
              _empty.reason = "not_found"
              return _empty
          meta = _video_to_meta(_pick_row_for_path(videos, path_uri))
-@@ -617,12 +813,14 @@
+@@ -617,12 +817,14 @@
              meta = _video_to_meta(_pick_row_for_path(videos, path_uri))
              source_used = "db"
          else:
@@ -12831,7 +12960,7 @@
  
          # CD-145a-15：判定 title 是不是掃描時塞進來的佔位值（判定式本體見
          # _is_filename_placeholder_title）。清空成 '' 才能讓 _missing_fields()
-@@ -661,7 +859,7 @@
+@@ -661,7 +863,7 @@
                  else:
                      # missing 本來就有 title 以外的缺項：早退行為與今天完全一致
                      repo.update_scrape_attempted_at(to_file_uri(fs_path_for_db), time.time())  # db-ns-ok: fs_path_for_db, DB round-trip value, no reverse mapping applied
@@ -12840,7 +12969,7 @@
                      _empty.reason = "not_found"
                      return _empty
              else:
-@@ -677,9 +875,7 @@
+@@ -677,9 +879,7 @@
  
      has_subtitle, meta['tags'] = _resolve_subtitle_and_tags(fs_path, meta)
  
@@ -12850,7 +12979,7 @@
  
      # Bug 2 (feature/105): synthesize the EFFECTIVE original_title ONCE, before any
      # write branch, so both _write_nfo (<originaltitle>) and _db_upsert consume the
-@@ -693,25 +889,25 @@
+@@ -693,25 +893,25 @@
      nfo_written = False
      cover_written = False
  
@@ -12895,7 +13024,7 @@
              nfo_written = _write_nfo(
                  fs_path=fs_path,
                  number=number,
-@@ -719,19 +915,14 @@
+@@ -719,19 +919,14 @@
                  write_nfo=write_nfo,
                  overwrite_existing=overwrite_existing,
                  has_subtitle=has_subtitle,
@@ -12918,7 +13047,7 @@
              nfo_written = _write_nfo(
                  fs_path=fs_path,
                  number=number,
-@@ -739,82 +930,90 @@
+@@ -739,82 +934,90 @@
                  write_nfo=write_nfo,
                  overwrite_existing=overwrite_existing,
                  has_subtitle=has_subtitle,
@@ -13077,7 +13206,7 @@
          source_used=source_used,
          has_servable_cover=has_servable_cover,
      )
-@@ -827,16 +1026,9 @@
+@@ -827,16 +1030,9 @@
      永遠視為 missing_nfo。覆寫語意為 fill-missing（`WHERE … AND (nfo_mtime IS NULL OR
      nfo_mtime = 0)`），與 enrich_single 內 S3 的無條件覆寫刻意不同（plan-113b CD-113b-3）。
  
@@ -13096,7 +13225,7 @@
      _NFO_MTIME_POLICY = NFO_MTIME_FILL_MISSING
      if not nfo_path.exists():
          return
-@@ -848,20 +1040,16 @@
+@@ -848,20 +1044,16 @@
      if nfo_mt is None:
          return
  
@@ -13120,7 +13249,7 @@
  
  
  def _db_upsert(
-@@ -870,84 +1058,105 @@
+@@ -870,84 +1062,105 @@
      nfo_mtime: float = 0.0,
      written_uris: List[str] = None,
      path_mappings: dict = None,
@@ -13293,7 +13422,7 @@
      _empty = EnrichResult(
          success=False,
          nfo_written=False,
-@@ -957,6 +1166,21 @@
+@@ -957,6 +1170,21 @@
          source_used="",
          error=None,
      )
@@ -13315,7 +13444,7 @@
  
      try:
          fs_path = uri_to_local_fs_path(file_path, path_mappings)
-@@ -966,40 +1190,152 @@
+@@ -966,40 +1194,152 @@
  
      if not os.path.exists(fs_path):
          logger.warning("[fetch_samples_only] 檔案不存在: %s", fs_path)
@@ -13493,7 +13622,7 @@
  
  
  def resolve_nfo_cover_paths(file_path: str, path_mappings: dict = None, external_manager: str = "off") -> tuple:
-@@ -1026,6 +1362,6 @@
+@@ -1026,6 +1366,6 @@
          fs_path = uri_to_local_fs_path(file_path, path_mappings)
      except Exception:
          fs_path = file_path
@@ -15452,7 +15581,7 @@
 +        return restored
 --- /dev/null
 +++ b/core/nfo_locator.py
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,352 @@
 +"""Locate the sidecar NFO used by a library video."""
 +
 +from __future__ import annotations
@@ -15669,6 +15798,11 @@
 +        root = ET.fromstring(sanitize_nfo_bytes(path.read_bytes()))
 +    except (OSError, ET.ParseError):
 +        return ""
++    return catalogue_from_root(root, number)
++
++
++def catalogue_from_root(root: ET.Element, number: str = "") -> str:
++    """An untyped provider ID is only a fallback when it is a catalogue number."""
 +    catalog = nfo_catalogue(root)
 +    if catalog:
 +        return normalize_number_impl(catalog)
@@ -16122,7 +16256,7 @@
  
 --- a/core/organizer.py
 +++ b/core/organizer.py
-@@ -9,6 +9,7 @@
+@@ -9,19 +9,34 @@
  import shutil
  import threading
  import time
@@ -16130,8 +16264,9 @@
  import requests
  import html
  from pathlib import Path
-@@ -16,12 +17,26 @@
- from typing import Optional, Dict, Any, List, Tuple
+ from PIL import Image
+-from typing import Optional, Dict, Any, List, Tuple
++from typing import Callable, Optional, Dict, Any, List, Tuple
  from urllib.parse import urlparse
  
 -from core.atomic_write import atomic_move
@@ -16305,7 +16440,7 @@
              result['fanart'] = True
              result['fanart_path'] = fanart_path
          except shutil.SameFileError:
-@@ -709,13 +635,20 @@
+@@ -709,13 +635,25 @@
              effective_referer = "https://www.dmm.co.jp/"
          elif "jav321.com" in url:
              effective_referer = "https://www.jav321.com/"
@@ -16316,6 +16451,10 @@
      return headers
  
  
++class ImageTargetChanged(RuntimeError):
++    """The library record no longer belongs to this image request."""
++
++
  def _attempt_download_image(
 -    url: str, save_path: str, referer: str = "", *, short_connect: bool = False
 +    url: str,
@@ -16324,10 +16463,11 @@
 +    *,
 +    short_connect: bool = False,
 +    diagnostics: Optional[dict] = None,
++    target_valid: Optional[Callable[[], bool]] = None,
  ) -> bool:
      """Try one URL. Record host only on connect-stage failures.
  
-@@ -726,72 +659,129 @@
+@@ -726,72 +664,132 @@
      使用者會從「30 秒後成功」變成「5 秒失敗」，而且**沒有代理可以救**。
      短逾時的收益只存在於「失敗了還有第二條路」的情境，成本卻落在沒有第二條路的人身上。
      """
@@ -16383,6 +16523,8 @@
 +            request_kwargs=proxy_kwargs('image', url=url),
 +            require_magic=True,
 +        )
++        if target_valid is not None and not target_valid():
++            raise ImageTargetChanged
 +        _write_image_payload(save_path, payload)
 +        if diagnostics is not None:
 +            diagnostics.update({
@@ -16419,7 +16561,7 @@
      except Exception as e:
 +        from core.android_storage import AndroidStorageError
 +
-+        if isinstance(e, AndroidStorageError):
++        if isinstance(e, (AndroidStorageError, ImageTargetChanged)):
 +            raise
          logger.warning(f"[!] 下載圖片失敗: {e}")
 +        mark("write_or_request_error", detail=f"{type(e).__name__}: {e}")
@@ -16433,6 +16575,7 @@
 +    referer: str = "",
 +    fallback_url: str = "",
 +    diagnostics: Optional[dict] = None,
++    target_valid: Optional[Callable[[], bool]] = None,
  ) -> bool:
      """下載圖片。
  
@@ -16447,7 +16590,7 @@
 +            save_path,
 +            referer,
 +            short_connect=short_connect,
-+            diagnostics=detail,
++            diagnostics=detail, target_valid=target_valid,
 +        )
 +        attempts.append(detail)
 +        return ok
@@ -16499,7 +16642,7 @@
  
  
  # NFO-CTRL-01（PR #191 CodeRabbit F1/加固；BE-GUARD-01：閘門寫在 sink，不寫在上游白名單）：
-@@ -1034,7 +1024,13 @@
+@@ -1034,7 +1032,13 @@
  {title_record_block}</movie>'''
  
      try:
@@ -16514,7 +16657,7 @@
              f.write(nfo_content)
          return True
      except Exception as e:
-@@ -1061,22 +1057,31 @@
+@@ -1061,22 +1065,31 @@
          符合規則的字幕路徑列表（影片不存在時回傳空列表）
      """
      p = Path(video_path)
@@ -16559,7 +16702,7 @@
  
  
  def _permission_error_message() -> str:
-@@ -1107,10 +1112,315 @@
+@@ -1107,10 +1120,315 @@
      return '目標路徑超出允許範圍，請確認命名格式設定'
  
  
@@ -16876,7 +17019,7 @@
  ) -> Dict[str, Any]:
      """
      整理單個檔案
-@@ -1166,98 +1476,50 @@
+@@ -1166,98 +1484,50 @@
      vr_cluster = _detect_vr_cluster(original_filename)
      vr_tail = f'_{vr_cluster}' if vr_cluster else ''
  
@@ -17011,7 +17154,7 @@
  
      # 字幕偵測：先看 metadata，再補檔案系統級偵測
      has_subtitle = metadata.get('has_subtitle')
-@@ -1274,68 +1536,17 @@
+@@ -1274,68 +1544,17 @@
          _base_tags.append('VR')
      metadata['tags'] = effective_tags(original_filename, _base_tags)
  
@@ -17091,7 +17234,7 @@
  
      try:
          # 建立資料夾
-@@ -1345,8 +1556,8 @@
+@@ -1345,8 +1564,8 @@
                  result['error'] = containment_error
                  return result
              try:
@@ -17102,7 +17245,7 @@
                  result['error'] = _permission_error_message()
                  return result
              result['new_folder'] = target_dir
-@@ -1358,47 +1569,25 @@
+@@ -1358,47 +1577,25 @@
                  result['error'] = containment_error
                  return result
              try:
@@ -17164,7 +17307,7 @@
  
          # 外部管理器模式：依 ext_mode 決定 poster/fanart 命名規則（ext_mode 已在早偵測層定義）
          # jellyfin/emby 與 kodi 均使用 stem 長格式（{stem}-poster.jpg / {stem}-fanart.jpg），
-@@ -1423,7 +1612,7 @@
+@@ -1423,7 +1620,7 @@
                  # 同上：逐張 index 配對（不用裸 zip，長度不等不得截斷下載張數）
                  sample_previews = metadata.get('preview_sample_images') or []
                  try:
@@ -17173,7 +17316,7 @@
                      for i, url in enumerate(sample_images, 1):
                          try:
                              dest = os.path.join(extrafanart_dir, f'fanart{i}.jpg')
-@@ -1470,6 +1659,7 @@
+@@ -1470,6 +1667,7 @@
  
          result['used_fallbacks'] = used_fallbacks
          result['success'] = True

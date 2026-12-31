@@ -333,6 +333,141 @@ public final class M3TransportRegression {
         drain();
     }
 
+    private void session(String mode) throws Exception {
+        boolean early = mode.startsWith("early-");
+        mode = mode.replace("early-", "session-");
+        String site = mode.equals("session-403") ? "javlibrary" : "jable";
+        String url = SITE.equals(site) ? "https://www.javlibrary.com/" : "https://jable.tv/";
+        WebView view = create(site);
+        view.navigate = true;
+        String good = new org.json.JSONObject().put("url", url)
+                .put("title", "Welcome").put("html", "<html><title>Welcome</title></html>").toString();
+        view.scriptResult = good;
+        if (mode.equals("session-save") || mode.equals("session-close")) {
+            transport.beginSolve(url, site);
+            drain();
+            check(transport.isOverlayVisible(), "window not shown");
+            if (mode.equals("session-close")) {
+                Method close = AndroidCfTransport.class.getDeclaredMethod("cancelSolve", String.class);
+                invoke(close, transport, "fc-javten");
+                drain();
+                check(transport.isOverlayVisible(), "unrelated dialog closed");
+                invoke(close, transport, site);
+                drain();
+                check(!transport.isOverlayVisible() && CookieManager.flushes == 0, "cancel saved state");
+                return;
+            }
+            Worker<Boolean> ok = new Worker<>(() -> transport.readyForJob(site));
+            nextTask().run();
+            check(ok.result(), "verification never completed");
+            drain();
+            check(CookieManager.flushes == 1, "verified session not persisted");
+            check(!transport.isOverlayVisible(), "verification still visible");
+            return;
+        }
+        boolean challenge = mode.equals("session-reuse");
+        int status = switch (mode) {
+            case "session-403", "session-reuse", "session-blocked" -> 403;
+            case "session-429" -> 429;
+            case "session-503" -> 503;
+            case "session-missing" -> 404;
+            default -> 200;
+        };
+        if (mode.equals("session-blocked")) {
+            view.scriptResult = new org.json.JSONObject().put("url", url)
+                    .put("title", "Attention Required! | Cloudflare")
+                    .put("html", "<html>Sorry, you have been blocked.</html>").toString();
+        }
+        if (mode.equals("session-empty")) {
+            view.scriptResult = new org.json.JSONObject().put("url", url).put("title", "").put("html", "").toString();
+        }
+        if (status != 200) {
+            Map<String, String> headers = challenge ? Map.of("CF-Mitigated", "challenge") : null;
+            Runnable error = () -> view.client.onReceivedHttpError(view, request(url, true),
+                    new WebResourceResponse("text/html", "UTF-8", status, "HTTP error", headers, null));
+            if (early) view.beforeNavigation = error;
+            else view.duringNavigation = error;
+        } else if (mode.equals("session-unrelated")) {
+            view.beforeNavigation = () -> view.client.onReceivedHttpError(view, request(url + "old", true),
+                    new WebResourceResponse("text/html", "UTF-8", 403, "HTTP error", null, null));
+            mode = "session-check";
+        }
+        Method checkSite = AndroidCfTransport.class.getDeclaredMethod("checkSite", String.class, String.class);
+        Worker<Boolean> task = new Worker<>(() -> (Boolean) invoke(checkSite, transport, url, site));
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!task.isDone() && System.nanoTime() < end) {
+            Runnable work = Handler.tasks.poll(20, TimeUnit.MILLISECONDS);
+            if (work != null) work.run();
+        }
+        try {
+            check(task.result() && mode.equals("session-check"), "false positive for " + mode);
+            check(CookieManager.flushes == 1, "WebView cookie store was not flushed");
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            check(cause instanceof AndroidCfTransport.TransportException, "unexpected error " + cause);
+            check(challenge == cause instanceof AndroidCfTransport.ChallengeRequiredException,
+                    "HTTP error confused with a challenge");
+            if (status != 200 && !challenge) check(("HTTP " + status).equals(cause.getMessage()), "lost HTTP status");
+            check(CookieManager.flushes == 0, "unverified session saved");
+        }
+        check(!transport.isOverlayVisible(), "check opened an unsolicited dialog");
+        if (challenge) {
+            transport.beginSolve(url, site);
+            drain();
+            check(transport.isOverlayVisible() && view.loads == 1, "visible verification restarted the page");
+            view.duringNavigation = null;
+            view.client.onPageStarted(view, url, null);
+            view.client.onPageFinished(view, url);
+            Worker<Boolean> ok = new Worker<>(() -> transport.readyForJob(site));
+            nextTask().run();
+            check(ok.result() && CookieManager.flushes == 1, "verified page was discarded");
+            drain();
+            check(!transport.isOverlayVisible(), "verification did not close");
+        }
+        transport.destroy();
+        drain();
+    }
+
+    private void agentDelivery(String mode) throws Exception {
+        // Only the loopback handoff is disrupted. The operation is never
+        // executed again, and one worker cannot complete another worker's job.
+        var server = com.sun.net.httpserver.HttpServer.create(
+                new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var reports = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        server.createContext("/api/cf/mobile/result", exchange -> {
+            try {
+                reports.add(new String(exchange.getRequestBody().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                if (mode.equals("agent-undelivered") || (reports.size() == 1 && mode.equals("agent-interrupted"))) {
+                    exchange.close();
+                    return;
+                }
+                byte[] data = "{\"ok\":true,\"accepted\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseBody().write(data);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try {
+            var agent = new CfMobileAgent("http://127.0.0.1:" + server.getAddress().getPort(), "fixture", transport);
+            var args = new org.json.JSONObject().put("cache_key", "jable");
+            var job = new org.json.JSONObject().put("id", "demo-7").put("kind", "cancel_solve").put("args", args);
+            invoke(CfMobileAgent.class.getDeclaredMethod("executeJob", org.json.JSONObject.class), agent, job);
+            check(reports.size() == (mode.equals("agent-delivered") ? 1 : 2), "wrong delivery count " + reports.size());
+            check(new org.json.JSONObject(reports.get(0)).getBoolean("ok"), "lost original status");
+            check(reports.stream().allMatch(reports.get(0)::equals), "report changed between attempts");
+            var poll = (org.json.JSONObject) invoke(CfMobileAgent.class.getDeclaredMethod("pollBody"), agent);
+            if (mode.equals("agent-undelivered")) {
+                check("demo-7".equals(poll.getString("undelivered")), "server left waiting for lost job");
+            } else {
+                check(!poll.has("undelivered"), "completed job marked as lost");
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private void isolatedTeardown() throws Exception {
         WebView first = create(SITE);
         WebView other = create("jable");
@@ -351,6 +486,8 @@ public final class M3TransportRegression {
         Looper.ui = Thread.currentThread();
         var test = new M3TransportRegression();
         switch (args[0]) {
+            case "agent-interrupted": case "agent-undelivered": case "agent-delivered":
+                test.agentDelivery(args[0]); break;
             case "queued-close": case "creating-close": case "interrupted-create": case "timed-out-create":
                 test.creationRace(args[0]); break;
             case "navigation-policy": test.navigationPolicy(); break;
@@ -362,6 +499,12 @@ public final class M3TransportRegression {
             case "jable-fresh": case "jable-cold": case "jable-challenge": case "jable-close":
             case "jable-header": case "jable-missing": case "jable-forbidden": case "jable-unavailable":
                 test.jable(args[0]); break;
+            case "session-save": case "session-close": case "session-check": case "session-reuse":
+            case "session-blocked":
+            case "early-403": case "early-429": case "early-503": case "early-missing":
+            case "early-reuse": case "early-unrelated":
+            case "session-403": case "session-429": case "session-503": case "session-missing": case "session-empty":
+                test.session(args[0]); break;
             case "isolated-teardown": test.isolatedTeardown(); break;
             default: throw new AssertionError(args[0]);
         }

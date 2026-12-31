@@ -26,7 +26,7 @@ import contextvars
 from collections import Counter
 from pathlib import Path
 from queue import Queue
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from pydantic import BaseModel
@@ -65,9 +65,10 @@ from core import dmm_prefetched
 from core.scraper import (
     search_jav, smart_search, search_partial, search_actress,
     search_maker_latest, MakerSearchResult, dmm_prefetch_key, prefetch_dmm,
+    SearchJob, normalize_number, source_display_name,
 )
 from core.scrapers.errors import SourceUnreachable
-from core.scrapers.utils import SOURCE_NAMES
+from core.scrapers.utils import SOURCE_NAMES, is_strict_number, resolve_route_target, same_catalogue_number
 from core.query_intent import classify_query
 from core.maker_names import known_makers
 from core.search_providers.relay import maker_capsule_policy
@@ -491,36 +492,25 @@ def search(
                     q, source, surface_access_errors=True,
                     skip_format_check=skip_format_check,
                 )
-            # CD-70c-4: search entry does NOT wire the interactive CF flow (no begin_solve,
-            # no cf_needed). The JavLibrary pill is hidden in search context when
-            # cf_transport_available is false (frontend isJlUnavailable), so this path is
-            # UI-unreachable; these blocks exist only as a structured 500-guard fallback.
-            # 168d：錯誤句依 source 指名（javlibrary 字面與舊版逐字相同；fc-javten 換成站名；其餘來源中性）。
-            # 仍不動流程：這條路 UI 不可達（CD-70c-4）。
-            except CfChallengeRequired:
-                logger.warning("search: CfChallengeRequired for source=%s q=%s", source, q)
+            except (CfChallengeRequired, CfTransportUnavailable) as exc:
+                # A read-only search must not open a window. Mobile clients
+                # have their own verification settings and can retry there.
+                from core import cf_handoff
+                state = cf_handoff.failure_state(exc)
+                logger.warning("search: site access state=%s source=%s", state, source)
+                shell = cf_handoff.get_broker().shell_info(cf_handoff.current_key.get())
+                if source in cf_handoff.CF_SITE_ORIGINS and (shell or {}).get("shell") == "mobile":
+                    label = ("runtime.search.mobile_cf_required" if state == "required"
+                             else "runtime.scanner." + cf_handoff.failure_label(state))
+                    message = i18n_t(label, locale=locale, source=source_display_name(source))
+                else:
+                    message = _search_text(
+                        "cf_required" if state == "required" else "desktop_only",
+                        locale, source=_cf_error_subject(source, locale),
+                    )
                 return {
                     "success": False,
-                    "error": _search_text(
-                        "cf_required",
-                        locale,
-                        source=_cf_error_subject(source, locale),
-                    ),
-                    "data": [],
-                    "total": 0,
-                    "mode": "exact",
-                    "has_more": False,
-                    "actress_profile": None,
-                }
-            except CfTransportUnavailable:
-                logger.warning("search: CfTransportUnavailable for source=%s q=%s", source, q)
-                return {
-                    "success": False,
-                    "error": _search_text(
-                        "desktop_only",
-                        locale,
-                        source=_cf_error_subject(source, locale),
-                    ),
+                    "error": message,
                     "data": [],
                     "total": 0,
                     "mode": "exact",
@@ -541,7 +531,7 @@ def search(
                     "has_more": False,
                     "actress_profile": None,
                 }
-            except (SourceBlocked, SourceUnreachable) as e:
+            except (SourceBlocked, SourceUnreachable, TimeoutError) as e:
                 info = access_error_info(e, source, locale=locale)
                 logger.warning("search: %s source=%s q=%s", info["access_error"], source, q)
                 return {
@@ -606,7 +596,7 @@ def search(
 
     base_response = {
         "success": False,
-        "error": _search_text("no_results", locale, query=q),
+        "error": _query_error(meta, locale) or _search_text("no_results", locale, query=q),
         "data": [],
         "total": 0,
         "mode": detected_mode,
@@ -794,8 +784,41 @@ class BatchSearchRequest(BaseModel):
     include_covers: bool = True
 
 
+def _query_error(meta, locale):
+    if not meta.get('access_issue'):
+        return None
+    source, key = meta['access_issue']
+    name = source_display_name(source)
+    return i18n_t('runtime.' + key, locale=locale, name=name, source=name)
+
+
+def _batch_key(value):
+    raw = value.strip().upper()
+    normalized = normalize_number(raw)
+    if is_strict_number(normalized):
+        return normalized
+    # Mixed prefixes such as 200GANA_123 aren't handled by the basic normalizer.
+    hyphenated = normalized.replace('_', '-')
+    return hyphenated if is_strict_number(hyphenated) else raw
+
+
 @router.post("/batch-search", summary="批量番號搜尋")
-def batch_search(body: BatchSearchRequest) -> dict:
+async def batch_search_endpoint(body: BatchSearchRequest, request: Request):
+    mark_manual_activity()
+    job = SearchJob()
+    pending = asyncio.create_task(asyncio.to_thread(batch_search, body, job=job))
+    try:
+        while not pending.done():
+            if await request.is_disconnected():
+                job.cancelled.set()
+                break
+            await asyncio.wait([pending], timeout=0.1)
+        return await pending
+    finally:
+        job.cancelled.set()
+
+
+def batch_search(body: BatchSearchRequest, *, job=None) -> dict:
     """
     批量番號搜尋
 
@@ -814,7 +837,7 @@ def batch_search(body: BatchSearchRequest) -> dict:
     ```
     """
     numbers = list(dict.fromkeys(
-        n.strip().upper() for n in body.numbers if isinstance(n, str) and n.strip()
+        _batch_key(n) for n in body.numbers if isinstance(n, str) and n.strip()
     ))
 
     if not numbers:
@@ -829,27 +852,37 @@ def batch_search(body: BatchSearchRequest) -> dict:
             content={"success": False, "error": _search_text("batch_limit")},
         )
 
-    results = {}
-    outcomes = prefetch_dmm(numbers).outcomes if len(numbers) > 1 else {}
+    job = job or SearchJob()
+    locale = get_config_locale(load_config())
+    # Exact batch lookup must not silently select the first prefix/keyword hit.
+    # Retain the ordinary route's handling of pasted filenames and suffixes.
+    targets = {num: normalize_number(resolve_route_target(num)) for num in numbers}
+    valid = list(dict.fromkeys(target for target in targets.values() if is_strict_number(target)))
+    outcomes = prefetch_dmm(valid, cancel_event=job.cancelled).outcomes if len(valid) > 1 else {}
 
-    def _search_one(num: str):
+    def _search_one(target: str):
+        if job.cancelled.is_set():
+            return {'found': False}
         try:
-            # ThreadPoolExecutor does not inherit the caller's context.
+            meta = {}
             with dmm_prefetched.bound(outcomes):
-                data = smart_search(num, limit=1)
+                data = smart_search(target, limit=1, meta=meta, job=job)
             if data:
-                entry = data[0]
-                entry['found'] = True
-                return num, entry
-        except Exception:
-            logger.error('batch_search: %s failed', num)
-        return num, {'found': False}
+                if not same_catalogue_number(target, data[0].get('number')):
+                    return {'found': False, 'error': _search_text('batch_number_mismatch', locale)}
+                return {**data[0], 'found': True}
+            error = _query_error(meta, locale)
+            return {'found': False, 'error': error} if error else {'found': False}
+        except Exception as exc:
+            logger.warning('Batch item failed (%s)', type(exc).__name__)
+            return {'found': False, 'error': _search_text('failed', locale)}
 
     with ThreadPoolExecutor(max_workers=_BATCH_MAX_WORKERS) as executor:
-        futures = {executor.submit(_search_one, num): num for num in numbers}
-        for future in as_completed(futures):
-            num, entry = future.result()
-            results[num] = entry
+        fetched = dict(zip(valid, executor.map(_search_one, valid)))
+    # Preserve input order and the keys expected by API clients even where
+    # multiple filenames share a single network result.
+    invalid = {'found': False, 'error': _search_text('batch_incomplete_number', locale)}
+    results = {num: dict(fetched.get(target, invalid)) for num, target in targets.items()}
 
     if not body.include_covers:
         for entry in results.values():
@@ -858,14 +891,11 @@ def batch_search(body: BatchSearchRequest) -> dict:
             entry.pop('preview_cover_url', None)
 
     found_count = sum(1 for e in results.values() if e.get('found'))
-    return {
-        "results": results,
-        "summary": {
-            "total": len(numbers),
-            "found": found_count,
-            "not_found": len(numbers) - found_count
-        }
-    }
+    failed = sum(1 for entry in results.values() if entry.get('error'))
+    summary = {'total': len(numbers), 'found': found_count, 'not_found': len(numbers) - found_count - failed}
+    if failed:
+        summary['failed'] = failed
+    return {'results': results, 'summary': summary}
 
 
 class DmmBatchRequest(BaseModel):
@@ -934,6 +964,7 @@ async def search_stream(
     # 讀取設定（無碼模式）
     uncensored_mode = is_uncensored_mode_effective(config)
 
+    job = SearchJob()
     status_queue = Queue()
     sent_seed = False
 
@@ -962,7 +993,7 @@ async def search_stream(
             return maker_out[0].results
         outcomes = {} if dmm is None else {dmm_prefetch_key(q): None if dmm == 'miss' else SourceUnreachable}
         with dmm_prefetched.bound(outcomes):
-            return smart_search(q, limit=limit, offset=offset, status_callback=status_callback, uncensored_mode=uncensored_mode, result_callback=result_callback, resolve_makers=True, meta=meta, cursor=cursor)
+            return smart_search(q, limit=limit, offset=offset, status_callback=status_callback, uncensored_mode=uncensored_mode, result_callback=result_callback, resolve_makers=True, meta=meta, cursor=cursor, job=job)
 
     async def event_generator():
         nonlocal sent_seed
@@ -996,6 +1027,9 @@ async def search_stream(
                 await asyncio.sleep(0.1)
 
             results = await asyncio.wrap_future(future)
+            if not results and (message := _query_error(meta, locale)):
+                yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
+                return
 
             # 從實際結果更新 mode（smart_search 內部可能 fallback，
             # 例如 prefix→actress 或 actress→keyword）
@@ -1052,6 +1086,7 @@ async def search_stream(
             logger.error("串流搜尋失敗: %s", e)
             yield f"data: {json.dumps({'type': 'error', 'message': _search_text('failed', locale), 'actress_profile': None})}\n\n"
         finally:
+            job.cancelled.set()
             executor.shutdown(wait=False, cancel_futures=True)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

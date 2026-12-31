@@ -15,7 +15,7 @@ from core.logger import get_logger
 from core.nfo_read import nfo_actor_names, nfo_first_text, nfo_series_name, nfo_text
 from core.nfo_updater import add_actor, set_element_text, parse_nfo
 from core.plot_backfill import clean_summary_text
-from core.scraper import normalize_number
+from core.scrapers.utils import matches_source_number
 from core.title_writeback import strip_illegal_xml_chars
 from core.user_tags_write import hold_nfo_write
 
@@ -181,14 +181,12 @@ def publish(movie, row, nfo, new_output, card, *, replace=False):
 
     if card is not None:
         number = _text(card.get('number'))
-        if not number or normalize_number(number) != normalize_number(movie.number):
+        if not matches_source_number(movie.number, number, movie.plot_source):
             raise _FieldError('plots.error_not_found')
     with hold_nfo_write():
         existing, root = movie._read_text(nfo)
-        if root is not None:
-            local_id = nfo_first_text(root, ('num', 'id'))
-            if local_id and normalize_number(local_id) != normalize_number(movie.number):
-                raise _FieldError('scanner.shared_detail_asset')
+        # paths() already applies the scanner's identifier precedence,
+        # including typed unique IDs and provider-specific opaque <id>s.
         state = plan(movie, row, root, card, replace=replace)
         if card is None and state.requires_card:
             raise _NeedCard
@@ -225,7 +223,7 @@ def publish(movie, row, nfo, new_output, card, *, replace=False):
 
             def commit():
                 mtime = (nfo if files else existing).stat().st_mtime
-                movie.repo.replace_detail_element(row.path, 'plot', plot, mtime, new_output, details=state.index)
+                movie.repo.replace_detail_element(row.path, 'plot', plot, mtime, new_output, details=state.index, expected=row)
 
             _publish(files, temp, movie.cancel, commit)
         _record_suggestions(movie, row, card, nfo, root, state, missing_plot)

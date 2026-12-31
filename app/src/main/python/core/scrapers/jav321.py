@@ -10,15 +10,35 @@ from bs4 import BeautifulSoup
 from .base import BaseScraper
 from .errors import SourceBlocked, SourceUnreachable
 from .models import Video, Actress
-from .utils import DEFAULT_HEADERS, get_html, post_html, rate_limit
+from .utils import (
+    DEFAULT_HEADERS, get_html, leading_catalogue_number, post_html, rate_limit,
+    same_catalogue_number, strip_number_prefix,
+)
 from core.source_probe import ProbePlan, ProbeTarget
 
 
-def _catalogue_key(value):
-    # Site IDs can use a zero-padded serial. Do not drop the maker or a
-    # trailing edition marker when comparing a search hit with its detail.
-    code = re.sub(r'[-_ ]', '', value.strip().upper())
-    return re.sub(r'^([A-Z]+)0+(?=\d)', r'\1', code)
+def _matching_link(soup, number):
+    for link in soup.select('.row a[href*="/video/"]'):
+        target = urljoin('https://www.jav321.com', str(link.get('href')))
+        parts = urlsplit(target)
+        if parts.scheme != 'https' or parts.netloc != 'www.jav321.com':
+            continue
+        match = re.fullmatch(r'/video/([^/]+)/?', parts.path)
+        if match and same_catalogue_number(number, match.group(1), padded=True):
+            return target
+    return None
+
+
+def _declared_numbers(column):
+    for label in column.select('b'):
+        if label.get_text(strip=True).rstrip('：:') not in ('品番', '番号'):
+            continue
+        parts = []
+        for node in label.next_siblings:
+            if node.name in ('br', 'b'):
+                break
+            parts.append(node.get_text(strip=True) if node.name else str(node))
+        yield ''.join(parts).strip(' :：\r\n\t')
 
 
 def _force_https(url: str) -> str:
@@ -87,41 +107,40 @@ class JAV321Scraper(BaseScraper):
             if not html:
                 return None
 
-            # 檢查是否直接跳轉到詳情頁
-            if '/video/' in html and '<h3>' in html:
-                detail_html = html
-            else:
-                # 解析搜尋結果
+            # The POST may follow a redirect straight to a detail page.
+            # Its /video/ links are recommendations, not search results.
+            soup = BeautifulSoup(html, 'html.parser')
+            col9 = soup.select_one('.col-md-9')
+            if not col9:
+                detail_url = _matching_link(soup, number)
+                if not detail_url:
+                    return None
+                html = get_html(detail_url, timeout=self.config.timeout,
+                                source_id=self.source_name, **self._proxy_kwargs())
+                if not html:
+                    return None
                 soup = BeautifulSoup(html, 'html.parser')
-                link = soup.select_one('.row a[href*="/video/"]')
-
-                if not link:
+                col9 = soup.select_one('.col-md-9')
+                if not col9:
                     return None
 
-                detail_url = urljoin('https://www.jav321.com', str(link.get('href')))
-                if urlsplit(detail_url).netloc != 'www.jav321.com' or urlsplit(detail_url).scheme != 'https':
-                    return None
-                dh = get_html(detail_url, timeout=self.config.timeout, source_id=self.source_name,
-                              **self._proxy_kwargs())
-                detail_html = dh if dh else ""
-                
-                if not detail_html:
-                    return None
-
-            # 解析詳情頁
-            soup = BeautifulSoup(detail_html, 'html.parser')
-
-            # 標題
-            title_elem = soup.select_one('h3')
+            main_panel = col9.find_parent(class_='panel-body')
+            panel = col9.find_parent(class_='panel') or soup
+            title_elem = panel.select_one('h1, h3')
             if title_elem:
-                for small in title_elem.select('small'):  # 站方附帶的番號／女優名尾巴
+                for small in title_elem.select('small'):
                     small.decompose()
             title = title_elem.get_text(strip=True) if title_elem else ''
-            # 移除番號前綴
-            title = re.sub(rf'^{re.escape(number)}\s*', '', title, flags=re.IGNORECASE)
-
-            # 封面（轉換成完整版）
-            img_elem = soup.select_one('.col-md-3 img')
+            identifiers = list(_declared_numbers(col9))
+            prefix = leading_catalogue_number(title)
+            if prefix:
+                identifiers.append(prefix)
+            if not identifiers or not all(same_catalogue_number(number, value, padded=True)
+                                          for value in identifiers):
+                return None
+            title = strip_number_prefix(title, prefix or number)
+            row = col9.find_parent(class_='row') or main_panel or panel
+            img_elem = row.select_one('.col-md-3 img')
             cover_url = img_elem.get('src', '') if img_elem else ''
             if cover_url and not str(cover_url).startswith('http'):
                 cover_url = urljoin('https://www.jav321.com', str(cover_url))
@@ -133,7 +152,7 @@ class JAV321Scraper(BaseScraper):
             # 女優（去重）
             actresses = []
             seen_names = set()
-            for a in soup.select('a[href*="/star/"]'):
+            for a in col9.select('a[href*="/star/"]'):
                 name = a.get_text(strip=True)
                 if name and name not in seen_names:
                     actresses.append(Actress(name=name))
@@ -141,13 +160,13 @@ class JAV321Scraper(BaseScraper):
 
             # 日期
             date = ''
-            date_match = re.search(r'(\d{4}-\d{2}-\d{2})', detail_html)
+            date_match = re.search(r'(\d{4}-\d{2}-\d{2})', col9.get_text(' ', strip=True))
             if date_match:
                 date = date_match.group(1)
 
             # 標籤
             tags = []
-            for a in soup.select('.col-md-9 a[href*="/genre/"], .col-md-9 a[href*="/genres/"]'):
+            for a in col9.select('a[href*="/genre/"], a[href*="/genres/"]'):
                 tag = a.get_text(strip=True)
                 if tag and tag not in tags:
                     tags.append(tag)
@@ -158,46 +177,34 @@ class JAV321Scraper(BaseScraper):
             series = ''
             rating: Optional[float] = None
 
-            col9 = soup.select_one('.col-md-9')
-            if col9:
-                for b in col9.find_all('b'):
-                    label = b.get_text(strip=True)
-                    if label == 'メーカー':
-                        a_tag = _find_next_a_before_next_b(b)
-                        maker = a_tag.get_text(strip=True) if a_tag else ''
-                    elif label.rstrip('：:') in ('品番', '番号'):
-                        parts = []
-                        for node in b.next_siblings:
-                            if node.name in ('br', 'b'):
-                                break
-                            parts.append(node.get_text(strip=True) if node.name else str(node))
-                        text = ''.join(parts).strip(' :：\r\n\t')
-                        if text and _catalogue_key(text) != _catalogue_key(number):
-                            return None
-                    elif label == '収録時間':
-                        sibling = b.next_sibling
-                        if sibling:
-                            text = str(sibling)
-                            m = re.search(r'(\d+)', text)
-                            if m:
-                                duration = int(m.group(1))
-                    elif label == 'シリーズ':
-                        a_tag = _find_next_a_before_next_b(b)
-                        series = a_tag.get_text(strip=True) if a_tag else ''
-                    elif label == '平均評価':
-                        # D5：live 是文字「平均評価: N.N」(0–5)，直接讀、勿 ÷10
-                        sibling = b.next_sibling
-                        if sibling:
-                            m = re.search(r'([0-9.]+)', str(sibling))
-                            if m:
-                                rating = float(m.group(1))
+            for b in col9.find_all('b'):
+                label = b.get_text(strip=True).rstrip('：:')
+                if label == 'メーカー':
+                    a_tag = _find_next_a_before_next_b(b)
+                    maker = a_tag.get_text(strip=True) if a_tag else ''
+                elif label == '収録時間':
+                    sibling = b.next_sibling
+                    if sibling:
+                        text = str(sibling)
+                        m = re.search(r'(\d+)', text)
+                        if m:
+                            duration = int(m.group(1))
+                elif label == 'シリーズ':
+                    a_tag = _find_next_a_before_next_b(b)
+                    series = a_tag.get_text(strip=True) if a_tag else ''
+                elif label == '平均評価':
+                    # D5：live 是文字「平均評価: N.N」(0–5)，直接讀、勿 ÷10
+                    sibling = b.next_sibling
+                    if sibling:
+                        m = re.search(r'([0-9.]+)', str(sibling))
+                        if m:
+                            rating = float(m.group(1))
 
             # 簡介：主 panel-body 內第一個「非空」的 .row .col-md-12。
             # jav321 詳情頁在真正描述之前常有一個空的 .col-md-12 佔位（見 fixtures
             # jav321_MIDV-018/SONE-103），select_one 會停在空佔位 → summary 恆空；
             # 故 scope 到主 panel-body（避開後續 thumbnail panel）取第一個非空文字。
             summary = ''
-            main_panel = soup.select_one('.panel-body')
             if main_panel:
                 for cand in main_panel.select('.row .col-md-12'):
                     text = cand.get_text(strip=True)

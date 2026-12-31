@@ -56,6 +56,7 @@ def cf_abandon(key: str = "javlibrary") -> dict:
     }
     # 168d CD-168d-12：這台殼剛失聯（無殼／殼過期／領不到工作）→ 告訴使用者重開殼，
     # 不是「自己沒點驗證」。key 參數是站台代號；殼身分是 current_key——兩個東西。
+    cf_handoff.get_broker().sessions.abandon(cf_handoff.current_key.get(), key)
     lost = cf_handoff.consume_failure_here(cf_handoff.current_key.get()) == "shell_lost"
     emit_notification(
         "warn",

@@ -31,17 +31,14 @@ typedef MetadataSource = ({String id, String label});
 class SourceSelection extends UnmodifiableMapView<MetadataField, MetadataSource> {
   SourceSelection(
     Map<MetadataField, MetadataSource> fields,
-    this.includeDetails,
-    this.verifyJable, {
+    this.includeDetails, {
     this.reviewAllTitles = false,
   }) : super(Map.of(fields));
 
   final bool includeDetails;
-  final bool verifyJable;
   final bool reviewAllTitles;
 
   Map<String, Object> get request => {
-    if (verifyJable && values.any((source) => source.id == 'jable')) 'verify_jable': true,
     'sources': {for (final entry in entries) entry.key.name: entry.value.id},
     if (containsKey(MetadataField.plot) && includeDetails) ...{
       'include_details': true,
@@ -100,8 +97,8 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
       widget.videoLabel == null ? ChoiceGroup.backfill : ChoiceGroup.rescrape;
 
   final _selected = <MetadataField, MetadataSource>{};
+  final _unavailable = <MetadataField, String>{};
   bool _includeDetails = true;
-  bool _verifyJable = false;
   bool _reviewAllTitles = false;
   Map<MetadataField, Map<String, String>>? _options;
   String? _error;
@@ -121,12 +118,17 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
       final saved = ref.read(uiChoicesProvider).read(_group);
       _includeDetails = saved['excludeDetails'] != true;
       _selected.clear();
+      _unavailable.clear();
       for (final field in MetadataField.values) {
         final id = saved[field.name];
         final label = options[field]?[id];
-        // If a provider disappears, keep this field skipped. Never redirect
-        // a user's explicit choice to a different provider.
-        if (id is String && label != null) _selected[field] = (id: id, label: label);
+        if (id is! String || id.isEmpty || id.toLowerCase() == 'auto') continue;
+        if (label == null) {
+          // Keep this preference, but never submit it or substitute a provider.
+          _unavailable[field] = id;
+        } else {
+          _selected[field] = (id: id, label: label);
+        }
       }
       setState(() => _options = options);
     } catch (e) {
@@ -139,6 +141,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
     _submitted = true;
     ref.read(uiChoicesProvider).save(_group, {
       if (!_includeDetails) 'excludeDetails': true,
+      for (final entry in _unavailable.entries) entry.key.name: entry.value,
       for (final entry in _selected.entries) entry.key.name: entry.value.id,
     });
     if (saveOnly) {
@@ -147,7 +150,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
       return;
     }
     Navigator.pop(context, SourceSelection(
-      _selected, _includeDetails, _verifyJable,
+      _selected, _includeDetails,
       reviewAllTitles: widget.videoLabel == null && _reviewAllTitles,
     ));
   }
@@ -197,7 +200,11 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
                 DropdownButtonFormField<String>(
                   iconEnabledColor: OpenAverPalette.of(context).accent,
                   key: ValueKey(field.name),
-                  decoration: InputDecoration(labelText: field.label(strings)),
+                  decoration: InputDecoration(
+                    labelText: field.label(strings),
+                    helperText: _unavailable.containsKey(field) ? strings.sourceTemporarilySkipped : null,
+                    helperMaxLines: 4,
+                  ),
                   initialValue: _selected[field]?.id ?? '',
                   isExpanded: true,
                   items: [
@@ -208,11 +215,12 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
                         child: Text(option.value),
                       ),
                   ],
-                  onChanged: options[field]!.isEmpty
+                  onChanged: options[field]!.isEmpty && !_unavailable.containsKey(field)
                       ? null
                       : (id) {
                           final label = options[field]![id];
                           setState(() {
+                            _unavailable.remove(field);
                             if (field == MetadataField.plot) _reviewAllTitles = false;
                             if (id == null || label == null) {
                               _selected.remove(field);
@@ -247,16 +255,6 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
                     onChanged: (value) => setState(() => _reviewAllTitles = value == true),
                   ),
               ],
-              if (videoLabel != null && _selected.values.any((source) => source.id == 'jable'))
-                CheckboxListTile(
-                  key: const Key('metadata-verify-jable'),
-                  contentPadding: EdgeInsets.zero,
-                  dense: true,
-                  value: _verifyJable,
-                  title: Text(strings.verifyJableFirst),
-                  subtitle: Text(strings.jableCheckHint),
-                  onChanged: (value) => setState(() => _verifyJable = value == true),
-                ),
               if (options.values.every((list) => list.isEmpty))
                 Text(strings.noMetadataSources),
               const SizedBox(height: 20),

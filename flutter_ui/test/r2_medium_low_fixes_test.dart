@@ -629,6 +629,103 @@ void main() {
     },
   );
 
+  testWidgets('batch search separates missing and failed numbers from usable results', (tester) async {
+    final server = _Server((r) {
+      if (r.path != '/api/batch-search') return null;
+      return jsonBody({
+        'results': {
+          'ABC-123': {'found': true, 'title': 'Fixture', 'number': 'ABC-123'},
+          'ABC-124': {'found': false},
+          'ABC-125': {'found': false, 'error': 'Sample source timed out'},
+        },
+        'summary': {'total': 3, 'found': 1, 'not_found': 1, 'failed': 1},
+      });
+    });
+    await mount(tester, _Client(server), const SearchPage());
+    await press(tester, find.byTooltip(strings.batchSearch));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)),
+      'ABC-123，ABC-124； ABC-125',
+    );
+    await press(tester, find.text(strings.startBatchSearch));
+    await tester.pumpAndSettle();
+    final request = server.calls('/api/batch-search').single;
+    expect(request.data['numbers'], ['ABC-123', 'ABC-124', 'ABC-125']);
+    expect(find.text('ABC-123'), findsOneWidget);
+    expect(find.text(strings.emptySearchResults), findsNothing);
+    final report = find.text('Found 1 · No match 1 · Failed 1');
+    await press(tester, report);
+    await tester.pumpAndSettle();
+    expect(find.text('ABC-124'), findsOneWidget);
+    expect(find.text('ABC-125'), findsOneWidget);
+    expect(find.text('Sample source timed out'), findsOneWidget);
+    Navigator.of(tester.element(find.text('Sample source timed out'))).pop();
+    await tester.pumpAndSettle();
+    await press(tester, find.text(strings.backToSearchHome).first);
+    await tester.pumpAndSettle();
+    expect(report, findsNothing);
+    expect(find.text('ABC-123'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('pasted batch report keeps spaced numbers together and shows one card per work', (tester) async {
+    final server = _Server((r) {
+      if (r.path != '/api/batch-search') return null;
+      return jsonBody({
+        'results': {
+          'ABC-123': {'found': true, 'title': 'Fixture', 'number': 'ABC-123'},
+          'ABC-123.MKV': {'found': true, 'title': 'Fixture', 'number': 'ABC-123'},
+          'FC2-456789': {'found': false},
+          'XYZ-345': {'found': false},
+        },
+      });
+    });
+    await mount(tester, _Client(server), const SearchPage());
+    await press(tester, find.byTooltip(strings.batchSearch));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)),
+      'ABC 123 · ABC-123.mkv\nFC2 PPV 456789 XYZ-345',
+    );
+    await press(tester, find.text(strings.startBatchSearch));
+    await tester.pumpAndSettle();
+    final request = server.calls('/api/batch-search').single;
+    expect(request.data['numbers'], ['ABC 123', 'ABC-123.mkv', 'FC2 PPV 456789', 'XYZ-345']);
+    expect(find.text('Found 1 · No match 2 · Failed 0'), findsOneWidget);
+    expect(find.text('ABC-123'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('batch search shows failed numbers and reasons inline on a narrow screen', (tester) async {
+    final server = _Server((r) {
+      if (r.path != '/api/batch-search') return null;
+      return jsonBody({
+        'results': {
+          'ABC-126': {'found': false, 'error': 'Sample source HTTP 429'},
+          'ABC-127': {'found': false, 'error': 'Sample source HTTP 429'},
+        },
+        'summary': {'total': 2, 'found': 0, 'not_found': 0, 'failed': 2},
+      });
+    });
+    await mount(tester, _Client(server), const SearchPage());
+    tester.view.physicalSize = const Size(320, 680);
+    await tester.pumpAndSettle();
+    await press(tester, find.byTooltip(strings.batchSearch));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField)),
+      'ABC-126、ABC-127',
+    );
+    await press(tester, find.text(strings.startBatchSearch));
+    await tester.pumpAndSettle();
+    expect(find.text(strings.emptySearchResults), findsNothing);
+    expect(find.text('Found 0 · No match 0 · Failed 2'), findsOneWidget);
+    expect(find.text('ABC-126 · ABC-127'), findsOneWidget);
+    expect(find.text('Sample source HTTP 429'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final status in [400, 422, 200]) {
     testWidgets(
       'batch search distinguishes HTTP $status from an empty successful search',

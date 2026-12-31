@@ -162,3 +162,9 @@ def test_challenges_are_not_parsed_as_movie_pages(html):
 def test_wrong_detail_does_not_contribute_tags():
     html = DETAIL_HTML.replace('SSIS-448', 'ZZZ-999')
     assert parse_detail(html, 'SSIS-448', 'https://jable.tv/videos/ssis-448/') is None
+
+
+@pytest.mark.parametrize('phrase', ['Just a moment', 'Attention Required', '请稍候'])
+def test_matching_movie_title_with_common_words_is_not_a_challenge(phrase):
+    html = DETAIL_HTML.replace('Fixture Title', phrase)
+    assert parse_detail(html, 'SSIS-448', 'https://jable.tv/videos/ssis-448/')['tags'] == ['Tag A', 'Tag B']

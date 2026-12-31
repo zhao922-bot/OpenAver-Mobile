@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -14,7 +14,10 @@ from core.cf_transport import (
 )
 from core.scrapers.base import BaseScraper
 from core.scrapers.models import Actress, Video
-from core.scrapers.utils import is_lenient_number, normalize_number_impl, strip_number_prefix
+from core.scrapers.utils import (
+    is_lenient_number, leading_catalogue_number, normalize_number_impl,
+    same_catalogue_number, strip_number_prefix,
+)
 from core.source_probe import (
     VERIFIER_PROBE_HEADERS,
     ProbePlan,
@@ -60,7 +63,7 @@ def _page_title(soup: BeautifulSoup) -> str:
 
 def _is_cf_challenge(title: str, html: str) -> bool:
     title_lc = title.lower()
-    if any(label in title_lc for label in ("just a moment", "attention required", "请稍候", "請稍候")):
+    if title_lc.strip().startswith(("just a moment", "请稍候", "請稍候")):
         return True
     lower = html.lower()
     # A normal detail may include the passive /scripts/jsd/ bootstrap.
@@ -196,6 +199,12 @@ def parse_detail(html: str, number: str, detail_url: str) -> Optional[dict]:
     soup = BeautifulSoup(html, "html.parser")
     _raise_if_cf(soup, html)
 
+    # Keep movie-specific fallback selectors away from unrelated modules.
+    for node in soup.select(
+        "nav, aside, footer, .recommendations, .recommended-videos, "
+        ".related-videos, #related-videos, .video-list, .video-img-box"
+    ):
+        node.decompose()
     page_title = _page_title(soup)
     if "404" in page_title.lower() and not soup.select_one(".info-header, .video-info"):
         return None
@@ -203,16 +212,30 @@ def parse_detail(html: str, number: str, detail_url: str) -> Optional[dict]:
     title_node = soup.select_one(
         ".info-header h4, .video-info h4, .header-left h4"
     )
-    raw_title = (
-        _meta_content(soup, property_name="og:title")
-        or _clean_text(title_node.get_text(" ", strip=True) if title_node else "")
-        or page_title.removesuffix(" - Jable.TV").removesuffix(" - Jable.tv")
+    titles = (
+        _meta_content(soup, property_name="og:title"),
+        _clean_text(title_node.get_text(" ", strip=True) if title_node else ""),
+        page_title.removesuffix(" - Jable.TV").removesuffix(" - Jable.tv"),
     )
-    # A redirect can land on another valid film. Never apply its cast or tags.
-    prefix = re.match(r'^\s*[\[【(]?([A-Za-z]{2,12}[-_]\d{2,8})(?!\d)', raw_title)
-    if prefix and normalize_number_impl(prefix.group(1)) != normalize_number_impl(number):
+    # A valid looking detail page may be the result of a redirect. One
+    # matching meta tag cannot override a contradictory title or canonical.
+    identifiers = [prefix for text in titles if (prefix := leading_catalogue_number(text))]
+    for node in soup.select('link[rel~="canonical"][href], meta[property="og:url"][content]'):
+        location = node.get("href") or node.get("content")
+        if not location:
+            continue
+        target = urlsplit(urljoin(detail_url, location))
+        if target.netloc not in JABLE_ALLOWED_NETLOCS:
+            return None
+        match = re.search(r'/videos/([^/]+)/?$', target.path)
+        if match:
+            identifiers.append(match.group(1))
+    if any(not same_catalogue_number(number, value) for value in identifiers):
         return None
-    title = strip_number_prefix(_clean_text(raw_title), number)
+    if not identifiers and not title_node:
+        return None
+    raw_title = next((text for text in titles if text), "")
+    title = strip_number_prefix(raw_title, leading_catalogue_number(raw_title) or number)
 
     poster = soup.select_one("video[poster]")
     cover_url = _normalise_image_url(

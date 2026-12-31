@@ -1,5 +1,5 @@
 """Fill explicitly selected library fields from a single source per field."""
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from contextvars import copy_context
@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import RLock
-import time
 from typing import NamedTuple
 
 from core import cf_handoff, dmm_prefetched, enricher, mobile_credits, thumbnail_cache
@@ -26,7 +25,10 @@ from core.library_titles import rows_in_library_dirs
 from core.media_io import ensure_directory, write_bytes
 from core.logger import get_logger
 from core.multipart_group import VideoGroup, logical_video_groups
-from core.nfo_locator import locate_nfo_for_video, managed_output_peers
+from core.nfo_locator import (
+    ConflictingCatalogueIds, catalogue_conflict, catalogue_from_root, locate_nfo_for_video,
+    managed_output_peers,
+)
 from core.nfo_read import nfo_merged_tags
 from core.nfo_updater import parse_nfo
 from core.path_utils import is_path_under_dir, to_file_uri, uri_to_local_fs_path
@@ -37,6 +39,8 @@ from core.video_extensions import get_video_extensions
 from core.scraper import normalize_number, search_jav_single_source, source_display_name
 from core.scrapers.dmm import DMMScraper, _MAX_DETAILS
 from core.scrapers.models import Video
+from core.scrapers.source_health import failure_key
+from core.scrapers.utils import matches_source_number, same_catalogue_number
 from core.source_activity import record_detail, record_image
 from core.title_language import plot_needs_translation
 from core.title_writeback import strip_illegal_xml_chars
@@ -112,18 +116,56 @@ def _lookup(number, source):
         card = search_jav_single_source(number, source=source, surface_access_errors=True)
     except (CfChallengeRequired, CfTransportUnavailable):
         raise
-    except TimeoutError as exc:
-        raise _FieldError('scanner.source_request_timeout') from exc
     except Exception as exc:
-        logger.warning('Element lookup failed for %s at %s (%s)', number, source, type(exc).__name__)
-        raise _FieldError('plots.error_search_failed') from exc
+        logger.warning('Element lookup failed at %s (%s)', source, type(exc).__name__)
+        raise _FieldError(failure_key(exc)) from exc
     if not card:
         raise _FieldError('plots.error_not_found')
     ids = {card[key] for key in ('source', '_source') if card.get(key)}
     if ids != {source}:
         raise _FieldError('scanner.batch_unknown_source')
+    # Guard every field before downloading artwork or writing even a partial NFO.
+    if card.get('number') and not matches_source_number(number, card['number'], source):
+        raise _FieldError('scanner.source_number_mismatch')
     record_detail(source)
     return card
+
+
+class _JobLookups:
+    """Bounded, task-local cache. The prefetch pair can use two different sites."""
+    def __init__(self):
+        self._lock = RLock()
+        self._cards = OrderedDict()
+        self._limited = set()
+
+    def paused(self, source):
+        with self._lock:
+            return source in self._limited
+
+    def __call__(self, number, source):
+        key = (normalize_number(number), source)
+        # DMM's projected fields belong only to their current prefetch window.
+        projected = source == 'dmm' and dmm_prefetched.lookup(key[0])[0]
+        cacheable = not projected and not source.startswith(('custom:', 'metatube:'))
+        with self._lock:
+            if cacheable and key in self._cards:
+                self._cards.move_to_end(key)
+                return self._cards[key]
+            if source in self._limited and not projected:
+                raise _FieldError('scanner.source_rate_limited')
+        try:
+            card = _lookup(number, source)
+        except _FieldError as exc:
+            if str(exc) == 'scanner.source_rate_limited':
+                with self._lock:
+                    self._limited.add(source)
+            raise
+        if cacheable:
+            with self._lock:
+                self._cards[key] = card
+                if len(self._cards) > 64:
+                    self._cards.popitem(last=False)
+        return card
 
 
 def _existing_nfo(nfo):
@@ -171,10 +213,12 @@ def _order_samples(pairs, previous, occupied):
 
 class _Movie:
     def __init__(self, repo, config, group, shared_folder, cancel, scanner, *, backfill_tags=False,
-                 plot_source='', checks=None, review_all_titles=False):
+                 plot_source='', checks=None, review_all_titles=False, lookups=None):
         self.repo = repo
         self.config = config
         self.group = group
+        self.owners = {row.path: (row.id, candidate_number(row)) for row in group.members}
+        self.shared_seed = None
         self.number = next(filter(None, map(candidate_number, group.members)), '')
         self.mappings = config.get('gallery', {}).get('path_mappings', {})
         self.manager = config.get('scraper', {}).get('external_manager', 'off')
@@ -183,6 +227,7 @@ class _Movie:
         self.backfill_tags = backfill_tags
         self.cancel = cancel
         self.cards = {}
+        self.lookups = lookups or _JobLookups()
         self.sample_source = ''
         self.sample_attempts = set()
         self.recovered_samples = set()
@@ -218,7 +263,38 @@ class _Movie:
             return  # A synopsis card can supply credits even if its plot is empty.
         _card_value(card, *_FIELD_VALUES[element])
 
-    def paths(self, row, element, card, *, defer_output=False):
+    def image_target_valid(self, path):
+        # Artwork can finish well after the metadata lookup. Check again
+        # before publishing its bytes to a library path.
+        current = self.repo.get_by_path(path)
+        if current is None:
+            return False
+        try:
+            self._validate_owner(current)
+        except _FieldError:
+            return False
+        return True
+
+    def _validate_owner(self, row):
+        # A rescan/edit can replace a row at the same path during the lookup.
+        expected_id, expected_number = self.owners[row.path]
+        current = candidate_number(row)
+        if (row.id != expected_id or
+                (current != expected_number and not same_catalogue_number(current, expected_number)) or
+                (current and self.number and not same_catalogue_number(current, self.number))):
+            raise _FieldError('scanner.source_number_changed')
+
+    def _validate_shared_owners(self):
+        # A provider lookup may outlive a rescan of a different part. A valid
+        # current row alone no longer authorizes writing the common sidecar.
+        peers = self.repo.get_by_paths(list(self.owners))
+        if len(peers) != len(self.owners):
+            raise _FieldError('scanner.source_number_changed')
+        for peer in peers.values():
+            self._validate_owner(peer)
+
+    def paths(self, row, element, card, *, defer_output=False, directory_index=None):
+        self._validate_owner(row)
         video = Path(uri_to_local_fs_path(row.path, self.mappings))
         owning = resolve_owning_output_root(row.path, self.config)
         stem = video.stem
@@ -249,9 +325,20 @@ class _Movie:
             folder = video.parent
         nfo = folder / (stem + '.nfo')
         if element != 'samples':
-            located, error = locate_nfo_for_video(row, self.config, self.mappings, repo=self.repo)
-            if error and error != 'no_nfo' and (defer_output or element != 'cover'):
+            allow_shared = element in ('plot', 'tags')
+            located, error = locate_nfo_for_video(
+                row, self.config, self.mappings, repo=self.repo, allow_shared_parts=allow_shared,
+                group=self.group if self.group.part_tokens else None, directory_index=directory_index,
+            )
+            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error == 'nfo_ambiguous'):
                 raise _FieldError('plots.error_nfo_unreadable')
+            if (allow_shared and located and not owning and
+                    Path(located).stem.casefold() != video.stem.casefold()):
+                if _existing_nfo(nfo) != nfo:
+                    # A legacy private sidecar takes precedence over the shared one.
+                    located = None
+                elif self.group.part_tokens:
+                    self._validate_shared_owners()
             if located:
                 nfo = Path(located)
         if (element != 'samples' and nfo.is_symlink()) or nfo.parent.resolve() != folder.resolve():
@@ -287,14 +374,25 @@ class _Movie:
         if row.nfo_mtime != mtime and not self.repo.update_nfo_mtime(row.path, mtime):
             raise _FieldError('plots.error_db_write_failed')
 
-    @staticmethod
-    def _read_text(nfo):
-        root = None
+    def text_input(self, nfo):
         existing = _existing_nfo(nfo)
+        return self.shared_seed if self.shared_seed and not existing.exists() else existing
+
+    def _read_text(self, nfo):
+        root = None
+        existing = self.text_input(nfo)
         if existing.is_file():
             _, root = parse_nfo(str(existing))
             if root is None:
                 raise _FieldError('plots.error_nfo_unreadable')
+            # The file may have changed since it was located. Verify the
+            # document actually used by the writer, including legacy files.
+            try:
+                declared = catalogue_from_root(root, self.number)
+            except ConflictingCatalogueIds as exc:
+                raise _FieldError('scanner.source_number_mismatch') from exc
+            if catalogue_conflict(self.number, declared):
+                raise _FieldError('scanner.source_number_mismatch')
         return existing, root
 
     def fill_text(self, element, row, nfo, card):
@@ -370,7 +468,8 @@ class _Movie:
             url = _card_value(card, 'cover', 'api.cover_not_found')
             cover = resolve_cover_target(str(nfo.with_suffix('')), self.manager)
             if (Path(cover).is_symlink() or not enricher._write_cover(str(nfo), url, True, False,
-                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', ''))
+                    external_manager=self.manager, preview_cover_url=card.get('preview_cover_url', ''),
+                    target_valid=lambda: self.image_target_valid(row.path))
                     or not Path(cover).is_file() or not Path(cover).stat().st_size):
                 raise _FieldError('api.cover_not_found')
             downloaded = True
@@ -525,11 +624,14 @@ class _Movie:
         try:
             result = enricher._write_sample_pairs(str(nfo), pairs, self.mappings,
                 base_url=card.get('url', ''), cancel_event=self.cancel,
-                existing_slots=slots, on_download=downloaded.add)
+                existing_slots=slots, on_download=downloaded.add,
+                target_valid=lambda: self.image_target_valid(row.path))
         finally:
             # Cancellation or a storage error may follow a successful write.
             # Index those files and stamp only confirmed, still-visible downloads.
             if downloaded:
+                if not self.image_target_valid(row.path):
+                    raise enricher.ImageTargetChanged
                 published = self._local_samples(row, folder)
                 self._sync_samples(row, published, recovering=any(i > len(pairs) for i in missing))
                 if downloaded.intersection(published):
@@ -549,7 +651,7 @@ class _Movie:
             changed |= self._sync_samples(row, images)
         return changed
 
-    def prepare(self, sources):
+    def prepare(self, sources, directory_index=None):
         # The batch query has already loaded these rows. Only take a fresh row
         # and re-read files under the write lock for fields that may change.
         if len(self.group.members) != 1:
@@ -562,7 +664,7 @@ class _Movie:
             if not selected:
                 return
             try:
-                nfo, _ = self.paths(row, selected[0], None, defer_output=True)
+                nfo, _ = self.paths(row, selected[0], None, defer_output=True, directory_index=directory_index)
             except _NeedCard:
                 self.preflight.update(dict.fromkeys(selected, 'fetch'))
                 return
@@ -599,7 +701,7 @@ class _Movie:
             if self.cancel.is_set():
                 return None
             try:
-                return _lookup(self.number, sid)
+                return self.lookups(self.number, sid)
             except (_FieldError, CfChallengeRequired, CfTransportUnavailable) as exc:
                 return exc
 
@@ -681,7 +783,7 @@ class _Movie:
             raise enricher.SampleBackfillCancelled()
         if source not in self.cards:
             try:
-                self.cards[source] = _lookup(self.number, source)
+                self.cards[source] = self.lookups(self.number, source)
             except _FieldError as exc:
                 self.cards[source] = exc
         card = self.cards[source]
@@ -697,55 +799,42 @@ class _PartialSamples(Exception):
     pass
 
 
-def _transport_failure_key(exc):
-    # Only translate the transport's own fixed codes. Never expose a URL or
-    # a WebView error containing request data to the event stream.
-    return {
-        'HTTP 403': 'source_access_denied',
-        'HTTP 503': 'source_temporarily_unavailable',
-        'Verification closed': 'source_verification_closed',
-    }.get(str(exc), 'tag_source_cf_unavailable')
+def _verification_message(state, source, locale):
+    key = cf_handoff.failure_label(state)
+    return t('runtime.scanner.' + key, locale, source=source_display_name(source))
 
 
-def _wait_for_cf(source, index, total, identity, cancel, locale):
-    """Trigger the CF solve overlay and wait until ready, unavailable, timed out, or cancelled."""
+def _wait_for_cf(source, index, total, identity, cancel, locale, generation=None):
+    """Join the shell's outstanding verification for this site, if any."""
     name = source_display_name(source)
     transport = get_cf_transport()
     origin = cf_handoff.CF_SITE_ORIGINS.get(source)
     if transport is None or origin is None:
-        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
+        return False, _verification_message('unavailable', source, locale)
     if source == 'jable':
         from core.scrapers.jable import detail_url_for
         try:
             origin = detail_url_for(identity['number'])
         except ValueError:
             return False, t('runtime.scanner.source_rename_missing_number', locale)
+    if cancel.is_set():
+        return False, ''
     try:
-        transport.begin_solve(origin, source)
-    except Exception:
-        logger.exception('Element backfill CF begin_solve failed for %s', source)
-        return False, t('runtime.scanner.tag_source_cf_unavailable', locale, source=name)
-
-    cf_status = t('runtime.scanner.tag_source_cf_required', locale, source=name)
-    yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': cf_status, 'cf_wait': True}
-    yield {'type': 'log', 'level': 'info', 'message': cf_status}
-    deadline = time.monotonic() + _CF_WAIT_SECONDS
-    ready = False
-    while time.monotonic() < deadline:
-        if cancel.is_set():
-            return False, ''
-        try:
-            ready = bool(transport.is_ready(source))
-        except CfTransportUnavailable as exc:
-            return False, t('runtime.scanner.' + _transport_failure_key(exc), locale, source=name)
-        except Exception:
-            logger.warning('Element backfill CF readiness check failed for %s', source, exc_info=True)
-        if ready:
-            yield {'type': 'log', 'level': 'info', 'message': t('runtime.scanner.tag_source_cf_ready', locale, source=name)}
-            return True, ''
-        if cancel.wait(timeout=min(_CF_POLL_SECONDS, max(0.0, deadline - time.monotonic()))):
-            return False, ''
-    return False, t('runtime.scanner.tag_source_cf_timeout', locale, source=name)
+        ticket = cf_handoff.verification(transport, source, origin, poll=_CF_POLL_SECONDS,
+                                         timeout=_CF_WAIT_SECONDS, generation=generation)
+    except CfTransportUnavailable:
+        return False, _verification_message('unavailable', source, locale)
+    try:
+        message = t('runtime.scanner.tag_source_cf_required', locale, source=name)
+        yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': message, 'cf_wait': True}
+        yield {'type': 'log', 'level': 'info', 'message': message}
+        outcome = ticket.wait(cancel)
+    finally:
+        ticket.release()
+    if outcome == 'ready':
+        yield {'type': 'log', 'level': 'info', 'message': t('runtime.scanner.tag_source_cf_ready', locale, source=name)}
+        return True, ''
+    return False, '' if outcome == 'cancelled' else _verification_message(outcome, source, locale)
 
 
 def _prefetch_dmm_fields(movies, elements, cancel):
@@ -778,19 +867,21 @@ def _prefetch_dmm_fields(movies, elements, cancel):
     # A schema downgrade may have removed a selected field. Keep the regular
     # per-title lookup in that case, including its HTML tag fallback.
     attrs = {'cover': 'cover_url', 'samples': 'sample_images', 'plot': 'summary', 'tags': 'tags'}
-    return {
+    filtered = dmm_prefetched.Outcomes({
         key: video for key, video in outcomes.items()
         if not isinstance(video, Video) or all(getattr(video, attrs[f]) for f in required[key] if f in attrs)
-    }
+    })
+    filtered.blocked_status = getattr(outcomes, 'blocked_status', None)
+    return filtered
 
 
 def backfill_events(db_path, config, sources, cancel, *, file_path=None, include_details=False,
-                    verify_jable=False, review_all_titles=False):
+                    review_all_titles=False):
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='metadata-site') as pool:
-        yield from _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles)
+        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles)
 
 
-def _events(db_path, config, sources, cancel, file_path, include_details, verify_jable, pool, review_all_titles):
+def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles):
     locale = get_config_locale(config)
     summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
                'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
@@ -816,7 +907,6 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
     folders = Counter(group.members[0].path.rsplit('/', 1)[0] for group in groups)
     total = len(groups)
     failed_cf_sources = {}
-    verified_jable = False
     plot_source = sources.get('plot') if include_details else ''
     checks = mobile_credits.RecentChecks(db_path) if plot_source and groups else None
     if plot_source:
@@ -827,11 +917,22 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
     if backfill_tags:
         summary['tag_results'] = dict(source=source_display_name(sources['tags']), fetched=0, kept=0, failed=0)
 
+    lookups = _JobLookups()
+
     def make_movie(group):
         folder = group.members[0].path.rsplit('/', 1)[0]
         return movie_type(repo, config, group, folders[folder] > 1, cancel, scanner,
-                          backfill_tags=backfill_tags, plot_source=plot_source, checks=checks,
+                          backfill_tags=backfill_tags, plot_source=plot_source, checks=checks, lookups=lookups,
                           review_all_titles=bool(review_all_titles and plot_source and file_path is None))
+
+    # Only read-only planning may reuse a directory listing. apply() must
+    # locate the current sidecar again after any network round trip.
+    directories_seen = OrderedDict()
+
+    def prepare(movie):
+        movie.prepare(sources, directories_seen)
+        if len(directories_seen) > 16:
+            directories_seen.popitem(last=False)
 
     prepared = {}
     for index, group in enumerate(groups, 1):
@@ -843,12 +944,12 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
         label = number or path.rsplit('/', 1)[-1]
         yield {'type': 'progress', 'current': index - 1, 'total': total, **identity, 'message': label}
         if dmm_fields and total > 1 and (index - 1) % _MAX_DETAILS == 0:
-            window = groups[index - 1:index - 1 + _MAX_DETAILS]
+            window = [] if lookups.paused('dmm') else groups[index - 1:index - 1 + _MAX_DETAILS]
             for offset, selected_group in enumerate(window, index):
                 if cancel.is_set():
                     break
                 prepared[offset] = make_movie(selected_group)
-                prepared[offset].prepare(sources)
+                prepare(prepared[offset])
             outcomes = _prefetch_dmm_fields(prepared.values(), dmm_fields, cancel)
             if cancel.is_set():
                 break
@@ -856,7 +957,7 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
         if movie is None:
             movie = make_movie(group)
             if file_path is None:
-                movie.prepare(sources)
+                prepare(movie)
         if total > 1:
             movie.prefetch_pair(sources, pool)
         for element, source in sources.items():
@@ -866,17 +967,10 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
                 if cancel.is_set():
                     break
                 retried_after_cf = False
-                if (file_path is not None and verify_jable and source == 'jable' and
-                        not verified_jable and source not in failed_cf_sources):
-                    verified_jable = True
-                    ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
-                    if not ready:
-                        if cf_msg:
-                            failed_cf_sources[source] = cf_msg
-                            failures.append(cf_msg)
-                        break
-                    retried_after_cf = True
+                sessions = cf_handoff.get_broker().sessions if source in cf_handoff.CF_SITE_ORIGINS else None
+                shell_key = cf_handoff.current_key.get()
                 while True:
+                    generation = sessions.generation(shell_key, source) if sessions else None
                     try:
                         with dmm_prefetched.bound(outcomes if source == 'dmm' else {}):
                             changed |= movie.fill_member(element, source, row.path,
@@ -896,30 +990,35 @@ def _events(db_path, config, sources, cancel, file_path, include_details, verify
                         failures.append(f'{row.path}: {exc} × ' + t('runtime.samples.error_sample_write_failed', locale))
                         break
                     except CfTransportUnavailable as exc:
-                        key = _transport_failure_key(exc)
-                        msg = t('runtime.scanner.' + key, locale, source=source_display_name(source))
+                        msg = _verification_message(cf_handoff.failure_state(exc), source, locale)
                         failed_cf_sources[source] = msg
                         failures.append(msg)
                         break
                     except CfChallengeRequired:
+                        if sessions:
+                            sessions.observe(shell_key, source, 'required', generation=generation)
                         if retried_after_cf:
                             msg = t('runtime.scanner.tag_source_cf_rejected', locale, source=source_display_name(source))
                             failed_cf_sources[source] = msg
                             failures.append(msg)
                             break
                         retried_after_cf = True
-                        ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale)
+                        ready, cf_msg = yield from _wait_for_cf(source, index, total, identity, cancel, locale, generation)
                         if ready:
                             continue
                         if cf_msg:
                             failed_cf_sources[source] = cf_msg
                             failures.append(cf_msg)
                         break
+                    except enricher.ImageTargetChanged:
+                        failures.append(t('runtime.scanner.source_number_changed', locale, number=movie.number))
+                        break
                     except (OSError, _FieldError) as exc:
                         key = str(exc) if isinstance(exc, _FieldError) else 'scanner.generate_failed'
                         if isinstance(exc, AndroidStoragePermissionError):
                             key = 'samples.error_storage_permission_required'
-                        failures.append(t('runtime.' + key, locale, number=movie.number))
+                        name = source_display_name(source)
+                        failures.append(t('runtime.' + key, locale, number=movie.number, name=name, source=name))
                         break
                     except Exception:
                         logger.exception('Failed to fill %s for %s', element, row.path)

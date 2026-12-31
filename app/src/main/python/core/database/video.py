@@ -2271,7 +2271,7 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None, *, details=None):
+    def replace_detail_element(self, path, element, value, nfo_mtime, new_output=None, *, details=None, expected=None):
         """Index the selected field and its output binding in one transaction."""
         assignments = {
             'plot': ('nfo_mtime = ?', [nfo_mtime]),
@@ -2303,8 +2303,12 @@ class VideoRepository:
                         columns += ', actresses = ?, cast_source = ?'
                         values.extend([json.dumps(details['actresses'], ensure_ascii=False), details['cast_source']])
                         guard += " AND cast_original IS NULL AND coalesce(actresses, '') IN ('', '[]', 'null')"
+                params = [*values, path]
+                if expected is not None:
+                    guard += " AND id = ? AND coalesce(number, '') = ?"
+                    params.extend([expected.id, expected.number or ''])
                 sql = f'UPDATE videos SET {columns}, updated_at = CURRENT_TIMESTAMP WHERE path = ?{guard}'
-                if conn.execute(sql, [*values, path]).rowcount != 1:
+                if conn.execute(sql, params).rowcount != 1:
                     raise RuntimeError('Selected video changed during rescrape')
         finally:
             conn.close()

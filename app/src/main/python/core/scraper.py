@@ -12,6 +12,7 @@ from core.config import load_config
 
 logger = get_logger(__name__)
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
 from typing import Optional, List, Dict, Any, Callable, Iterable, NamedTuple
 
 # 引入新版爬蟲模組
@@ -30,6 +31,9 @@ from core.scrapers.utils import (
     SOURCE_NAMES,
     extract_number as _new_extract_number,
     normalize_number_impl,
+    same_catalogue_number,
+    matches_source_number,
+    leading_catalogue_number,
     is_strict_number,
     is_uncensored_route,
     resolve_route_target,
@@ -187,14 +191,25 @@ class _MetatubeShim:
         try:
             with MetatubeHttpClient(self._base_url, self._token) as client:
                 results = client.search(self._provider, number)
-                picked = pick_movie_result(results, provider=self._provider)
+                picked = pick_movie_result(results, provider=self._provider, number=number)
                 if not picked:
                     return None
                 info = client.get_info(self._provider, picked['id'])
             if not valid_movie_info(info, self._provider):
                 return None
+            detail_id = info.get('id')
+            if not detail_id and not info.get('number'):
+                return None
+            prefix = leading_catalogue_number(str(info.get('title') or ''))
+            if prefix and not same_catalogue_number(number, prefix):
+                return None
+            if detail_id and str(detail_id) != str(picked['id']):
+                return None
+            if not same_catalogue_number(number, info.get('number') or picked.get('number')):
+                return None
             # A provider-scoped response may omit the redundant provider name.
-            video = map_movie_info({**info, 'provider': self._provider}, base_url=self._base_url)
+            video = map_movie_info({**info, 'provider': self._provider, 'number': number},
+                                   base_url=self._base_url)
             # routing 期 success → mark available（lazy liveness）
             metatube_state.mark_available(self.source, generation=self._generation)
             return video
@@ -289,6 +304,19 @@ def build_card(video: Video, number: str) -> Dict[str, Any]:
     result.update(internal_nfo_carriers(video))  # _summary / _rating（NFO 用，to_legacy_dict 省略）
     logger.info(f"[Search] {number} 完成，來源: {video.source}")
     return result
+
+
+def _validated_video(video: Video | None, number: str) -> Video | None:
+    """Keep mismatched or empty hits out of both fast search and merged cards."""
+    if not video or not matches_source_number(number, video.number, video.source):
+        return None
+    if not any((video.title, video.cover_url, video.actresses, video.tags, video.summary,
+                video.date, video.maker, video.duration, video.series, video.director,
+                video.label, video.sample_images, video.rating)):
+        return None
+    if video.number != number:
+        return video.model_copy(update={'number': number})
+    return video
 
 
 def search_jav(
@@ -400,7 +428,7 @@ def search_jav(
                     try:
                         scraper_name = scraper.__class__.__name__
                         logger.debug(f"[Search] 嘗試 {scraper_name}...")
-                        v = scraper.search(number)
+                        v = _validated_video(scraper.search(number), number)
                         if v:
                             results_by_source[v.source] = v
                             logger.debug(f"[Search] {scraper_name} 找到結果")
@@ -414,7 +442,7 @@ def search_jav(
                 futs = [(sid, ex.submit(shim.search, number)) for sid, shim in metatube_shims]
                 for _sid, fut in futs:  # 按 user order 收（submit 順序 = user order；非 as_completed）
                     try:
-                        v = fut.result()
+                        v = _validated_video(fut.result(), number)
                         if v:
                             results_by_source[v.source] = v
                     except Exception:  # noqa: S112 — intentional skip-on-error in parallel scraper loop; individual source failure should not abort others
@@ -443,6 +471,8 @@ def search_jav(
                     video = scraper.search(number, title_only=True)
                 else:
                     video = scraper.search(number)
+                if not skip_format_check:
+                    video = _validated_video(video, number)
                 if not video:
                     # A legacy parser may turn a transport exception into None.
                     source_health.require(source)
@@ -460,8 +490,11 @@ def search_jav(
                 from core.cf_transport import CfChallengeRequired, CfTransportUnavailable
                 if isinstance(e, (CfChallengeRequired, CfTransportUnavailable)):
                     raise          # bubble 給 router，不 continue
-                if surface_access_errors and isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable, TimeoutError)):
-                    raise
+                if surface_access_errors:
+                    if isinstance(e, MetatubeUnavailable):
+                        raise SourceUnreachable('Metadata service unavailable') from e
+                    if isinstance(e, (SourceBlocked, SourceParseEmpty, SourceUnreachable, TimeoutError)):
+                        raise
                 if title_only:
                     if isinstance(e, ValueError):
                         continue  # Unsupported catalogue format for this source.
@@ -532,7 +565,14 @@ def access_error_info(
     from core.i18n import get_config_locale, t
 
     locale = locale or get_config_locale()
+    from core.scrapers.source_health import failure_key
     name = _source_display_name(source)
+    key = failure_key(exc)
+    if key.startswith('scanner.'):
+        return {
+            "access_error": "refused" if isinstance(exc, SourceBlocked) else "unreachable",
+            "source": source, "message": t("runtime." + key, locale=locale, source=name),
+        }
     if not isinstance(exc, SourceBlocked):
         return {
             "access_error": "unreachable", "source": source,
@@ -790,7 +830,59 @@ def _try_first_hit(number: str):
     return card
 
 
-def smart_search(query: str, limit: int = 20, offset: int = 0, status_callback: Optional[Callable[[str, str], None]] = None, uncensored_mode: bool = False, result_callback: Optional[Callable[[int, Any], None]] = None, discovery_only: bool = False, resolve_makers: bool = False, *, meta: Optional[dict] = None, cursor: Optional[str] = None) -> List[Dict[str, Any]]:  # noqa: C901 — 無碼/有碼兩條搜尋鏈並存於同一函式；CD-65-7 已明文交代無碼模式模糊搜尋「預期回空」的設計語意，拆分會把這段語意說明從呼叫點剝離、增加誤讀風險
+class SearchJob:
+    """Cancellation and HTTP throttling live only for one user search."""
+    def __init__(self):
+        self.cancelled = Event()
+        self._lock = Lock()
+        self._limited = set()
+
+    def limit(self, source):
+        with self._lock:
+            self._limited.add(source)
+
+    def limited(self, source):
+        with self._lock:
+            return source in self._limited
+
+
+def _first_result(number, sources, mode, status_callback, meta, job):
+    """Try sources in preference order. A failed source is not a clean miss."""
+    from core import dmm_prefetched
+    from core.scrapers.source_health import failure_key
+
+    failure = None
+    for source in sources:
+        if job and job.cancelled.is_set():
+            return []
+        if job and job.limited(source) and not (
+            source == 'dmm' and dmm_prefetched.lookup(normalize_number(number))[0]
+        ):
+            failure = failure or (source, 'scanner.source_rate_limited')
+            continue
+        if status_callback:
+            status_callback(source, 'searching')
+        try:
+            result = search_jav_single_source(number, source, surface_access_errors=True)
+        except Exception as exc:
+            key = failure_key(exc)
+            if job and key == 'scanner.source_rate_limited':
+                job.limit(source)
+            failure = failure or (source, key)
+            logger.debug('Search source %s unavailable (%s)', source, type(exc).__name__)
+            continue
+        if result:
+            if status_callback:
+                status_callback('done', 'found:1')
+            return [{**result, '_mode': mode}]
+    if failure and meta is not None:
+        meta['access_issue'] = failure
+    if status_callback:
+        status_callback('done', 'found:0')
+    return []
+
+
+def smart_search(query: str, limit: int = 20, offset: int = 0, status_callback: Optional[Callable[[str, str], None]] = None, uncensored_mode: bool = False, result_callback: Optional[Callable[[int, Any], None]] = None, discovery_only: bool = False, resolve_makers: bool = False, *, meta: Optional[dict] = None, cursor: Optional[str] = None, job: Optional[SearchJob] = None) -> List[Dict[str, Any]]:  # noqa: C901 — 無碼/有碼兩條搜尋鏈並存於同一函式；CD-65-7 已明文交代無碼模式模糊搜尋「預期回空」的設計語意，拆分會把這段語意說明從呼叫點剝離、增加誤讀風險
     """
     智慧搜尋：自動判斷搜尋類型並執行
 
@@ -824,21 +916,8 @@ def smart_search(query: str, limit: int = 20, offset: int = 0, status_callback: 
         extracted = _new_extract_number(query)
         search_term = extracted if extracted else query
 
-        result = None
-        unc_sources = _get_uncensored_sources(search_term)
-        for unc_source in unc_sources:
-            if status_callback:
-                status_callback(unc_source, 'searching')
-            result = search_jav(search_term, source=unc_source)
-            if result:
-                break
-
-        results = [result] if result else []
-        if status_callback:
-            status_callback('done', f'found:{len(results)}')
-        for r in results:
-            r['_mode'] = 'uncensored'
-        return results
+        return _first_result(search_term, _get_uncensored_sources(search_term),
+                             'uncensored', status_callback, meta, job)
 
     # 139b-T9（CD-b3 B＋ 對稱修法）：candidate 只算一次，G 與 C 都問它。
     target = resolve_route_target(query)
@@ -848,23 +927,9 @@ def smart_search(query: str, limit: int = 20, offset: int = 0, status_callback: 
     if is_uncensored:
         if status_callback:
             status_callback('mode', 'uncensored')
-        search_term = target
-        result = None
-        unc_sources = _get_uncensored_sources(search_term)
-        for unc_source in unc_sources:
-            if status_callback:
-                status_callback(unc_source, 'searching')
-            result = search_jav(search_term, source=unc_source)
-            if result:
-                break
-        results = [result] if result else []
-        if status_callback:
-            status_callback('done', f'found:{len(results)}')
-        for r in results:
-            r['_mode'] = 'uncensored'
-        return results
+        return _first_result(target, _get_uncensored_sources(target),
+                             'uncensored', status_callback, meta, job)
 
-    # 查詢分類（175a-T7：core.query_intent.classify_query；兩道前置閘留在其前）
     from core.query_intent import classify_query
     from core.maker_names import known_makers
     known = known_makers() if resolve_makers else frozenset()
@@ -880,25 +945,8 @@ def smart_search(query: str, limit: int = 20, offset: int = 0, status_callback: 
 
         avail_map = metatube_state.routing_availability_map()
         enabled_sids = get_enabled_source_ids(availability_map=avail_map)
-        for sid in enabled_sids:
-            if status_callback:
-                status_callback(sid, 'searching')
-            try:
-                res = search_jav_single_source(query, sid)
-                if res:
-                    res['_mode'] = 'exact'
-                    if status_callback:
-                        status_callback('done', 'found:1')
-                    return [res]
-            except Exception as e:
-                logger.debug('fast-path %s miss/error: %s', sid, e)
+        return _first_result(query, enabled_sids, 'exact', status_callback, meta, job)
 
-        # 全部 miss（極冷門番號/打錯字）
-        if status_callback:
-            status_callback('done', 'found:0')
-        return []
-
-    # 2. 局部搜尋
     elif intent.mode == 'partial':
         if offset > 0: return []
         results = search_partial(query, status_callback=status_callback, result_callback=result_callback, discovery_only=discovery_only)

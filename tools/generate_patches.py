@@ -91,6 +91,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "004-network-and-scraper-fallbacks.patch",
         (
             "core/cf_handoff.py",
+            "core/mobile_cf_sessions.py",
             "core/dmm_prefetched.py",
             "core/custom_source/fetch.py",
             "core/custom_source/interpret.py",
@@ -118,6 +119,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/scrapers/actress/xcity.py",
             "core/scrapers/avsox.py",
             "core/scrapers/d2pass.py",
+            "core/scrapers/errors.py",
             "core/scrapers/jable.py",
             "core/scrapers/jav321.py",
             "core/scrapers/javbus.py",
@@ -396,6 +398,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/path_translate.py",
             "core/platform_info.py",
             "core/self_update.py",
+            "web/routers/cf.py",
             "web/routers/cf_mobile.py",
             "web/routers/cf_shell.py",
             "web/routers/client.py",

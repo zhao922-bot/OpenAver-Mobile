@@ -77,7 +77,7 @@ class AVSOXScraper(BaseScraper):
             try:
                 resp = self._session.get(f"{domain}/cn", timeout=self.config.timeout, allow_redirects=False)
                 if resp.status_code in (403, 429, 503):
-                    raise SourceBlocked('avsox: access denied')
+                    raise SourceBlocked('avsox: access denied', status_code=resp.status_code)
                 if (resp.status_code != 200 or urlsplit(resp.url).scheme != 'https'
                         or urlsplit(resp.url).netloc != urlsplit(domain).netloc):
                     continue
@@ -113,7 +113,7 @@ class AVSOXScraper(BaseScraper):
         resp = self._session.post(url, data=json.dumps(body), headers=headers,
                                   timeout=self.config.timeout, allow_redirects=False)
         if resp.status_code in (403, 429, 503):
-            raise SourceBlocked('avsox: access denied')
+            raise SourceBlocked('avsox: access denied', status_code=resp.status_code)
         if resp.status_code == 419:
             raise CsrfExpired('token expired')
         if resp.status_code != 200:
@@ -122,7 +122,7 @@ class AVSOXScraper(BaseScraper):
         if parsed.get('code') == 419:
             raise CsrfExpired('token expired')
         if parsed.get('code') in (403, 429, 503):
-            raise SourceBlocked('avsox: request rejected')
+            raise SourceBlocked('avsox: request rejected', status_code=parsed['code'])
         if parsed.get("code") != 200:
             raise SourceUnreachable('avsox: unexpected response')
         return parsed

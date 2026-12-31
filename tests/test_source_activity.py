@@ -41,7 +41,10 @@ def test_explicit_and_merged_search_only_credit_actual_matches(monkeypatch):
     monkeypatch.setattr(activity, '_recent', OrderedDict())
     monkeypatch.setattr(scraper, 'get_enabled_source_ids', lambda **kw: ['dmm', 'heyzo'])
     monkeypatch.setattr(scraper, 'get_javbus_lang', lambda: 'ja')
-    monkeypatch.setattr(scraper, 'DMMScraper', lambda: SimpleNamespace(search=lambda n: SimpleNamespace(source='dmm')))
+    from core.scrapers.models import Video
+
+    monkeypatch.setattr(scraper, 'DMMScraper', lambda: SimpleNamespace(
+        search=lambda n: Video(number=n, title='Fixture', source='dmm')))
     monkeypatch.setattr(scraper, 'HEYZOScraper', lambda: SimpleNamespace(search=lambda n: None))
     monkeypatch.setattr(scraper, 'merge_results', lambda results, order: results[order[0]])
     monkeypatch.setattr(scraper, 'build_card', lambda result, n: {'source': result.source})

@@ -12,6 +12,10 @@ class SourceBlocked(RuntimeError):
     User-visible meaning: 「javdb 暫時不可用」——使用者的下一步是等我們修 / 稍後再試。
     """
 
+    def __init__(self, message: str = "", *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 class SourceParseEmpty(RuntimeError):
     """連得上、也拿到頁面，但抽不出任何欄位（站方多半改版了）。

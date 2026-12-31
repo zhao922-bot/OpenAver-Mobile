@@ -25,13 +25,16 @@ public final class CfMobileAgent {
     private static final String RESULT_PATH = "/api/cf/mobile/result";
     private static final int HOLD_SECONDS = 20;
     private static final int POLL_TIMEOUT_MS = 35_000;
-    private static final int RESULT_TIMEOUT_MS = 10_000;
+    private static final int RESULT_TIMEOUT_MS = 3_000;
 
     private final String baseUrl;
     private final String authToken;
     private final AndroidCfTransport transport;
     private volatile boolean stopped;
     private Thread thread;
+    // Only the worker writes this. A poll can release a lost report without
+    // resending its content or asking WebView to visit the site again.
+    private String undelivered;
 
     public CfMobileAgent(String baseUrl, String authToken, AndroidCfTransport transport) {
         this.baseUrl = baseUrl;
@@ -63,6 +66,7 @@ public final class CfMobileAgent {
             try {
                 JSONObject body = pollBody();
                 JSONObject response = postJson(POLL_PATH, body, POLL_TIMEOUT_MS);
+                undelivered = null;
                 failures = 0;
                 JSONObject job = response.optJSONObject("job");
                 if (job != null) {
@@ -87,6 +91,7 @@ public final class CfMobileAgent {
         body.put("sites", sites);
         body.put("preparing", new JSONArray());
         body.put("hold", HOLD_SECONDS);
+        if (undelivered != null) body.put("undelivered", undelivered);
         return body;
     }
 
@@ -103,6 +108,13 @@ public final class CfMobileAgent {
             switch (kind) {
                 case "is_ready":
                     value = transport.readyForJob(site);
+                    break;
+                case "check_site":
+                    value = transport.checkSite(args.optString("origin_url", ""), site);
+                    break;
+                case "cancel_solve":
+                    transport.cancelSolve(site);
+                    value = true;
                     break;
                 case "begin_solve":
                     transport.beginSolve(args.optString("origin_url", ""), site);
@@ -129,11 +141,17 @@ public final class CfMobileAgent {
             result = errorResult(id, "error", exc);
         }
 
-        try {
-            postJson(RESULT_PATH, result, RESULT_TIMEOUT_MS);
-        } catch (Exception ignored) {
-            // The server has its own execution timeout and will retry the source.
+        // The local broker accepts each job id only once. If the reply was
+        // lost after acceptance, a duplicate report is harmless.
+        for (int attempt = 0; attempt < 2 && !stopped; attempt++) {
+            try {
+                postJson(RESULT_PATH, result, RESULT_TIMEOUT_MS);
+                return;
+            } catch (IOException | org.json.JSONException ignored) {
+                // Retry the local result only. Never repeat the WebView job.
+            }
         }
+        undelivered = id;
     }
 
     private JSONObject errorResult(String id, String error, Exception exc) {
@@ -161,9 +179,11 @@ public final class CfMobileAgent {
             connection = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
             connection.setRequestMethod("POST");
             connection.setDoOutput(true);
-            connection.setConnectTimeout(5_000);
+            connection.setConnectTimeout(Math.min(5_000, readTimeoutMs));
             connection.setReadTimeout(readTimeoutMs);
             connection.setUseCaches(false);
+            // A WebView job can outlast the loopback server's keep-alive.
+            connection.setRequestProperty("Connection", "close");
             connection.setRequestProperty("Accept", "application/json");
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             connection.setRequestProperty("Authorization", "Bearer " + authToken);
@@ -179,7 +199,7 @@ public final class CfMobileAgent {
                     : connection.getInputStream();
             String text = readAll(stream);
             if (status != HttpURLConnection.HTTP_OK) {
-                throw new IOException("CF shell HTTP " + status + ": " + text);
+                throw new IOException("CF shell HTTP " + status);
             }
             return new JSONObject(text);
         } finally {

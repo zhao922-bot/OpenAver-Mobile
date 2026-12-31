@@ -14,7 +14,7 @@ import requests
 import html
 from pathlib import Path
 from PIL import Image
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Callable, Optional, Dict, Any, List, Tuple
 from urllib.parse import urlparse
 
 from core import android_storage
@@ -642,6 +642,10 @@ def build_download_headers(url: str, referer: str = "") -> dict:
     return headers
 
 
+class ImageTargetChanged(RuntimeError):
+    """The library record no longer belongs to this image request."""
+
+
 def _attempt_download_image(
     url: str,
     save_path: str,
@@ -649,6 +653,7 @@ def _attempt_download_image(
     *,
     short_connect: bool = False,
     diagnostics: Optional[dict] = None,
+    target_valid: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """Try one URL. Record host only on connect-stage failures.
 
@@ -683,6 +688,8 @@ def _attempt_download_image(
             request_kwargs=proxy_kwargs('image', url=url),
             require_magic=True,
         )
+        if target_valid is not None and not target_valid():
+            raise ImageTargetChanged
         _write_image_payload(save_path, payload)
         if diagnostics is not None:
             diagnostics.update({
@@ -719,7 +726,7 @@ def _attempt_download_image(
     except Exception as e:
         from core.android_storage import AndroidStorageError
 
-        if isinstance(e, AndroidStorageError):
+        if isinstance(e, (AndroidStorageError, ImageTargetChanged)):
             raise
         logger.warning(f"[!] 下載圖片失敗: {e}")
         mark("write_or_request_error", detail=f"{type(e).__name__}: {e}")
@@ -732,6 +739,7 @@ def download_image(
     referer: str = "",
     fallback_url: str = "",
     diagnostics: Optional[dict] = None,
+    target_valid: Optional[Callable[[], bool]] = None,
 ) -> bool:
     """下載圖片。
 
@@ -746,7 +754,7 @@ def download_image(
             save_path,
             referer,
             short_connect=short_connect,
-            diagnostics=detail,
+            diagnostics=detail, target_valid=target_valid,
         )
         attempts.append(detail)
         return ok

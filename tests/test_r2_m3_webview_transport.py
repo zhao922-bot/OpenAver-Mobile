@@ -114,7 +114,11 @@ DOUBLES = {
     "android.webkit.WebChromeClient": "public class WebChromeClient {}",
     "android.webkit.CookieManager": """
         public class CookieManager {
-            public static int writes;
+            public static int writes, flushes;
+            public void flush(){
+                if(Thread.currentThread()==android.os.Looper.ui)throw new AssertionError("main thread disk I/O");
+                flushes++;
+            }
             public static CookieManager getInstance(){return new CookieManager();}
             public void setCookie(String u,String v){writes++;} public void setAcceptCookie(boolean b){}
             public void setAcceptThirdPartyCookies(WebView v, boolean b){}
@@ -141,10 +145,12 @@ DOUBLES = {
             private final WebSettings settings=new WebSettings();
             public WebView(android.content.Context c){created.add(this); if(duringCreation!=null)duringCreation.run();}
             public WebSettings getSettings(){return settings;} public String getUrl(){return url;}
-            public boolean navigate; public Runnable duringNavigation;
+            public boolean navigate; public int loads; public Runnable beforeNavigation,duringNavigation;
             public void loadUrl(String s){
                 if(!navigate)throw new AssertionError("unexpected navigation");
-                url=s;client.onPageStarted(this,s,null);
+                loads++;url=s;
+                if(beforeNavigation!=null)beforeNavigation.run();
+                client.onPageStarted(this,s,null);
                 if(duringNavigation!=null)duringNavigation.run();
                 client.onPageFinished(this,s);
             }
@@ -172,7 +178,8 @@ def java_command(tmp_path_factory):
     json_jar = next(gradle_cache.glob("org.json/json/20240303/*/json-20240303.jar"), None)
     if not api.exists() or not json_jar:
         pytest.skip("M3 JVM harness requires local Android 36 and the app's cached org.json test dependency")
-    sources = [PACKAGE / "AndroidCfTransport.java", PACKAGE / "MobileSecurityPolicy.java", HARNESS]
+    sources = [PACKAGE / "AndroidCfTransport.java", PACKAGE / "MobileSecurityPolicy.java",
+               PACKAGE / "CfMobileAgent.java", HARNESS]
     for name, body in DOUBLES.items():
         package, cls = name.rsplit(".", 1)
         source = work / package.replace(".", "/") / f"{cls}.java"
@@ -191,6 +198,10 @@ def java_command(tmp_path_factory):
     "timed-out-create", "failed-main-document", "cloudflare-http-error",
     "jable-fresh", "jable-cold", "jable-challenge", "jable-header", "jable-close",
     "jable-forbidden", "jable-unavailable", "jable-missing",
+    "session-save", "session-check", "session-reuse", "session-close",
+    "session-403", "session-429", "session-503", "session-missing", "session-empty",
+    "agent-interrupted", "agent-undelivered", "agent-delivered",
+    "session-blocked", "early-403", "early-429", "early-503", "early-missing", "early-reuse", "early-unrelated",
 ])
 def test_transport_boundary(java_command, case):
     subprocess.run([*java_command, case], check=True, timeout=20)
