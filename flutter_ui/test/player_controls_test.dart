@@ -137,6 +137,48 @@ void main() {
   );
 
   testWidgets(
+    'the active part and its tap action share a single labeled node',
+    (tester) async {
+      var current = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => playerParts(
+                context,
+                count: 2,
+                tokens: const ['cd1', 'cd2'],
+                currentPart: current,
+                onSelect: (index) => setState(() => current = index),
+              ),
+            ),
+          ),
+        ),
+      );
+      void expectPart(String label, bool selected) {
+        final part = find.bySemanticsLabel(label);
+        expect(part, findsOneWidget);
+        expect(
+          tester.getSemantics(part),
+          containsSemantics(
+            label: label,
+            isButton: true,
+            isSelected: selected,
+            hasTapAction: true,
+          ),
+        );
+      }
+
+      expectPart('CD1', true);
+      expectPart('CD2', false);
+      await tester.tap(find.text('CD2'));
+      await tester.pumpAndSettle();
+      expectPart('CD1', false);
+      expectPart('CD2', true);
+    },
+  );
+
+  testWidgets(
     'part targets stay large enough and preserve single-part selection',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(320, 568));

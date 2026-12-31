@@ -246,19 +246,20 @@ Widget playerParts(
         final label = index < tokens.length && tokens[index].isNotEmpty
             ? tokens[index].toUpperCase()
             : 'Part ${index + 1}';
-        return Semantics(
-          selected: active,
-          child: OutlinedButton(
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size(72, _actionSize),
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              foregroundColor: Colors.white,
-              backgroundColor: active ? _selected : Colors.transparent,
-              side: BorderSide(color: active ? Colors.white : Colors.white38),
-            ),
-            onPressed: () {
-              if (!active) onSelect(index);
-            },
+        return OutlinedButton(
+          style: OutlinedButton.styleFrom(
+            minimumSize: const Size(72, _actionSize),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            foregroundColor: Colors.white,
+            backgroundColor: active ? _selected : Colors.transparent,
+            side: BorderSide(color: active ? Colors.white : Colors.white38),
+          ),
+          onPressed: () {
+            if (!active) onSelect(index);
+          },
+          // Merge selection into the button's semantics node, alongside its label.
+          child: Semantics(
+            selected: active,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
