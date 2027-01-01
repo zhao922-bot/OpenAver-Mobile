@@ -46,6 +46,7 @@ class MtimeIndexEntry(NamedTuple):
     sample_count: int
     cover_path: str
     metadata_complete: bool
+    scan_signature: str = ""
 
 
 def _decode_video_json(raw):
@@ -1099,6 +1100,55 @@ class VideoRepository:
 
         return True
 
+    @staticmethod
+    def _separate_replaced_work(cursor, previous: Video, new_number: str):
+        """Keep prior personal edits off a verified replacement in the same path.
+
+        Read the latest edits under the same write lock as the insert. Only a
+        return to the same catalogue number can reclaim them. A failed insert
+        rolls back the delete, the edits and the embedding together.
+        """
+        from core.scrapers.utils import normalize_number_impl
+
+        if not cursor.connection.in_transaction:
+            cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute("""
+            SELECT v.user_rating, v.user_tags, v.cast_original, v.actresses, v.cast_source,
+                   v.crop_mode, v.auto_focal, v.cover_path, s.prior_edits
+              FROM videos v LEFT JOIN video_scan_state s ON s.video_id = v.id
+             WHERE v.id = ? AND v.path = ? AND v.number = ? AND v.mtime IS ?
+        """, (previous.id, previous.path, previous.number, previous.mtime)).fetchone()
+        if not row:
+            raise ValueError("Video changed during scan. Scan again.")
+        rating, tags, original, cast, source, mode, focal, cover, raw = row
+        prior = json.loads(raw) if raw else {}
+        key = normalize_number_impl(previous.number).replace("_", "-")
+        saved = prior.pop(normalize_number_impl(new_number).replace("_", "-"), None)
+        if rating or tags not in (None, "", "[]") or original is not None or mode != "auto":
+            prior[key] = {
+                "rating": rating, "tags": tags, "original": original,
+                "actors": cast if original is not None else None, "source": source,
+                "mode": mode, "focal": focal if mode == "manual" else None,
+                "cover": cover if mode == "manual" else None,
+            }
+        cursor.execute("DELETE FROM video_embeddings WHERE video_id = ?", (previous.id,))
+        cursor.execute("DELETE FROM videos WHERE id = ?", (previous.id,))
+        return json.dumps(prior, ensure_ascii=False) if prior else None, saved
+
+    @staticmethod
+    def _restore_work_edits(cursor, video, saved):
+        tags = list(dict.fromkeys((*_decode_video_json(saved["tags"]), *video.user_tags)))
+        cursor.execute("""
+            UPDATE videos SET user_rating = ?, user_tags = ?, cast_original = ?,
+                actresses = CASE WHEN ? IS NULL THEN actresses ELSE ? END,
+                cast_source = CASE WHEN ? IS NULL THEN cast_source ELSE ? END
+            WHERE path = ?
+        """, (saved["rating"], json.dumps(tags, ensure_ascii=False), saved["original"],
+              saved["original"], saved["actors"], saved["original"], saved["source"], video.path))
+        if saved["mode"] == "manual" and saved["cover"] == video.cover_path:
+            cursor.execute("UPDATE videos SET crop_mode = 'manual', auto_focal = ? WHERE path = ?",
+                           (saved["focal"], video.path))
+
     def upsert_batch(
         self, videos: List[Video], *, scan_rows: Optional[dict[str, Video]] = None,
     ) -> tuple:
@@ -1203,14 +1253,25 @@ class VideoRepository:
                         updated_at = CURRENT_TIMESTAMP
                 """
 
+                prior_edits = restore = None
                 if scan_rows is not None:
                     scan_row = scan_rows.get(video.path)
+                    if scan_row and getattr(video, "_replaced_work", False):
+                        prior_edits, restore = self._separate_replaced_work(cursor, scan_row, video.number)
                     video_dict['scan_row_id'] = scan_row.id if scan_row else None
                     tag_mtime = scan_row.nfo_user_tags_mtime if scan_row else None
                     if tag_mtime is None and scan_row is not None:
                         tag_mtime = scan_row.nfo_mtime
                     video_dict['scan_tag_mtime'] = tag_mtime
                 cursor.execute(sql, video_dict)
+                if restore:
+                    self._restore_work_edits(cursor, video, restore)
+                if scan_rows is not None and hasattr(video, "_scan_signature"):
+                    cursor.execute("""
+                        INSERT INTO video_scan_state (video_id, signature, prior_edits)
+                        SELECT id, ?, ? FROM videos WHERE path = ?
+                        ON CONFLICT(video_id) DO UPDATE SET signature = excluded.signature
+                    """, (video._scan_signature, prior_edits, video.path))
 
                 if video.path in existing_paths:
                     updated += 1
@@ -1600,9 +1661,8 @@ class VideoRepository:
         SELECT／整次掃描）。真實檔案系統算出來的張數恆為 >= 0，-1 必定與任何
         真實張數不相等，呼叫端的比對式因此自然觸發重掃，不需要額外的例外分支。
 
-        `cover_path` / `metadata_complete` 是 mobile r29 的加法欄位：即使影片與
-        NFO 的 mtime 都沒變，只要 DB 仍缺封面、標題、演員、標籤、片商或日期，
-        呼叫端也應重新讀取該片的 sidecar，避免「已經補完卻一直顯示舊資料」。
+        Sidecar signatures include image names and the NFO stat. Rows written by
+        older versions are rechecked once before trusting negative cache hits.
         NamedTuple 保留前三個位置索引，既有呼叫端不需同步改寫。
         """
         conn = self._get_connection()
@@ -1611,7 +1671,8 @@ class VideoRepository:
         try:
             cursor.execute(
                 "SELECT path, mtime, nfo_mtime, sample_images, cover_path, "
-                "title, number, actresses, tags, maker, release_date FROM videos"
+                "title, number, actresses, tags, maker, release_date, COALESCE(s.signature, '') "
+                "FROM videos v LEFT JOIN video_scan_state s ON s.video_id = v.id"
             )
             rows = cursor.fetchall()
             result = {}
@@ -1637,6 +1698,7 @@ class VideoRepository:
                 tags_raw,
                 maker,
                 release_date,
+                scan_signature,
             ) in rows:
                 sample_count = _SAMPLE_COUNT_UNKNOWN
                 if sample_images_raw:
@@ -1661,6 +1723,7 @@ class VideoRepository:
                     sample_count=sample_count,
                     cover_path=cover_path or '',
                     metadata_complete=metadata_complete,
+                    scan_signature=scan_signature,
                 )
             return result
         finally:

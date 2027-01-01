@@ -53,4 +53,5 @@ $cc -std=c11 -D_FILE_OFFSET_BITS=64 -fuse-ld=lld -Os -fPIC -shared -fvisibility=
 llvm-strip --strip-unneeded "$out/libopenaver_remux.so"
 llvm-nm -D --defined-only "$out/libopenaver_remux.so" | grep ' T openaver_remux$'
 llvm-nm -D --defined-only "$out/libopenaver_remux.so" | grep ' T openaver_remux_live$'
+llvm-nm -D --defined-only "$out/libopenaver_remux.so" | grep ' T openaver_remux_stream$'
 sha256sum "$out/libopenaver_remux.so"

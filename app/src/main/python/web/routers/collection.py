@@ -926,6 +926,8 @@ def post_user_tags(request: UserTagsRequest) -> dict:
         "nfo_updated": result.nfo_updated,
         "readonly_no_output": result.readonly_no_output,
         "nfo_write_blocked": result.nfo_write_blocked,
+        "nfo_error": result.nfo_error,
+        "nfo_number": result.declared_number,
     }
 
 

@@ -330,7 +330,7 @@ class _Movie:
                 row, self.config, self.mappings, repo=self.repo, allow_shared_parts=allow_shared,
                 group=self.group if self.group.part_tokens else None, directory_index=directory_index,
             )
-            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error == 'nfo_ambiguous'):
+            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error in ('nfo_ambiguous', 'nfo_number_conflict')):
                 raise _FieldError('plots.error_nfo_unreadable')
             if (allow_shared and located and not owning and
                     Path(located).stem.casefold() != video.stem.casefold()):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,7 +11,13 @@ from pathlib import Path
 from core.database import Video
 from core.favorite_scan import resolve_favorite_folder
 from core.logger import get_logger
+from core.multipart_group import part_token
+from core.multipart_tokens import strip_part_token
+from core.nfo_utils import sanitize_nfo_bytes
 from core.nfo_locator import (
+    ConflictingCatalogueIds,
+    catalogue_conflict,
+    catalogue_from_root,
     checked_nfo,
     locate_output_nfo,
     resolve_library_media,
@@ -43,6 +50,8 @@ class ApplyResult:
     readonly_no_output: bool = False
     nfo_write_blocked: bool = False
     invalid_path: bool = False
+    nfo_error: str = ""
+    declared_number: str = ""
 
 
 def _merge_user_tags(existing: list[str], add: list[str], remove: list[str]) -> list[str]:
@@ -149,7 +158,44 @@ def apply_user_tags(
             if video is None:
                 return ApplyResult(ok=False, error="建立 DB 紀錄失敗")
 
+        # Per-file tag choices must not overwrite all other parts' shared NFO.
+        if nfo_error == "no_nfo" and not is_readonly and part_token(media.name):
+            try:
+                _, reason = writable_nfo(
+                    media, root, get_video_extensions(config), video=video,
+                    repo=repo, mappings=path_mappings,
+                )
+                if reason != "no_nfo":
+                    nfo, nfo_error = None, reason or "shared_nfo"
+            except (OSError, ValueError, RuntimeError):
+                return _invalid_path()
+        if (nfo is not None and not nfo_error and part_token(media.name)
+                and nfo.stem.casefold() == strip_part_token(media.stem).casefold()):
+            nfo, nfo_error = None, "shared_nfo"
+
         existing = list(video.user_tags)
+        observed = None
+        declared = ""
+        if nfo is not None and nfo_error is None:
+            try:
+                checked_nfo(nfo, nfo.parent)
+                observed = nfo.stat().st_mtime
+                original = nfo.read_bytes()
+                doc = ET.fromstring(sanitize_nfo_bytes(original))
+                number = getattr(video, "number", "") or extract_number(media.name) or ""
+                declared = catalogue_from_root(doc, number)
+                if (catalogue_conflict(number, declared)
+                        or catalogue_conflict(extract_number(media.name), declared)):
+                    nfo_error = "nfo_number_conflict"
+                elif getattr(video, "nfo_user_tags_mtime", None) != observed:
+                    # A failed previous removal marks that version as seen. Do not
+                    # reintroduce the removed tag from the stale on-disk version.
+                    external = [e.text.strip() for e in doc.findall("user_tag") if (e.text or "").strip()]
+                    existing = _merge_user_tags(existing, external, [])
+            except ConflictingCatalogueIds:
+                nfo_error = "nfo_number_conflict"
+            except (OSError, ET.ParseError, ValueError, RuntimeError):
+                nfo_error = "nfo_unreadable"
         to_add = list(add)
         if add_filter is not None:
             to_add.extend(add_filter(video))
@@ -158,11 +204,8 @@ def apply_user_tags(
         # Saving tags takes precedence over tags in the sidecar seen by this edit,
         # even if replacing that sidecar fails. Leave the metadata mtime alone.
         options = {"ai_tagged": True} if ai_tagged else {}
-        if nfo is not None and nfo_error is None:
-            try:
-                options["nfo_user_tags_mtime"] = nfo.stat().st_mtime
-            except OSError:
-                pass
+        if observed is not None and nfo_error is None:
+            options["nfo_user_tags_mtime"] = observed
         if not repo.update_user_tags(file_path, merged, **options):
             return ApplyResult(ok=False, error="DB 更新失敗")
         if ai_tagged and merged == existing:
@@ -172,7 +215,10 @@ def apply_user_tags(
         if nfo is not None and nfo_error is None:
             try:
                 target = checked_nfo(nfo, nfo.parent)
-                nfo_updated = nfo_writer(str(target), merged)
+                if target.read_bytes() == original:
+                    nfo_updated = nfo_writer(str(target), merged)
+                else:
+                    nfo_error = "source_changed"
             except Exception as e:
                 logger.warning("[user-tags] NFO 寫入失敗（忽略）: %s", e)
             if nfo_updated:
@@ -180,7 +226,7 @@ def apply_user_tags(
                     repo.record_nfo_user_tags_mtime(file_path, target.stat().st_mtime)
                 except Exception as e:
                     logger.warning("[user-tags] NFO 標籤時間戳更新失敗: %s", e)
-        nfo_exists = nfo_error in ("nfo_ambiguous", "nfo_unreadable") or (
+        nfo_exists = nfo_error not in (None, "no_nfo") or (
             nfo is not None and nfo_error is None
         )
         return ApplyResult(
@@ -190,4 +236,6 @@ def apply_user_tags(
             nfo_updated=nfo_updated,
             readonly_no_output=is_readonly and not nfo_updated,
             nfo_write_blocked=not is_readonly and nfo_exists and not nfo_updated,
+            nfo_error=nfo_error or "",
+            declared_number=declared if nfo_error == "nfo_number_conflict" else "",
         )

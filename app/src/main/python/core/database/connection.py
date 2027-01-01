@@ -233,6 +233,22 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
     """)
 
     # 創建索引
+    # Scan-only state never enters public video DTOs or NFO files. Repath keeps
+    # the row id. Removing a library row also removes its private scan state.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS video_scan_state (
+            video_id INTEGER PRIMARY KEY,
+            signature TEXT NOT NULL,
+            prior_edits TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TRIGGER IF NOT EXISTS discard_video_scan_state
+        AFTER DELETE ON videos BEGIN
+            DELETE FROM video_scan_state WHERE video_id = OLD.id;
+        END
+    """)
+
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_videos_number ON videos(number)
     """)
@@ -404,6 +420,7 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
     # Until an NFO tag observation has been recorded, scans use the legacy nfo_mtime.
     if 'nfo_user_tags_mtime' not in existing_cols:
         cursor.execute("ALTER TABLE videos ADD COLUMN nfo_user_tags_mtime REAL")
+        cursor.execute("UPDATE video_scan_state SET signature = ''")
 
     # Migration: 加入 89a output_dir 欄位
     if 'output_dir' not in existing_cols:

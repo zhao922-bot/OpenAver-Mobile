@@ -14,6 +14,7 @@ from core.android_storage import (
     AndroidStorageWriteError,
 )
 from core.atomic_write import atomic_write
+from core.multipart_group import part_token, resolve_group
 from core.nfo_journal import NfoJournal
 from core.nfo_locator import (
     ConflictingCatalogueIds,
@@ -172,7 +173,7 @@ def create_title_only_nfo(
     return out
 
 
-def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
+def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None, *, conflict=None):
     """Return a checked existing path or a checked creation path with 'no_nfo'."""
     path_mappings = path_mappings or {}
     try:
@@ -186,6 +187,7 @@ def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
                 return None, "invalid_path"
             return writable_nfo(
                 media, root, get_video_extensions(config), video=video, repo=repo, mappings=path_mappings,
+                conflict=conflict,
             )
 
         if not video.output_dir:
@@ -194,7 +196,8 @@ def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
             return None, "invalid_path"
         folder, output_root = resolve_current_output_nfo_dir(video.output_dir, owning[2], path_mappings)
         media_name = Path(local_fs_path).name
-        nfo_path, error = locate_output_nfo(video, media_name, folder, output_root, repo=repo, mappings=path_mappings)
+        nfo_path, error = locate_output_nfo(video, media_name, folder, output_root, repo=repo,
+                                            mappings=path_mappings, conflict=conflict)
         if error == "no_nfo":
             target = folder / Path(media_name).with_suffix(".nfo")
             return checked_nfo(target, folder), error
@@ -229,9 +232,9 @@ def _checked_source(path, video, fmt):
     try:
         number = nfo_catalogue(doc) or nfo_text(doc, "id")
     except ConflictingCatalogueIds as exc:
-        raise TitleSourceError("nfo_ambiguous", video.path) from exc
+        raise TitleSourceError("nfo_number_conflict", video.path) from exc
     if catalogue_conflict(video.number, number):
-        raise TitleSourceError("nfo_ambiguous", video.path)
+        raise TitleSourceError("nfo_number_conflict", video.path)
     title = nfo_text(doc, "title")
     original = nfo_text(doc, "originaltitle")
     record = nfo_title_record(doc)
@@ -323,6 +326,47 @@ class TitleWriteBatch(NfoJournal):
                 raise
 
 
+def _title_owners(repo, video, sidecar, config, mappings):
+    """Only synchronize parts with this exact, authorized sidecar."""
+    owners = [video]
+    name = Path(uri_to_local_fs_path(video.path, mappings)).name
+    if not part_token(name):
+        return owners
+    group = resolve_group(repo, video.path, mappings)
+    if group is None or not group.part_tokens:
+        return owners
+    for member in group.members:
+        if member.path == video.path:
+            continue
+        target, error = _locate_title_nfo(member, config, mappings, repo)
+        if not error and target == sidecar:
+            if catalogue_conflict(video.number, member.number):
+                raise TitleSourceError("nfo_number_conflict", member.path)
+            owners.append(member)
+    return owners
+
+
+def _save_single_title(repo, owners, path, before, published, body, original, mtime):
+    journal = NfoJournal()
+    journal.written[path] = (before, published)
+    try:
+        if not journal.current():
+            return "source_changed"
+        if len(owners) == 1:
+            owner = owners[0]
+            ok = repo.update_titles(owner.path, body, original, mtime, expected=owner)
+        else:
+            ok = repo.update_title_group([
+                (owner.path, body, original, mtime, owner) for owner in owners
+            ])
+        if ok:
+            return None
+        error = "source_changed"
+    except Exception:
+        error = "db_write_failed"
+    return error if journal.rollback() else "nfo_rollback_failed"
+
+
 def apply_title_writeback(
     repo,
     video,
@@ -379,9 +423,10 @@ def apply_title_writeback(
             date=video.release_date,
             nfo_title_format=fmt,
         )
-        nfo_path, locate_error = _locate_title_nfo(video, config, path_mappings, repo)
+        conflict = {}
+        nfo_path, locate_error = _locate_title_nfo(video, config, path_mappings, repo, conflict=conflict)
         if nfo_path is None:
-            return {"success": False, "error": locate_error}
+            return {"success": False, "error": locate_error, **conflict}
         try:
             nfo_path = checked_nfo(nfo_path, nfo_path.parent)
             shared = batch is not None and nfo_path in batch.written
@@ -389,8 +434,12 @@ def apply_title_writeback(
             before = None
             if batch is not None:
                 before = batch.validate(video, nfo_path, fmt)
-            elif guarded:
-                _, before = _checked_source(nfo_path, video, fmt)
+            else:
+                owners = _title_owners(repo, video, nfo_path, config, path_mappings)
+                if guarded or (video.title or "").strip():
+                    _, before = _checked_source(nfo_path, video, fmt)
+                elif nfo_path.exists():
+                    before = nfo_path.read_bytes()
             created = locate_error == "no_nfo" and not nfo_path.exists()
             if created:
                 try:
@@ -403,11 +452,12 @@ def apply_title_writeback(
                         return {"success": False, "error": "source_changed"}
                     # A sidecar that appeared after discovery still needs a surgical edit.
                     nfo_path = checked_nfo(nfo_path, nfo_path.parent)
+                    _, before = _checked_source(nfo_path, video, fmt)
                     created = False
             if not shared:
                 if not created:
                     out = rewrite_nfo_titles(nfo_path, expected_bytes=before, **title_fields)
-                elif batch is not None:
+                else:
                     out = nfo_path.read_bytes()
                 if batch is not None:
                     batch.written[nfo_path] = (before, out)
@@ -427,16 +477,14 @@ def apply_title_writeback(
         new_mtime = nfo_mtime_or_none(nfo_path)
         if new_mtime is None:
             new_mtime = video.nfo_mtime
-        try:
-            if batch is None:
-                written = repo.update_titles(video.path, body, new_original, new_mtime)
-            else:
-                batch.updates.append((video.path, body, new_original, new_mtime, video))
-                written = True
-        except Exception:
-            return {"success": False, "error": "db_write_failed"}
-        if not written:
-            return {"success": False, "error": "not_found"}
+        if batch is None:
+            error = _save_single_title(
+                repo, owners, nfo_path, before, out, body, new_original, new_mtime,
+            )
+            if error:
+                return {"success": False, "error": error}
+        else:
+            batch.updates.append((video.path, body, new_original, new_mtime, video))
 
         result = {
             "success": True,

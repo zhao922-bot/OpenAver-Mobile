@@ -494,3 +494,41 @@ def test_unchanged_nfo_cannot_restore_db_only_tags(library, web_library, monkeyp
     os.utime(nfo, (sidecar_time + 5, sidecar_time + 5))
     assert run_scan()['updated'] == 1
     assert repo.get_by_path(key).user_tags == ['New NFO tag']
+
+
+def test_scan_counts_works_separately_from_cache_and_incomplete_rows(library, web_library):
+    root, _ = library
+    client, _, _ = web_library
+    first = _video(root, "ABC-551-CD1.mp4")
+    second = _video(root, "ABC-551-CD2.mp4")
+    _video(root, "ABC-552.mp4")
+    (root / "poster.jpg").write_bytes(b"ambiguous")
+    initial = _scan_http(client)
+    assert initial["video_count"] == initial["work_stats"]["inserted"] == 2
+    assert initial["stats"]["inserted"] == initial["file_stats"]["scanned"] == 3
+    assert initial["file_stats"]["ambiguous_folders"] == 1
+    stable = _scan_http(client)
+    assert stable["work_stats"] == {"inserted": 0, "updated": 0, "deleted": 0}
+    assert stable["file_stats"]["cached"] == 3 and stable["session_update"]["count"] == 0
+    first.touch()
+    assert _scan_http(client)["work_stats"]["updated"] == 0
+    (root / "ABC-551.nfo").write_text("<movie><num>ABC-551</num><title>New</title></movie>")
+    assert _scan_http(client)["work_stats"]["updated"] == 1
+    first.unlink()
+    second.unlink()
+    assert _scan_http(client)["work_stats"]["deleted"] == 1
+
+
+def test_explicit_reparse_bypasses_cache_without_claiming_updates(library, web_library):
+    root, repo = library
+    client, _, _ = web_library
+    p = _video(root, "ABC-818.mp4")
+    _scan_http(client)
+    assert repo.set_user_rating(_uri(p), 2)
+    assert _scan_http(client)["file_stats"]["cached"] == 1
+    response = client.get("/api/gallery/generate?force=true")
+    done, = (json.loads(line[6:]) for line in response.text.splitlines()
+             if line.startswith("data: ") and json.loads(line[6:])["type"] == "done")
+    assert done["file_stats"]["parsed"] == 1 and done["file_stats"]["cached"] == 0
+    assert done["work_stats"]["updated"] == 0
+    assert repo.get_by_path(_uri(p)).user_rating == 2

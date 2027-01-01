@@ -514,7 +514,7 @@
          logger.warning("[collection/sql] DB 錯誤: %s", e)
          return _err("SQL 執行失敗，請確認語法")
  
-@@ -735,114 +889,44 @@
+@@ -735,114 +889,46 @@
  
  @user_tags_router.post("/user-tags")
  def post_user_tags(request: UserTagsRequest) -> dict:
@@ -657,11 +657,13 @@
 +        "nfo_updated": result.nfo_updated,
 +        "readonly_no_output": result.readonly_no_output,
 +        "nfo_write_blocked": result.nfo_write_blocked,
++        "nfo_error": result.nfo_error,
++        "nfo_number": result.declared_number,
 +    }
  
  
  @user_tags_router.get("/user-tags")
-@@ -875,6 +959,7 @@
+@@ -875,6 +961,7 @@
      paths: Optional[List[str]] = None
      file_path: Optional[str] = None
      picked: bool
@@ -669,7 +671,7 @@
  
  
  @user_rating_router.post("/user-rating")
-@@ -892,7 +977,10 @@
+@@ -892,7 +979,10 @@
        （`results` 與輸入 1:1），`changed` 只計代表段去重後的成功寫入數（§C）。
      - **不寫 NFO**（spec §4.6，跟 `post_user_tags()` 不同，刻意不同步）。
      """
@@ -681,7 +683,7 @@
  
      # 1. XOR 驗證（函式體內，非 validator；跟隨本檔既有 400 慣例，見 :222-225）
      has_paths = request.paths is not None
-@@ -927,10 +1015,18 @@
+@@ -927,10 +1017,18 @@
          for raw in raw_paths:
              canonical_of[raw] = _normalize_to_uri(raw, path_mappings)
  
@@ -700,7 +702,7 @@
          )
  
          resolved: dict = {}  # raw_path -> representative_path or None
-@@ -940,7 +1036,10 @@
+@@ -940,7 +1038,10 @@
              resolved[raw] = group.members[0].path if group is not None else None
  
          # 4. 去重後批次寫入（只對成功解析的代表段）
@@ -712,7 +714,7 @@
          write_results = repo.set_user_rating_bulk(unique_targets, value) if unique_targets else {}
  
          # 5. 組回應（逐 raw_path 回報，1:1 對應輸入；changed 只計代表段去重後的成功寫入數）
-@@ -961,7 +1060,7 @@
+@@ -961,7 +1062,7 @@
                  counted.add(rep)
                  changed += 1
  
@@ -723,9 +725,11 @@
          logger.error("[user-rating] 內部錯誤: %s", e)
 --- a/web/routers/config.py
 +++ b/web/routers/config.py
-@@ -21,13 +21,17 @@
+@@ -20,14 +20,20 @@
+ from pydantic import BaseModel, StrictBool, StrictStr
  from typing import Literal
  from pathlib import Path
++import os
  import asyncio
 +import copy
  import httpx
@@ -735,13 +739,14 @@
 +from core.loopback import is_loopback_host
  from core.config import (
      AppConfig,
++    DirectoryConfig,
      FocalDeviceState,
 +    ShowcaseDisplayConfig,
 +    add_computed_source_fields,
      load_config,
      mutate_config,
      reset_config_file,
-@@ -39,7 +43,10 @@
+@@ -39,7 +45,10 @@
      SECRET_FIELDS,
      read_secret,
      render_config_secrets,
@@ -752,7 +757,7 @@
  )
  from core.database import VideoRepository, get_db_path, init_db
  from core import thumbnail_cache
-@@ -58,12 +65,23 @@
+@@ -58,12 +67,23 @@
  from core.translate_service import OllamaTranslateService
  from core.cloud_translate import TranslateError
  from core.platform_info import is_synology
@@ -776,7 +781,7 @@
  
  # 序列化「server_mode 切換交易」的單一鎖（Codex P2）：toggle（start/persist/stop）與
  # reset（clear/stop）共用此鎖，避免併發 enable/disable/reset 交錯導致 config↔listener
-@@ -78,6 +96,33 @@
+@@ -78,6 +98,33 @@
      reset_translate_service()
  
  
@@ -810,7 +815,7 @@
  @router.get("/config")
  def get_config() -> dict:
      """取得所有設定（三個不透明憑證以遮罩形狀回傳；CD-114c-2）
-@@ -85,7 +130,7 @@
+@@ -85,7 +132,7 @@
      ``resolved`` 是 response-only 頂層欄位（與 ``data`` 同層），前端不得把它
      寫進 ``config.gallery`` 再 PUT 回來。
      """
@@ -819,7 +824,7 @@
      gallery = data.get("gallery") or {}
      return {
          "success": True,
-@@ -103,6 +148,7 @@
+@@ -103,6 +150,7 @@
  @router.put("/config")
  def update_config(config: AppConfig) -> dict:
      """更新所有設定"""
@@ -827,7 +832,7 @@
      # PR #93 P2-e：整份設定儲存納入 switch 互斥窗口（owner 拍板：互斥鎖）。否則另一分頁帶
      # 「切模式前的舊 directories 快照」的整份存檔會與 purge 交錯、把剛被 purge 的離線來源
      # 條目寫回 gallery.directories（DB 卡已刪）→ 殭屍條目。
-@@ -126,7 +172,7 @@
+@@ -126,7 +174,7 @@
          != load_config().get("scraper", {}).get("strm_path_mappings", {})
      ):
          return {"success": False, "reason": "generate_in_progress_strm_mapping",
@@ -836,7 +841,7 @@
      # 程式區守衛（TASK-153b-T3 / spec §5.1）：非空自訂值解析後落在 get_project_root()
      # 之下 → 拒絕。更新時程式區會被整包換掉；要跟著資料根走請留空。
      custom_output_dir = (config.gallery.output_dir or "").strip()
-@@ -135,16 +181,19 @@
+@@ -135,16 +183,19 @@
          return {
              "success": False,
              "reason": "gallery_output_in_program_area",
@@ -859,7 +864,7 @@
      try:
          # Cap 守衛（CD-61-16，endpoint-level；非 model_validator）：
          # 同時啟用且非 manual_only 的來源數不得超過 MAX_ENABLED_SOURCES。
-@@ -157,6 +206,7 @@
+@@ -157,6 +208,7 @@
              )
          try:
              payload = config.model_dump()
@@ -867,7 +872,7 @@
              # server_mode is toggle-lifecycle state owned exclusively by
              # PUT /api/config/general/server_mode (which calls lan_listener.start/stop
              # atomically with the persist). A full-config save must NEVER overwrite the
-@@ -168,6 +218,13 @@
+@@ -168,6 +220,13 @@
                  current_server_mode = cfg.get("general", {}).get("server_mode", False)
                  payload["general"]["server_mode"] = current_server_mode
                  payload["general"]["last_notified_update_version"] = cfg.get("general", {}).get("last_notified_update_version", "")
@@ -881,7 +886,7 @@
                  # focal_device 是**伺服器擁有狀態**：前端只透過專用 toggle 端點
                  # PUT /api/config/focal-device/disabled 寫它（另有背景
                  # core.focal.device_state.record_outcome），全量 PUT 一律不接受前端送來的值。
-@@ -178,6 +235,9 @@
+@@ -178,6 +237,9 @@
                  # 空 dict」——而 load_config 的 migration 只在 key **不存在**時補，寫回一個空 dict
                  # 會焊死一個 migration 永遠修不好的殘缺值（BE-CONFIG-02 的鏡像）。
                  payload["focal_device"] = cfg.get("focal_device") or FocalDeviceState().model_dump()
@@ -891,7 +896,7 @@
                  # Mask sentinels must be restored against disk under the same
                  # _config_write_lock critical section as server_mode preserve —
                  # handler-side load would be TOCTOU against concurrent writers.
-@@ -187,19 +247,46 @@
+@@ -187,19 +249,81 @@
                      for part in parents:
                          node = node.get(part) if isinstance(node, dict) else None
                      if isinstance(node, dict) and leaf in node:
@@ -927,6 +932,41 @@
          end_config_save(save_token)
 +
 +
++class FirstLibraryFolder(BaseModel):
++    path: StrictStr
++
++
++@router.put("/config/first-library-folder")
++def set_first_library_folder(request: FirstLibraryFolder) -> dict:
++    """Only initialize an empty folder list, preserving newer unrelated preferences."""
++    path = Path(request.path)
++    if not path.is_absolute() or not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
++        return {"success": False, "reason": "directory"}
++    save_token = object()
++    reason = try_begin_config_save(save_token)
++    if reason is not None:
++        return {"success": False, "reason": reason, "error": _config_text("config_save_in_progress")}
++
++    class AlreadyConfigured(Exception):
++        pass
++
++    def _write(cfg):
++        gallery = cfg.setdefault("gallery", {})
++        if gallery.get("directories"):
++            raise AlreadyConfigured()
++        gallery["directories"] = [DirectoryConfig(path=str(path)).model_dump()]
++
++    try:
++        mutate_config(_write)
++        return {"success": True}
++    except AlreadyConfigured:
++        return {"success": False, "reason": "configured"}
++    except OSError:
++        return {"success": False, "reason": "directory"}
++    finally:
++        end_config_save(save_token)
++
++
 +@router.put('/config/showcase-display')
 +def update_showcase_display(display: ShowcaseDisplayConfig) -> dict:
 +    """Atomically update only live browsing preferences, never other settings."""
@@ -942,7 +982,7 @@
  
  
  @router.delete("/config")
-@@ -217,10 +304,10 @@
+@@ -217,10 +341,10 @@
              else:
                  lan_listener.stop()
          _reset_translate_service()  # 清除舊服務實例（與 server_mode 無關，鎖外）
@@ -955,7 +995,7 @@
  
  
  @router.get("/tutorial-status")
-@@ -264,25 +351,30 @@
+@@ -264,25 +388,30 @@
      註：保持同步 def —— body 內 mutate_config 走檔案 I/O，依 async-offload 守衛
      （feature/71）須在 Starlette threadpool 執行，不可改 async def 卡 event loop。
      """
@@ -990,7 +1030,7 @@
  
          # server_mode 是主機決定，遠端連入的客人不得切換（spec「遠端自鎖不防護」的更乾淨版本）。
          # 僅允許 loopback 來源切換；fail-closed：client None → 視為非 loopback → 拒絕。
-@@ -290,13 +382,13 @@
+@@ -290,13 +419,13 @@
          if field == "server_mode":
              _client = raw_request.client
              _client_host = _client.host if _client else None
@@ -1006,7 +1046,7 @@
  
          # server_mode 專屬分支：start/stop LAN listener，確保 runtime ≠ persisted 不分離。
          # 整個交易在 _server_mode_toggle_lock 內序列化（Codex P2）：防併發 enable/disable
-@@ -311,7 +403,7 @@
+@@ -311,7 +440,7 @@
                          lan_port = lan_listener.start()
                      except Exception as e:                    # noqa: BLE001
                          logger.error("server_mode 啟用失敗: %s", e)
@@ -1015,7 +1055,7 @@
                      try:
                          mutate_config(lambda cfg: cfg.setdefault("general", {}).update({"server_mode": True}))
                      except Exception as e:                    # noqa: BLE001
-@@ -321,7 +413,7 @@
+@@ -321,7 +450,7 @@
                              lan_listener.stop()
                          except Exception:                     # noqa: BLE001,S110 — rollback best-effort
                              pass
@@ -1024,7 +1064,7 @@
                      from web.lan_listener import get_lan_ip, is_public_exposure
                      lan_ip = get_lan_ip()
                      return {
-@@ -340,14 +432,14 @@
+@@ -340,14 +469,14 @@
                          mutate_config(lambda cfg: cfg.setdefault("general", {}).update({"server_mode": False}))
                      except Exception as e:                    # noqa: BLE001
                          logger.error("server_mode disable persist 失敗: %s", e)
@@ -1042,7 +1082,7 @@
  
          def _mut(cfg):
              cfg.setdefault("general", {})[field] = request.value
-@@ -360,7 +452,7 @@
+@@ -360,7 +489,7 @@
          raise
      except Exception as e:
          logger.error("更新設定欄位失敗: %s", e)
@@ -1051,7 +1091,7 @@
  
  
  class FocalDeviceDisabledRequest(BaseModel):
-@@ -381,7 +473,7 @@
+@@ -381,7 +510,7 @@
          return {"success": True}
      except Exception as e:
          logger.error("更新 focal_device.disabled 失敗: %s", e)
@@ -1060,7 +1100,7 @@
  
  
  @router.get("/config/general/lan-port")
-@@ -440,14 +532,15 @@
+@@ -440,14 +569,15 @@
      #       成功佔住後必 end_switch()（finally 保證）。
      reason = try_begin_switch()
      if reason is not None:
@@ -1079,7 +1119,7 @@
          }
      try:
          return _switch_external_manager_locked(request)
-@@ -523,7 +616,7 @@
+@@ -523,7 +653,7 @@
          mutate_config(_mutator)
      except Exception as e:  # noqa: BLE001
          logger.error("switch_external_manager config 落盤失敗（卡已刪、離線仍在 config，可自癒）: %s", e)
@@ -1088,7 +1128,7 @@
  
      # Step 6：回傳（Step 5 = 零檔案系統刪除，全程未 rmtree/unlink/os.remove）
      return {
-@@ -601,7 +694,7 @@
+@@ -601,7 +731,7 @@
      # 此處再擋獨立/直接呼叫，防禦縱深）。dry_run 也擋，讓前端 heads-up 階段就明確拒絕。
      if is_generate_in_progress():
          return {"success": False, "reason": "generate_in_progress",
@@ -1097,7 +1137,7 @@
      try:
          cfg = load_config()
          scraper_cfg = cfg.get('scraper', {})
-@@ -628,7 +721,7 @@
+@@ -628,7 +758,7 @@
          return {"success": True, "rewritten": rewritten}
      except Exception as e:  # noqa: BLE001 — 端點層例外收斂為 success:False（比照 config.py 慣例）
          logger.error("rewrite_strm 失敗: %s", e)
@@ -1106,7 +1146,7 @@
  
  
  @router.get("/version")
-@@ -666,12 +759,17 @@
+@@ -666,12 +796,17 @@
  @router.get("/ollama/models")
  async def get_ollama_models(url: str) -> dict:
      """取得 Ollama 可用模型列表"""
@@ -1125,7 +1165,7 @@
              resp = await client.get(api_url)
              resp.raise_for_status()
              data = resp.json()
-@@ -680,43 +778,85 @@
+@@ -680,43 +815,85 @@
              return {"success": True, "models": models}
  
      except httpx.TimeoutException:
@@ -2860,7 +2900,7 @@
 +    return dict(success=True, labels=labels)
 --- a/web/routers/scanner.py
 +++ b/web/routers/scanner.py
-@@ -17,46 +17,124 @@
+@@ -17,46 +17,128 @@
  
  import asyncio
  import base64
@@ -2894,7 +2934,10 @@
 +    fast_scan_directory,
 +    find_stale_video_paths,
 +    is_nas_system_dir_name,
++    prepare_scanned_video,
 +    scan_entry_needs_refresh,
++    scan_nfo_unchanged,
++    ScanIdentityConflict,
 +    scan_source_path_filter,
 +    sync_scan_sizes,
 +    video_matches_scan_filters,
@@ -2974,7 +3017,8 @@
 +from core.translate_service import OllamaTranslateService, validated_translation
 +from core.user_tags_write import hold_nfo_write
 +from core.title_language import (
-+    looks_like_saved_refusal,
++    needs_translation_review,
++    title_is_placeholder,
 +    normalize_translation_text,
 +    plot_needs_translation,
 +    title_needs_translation,
@@ -2995,7 +3039,7 @@
  
  logger = get_logger(__name__)
  
-@@ -65,11 +143,50 @@
+@@ -65,11 +147,50 @@
  # T3(40c): Jellyfin check TTL 快取（60 秒）
  _jellyfin_cache_result: dict | None = None
  _jellyfin_cache_time: float = 0
@@ -3046,7 +3090,7 @@
  
  
  def _collect_long_paths(
-@@ -97,21 +214,36 @@
+@@ -97,21 +218,36 @@
  # TASK-88c-T2: readonly 來源分流 + SSE thread/queue 橋接 + 四數摘要
  # ---------------------------------------------------------------------------
  
@@ -3095,7 +3139,7 @@
      return {"type": "log", "level": "warn" if o.status == "failed" else "info", "message": msg}
  
  
-@@ -142,7 +274,7 @@
+@@ -142,7 +278,7 @@
          summary["partial"] += 1
  
  
@@ -3104,7 +3148,7 @@
      """該來源小結（產生器）。
  
      no_output_path → 「請先設定輸出夾」提示（Acceptance #11）。
-@@ -153,25 +285,39 @@
+@@ -153,25 +289,39 @@
      if result.aborted_reason == "no_output_path":
          yield _sse_event({
              "type": "log", "level": "warn",
@@ -3150,7 +3194,7 @@
              })
  
  
-@@ -188,6 +334,7 @@
+@@ -188,6 +338,7 @@
      q: "queue.Queue" = queue.Queue()  # 無界：worker 永不阻塞於 put，client 斷線 daemon 自然退出
      _SENTINEL = object()
      box: dict = {}
@@ -3158,7 +3202,7 @@
  
      def _work():
          try:
-@@ -206,39 +353,58 @@
+@@ -206,39 +357,58 @@
  
      t = threading.Thread(target=_work, daemon=True)
      t.start()
@@ -3228,7 +3272,7 @@
      """根目錄不可存取時回傳警告；可存取時回傳 None。
  
      白名單：只有明確的「不存在」才說資料夾不存在，其餘 OSError 一律「無法存取」（NAS 斷線不誤導成打錯字）。
-@@ -246,29 +412,423 @@
+@@ -246,29 +416,461 @@
      try:
          os.stat(normalized_dir)
      except PermissionError:
@@ -3276,6 +3320,39 @@
 +    )
 +
 +
++def _visible_scan_values(row):
++    # Reading a file again or changing a timestamp does not change the work.
++    return tuple(getattr(row, name, None) for name in (
++        "id", "title", "original_title", "number", "maker", "director", "series",
++        "label", "release_date", "actresses", "tags", "user_tags", "cover_path",
++        "sample_images", "duration", "size_bytes",
++    ))
++
++
++def _scan_work_counts(before, after, previous_values, surviving_paths):
++    """Count a work once, including when one disc was added or removed."""
++    owners = {}
++    deleted = 0
++    for group in before:
++        members = frozenset(item.path for item in group.members)
++        if members.isdisjoint(surviving_paths):
++            deleted += 1
++        else:
++            owners.update(dict.fromkeys(members, members))
++    new_paths = set()
++    inserted = updated = 0
++    for group in after:
++        paths = {item.path for item in group.members}
++        if paths.isdisjoint(owners):
++            inserted += 1
++            new_paths.update(paths)
++        elif any(owners.get(item.path) != paths or (
++            item.path in previous_values and previous_values[item.path] != _visible_scan_values(item)
++        ) for item in group.members):
++            updated += 1
++    return {"inserted": inserted, "updated": updated, "deleted": deleted}, new_paths
++
++
 +def _empty_source_scan_stats() -> dict[str, Any]:
 +    return {
 +        "inserted": 0,
@@ -3283,6 +3360,8 @@
 +        "deleted": 0,
 +        "scan_errors": 0,
 +        "session_added_paths": [],
++        "previous_values": {},
++        "file_stats": {"scanned": 0, "cached": 0, "parsed": 0, "ambiguous_folders": 0},
 +        "long_paths": [],
 +    }
 +
@@ -3293,6 +3372,7 @@
 +    path_mappings: dict,
 +    scan_index: Optional[ScanDirectoryIndex] = None,
 +    should_abort: Optional[Callable[[], bool]] = None,
++    force: bool = False,
 +) -> tuple[list[dict[str, Any]], set[str], set[str]]:
 +    """Classify scanned files without mutating the database."""
 +    needs_scan = []
@@ -3306,16 +3386,14 @@
 +        current_paths.add(file_uri)
 +
 +        db_entry = db_index.get(file_uri)
-+        refresh = scan_entry_needs_refresh(db_entry, file_info, path_mappings)
-+        if not refresh and scan_index is not None and len(db_entry) >= 5:
++        refresh = force or scan_entry_needs_refresh(db_entry, file_info, path_mappings)
++        if (not refresh and scan_index is not None and len(db_entry) >= 5
++                and db_entry[3] and not file_info.get("scan_signature")):
 +            refresh = scan_index.cover_selection_changed(path, db_entry[3], path_mappings)
 +        if refresh:
 +            # 新檔案、mtime/NFO/劇照變更，或 DB 仍缺基本資料／可服務封面。
 +            needs_scan.append(file_info)
-+            if (
-+                db_entry is not None
-+                and db_entry[1] == file_info.get('nfo_mtime', 0)
-+            ):
++            if scan_nfo_unchanged(db_entry, file_info):
 +                nfo_unchanged_paths.add(file_uri)
 +    return needs_scan, current_paths, nfo_unchanged_paths
 +
@@ -3354,27 +3432,18 @@
 +            video_info = scanner.scan_file(file_info['path'], None)
 +            video = Video.from_video_info(video_info)
 +            existing = existing_by_uri.get(video.path)
-+            if existing is not None:
-+                if video.path in nfo_unchanged_paths:
-+                    video.preserve_existing_metadata(existing)
-+                else:
-+                    video.preserve_missing_metadata(existing)
-+                if not video_info.img and existing.cover_path:
-+                    # Preserve unavailable/managed paths, but do not advertise a
-+                    # deleted sidecar in a local folder we just scanned.
-+                    old = Path(uri_to_local_fs_path(existing.cover_path, scanner.path_mappings))
-+                    if old.parent == Path(file_info['path']).parent:
-+                        try:
-+                            old.stat()
-+                        except FileNotFoundError:
-+                            video.cover_path = ""
-+                        except OSError:
-+                            pass
-+            video.mtime = file_info['mtime']
-+            video.nfo_mtime = file_info.get('nfo_mtime', 0)
++            prepare_scanned_video(video, video_info, existing, file_info,
++                                  video.path in nfo_unchanged_paths, getattr(scanner, "path_mappings", {}))
 +            videos_to_upsert.append(video)
 +            session_added_paths.append(video.path)
 +            cache_misses += 1
++        except ScanIdentityConflict:
++            scan_error_paths.append(file_info["path"])
++            scan_error_count += 1
++            yield _sse_event({
++                "type": "log", "level": "warn",
++                "message": _runtime_text("scanner", "scan_identity_conflict", locale, name=video_name),
++            })
 +        except Exception:
 +            logger.exception("掃描檔案失敗: %s", file_info.get('path', ''))
 +            scan_error_paths.append(file_info['path'])
@@ -3435,6 +3504,7 @@
 +    min_size_mb: int,
 +    path_mappings: dict,
 +    should_abort: Optional[Callable[[], bool]],
++    force: bool = False,
 +) -> Generator[str, None, dict[str, Any]]:
 +    """Scan one writable source while preserving SSE and cancellation semantics."""
 +    stats = _empty_source_scan_stats()
@@ -3511,7 +3581,7 @@
 +            db_index,
 +            path_mappings,
 +            getattr(scanner, "scan_index", None),
-+            should_abort=should_abort,
++            should_abort=should_abort, force=force,
 +        )
 +        if should_abort and should_abort():
 +            return stats
@@ -3551,6 +3621,14 @@
 +                })
 +
 +        cache_hits = len(all_files) - len(needs_scan)
++        ambiguous_folders = {os.path.dirname(item["path"]) for item in all_files if item.get("ambiguous_art")}
++        stats["file_stats"].update(scanned=len(all_files), cached=cache_hits,
++                                   ambiguous_folders=len(ambiguous_folders))
++        if ambiguous_folders:
++            yield _sse_event({
++                "type": "log", "level": "warn",
++                "message": _runtime_text("scanner", "mixed_folder_art", locale, count=len(ambiguous_folders)),
++            })
 +        scan_uris = [
 +            to_file_uri(file_info['path'], path_mappings)
 +            for file_info in needs_scan
@@ -3571,7 +3649,11 @@
 +            locale,
 +        )
 +
++        stats["file_stats"]["parsed"] = len(needs_scan)
 +        if videos_to_upsert:
++            stats["previous_values"] = {
++                key: _visible_scan_values(row) for key, row in existing_by_uri.items()
++            }
 +            inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
 +            for video in videos_to_upsert:
 +                old = existing_by_uri.get(video.path)
@@ -3635,7 +3717,7 @@
 +                path=directory,
 +                count=current_logical_count,
 +                hits=cache_hits,
-+                misses=cache_misses,
++                misses=len(needs_scan),
 +            ),
 +        })
 +    except Exception:
@@ -3651,7 +3733,7 @@
 +    return stats
 +
 +
-+def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Generator[str, None, None]:
++def generate_avlist(should_abort: Optional[Callable[[], bool]] = None, *, force: bool = False) -> Generator[str, None, None]:
      """產生影片列表（SSE 串流）- 使用 SQLite 儲存"""
  
 +    locale = _active_locale()
@@ -3662,7 +3744,7 @@
          gallery_config = config.get('gallery', {})
  
          directories = get_gallery_source_paths(gallery_config)
-@@ -287,7 +847,12 @@
+@@ -287,7 +889,12 @@
          default_theme = config.get('general', {}).get('theme', 'light')
  
          if not directories:
@@ -3676,7 +3758,7 @@
              return
  
          # 53b-T3: 確認 directories 有值才 emit 掃描開始通知
-@@ -295,34 +860,89 @@
+@@ -295,34 +902,92 @@
          logger.info(f"[Gallery] 開始生成，目錄數: {len(directories)}")
  
          # 確保輸出目錄存在（空值 → 資料根；相對／絕對值依 resolve_gallery_output_path）
@@ -3744,8 +3826,12 @@
          # 初始化資料庫
          init_db(db_path)
          repo = VideoRepository(db_path)
- 
+-
 -        yield _sse_event({"type": "log", "level": "info", "message": f"資料庫筆數: {repo.count()}"})
++        before_groups = logical_video_groups(repo.get_count_rows(), path_mappings)
++        previous_values = {}
++        file_stats = {"scanned": 0, "cached": 0, "parsed": 0, "ambiguous_folders": 0}
++
 +        yield _sse_event({
 +            "type": "log",
 +            "level": "info",
@@ -3753,7 +3839,7 @@
 +                "scanner",
 +                "db_count",
 +                locale,
-+                count=logical_video_count(repo.get_count_rows(), path_mappings),
++                count=len(before_groups),
 +            ),
 +        })
  
@@ -3774,7 +3860,7 @@
          scan_error_count = 0
          session_added_paths = []  # 追蹤本次新增/變更的影片路徑
          long_paths: list[str] = []  # a5: Windows 長路徑收集（只在 win32 填充）
-@@ -369,161 +989,39 @@
+@@ -369,161 +1034,43 @@
                  normalized_dir = uri_to_fs_path(directory)  # uri-no-reverse: native config path (DirectoryConfig.path), no DB-mapped namespace
              except ValueError:
                  logger.exception("路徑轉換失敗: %s", directory)
@@ -3952,17 +4038,21 @@
 +                min_size_mb=min_size_mb,
 +                path_mappings=path_mappings,
 +                should_abort=should_abort,
++                force=force,
 +            )
 +            total_inserted += source_stats["inserted"]
 +            total_updated += source_stats["updated"]
 +            total_deleted += source_stats["deleted"]
 +            scan_error_count += source_stats["scan_errors"]
 +            session_added_paths.extend(source_stats["session_added_paths"])
++            previous_values.update(source_stats.get("previous_values", {}))
++            for name, value in source_stats.get("file_stats", {}).items():
++                file_stats[name] += value
 +            long_paths.extend(source_stats["long_paths"])
  
          # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
          # done event）之前各自 fresh 查一次 should_abort()，而非迴圈結束時單次
-@@ -546,13 +1044,48 @@
+@@ -546,13 +1093,52 @@
              except ValueError:
                  continue
  
@@ -3973,8 +4063,9 @@
 +        # skipped for indexing after a filter change.
 +        video_extensions = get_video_extensions(config)
 +        min_size_bytes = min_size_mb * 1024 * 1024
++        indexed_videos = repo.get_all()
 +        all_db_videos = [
-+            v for v in repo.get_all()
++            v for v in indexed_videos
 +            if any(is_path_under_dir(v.path, uri) for uri in configured_dir_uris)
 +            and video_matches_scan_filters(v, video_extensions, min_size_bytes)
 +        ]
@@ -3986,6 +4077,9 @@
 +        # discovers it while translating a title.
 +        all_db_groups = logical_video_groups(
 +            all_db_videos, path_mappings
++        )
++        work_stats, new_paths = _scan_work_counts(
++            before_groups, all_db_groups, previous_values, {row.path for row in indexed_videos},
 +        )
 +        missing_nfo_count = sum(
 +            1
@@ -4015,7 +4109,7 @@
              info = VideoInfo(
                  path=v.path,
                  title=v.title,
-@@ -562,6 +1095,7 @@
+@@ -562,6 +1148,7 @@
                  maker=v.maker,
                  date=v.release_date,
                  genre=','.join(v.tags) if v.tags else '',
@@ -4023,7 +4117,7 @@
                  size=v.size_bytes,
                  mtime=int(v.mtime * 10000000 + 116444736000000000) if v.mtime else 0,
                  img=v.cover_path
-@@ -573,8 +1107,9 @@
+@@ -573,8 +1160,9 @@
          if session_added_paths:
              # 建立只包含本次新增影片的 session_cache（相容 check_cache_needs_update 格式）
              session_cache = {}
@@ -4034,7 +4128,7 @@
                  if video:
                      session_cache[path] = {
                          'nfo_mtime': video.nfo_mtime,
-@@ -593,19 +1128,57 @@
+@@ -593,19 +1181,56 @@
                      }
              if session_cache:
                  session_stats = check_cache_needs_update(session_cache)
@@ -4070,20 +4164,25 @@
 +                    "items": grouped_session_items,
 +                    "physical_paths": session_stats["paths"],
                  }
-                 if session_update['count'] > 0:
-                     yield _sse_event({
-                         "type": "log",
-                         "level": "warn",
+-                if session_update['count'] > 0:
+-                    yield _sse_event({
+-                        "type": "log",
+-                        "level": "warn",
 -                        "message": f"發現 {session_update['count']} 部新增影片資訊不全"
-+                        "message": _runtime_text(
-+                            "scanner",
-+                            "new_videos_incomplete",
-+                            locale,
-+                            count=session_update['count'],
-+                        ),
-                     })
- 
+-                    })
+-
 -        yield _sse_event({"type": "log", "level": "info", "message": f"資料庫總筆數: {repo.count()}"})
++                new_count = sum(not new_paths.isdisjoint(paths) for _, paths in session_groups)
++                for key, count in (
++                    ("new_videos_incomplete", new_count),
++                    ("existing_videos_incomplete", len(session_groups) - new_count),
++                ):
++                    if count:
++                        yield _sse_event({
++                            "type": "log", "level": "warn",
++                            "message": _runtime_text("scanner", key, locale, count=count),
++                        })
++
 +        yield _sse_event({
 +            "type": "log",
 +            "level": "info",
@@ -4097,7 +4196,7 @@
  
          # TASK-90b-T4: abort 時跳過 orphan 清理（全庫 pass，非本次掃描範圍新增
          # 的成本，abort 時執行拿不到「這次掃描結果更完整」的好處，純屬多做一次
-@@ -615,7 +1188,16 @@
+@@ -615,7 +1240,16 @@
              try:
                  cleaned = _run_sample_images_cleanup_pass(repo, path_mappings)
                  if cleaned > 0:
@@ -4115,7 +4214,7 @@
              except Exception as e:
                  logger.warning("sample_images cleanup pass failed: %s: %s", type(e).__name__, e)
                  # 失敗不中斷 scan 流程
-@@ -627,7 +1209,9 @@
+@@ -627,7 +1261,9 @@
              # 產生 HTML
              yield _sse_event({
                  "type": "progress",
@@ -4126,7 +4225,7 @@
                  "current": total_dirs,
                  "total": total_dirs + 1
              })
-@@ -641,12 +1225,13 @@
+@@ -641,12 +1277,13 @@
                  sort=default_sort,
                  order=default_order,
                  items_per_page=items_per_page,
@@ -4142,7 +4241,7 @@
                  "current": total_dirs + 1,
                  "total": total_dirs + 1
              })
-@@ -704,7 +1289,7 @@
+@@ -704,7 +1341,7 @@
          if _wl_removed:
              _emit_notif(
                  "info", "notif.wishlist_auto_removed",
@@ -4151,7 +4250,7 @@
                  task_type="wishlist_reconcile",
              )
  
-@@ -723,28 +1308,73 @@
+@@ -723,28 +1360,73 @@
                      or _readonly_no_output > 0 or _readonly_unreachable > 0 or _readonly_partial > 0):
                  _err_parts = []
                  if scan_error_count > 0:
@@ -4233,15 +4332,18 @@
  
              # TASK-90b-T4: abort 時跳過 done event——client 已斷線收不到，且
              # payload 的 output_path/video_count 語意上宣稱「已完成產生」，
-@@ -754,6 +1384,7 @@
+@@ -754,6 +1436,10 @@
                  "video_count": len(all_videos),
                  "output_path": str(html_path),
                  "session_update": session_update,
++                "work_stats": work_stats,
++                "file_stats": file_stats,
++                "scan_errors": scan_error_count,
 +                "missing_nfo": missing_nfo_count,
                  "long_paths": long_paths,  # a5
                  "stats": {
                      "inserted": total_inserted,
-@@ -772,10 +1403,15 @@
+@@ -772,10 +1458,15 @@
          # 53b-T3: 掃描失敗通知（不洩漏 str(e) 到前端）
          _emit_notif(
              "error", "notif.scanner_failed",
@@ -4259,7 +4361,7 @@
  
  
  # TASK-90b-T2: 斷線偵測輪詢間隔（秒）。定案依據見 plan-90b.md CD-90b-5/6：
-@@ -788,67 +1424,195 @@
+@@ -788,67 +1479,195 @@
  _DISCONNECT_POLL_INTERVAL_SEC = 0.5
  
  
@@ -4467,7 +4569,7 @@
 +
 +
 +@router.get("/generate")
-+async def generate(request: Request):
++async def generate(request: Request, force: bool = False):
 +    """Stream scan progress while preserving the worker's exclusive write lease."""
 +    cancel_event = _ScanCancel()
 +    if not await _reserve_scan(request, cancel_event):
@@ -4488,7 +4590,7 @@
 +    stream, watcher_task, _cleanup_watcher, worker_thread = (
 +        _stream_cancelable_generator(
 +            request,
-+            lambda event: generate_avlist(should_abort=event.is_set),
++            lambda event: generate_avlist(should_abort=event.is_set, force=force),
 +            cancel_event,
 +        )
 +    )
@@ -4498,7 +4600,7 @@
          media_type="text/event-stream",
          headers={
              "Cache-Control": "no-cache",
-@@ -861,6 +1625,7 @@
+@@ -861,6 +1680,7 @@
      # 情況下觀察 cancel_event / watcher_task 狀態。
      response.cancel_event = cancel_event
      response.watcher_task = watcher_task
@@ -4506,13 +4608,21 @@
      return response
  
  
-@@ -874,7 +1639,15 @@
-             return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
+@@ -870,11 +1690,22 @@
+     try:
+         db_path = get_db_path()
+ 
++        config = load_config()
++        gallery_config = config.get("gallery", {})
++        has_directories = bool(get_gallery_source_paths(gallery_config))
+         if not db_path.exists():
+-            return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
++            return {"success": True, "data": {
++                "total": 0, "last_run": None, "last_added": None, "has_directories": has_directories,
++            }}
  
          repo = VideoRepository(db_path)
 -        total = repo.count()
-+        config = load_config()
-+        gallery_config = config.get("gallery", {})
 +        path_mappings = gallery_config.get("path_mappings", {})
 +        video_extensions = get_video_extensions(config)
 +        min_size_bytes = gallery_config.get("min_size_mb", 0) * 1024 * 1024
@@ -4523,7 +4633,14 @@
  
          return {
              "success": True,
-@@ -887,7 +1660,10 @@
+@@ -882,12 +1713,16 @@
+                 "total": total,
+                 "last_run": None,  # SQLite 版本不追蹤 last_run
+                 "last_added": None,  # SQLite 版本不追蹤 last_added
+-                "last_total": total
++                "last_total": total,
++                "has_directories": has_directories,
+             }
          }
      except Exception as e:
          logger.error("取得統計資訊失敗: %s", e)
@@ -4535,7 +4652,7 @@
  
  
  @router.delete("/cache")
-@@ -897,9 +1673,21 @@
+@@ -897,9 +1732,21 @@
          db_path = get_db_path()
  
          if not db_path.exists():
@@ -4558,7 +4675,7 @@
          deleted = repo.clear_all()
          # feature/71 T8: 清空整個縮圖快取目錄（CD-11 / spec 2.A.9）
          thumbnail_cache.clear_all()
-@@ -907,10 +1695,17 @@
+@@ -907,10 +1754,17 @@
          global _jellyfin_cache_result, _jellyfin_cache_time
          _jellyfin_cache_result = None
          _jellyfin_cache_time = 0
@@ -4578,7 +4695,7 @@
  
  
  def _build_nfo_update_cache(all_videos, config) -> tuple:
-@@ -959,6 +1754,184 @@
+@@ -959,6 +1813,184 @@
      return cache, skipped_readonly, path_mappings
  
  
@@ -4763,7 +4880,7 @@
  @router.get("/update-check")
  def check_update():
      """檢查需要更新的影片數量（從 SQLite 讀取）"""
-@@ -971,73 +1944,296 @@
+@@ -971,73 +2003,297 @@
          repo = VideoRepository(db_path)
          all_videos = repo.get_all()
  
@@ -4855,6 +4972,7 @@
 +    title = (video.title or "").strip()
 +    return bool(
 +        title
++        and not title_is_placeholder(title, video.number or "")
 +        and title_needs_translation(
 +            title,
 +            locale or _active_locale(),
@@ -5092,7 +5210,7 @@
          return {
              "success": True,
              "data": {
-@@ -1046,125 +2242,2532 @@
+@@ -1046,125 +2302,2561 @@
                  "missing_cover": missing_cover,
                  "total_missing": total_missing,
                  "items": items,
@@ -5134,6 +5252,7 @@
 +    "nfo_rollback_failed": "error_nfo_rollback_failed",
 +    "no_nfo": "error_no_nfo",
 +    "nfo_ambiguous": "error_nfo_ambiguous",
++    "nfo_number_conflict": "error_nfo_number_conflict",
 +    "nfo_unreadable": "error_nfo_unreadable",
 +    "storage_permission_required": "error_storage_permission_required",
 +    "nfo_write_failed": "error_nfo_write_failed",
@@ -5225,7 +5344,7 @@
 +    *,
 +    number: str = "",
 +) -> str:
-+    if error_code in ("nfo_ambiguous", "nfo_rollback_failed", "invalid_path"):
++    if error_code in ("nfo_ambiguous", "nfo_number_conflict", "nfo_rollback_failed", "invalid_path"):
 +        return _localized_title_error(locale, error_code)
 +    key = _PLOT_ERROR_KEYS.get(error_code)
 +    if key:
@@ -5347,27 +5466,47 @@
 +        loop.close()
 +
 +
-+def _title_translation_plan(rows, path_mappings: dict, locale: str):
++def _title_translation_plan(rows, path_mappings: dict, locale: str, *, check_files=False, repo=None, config=None):
 +    # Use one local snapshot for the counts, request text and write targets.
 +    # Complete multipart groups translate once, as in the library browser.
 +    candidates = []
 +    groups = {}
 +    matched = empty = multipart = 0
 +    review_numbers = []
-+    digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
++    number_only = []
++    blocked = []
++    prefix = "titles.checked:" if check_files else "titles:"
++    digest = hashlib.sha256((prefix + locale).encode("utf-8"))
 +    for group in logical_video_groups(rows, path_mappings):
-+        pending_review = [m for m in group.members if looks_like_saved_refusal(m.title or "")]
++        pending_review = [m for m in group.members if needs_translation_review(
++            m.title or "", m.original_title or "", m.number or ""
++        )]
 +        if pending_review:
 +            review_numbers.append(_candidate_number(pending_review[0]))
 +        targets = [m for m in group.members if m not in pending_review
 +                   and _is_untranslated_title_candidate(m, locale)]
++        to_check = targets
 +        if not targets:
 +            if pending_review:
 +                continue
-+            if any((m.title or "").strip() for m in group.members):
-+                matched += 1
-+            else:
++            named = [m for m in group.members if (m.title or "").strip()]
++            if not named:
 +                empty += 1
++                continue
++            if any(not title_is_placeholder(m.title, m.number or "") for m in named):
++                matched += 1
++                continue
++            # A scanner rejecting a mismatched NFO may leave only a catalogue
++            # number. Resolve that conflict before suggesting a missing title.
++            to_check = named
++        if check_files:
++            try:
++                capture_title_sources(repo, group.members, to_check, config, path_mappings)
++            except TitleSourceError:
++                blocked.append(_candidate_number(to_check[0]))
++                continue
++        if not targets:
++            number_only.append(_candidate_number(to_check[0]))
 +            continue
 +        if len(group.members) > 1:
 +            multipart += 1
@@ -5383,6 +5522,11 @@
 +        "untranslated_titles": len(candidates),
 +        "matched_titles": matched,
 +        "empty_titles": empty,
++        "checked_files": check_files,
++        "blocked_titles": len(blocked),
++        "blocked_numbers": sorted({number for number in blocked if number}),
++        "number_only_titles": len(number_only),
++        "number_only_numbers": sorted({number for number in number_only if number}),
 +        "multipart_titles": multipart,
 +        "review_count": len(review_numbers),
 +        "review_numbers": sorted({number for number in review_numbers if number}),
@@ -5390,7 +5534,7 @@
 +
 +
 +def _title_backfill_generator(
-+    cancel_event: threading.Event, *, library_scope: str | None = None,
++    cancel_event: threading.Event, *, library_scope: str | None = None, check_files: bool = False,
 +) -> Generator[str, None, None]:
 +    """Translate every title that is not in the active UI language."""
 +    locale = _active_locale()
@@ -5424,7 +5568,7 @@
 +        repo = VideoRepository(db_path)
 +        path_mappings = config.get("gallery", {}).get("path_mappings", {})
 +        candidates, group_by_candidate_path, plan = _title_translation_plan(
-+            repo.get_all(), path_mappings, locale,
++            repo.get_all(), path_mappings, locale, check_files=check_files, repo=repo, config=config,
 +        )
 +        if library_scope is not None and library_scope != plan["scope_id"]:
 +            yield _sse_event({
@@ -6177,18 +6321,16 @@
 +            translated_plot = source_plot
 +            if translating:
 +                try:
++                    context = {
++                        "cancel_event": cancel_event,
++                        "actors": list(candidate.actors),
++                        "number": number,
++                    }
 +                    translated_plot = asyncio.run(
-+                        translate_service.translate_plot_or_raise(
-+                            source_plot,
-+                            {
-+                                "cancel_event": cancel_event,
-+                                "actors": list(candidate.actors),
-+                                "number": number,
-+                            },
-+                        )
++                        translate_service.translate_plot_or_raise(source_plot, context)
 +                    )
 +                    translated_plot = validated_translation(
-+                        source_plot, translated_plot, locale, {"actors": candidate.actors}, plot=True,
++                        source_plot, translated_plot, locale, context, plot=True,
 +                    )
 +                except TranslateError as exc:
 +                    error_code = _translation_error_code(exc)
@@ -6574,17 +6716,20 @@
 +
 +
 +class LibraryTranslationRequest(BaseModel):
++    check_files: StrictBool = False
 +    scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 +
 +
 +@router.get("/title-translation-preview")
-+def title_translation_preview():
-+    """Count logical titles without reading sidecars, preparing AI or returning paths."""
++def title_translation_preview(check_files: bool = False):
++    """Count logical works. The mobile preflight also checks write targets, with no model calls."""
 +    config = load_config()
 +    db_path = get_db_path()
-+    rows = VideoRepository(db_path).get_all() if db_path.exists() else []
++    repo = VideoRepository(db_path) if db_path.exists() else None
++    rows = repo.get_all() if repo is not None else []
 +    mappings = config.get("gallery", {}).get("path_mappings", {})
-+    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config))
++    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config),
++                                        check_files=check_files, repo=repo, config=config)
 +    return {"success": True, "data": plan}
 +
 +
@@ -6592,7 +6737,9 @@
 +async def backfill_titles(request: Request, body: LibraryTranslationRequest):
 +    """SSE: recheck the confirmed list before making any title translation request."""
 +    return await _cancelable_sse_response(
-+        request, lambda cancel: _title_backfill_generator(cancel, library_scope=body.scope_id),
++        request, lambda cancel: _title_backfill_generator(
++            cancel, library_scope=body.scope_id, check_files=body.check_files,
++        ),
 +    )
 +
 +
@@ -7696,7 +7843,7 @@
  
  
  @router.get("/actress-stats")
-@@ -1177,12 +4780,25 @@
+@@ -1177,12 +4869,25 @@
              return {"success": True, "data": {"count": 0}}
  
          repo = VideoRepository(db_path)
@@ -7724,7 +7871,7 @@
  
  
  # === Jellyfin 圖片批次補齊 ===
-@@ -1191,30 +4807,43 @@
+@@ -1191,30 +4896,43 @@
      """檢查 DB 中有多少影片缺少 poster/fanart"""
      videos = repo.get_all()
      need_update = []
@@ -7786,7 +7933,7 @@
      try:
          # Codex PR#123 P2：gate 必須排在 get_db_path() 之前——get_db_path() 內部會
          # mkdir 建立 output/ 資料夾（core/database/connection.py:15-22），是有副作用
-@@ -1224,17 +4853,29 @@
+@@ -1224,17 +4942,29 @@
          # done + updated:0（off 時零寫入），且與 _check_jellyfin_needed() 的順序
          # 不對稱。config 只讀一次，下面 path_mappings 沿用同一個 config。
          config = load_config()
@@ -7818,7 +7965,7 @@
              return
  
          repo = VideoRepository(db_path)
-@@ -1246,13 +4887,31 @@
+@@ -1246,13 +4976,31 @@
          if total == 0:
              _jellyfin_cache_result = None
              _jellyfin_cache_time = 0
@@ -7852,7 +7999,7 @@
              # Codex PR#122 P2-b：開頭 gate 一次不夠——批次跑到一半使用者可能把
              # external_manager 切成 off（或非白名單），剩餘項目仍會繼續產生
              # poster/fanart，違反 AC8 的 TOCTOU 洞。每筆重讀成本可忽略（產一張圖
-@@ -1261,45 +4920,129 @@
+@@ -1261,45 +5009,129 @@
              current_config = load_config()
              current_external_manager = current_config.get('scraper', {}).get('external_manager', 'off')
              if current_external_manager not in STEM_IMAGE_MODES:
@@ -7999,7 +8146,7 @@
  
  
  def _check_jellyfin_needed() -> dict | None:
-@@ -1343,6 +5086,13 @@
+@@ -1343,6 +5175,13 @@
      return result
  
  
@@ -8013,7 +8160,7 @@
  @router.get("/jellyfin-check")
  async def jellyfin_image_check():
      """檢查多少影片需要補齊 Jellyfin 圖片"""
-@@ -1359,348 +5109,37 @@
+@@ -1359,348 +5198,37 @@
  
  
  @router.get("/jellyfin-update")
@@ -11729,7 +11876,7 @@
 +    etag_matches,
      get_showcase_revision,
  )
-+from core.nfo_locator import _locate_output_nfo
++from core.nfo_locator import _locate_output_nfo, describe_conflict
  from core.path_utils import (
      is_path_under_dir,
      uri_to_local_fs_path,
@@ -12769,7 +12916,7 @@
  
  
  @router.post("/video/save-focal")
-@@ -451,148 +1138,167 @@
+@@ -451,176 +1138,201 @@
      rescrape 期間換了封面）→ 409，DB 不變，前端應提示使用者重新開啟裁切工具。
      `def`（非 async）→ Starlette threadpool。**不進 capabilities（不揭露）。**
      """
@@ -12870,6 +13017,8 @@
 +    "source_changed": "error_source_changed",
 +    "no_nfo": "error_no_nfo",
 +    "nfo_ambiguous": "error_nfo_ambiguous",
++    "nfo_number_conflict": "error_nfo_number_conflict",
++    "nfo_rollback_failed": "error_nfo_rollback_failed",
 +    "nfo_unreadable": "error_nfo_unreadable",
 +    "storage_permission_required": "error_storage_permission_required",
 +    "nfo_write_failed": "error_nfo_write_failed",
@@ -13027,7 +13176,7 @@
 +        expected_original_title=req.expected_original_title,
 +    )
 +    if not result["success"]:
-+        return _title_fail(result["error"], locale)
++        return describe_conflict(_title_fail(result["error"], locale), result)
 +
 +    new_mtime = result.pop("nfo_mtime")
 +    body = result["title"]
@@ -13042,7 +13191,10 @@
  
  
  @router.post("/video/title")
-@@ -602,25 +1308,29 @@
+ def write_video_title(req: TitleWritebackRequest):
+-    """燈箱翻譯／復原：NFO 標題與 DB 同步改寫（先 NFO、後 DB；沒有任何回滾）。
++    """燈箱翻譯／復原：NFO 標題與 DB 同步改寫，失敗時保護外部變更並嘗試復原。
+ 
      失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
      端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。
      """
@@ -13080,7 +13232,7 @@
  @router.get("/source-status")
 --- /dev/null
 +++ b/web/routers/showcase_plot.py
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,451 @@
 +"""Lightbox plot API: read and translate NFO plot text on demand."""
 +
 +from __future__ import annotations
@@ -13101,7 +13253,7 @@
 +from core.i18n import get_config_locale, t as i18n_t
 +from core.logger import get_logger
 +from core.nfo_stat import nfo_mtime_or_none
-+from core.nfo_locator import locate_nfo_for_video
++from core.nfo_locator import describe_conflict, locate_nfo_for_video
 +from core.path_utils import is_path_under_dir
 +from core.plot_backfill import candidate_number, clean_summary_text
 +from core.plot_writeback import (
@@ -13124,7 +13276,7 @@
 +)
 +from core.source_config import validate_source_id
 +from core.user_tags_write import hold_nfo_write
-+from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
++from core.title_writeback import NfoNotFoundError, NfoParseError, TitleSourceError, strip_illegal_xml_chars
 +
 +logger = get_logger(__name__)
 +
@@ -13152,6 +13304,7 @@
 +    "source_changed": "source_changed",
 +    "no_nfo": "no_nfo",
 +    "nfo_ambiguous": "nfo_ambiguous",
++    "nfo_number_conflict": "nfo_number_conflict",
 +    "nfo_unreadable": "nfo_unreadable",
 +    "storage_permission_required": "storage_permission_required",
 +    "nfo_write_failed": "nfo_write_failed",
@@ -13212,6 +13365,7 @@
 +            "unchanged": True,
 +        }, None
 +
++    conflict = {}
 +    try:
 +        rewrite_nfo_plot(
 +            nfo_path,
@@ -13219,7 +13373,10 @@
 +            new_original=new_original,
 +            allow_empty_existing=allow_empty_existing,
 +            expected_plots=(current_plot, current_original),
++            expected_number=video.number or "", conflict=conflict,
 +        )
++    except TitleSourceError as exc:
++        return None, describe_conflict(_fail(exc.code, locale), conflict)
 +    except PlotChangedError:
 +        return None, _fail("source_changed", locale)
 +    except (NfoNotFoundError, FileNotFoundError):
@@ -13277,8 +13434,9 @@
 +    return repo, video, (config, path_mappings, locale), None
 +
 +
-+def _locate_nfo(video, config: dict, path_mappings: dict, repo):
-+    return locate_nfo_for_video(video, config, path_mappings, repo=repo, allow_shared_parts=True)
++def _locate_nfo(video, config: dict, path_mappings: dict, repo, *, conflict=None):
++    return locate_nfo_for_video(video, config, path_mappings, repo=repo,
++                                allow_shared_parts=True, conflict=conflict)
 +
 +
 +def _read_plots(nfo_path: str, locale: str):
@@ -13306,6 +13464,21 @@
 +    return current_original or current_plot
 +
 +
++@hold_nfo_write()
++def _plot_snapshot(repo, video, context, *, metadata_only=False):
++    # Lookup also opens the file to check its catalogue number. Keep both
++    # handles out of concurrent title replacements, but do not hold this lock
++    # during a remote refetch. Persistence rechecks the plot under the lock.
++    config, path_mappings, locale = context
++    conflict = {}
++    path, reason = _locate_nfo(video, config, path_mappings, repo, conflict=conflict)
++    if path is None and (not metadata_only or reason != "no_nfo"):
++        return None, "", "", describe_conflict(_fail(reason, locale), conflict)
++    if metadata_only:
++        return path, "", "", None
++    return path, *_read_plots(path, locale)
++
++
 +@router.get("/video/plot")
 +def get_video_plot(file_path: str = Query(...)):
 +    """Read ``<plot>`` only when the user opens the lightbox panel."""
@@ -13313,11 +13486,8 @@
 +        repo, video, context, error = _load_video(file_path)
 +        if error is not None:
 +            return error
-+        config, path_mappings, locale = context
-+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-+        if nfo_path is None:
-+            return _fail(locate_error, locale)
-+        plot, original, error = _read_plots(nfo_path, locale)
++        _, _, locale = context
++        _, plot, original, error = _plot_snapshot(repo, video, context)
 +        if error is not None:
 +            return error
 +        if not plot:
@@ -13343,12 +13513,8 @@
 +        repo, video, context, error = _load_video(req.file_path)
 +        if error is not None:
 +            return error
-+        config, path_mappings, locale = context
-+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-+        if nfo_path is None:
-+            return _fail(locate_error, locale)
-+
-+        current_plot, current_original, error = _read_plots(nfo_path, locale)
++        _, _, locale = context
++        nfo_path, current_plot, current_original, error = _plot_snapshot(repo, video, context)
 +        if error is not None:
 +            return error
 +        if ((req.expected_plot is not None and current_plot != req.expected_plot)
@@ -13437,14 +13603,12 @@
 +        repo, video, context, error = _load_video(req.file_path)
 +        if error is not None:
 +            return error
-+        config, path_mappings, locale = context
-+        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-+        if nfo_path is None and (req.include_details is None or locate_error != "no_nfo"):
-+            return _fail(locate_error, locale)
-+        if req.include_details is None:
-+            current_plot, current_original, error = _read_plots(nfo_path, locale)
-+            if error is not None:
-+                return error
++        config, _, locale = context
++        nfo_path, current_plot, current_original, error = _plot_snapshot(
++            repo, video, context, metadata_only=req.include_details is not None,
++        )
++        if error is not None:
++            return error
 +
 +        source = (req.source or "auto").strip() or "auto"
 +        if not validate_source_id(source):
@@ -13540,7 +13704,7 @@
 +from core.translate_service import create_translate_service, validated_translation
  from core.logger import get_logger
 +from core.i18n import get_config_locale, t as i18n_t
-+from core.title_language import title_needs_translation, plot_needs_translation
++from core.title_language import title_is_placeholder, title_needs_translation, plot_needs_translation
  
  logger = get_logger(__name__)
  
@@ -13570,7 +13734,7 @@
                  _translate_service = create_translate_service(translate_config, locale)
      return _translate_service
  
-@@ -82,21 +89,34 @@
+@@ -82,21 +89,39 @@
  
  @router.post("/translate")
  async def translate_title(request: TranslateRequest) -> dict:
@@ -13593,6 +13757,11 @@
 +        }
 +
 +    plot = request.kind == "plot"
++    if not plot and request.mode == "translate" and title_is_placeholder(request.text, request.number or ""):
++        return {
++            "success": False, "reason": "missing_title",
++            "error": _translate_text(locale, "missing_source_title"),
++        }
 +    needs_translation = plot_needs_translation if plot else title_needs_translation
 +    if (
 +        request.mode == "translate"
@@ -13612,7 +13781,7 @@
              "original": request.text
          }
  
-@@ -109,10 +129,9 @@
+@@ -109,10 +134,9 @@
                  "actors": request.actors or [],
                  "number": request.number or ""
              }
@@ -13626,7 +13795,7 @@
  
              return {
                  "success": True,
-@@ -121,14 +140,28 @@
+@@ -121,14 +145,28 @@
              }
  
          except TranslateError as e:
@@ -13658,7 +13827,7 @@
  
      # === optimize 模式：使用 Ollama 清理標題 ===
      # 兼容嵌套結構和舊扁平結構
-@@ -176,7 +209,10 @@
+@@ -176,7 +214,10 @@
              result = data.get("message", {}).get("content", "").strip()
  
              if not result:
@@ -13670,7 +13839,7 @@
  
              # 清理輸出
              result = result.strip().strip('"').strip("'")
-@@ -192,12 +228,21 @@
+@@ -192,12 +233,21 @@
              }
  
      except httpx.TimeoutException:
@@ -13695,7 +13864,7 @@
  
  
  @router.post("/translate-batch")
-@@ -237,41 +282,43 @@
+@@ -237,41 +287,43 @@
  
          # 獲取配置的批次大小（預留：可從 config 讀取默認值）
          config = await asyncio.to_thread(load_config)
@@ -13752,7 +13921,7 @@
  
          return {
              "translations": results,
-@@ -282,6 +329,7 @@
+@@ -282,6 +334,7 @@
  
      except Exception as e:
          logger.exception("批次翻譯失敗: %s", e)
@@ -13760,7 +13929,7 @@
  
          # 返回錯誤響應（不拋出異常，避免前端報錯）
          return {
-@@ -289,6 +337,6 @@
+@@ -289,6 +342,6 @@
              "count": 0,
              "skipped": 0,
              "errors": list(range(len(request.titles))),

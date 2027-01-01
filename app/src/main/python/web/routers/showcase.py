@@ -31,7 +31,7 @@ from core.database.version_tracker import (
     etag_matches,
     get_showcase_revision,
 )
-from core.nfo_locator import _locate_output_nfo
+from core.nfo_locator import _locate_output_nfo, describe_conflict
 from core.path_utils import (
     is_path_under_dir,
     uri_to_local_fs_path,
@@ -1218,6 +1218,8 @@ _TITLE_ERROR_KEYS = {
     "source_changed": "error_source_changed",
     "no_nfo": "error_no_nfo",
     "nfo_ambiguous": "error_nfo_ambiguous",
+    "nfo_number_conflict": "error_nfo_number_conflict",
+    "nfo_rollback_failed": "error_nfo_rollback_failed",
     "nfo_unreadable": "error_nfo_unreadable",
     "storage_permission_required": "error_storage_permission_required",
     "nfo_write_failed": "error_nfo_write_failed",
@@ -1287,7 +1289,7 @@ def _apply_title_writeback(
         expected_original_title=req.expected_original_title,
     )
     if not result["success"]:
-        return _title_fail(result["error"], locale)
+        return describe_conflict(_title_fail(result["error"], locale), result)
 
     new_mtime = result.pop("nfo_mtime")
     body = result["title"]
@@ -1303,7 +1305,7 @@ def _apply_title_writeback(
 
 @router.post("/video/title")
 def write_video_title(req: TitleWritebackRequest):
-    """燈箱翻譯／復原：NFO 標題與 DB 同步改寫（先 NFO、後 DB；沒有任何回滾）。
+    """燈箱翻譯／復原：NFO 標題與 DB 同步改寫，失敗時保護外部變更並嘗試復原。
 
     失敗一律 HTTP 200 ＋ {success:false, error:<code>}。`def`（非 async）→ threadpool。
     端點內不呼叫翻譯；唯讀來源只改輸出夾那份 NFO，來源零寫入。

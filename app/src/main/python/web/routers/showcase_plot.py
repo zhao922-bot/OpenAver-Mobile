@@ -18,7 +18,7 @@ from core.database import VideoRepository, get_db_path, init_db
 from core.i18n import get_config_locale, t as i18n_t
 from core.logger import get_logger
 from core.nfo_stat import nfo_mtime_or_none
-from core.nfo_locator import locate_nfo_for_video
+from core.nfo_locator import describe_conflict, locate_nfo_for_video
 from core.path_utils import is_path_under_dir
 from core.plot_backfill import candidate_number, clean_summary_text
 from core.plot_writeback import (
@@ -41,7 +41,7 @@ from core.scrapers.errors import (
 )
 from core.source_config import validate_source_id
 from core.user_tags_write import hold_nfo_write
-from core.title_writeback import NfoNotFoundError, NfoParseError, strip_illegal_xml_chars
+from core.title_writeback import NfoNotFoundError, NfoParseError, TitleSourceError, strip_illegal_xml_chars
 
 logger = get_logger(__name__)
 
@@ -69,6 +69,7 @@ _ERROR_KEYS = {
     "source_changed": "source_changed",
     "no_nfo": "no_nfo",
     "nfo_ambiguous": "nfo_ambiguous",
+    "nfo_number_conflict": "nfo_number_conflict",
     "nfo_unreadable": "nfo_unreadable",
     "storage_permission_required": "storage_permission_required",
     "nfo_write_failed": "nfo_write_failed",
@@ -129,6 +130,7 @@ def _persist_nfo_plot(
             "unchanged": True,
         }, None
 
+    conflict = {}
     try:
         rewrite_nfo_plot(
             nfo_path,
@@ -136,7 +138,10 @@ def _persist_nfo_plot(
             new_original=new_original,
             allow_empty_existing=allow_empty_existing,
             expected_plots=(current_plot, current_original),
+            expected_number=video.number or "", conflict=conflict,
         )
+    except TitleSourceError as exc:
+        return None, describe_conflict(_fail(exc.code, locale), conflict)
     except PlotChangedError:
         return None, _fail("source_changed", locale)
     except (NfoNotFoundError, FileNotFoundError):
@@ -194,8 +199,9 @@ def _load_video(file_path: str):
     return repo, video, (config, path_mappings, locale), None
 
 
-def _locate_nfo(video, config: dict, path_mappings: dict, repo):
-    return locate_nfo_for_video(video, config, path_mappings, repo=repo, allow_shared_parts=True)
+def _locate_nfo(video, config: dict, path_mappings: dict, repo, *, conflict=None):
+    return locate_nfo_for_video(video, config, path_mappings, repo=repo,
+                                allow_shared_parts=True, conflict=conflict)
 
 
 def _read_plots(nfo_path: str, locale: str):
@@ -223,6 +229,21 @@ def _target_original(
     return current_original or current_plot
 
 
+@hold_nfo_write()
+def _plot_snapshot(repo, video, context, *, metadata_only=False):
+    # Lookup also opens the file to check its catalogue number. Keep both
+    # handles out of concurrent title replacements, but do not hold this lock
+    # during a remote refetch. Persistence rechecks the plot under the lock.
+    config, path_mappings, locale = context
+    conflict = {}
+    path, reason = _locate_nfo(video, config, path_mappings, repo, conflict=conflict)
+    if path is None and (not metadata_only or reason != "no_nfo"):
+        return None, "", "", describe_conflict(_fail(reason, locale), conflict)
+    if metadata_only:
+        return path, "", "", None
+    return path, *_read_plots(path, locale)
+
+
 @router.get("/video/plot")
 def get_video_plot(file_path: str = Query(...)):
     """Read ``<plot>`` only when the user opens the lightbox panel."""
@@ -230,11 +251,8 @@ def get_video_plot(file_path: str = Query(...)):
         repo, video, context, error = _load_video(file_path)
         if error is not None:
             return error
-        config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-        if nfo_path is None:
-            return _fail(locate_error, locale)
-        plot, original, error = _read_plots(nfo_path, locale)
+        _, _, locale = context
+        _, plot, original, error = _plot_snapshot(repo, video, context)
         if error is not None:
             return error
         if not plot:
@@ -260,12 +278,8 @@ def write_video_plot(req: PlotWritebackRequest):
         repo, video, context, error = _load_video(req.file_path)
         if error is not None:
             return error
-        config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-        if nfo_path is None:
-            return _fail(locate_error, locale)
-
-        current_plot, current_original, error = _read_plots(nfo_path, locale)
+        _, _, locale = context
+        nfo_path, current_plot, current_original, error = _plot_snapshot(repo, video, context)
         if error is not None:
             return error
         if ((req.expected_plot is not None and current_plot != req.expected_plot)
@@ -354,14 +368,12 @@ def refetch_video_plot(req: PlotRefetchRequest):
         repo, video, context, error = _load_video(req.file_path)
         if error is not None:
             return error
-        config, path_mappings, locale = context
-        nfo_path, locate_error = _locate_nfo(video, config, path_mappings, repo)
-        if nfo_path is None and (req.include_details is None or locate_error != "no_nfo"):
-            return _fail(locate_error, locale)
-        if req.include_details is None:
-            current_plot, current_original, error = _read_plots(nfo_path, locale)
-            if error is not None:
-                return error
+        config, _, locale = context
+        nfo_path, current_plot, current_original, error = _plot_snapshot(
+            repo, video, context, metadata_only=req.include_details is not None,
+        )
+        if error is not None:
+            return error
 
         source = (req.source or "auto").strip() or "auto"
         if not validate_source_id(source):

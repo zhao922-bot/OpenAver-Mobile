@@ -28,6 +28,7 @@ import requests
 
 from core import android_storage, mobile_hls, mobile_http_diagnostics, mobile_remux
 from core.config import iter_gallery_sources, load_config
+from core.mobile_download_state import atomic_snapshot, file_stamp, restore_snapshot
 from core.video_extensions import SAFE_PROXY_EXTENSIONS
 from core.mobile_transfer import (
     DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
@@ -49,16 +50,23 @@ def separate_storage(private, root):
             and private.stat().st_dev != root.stat().st_dev)
 
 
-def _space_plan(private, root, source, target, amount, slots, *, split=None, offset=0):
+def _staging_claim(estimate, offset):
+    # Leave extra room for variable bitrate estimates and unknown playlists.
+    budget = estimate + estimate//10 + _HEADROOM if estimate else 2048 * _MIB
+    return max(_HEADROOM, budget - offset)
+
+
+def _space_plan(private, root, source, target, amount, reserved=0, *, split=None, offset=0):
     available = shutil.disk_usage(root).free
     remux = bool(source and source != target)
+    claim = _staging_claim(amount, offset)
     amount = max(amount, offset)
     expected = max(0, amount - offset)
     if split is None:
         split = False
-        if source == '.ts' and target == '.mp4' and separate_storage(private, root):
-            room = (shutil.disk_usage(private).free - _INTERNAL_RESERVE) // slots
-            split = room >= max(2 * 1024 * _MIB, expected + _HEADROOM)
+        if remux and source in ('.ts', '.mp4') and separate_storage(private, root):
+            room = shutil.disk_usage(private).free - _INTERNAL_RESERVE - reserved
+            split = room >= claim
     # A source on another volume never needs a second full allocation on the SD card.
     required = 0 if split else expected
     if remux or split:
@@ -272,7 +280,7 @@ def _download_meta(raw) -> dict:
     return meta
 
 
-def _index(path: Path, meta: dict):
+def _index(path: Path, meta: dict, *, ignore_nfo=False):
     """Insert just the finished file. Do not trigger a full scan or a scrape."""
     from core.database import Video, VideoRepository, get_db_path
     from core.gallery_scanner import VideoScanner
@@ -281,8 +289,22 @@ def _index(path: Path, meta: dict):
         path_mappings=config.get('gallery', {}).get('path_mappings', {}),
         nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'),
     )
+    from core.nfo_locator import catalogue_conflict, nfo_conflicts
+    from core.nfo_utils import find_sidecar_nfos
+    from core.scrapers.utils import extract_number
     stat = path.stat()
-    row = scanner.scan_file(str(path))
+    card_number = meta.get("number") or extract_number(meta.get("title") or "")
+    file_number = extract_number(path.name)
+    if catalogue_conflict(file_number, card_number):
+        raise DownloadError("name_conflict")
+    expected = file_number or card_number
+    if not ignore_nfo:
+        sidecars = find_sidecar_nfos(path)
+        if len(sidecars) > 1 or any(nfo_conflicts(nfo, expected) for nfo in sidecars):
+            raise DownloadError("nfo_conflict")
+    row = scanner.scan_file(str(path), skip_nfo=ignore_nfo)
+    if catalogue_conflict(expected, row.num):
+        raise DownloadError("nfo_conflict")
     if not row.size:
         raise DownloadError('changed')
     if meta.get('number'):
@@ -291,7 +313,6 @@ def _index(path: Path, meta: dict):
         row.title = meta['title']
         if not row.num:
             # The separate disk name may be shorter than the entered title.
-            from core.scrapers.utils import extract_number
             row.num = extract_number(row.title) or ''
     for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
         if meta.get(field) and not getattr(row, field):
@@ -304,10 +325,9 @@ def _index(path: Path, meta: dict):
     candidate.mtime = stat.st_mtime
     if meta.get('import_tags'):
         from core.cover_attributes import effective_tags
-        from core.nfo_utils import find_sidecar_nfos
         # Preserve local NFO tags. Filename attributes alone (4K, VR, etc.)
         # should coexist with an explicitly requested set of search tags.
-        if not candidate.tags or not find_sidecar_nfos(path):
+        if ignore_nfo or not candidate.tags or not find_sidecar_nfos(path):
             candidate.tags = effective_tags(path.name, meta['import_tags'])
     if (candidate.size_bytes != stat.st_size or path.is_symlink()
             or path.stat().st_mtime_ns != stat.st_mtime_ns):
@@ -413,50 +433,76 @@ class DownloadQueue:
         self.last_progress = {}
         # Progress for the screen only. Never persist a resume cursor before fsync.
         self.live_segments = {}
+        self.finishing = {}
+        self.staging_lock = threading.Lock()
+        self.staging_claims = {}
         self.settings = DEFAULTS.copy()
         self.preferred_format = 'mp4'
         self.closed = False
         self.items = {}
-        if self.journal.is_file():
-            doc = json.loads(self.journal.read_text('utf-8'))
-            # The first queue format was a list with no tuning preferences.
-            rows = doc if isinstance(doc, list) else doc['items']
-            if isinstance(doc, dict):
-                self.settings = settings(doc.get('settings', DEFAULTS))
-                self.preferred_format = mobile_remux.preference(doc.get('preferred_format', 'mp4'))
-            for item in rows:
-                if not re.fullmatch(r'[a-f0-9]{32}', item.get('id', '')):
-                    continue
-                if item.get('ext', '') and item['ext'] not in SAFE_PROXY_EXTENSIONS:
-                    continue
-                # Old rows retain their original output and checkpoint convention.
-                if item.get('hls_ext') not in (None, '', '.ts', '.mp4'):
-                    continue
-                if item.get('mux_id') and not re.fullmatch('[0-9a-f]{32}', item['mux_id']):
-                    continue
-                item['hls_format'] = mobile_remux.preference(item.get('hls_format', 'auto'))
-                item['meta'] = _download_meta(item.get('meta'))
-                item.pop('mux_eta', None)
-                item.update(mux_progress=None, inline_mux=False)
-                if item['state'] in _ACTIVE:
-                    item['state'] = 'unindexed' if item['state'] == 'indexing' else 'paused'
-                item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
-                if item.get('hls_id') and item['state'] not in _FINAL and not item.get('publishing'):
-                    item['received'] = item['hls_size']
-                if item.get('ranges'):
-                    item['received'] = item['ranges'][0][0] + sum(c-a for a, b, c in item['ranges'])
-                self.items[item['id']] = item
+        self.backup = private / "video-downloads.bak"
+        self.damaged = private / "video-downloads.damaged"
+        self.notice = ""
+        self._checkpoint = None
+        self._checkpoint_time = 0
+        restore_snapshot(self)
+        for item in self.items.values():
+            item["hls_format"] = mobile_remux.preference(item.get("hls_format", "auto"))
+            item["meta"] = _download_meta(item.get("meta"))
+            item.pop("mux_eta", None)
+            item.update(mux_progress=None, inline_mux=False)
+            if item["state"] in _ACTIVE:
+                item["state"] = "unindexed" if item["state"] == "indexing" else "paused"
+            item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
+            if item.get("hls_id") and item["state"] not in _FINAL and not item.get("publishing"):
+                item["received"] = item["hls_size"]
+            if item.get("ranges"):
+                item["received"] = item["ranges"][0][0] + sum(c-a for a, b, c in item["ranges"])
+        if self.notice:
+            try:
+                if self.journal.is_file():
+                    atomic_snapshot(self.damaged, self.journal.read_bytes())
+                if self.notice != "rebuild":
+                    self._save()
+            except OSError:
+                # Leave the source and all parts untouched until storage is available.
+                self.notice = "rebuild"
         self.bandwidth = Bandwidth(self.settings['limit_kib'])
 
     def _save(self):
-        stage = self.journal.with_suffix('.tmp')
-        with stage.open('w', encoding='utf-8') as fp:
-            json.dump({'settings': self.settings, 'preferred_format': self.preferred_format,
-                       'items': list(self.items.values())},
-                      fp, ensure_ascii=False)
-            fp.flush()
-            os.fsync(fp.fileno())
-        os.replace(stage, self.journal)
+        if self.notice == "rebuild":
+            raise DownloadError("journal")
+        data = json.dumps({"settings": self.settings, "preferred_format": self.preferred_format,
+                           "items": list(self.items.values())}, ensure_ascii=False).encode("utf-8")
+        atomic_snapshot(self.journal, data)
+        # Back up state transitions immediately. Coalesce progress-only writes,
+        # especially on a six-job queue. Never retain stale signed links on completion.
+        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(
+            (row["id"], row["state"], row.get("url"), row.get("publishing"),
+             row.get("name"), row.get("hls_format"), row.get("mux_id"), row.get("private_stage"))
+            for row in self.items.values()
+        ))
+        now = time.monotonic()
+        if checkpoint != self._checkpoint or now - self._checkpoint_time > 10:
+            try:
+                atomic_snapshot(self.backup, data)
+                self._checkpoint, self._checkpoint_time = checkpoint, now
+            except OSError:
+                self._checkpoint = None
+                try:
+                    self.backup.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _record_only(row, config):
+        if row["state"] not in ("paused", "failed"):
+            return False
+        try:
+            _folder(config, row["root"], row["name"])
+        except (DownloadError, OSError, RuntimeError, ValueError):
+            return True
+        return False
 
     def _remaining(self, row, init, now, parts_done):
         key = row['id']
@@ -477,7 +523,13 @@ class DownloadQueue:
         fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
                   'ext', 'resumable')
         items = []
+        config = None
         for row in reversed(self.items.values()):
+            if config is None and row['state'] in ('paused', 'failed'):
+                try:
+                    config = self.config() or {}
+                except (OSError, RuntimeError, ValueError):
+                    config = {}
             total = row.get('segments_total', 0)
             # The journal counts all writes, including fMP4 initialization.
             # Preview and queue count only media segments (EXTINF entries).
@@ -486,9 +538,12 @@ class DownloadQueue:
             live = self.live_segments.get(row['id'], saved) if row['state'] == 'running' else saved
             parts_done = max(0, live - init)
             now = time.monotonic()
+            phase, since, written = self.finishing.get(row['id'], ('', now, 0))
+            if row['state'] != 'running':
+                phase, since, written = '', now, 0
             last = self.last_progress.get(row["id"])
             stalled = last is not None and now - last >= SPEED_IDLE_SECONDS
-            active = (row["state"] == "running" and row.get("mux_progress") is None
+            active = (row["state"] == "running" and not phase and row.get("mux_progress") is None
                       and not row.get("publishing") and row.get("retry_until", 0) <= now)
             if stalled or not active:
                 self.estimates.pop(row["id"], None)
@@ -496,13 +551,19 @@ class DownloadQueue:
                 {key: row[key] for key in fields}, path=row.get('path', ''),
                 speed=row["speed"] if active and not stalled else 0,
                 folder_name=row.get('folder_name',row['name']),
+                record_only=self._record_only(row, config),
+                can_match_file=(row["state"] == "unindexed" and (
+                    row["error"] in ("name_conflict", "nfo_conflict") or
+                    (row["error"] == "saved_changed" and bool(row.get("pending_stamp")))
+                )),
                 connections=row.get('connections', 0),
                 retries=row.get('retries', 0), network_reason=row.get('network_reason', ''),
                 retry_seconds=max(0, math.ceil(row.get('retry_until', 0)-time.monotonic())),
                 thread_limit=row.get('thread_limit', 0),
                 hls=_is_hls(row), hls_format=row.get('hls_format', 'auto'),
                 download_eta=None if stalled or not active else self._remaining(row, init, now, parts_done),
-                inline_mux=row.get('inline_mux', False),
+                inline_mux=row.get('inline_mux', False) and not phase,
+                finish_stage=phase, output_bytes=written, finish_seconds=max(0, int(now - since)),
                 private_stage=bool(row.get('private_stage')),
                 space_required=row.get('space_required', 0), space_free=row.get('space_free', 0),
                 source_ext=row.get('hls_ext', ''), mux_progress=row.get('mux_progress'),
@@ -516,9 +577,27 @@ class DownloadQueue:
 
     def _reply(self, key=None):
         return {'items': self._public(), 'settings': self.settings.copy(), 'id': key,
-                'preferred_format': self.preferred_format}
+                'preferred_format': self.preferred_format, 'notice': self.notice}
 
     def command(self, op: str, args: dict):
+        if op == "recover":
+            with self.lock:
+                if self.closed or _restoring_database:
+                    raise DownloadError("busy")
+                previous = self.notice
+                if previous == "rebuild":
+                    if self.journal.is_file():
+                        atomic_snapshot(self.damaged, self.journal.read_bytes())
+                    self.notice = ""
+                    try:
+                        self._save()
+                    except OSError:
+                        self.notice = previous
+                        raise
+                self.notice = ""
+                return self._reply()
+        if self.notice == "rebuild" and op != "list":
+            raise DownloadError("journal")
         if op == 'space':
             root = _folder(self.config(), args['root'], 'capacity').parent
             amount = args.get('size', 0)
@@ -526,7 +605,9 @@ class DownloadQueue:
                 raise DownloadError('settings')
             source = args.get('source_ext', '')
             target = mobile_remux.extension(source, args.get('hls_format', 'auto')) if source else ''
-            return _space_plan(self.journal.parent, root, source, target, amount, self.settings['max_files'])
+            with self.staging_lock:
+                return _space_plan(self.journal.parent, root, source, target, amount,
+                                   sum(self.staging_claims.values()))
         if op == 'probe':
             with self.lock:
                 url = args.get('url') or self.items.get(args.get('id'), {}).get('url', '')
@@ -574,8 +655,23 @@ class DownloadQueue:
             elif key in self.items:
                 item = self.items[key]
                 state = item['state']
+                if state == 'running' and self.finishing.get(key, ('',))[0] == 'publishing':
+                    # The final no-replace rename is already committed to the journal.
+                    raise DownloadError('busy')
                 if op == 'pause' and state in ('running','queued'):
                     item['state'] = 'pausing' if state == 'running' else 'paused'
+                elif (op == "index_file" and state == "unindexed"
+                      and item["error"] in ("name_conflict", "nfo_conflict", "saved_changed")):
+                    # A human chose the disk filename or the original search card
+                    # as appropriate. Never rewrite the unrelated NFO.
+                    if item["error"] == "saved_changed":
+                        if not item.get("pending_stamp"):
+                            raise DownloadError("saved_changed")
+                        item["file_stamp"] = item.pop("pending_stamp")
+                        item["total"] = item["file_stamp"]["size"]
+                    if item["error"] != "nfo_conflict":
+                        item["meta"] = {}
+                    item.update(state="queued", error="", ignore_nfo=True)
                 elif op == 'resume' and state in ('paused', 'failed', 'unindexed'):
                     item.update(state='queued', error='')
                 elif (op == 'output' and state in ('paused', 'failed') and
@@ -599,6 +695,8 @@ class DownloadQueue:
                                 hls_ext='', mux_progress=None,
                                 validator='', resumable=False, publishing=False, ranges=[],
                                 hls_id='', hls_size=0, segments_done=0, segments_total=0)
+                elif op == "remove_record" and state in ("paused", "failed"):
+                    del self.items[key]
                 elif op == 'remove' and state != 'indexing':
                     if state in _FINAL or not item['url']:
                         del self.items[key]
@@ -619,7 +717,7 @@ class DownloadQueue:
                 self.preferred_format = previous_format
                 if op == 'create':
                     del self.items[key]
-                elif before and op in ('output', 'replace', 'resume'):
+                elif before and op in ('output', 'replace', 'resume', 'remove', 'remove_record', 'index_file'):
                     self.items[key] = before
                 raise DownloadError('io') from None
             if op == 'settings':
@@ -653,7 +751,12 @@ class DownloadQueue:
 
     def _discard(self, item):
         if item['ext'] or item['owned']:
-            folder = _folder(self.config(), item['root'], item['name'])
+            try:
+                folder = _folder(self.config(), item['root'], item['name'])
+            except (DownloadError, OSError, RuntimeError):
+                # A detached or read-only root is not authorization to unlink.
+                del self.items[item["id"]]
+                return
             self._finish_relocation(item, folder)
             if item.get('mux_id'):
                 _delete_part(_conversion_part(folder, item))
@@ -696,7 +799,10 @@ class DownloadQueue:
                 isinstance(exc, android_storage.AndroidStorageError) else 'io')
         except Exception:
             code = 'io'
+        with self.staging_lock:
+            self.staging_claims.pop(item['id'], None)
         with self.lock:
+            self.finishing.pop(item['id'], None)
             self.workers.pop(item['id'], None)
             self.estimates.pop(item['id'], None)
             self.last_progress.pop(item['id'], None)
@@ -712,7 +818,8 @@ class DownloadQueue:
             elif item['state'] == 'pausing' or (self.closed and item['state'] == 'running'):
                 item.update(state='paused', error='')
             elif item['state'] == 'indexing':
-                item.update(state='unindexed', error=code if code == 'index_conflict' else 'index')
+                reasons = {"index_conflict", "name_conflict", "nfo_conflict", "saved_changed"}
+                item.update(state='unindexed', error=code if code in reasons else 'index')
             elif item['state'] == 'running':
                 item.update(state='failed', error=code or 'io', cipher=cipher)
             try:
@@ -777,18 +884,36 @@ class DownloadQueue:
                 item.update(space_required=required, space_free=available)
             raise DownloadError('space')
 
-    def _mux_progress(self, item):
+    def _finish_stage(self, item, phase, written=0, progress=None):
+        # Volatile UI state only. The durable resume point is the TS checkpoint.
+        with self.lock:
+            key = item['id']
+            since = self.finishing[key][1] if key in self.finishing else time.monotonic()
+            self.finishing[key] = (phase, since, written)
+            item['mux_progress'] = progress
+            if phase != 'checkpoint':
+                item.update(speed=0, connections=0)
+
+    def _mux_progress(self, item, dst):
+        last = None
+
         def progress(percent):
+            nonlocal last
             self._check(item)
-            with self.lock:
-                item.update(mux_progress=min(99, max(0, int(percent))), inline_mux=False,
-                            speed=0, connections=0)
+            now = time.monotonic()
+            if last is None or now - last >= .2 or percent >= 100:
+                last = now
+                self._finish_stage(item, 'merging', os.fstat(dst.fileno()).st_size,
+                                   min(99, max(0, int(percent))))
         return progress
 
     def _verify_output(self, item, dst):
         self._check(item)
         dst.flush()
+        self._finish_stage(item, 'syncing', os.fstat(dst.fileno()).st_size)
+        started = time.monotonic()
         os.fsync(dst.fileno())
+        self._check(item)
         dst.seek(0)
         try:
             actual = extension_for(dst.read(512), '')
@@ -796,6 +921,7 @@ class DownloadQueue:
             raise DownloadError('remux') from None
         if actual != item['ext']:
             raise DownloadError('remux')
+        return round((time.monotonic() - started) * 1000)
 
     def _prepare_output(self, item, folder, part):
         source = item.get('hls_ext')
@@ -808,17 +934,18 @@ class DownloadQueue:
         dest = _part(folder, {'id': token})
 
         self._require_space(item, folder, item['hls_size'] + _HEADROOM)
-        progress = self._mux_progress(item)
 
         # Use the same exclusive-create/SAF path as a normal download. The
         # source remains intact through cancellation, EIO or muxer rejection.
         with _open_part(part, True) as src, _open_part(dest, False) as dst:
             with self.lock:
-                item.update(mux_id=token, mux_progress=0, speed=0, connections=0)
+                item.update(mux_id=token)
+                self._finish_stage(item, 'merging', progress=0)
                 self._save()
             if os.fstat(src.fileno()).st_size != item['hls_size']:
                 raise DownloadError('changed')
             started = time.monotonic()
+            progress = self._mux_progress(item, dst)
             if source == item['ext']:
                 # A private checkpoint may be saved as the original TS after a
                 # failed conversion, even with the phone offline.
@@ -830,8 +957,8 @@ class DownloadQueue:
                     raise DownloadError('changed')
             else:
                 mobile_remux.convert(src, dst, source, item['ext'], progress)
-            self._verify_output(item, dst)
-            mobile_http_diagnostics.pipeline('sealed', item, started)
+            sync_ms = self._verify_output(item, dst)
+            mobile_http_diagnostics.pipeline('sealed', item, started, sync_ms=sync_ms)
         return dest
 
     def _publish_download(self, item, folder, part, threads):
@@ -859,6 +986,10 @@ class DownloadQueue:
         published = False
         try:
             staging = ready or self._prepare_output(item, folder, part)
+            self._check(item)
+            if staging.is_symlink() or not staging.is_file():
+                raise DownloadError('changed')
+            stamp = file_stamp(staging)
             with self.lock:
                 self._check(item)
                 if _folder(self.config(), item['root'], item['name']) != folder:
@@ -868,16 +999,21 @@ class DownloadQueue:
                 if staging.is_symlink() or not staging.is_file():
                     raise DownloadError('changed')
                 size = staging.stat().st_size
-                if size <= 0 or (staging == part and size != item['received']):
+                if size != stamp['size'] or size <= 0 or (staging == part and size != item['received']):
                     raise DownloadError('incomplete')
-                item.update(publishing=True, received=size, total=size, mux_progress=None)
+                item.update(publishing=True, received=size, total=size, file_stamp=stamp)
+                self._finish_stage(item, 'publishing', size)
                 self._save()
-                started = time.monotonic()
-                _publish(staging, final)
-                mobile_http_diagnostics.pipeline('published', item, started)
-                published = True
-                # A successful rename can no longer be cancelled as a partial.
+            # Document providers may block here. Other jobs and status polls must
+            # remain responsive while this particular job cannot be interrupted.
+            started = time.monotonic()
+            _publish(staging, final)
+            published = True
+            mobile_http_diagnostics.pipeline('published', item, started)
+            with self.lock:
                 item.update(url='', validator='', state='indexing', speed=0)
+                # Some document providers assign a fresh mtime during rename.
+                item["file_stamp"]["mtime_ns"] = final.stat().st_mtime_ns
         finally:
             if not published and item.get('mux_id'):
                 _delete_part(_conversion_part(folder, item))
@@ -894,8 +1030,13 @@ class DownloadQueue:
             item.update(url='', validator='', state='indexing', speed=0, received=item['total'])
             self._save()
         final = folder/(folder.name + item['ext'])
-        if final.is_symlink() or not final.is_file() or final.stat().st_size != item['total']:
-            raise DownloadError('changed')
+        item.pop("pending_stamp", None)
+        current = file_stamp(final)
+        if current != item.get("file_stamp") or current["size"] != item["total"]:
+            # Older journals also require confirmation before attaching metadata.
+            # An explicit retry on a replacement indexes only that local file.
+            item["pending_stamp"] = current
+            raise DownloadError("saved_changed")
         if item.get('mux_id'):
             # Only a fully published movie allows removal of the raw download.
             _delete_part(self._source_part(folder, item))
@@ -904,7 +1045,10 @@ class DownloadQueue:
                 item.pop('private_stage', None)
                 self._save()
         started = time.monotonic()
-        path = self.index(final, item['meta'])
+        if item.get("ignore_nfo"):
+            path = self.index(final, item['meta'], ignore_nfo=True)
+        else:
+            path = self.index(final, item['meta'])
         mobile_http_diagnostics.pipeline('indexed', item, started)
         indexed_mtime = final.stat().st_mtime
         with self.lock:
@@ -1070,15 +1214,20 @@ class DownloadQueue:
         estimate = summary.get('bytes', summary.get('estimate', 0))
         offset = item.get('hls_size', 0)
         split = bool(item.get('private_stage')) if item.get('hls_id') or part.exists() else None
-        relocate = split and (
-            shutil.disk_usage(self.journal.parent).free - _INTERNAL_RESERVE
-            < max(_HEADROOM, estimate - offset)
-        )
-        planned = _space_plan(
-            self.journal.parent, folder.parent, source, target, max(estimate, offset),
-            self.settings['max_files'], offset=0 if relocate else offset,
-            split=False if relocate else split,
-        )
+        # Claim only storage needed by concurrent jobs. Do not divide free
+        # space by the user-configured limit when the other slots are idle.
+        with self.staging_lock:
+            reserved = sum(self.staging_claims.values())
+            relocate = split and (
+                shutil.disk_usage(self.journal.parent).free - _INTERNAL_RESERVE - reserved
+                < max(_HEADROOM, estimate - offset)
+            )
+            planned = _space_plan(
+                self.journal.parent, folder.parent, source, target, estimate, reserved,
+                offset=0 if relocate else offset, split=False if relocate else split,
+            )
+            if planned['private_stage']:
+                self.staging_claims[item['id']] = _staging_claim(estimate, offset)
         if not planned['enough']:
             self._require_space(item, folder.parent, planned['required'])
         self._ensure_folder(item, folder)
@@ -1125,9 +1274,13 @@ class DownloadQueue:
                         self._require_space(item, folder, _HEADROOM)
                         if item.get('private_stage'):
                             self._require_space(item, self.journal.parent, _INTERNAL_RESERVE)
+                            with self.staging_lock:
+                                self.staging_claims[item['id']] = _staging_claim(estimate, size)
                         checked = size
                     if mux is not None:
                         mux.commit(size)
+                    if completed_here == len(segments):
+                        self._finish_stage(item, 'checkpoint')
                 try:
                     mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
                 finally:
@@ -1135,7 +1288,7 @@ class DownloadQueue:
                         self.live_segments.pop(item['id'], None)
                 mobile_http_diagnostics.pipeline('received', item, started)
 
-            if planned['private_stage'] and source == '.ts' and target == '.mp4':
+            if target != source and mobile_remux.supports_live(source, target):
                 ready = self._overlap(item, folder, out, offset, receive)
             else:
                 receive()
@@ -1147,7 +1300,7 @@ class DownloadQueue:
         return ready
 
     def _overlap(self, item, folder, src, offset, receive):
-        """Keep a local checkpoint, overlap SD output with transfer, and never expose it early."""
+        """Keep a local checkpoint, overlap output with transfer, and never expose it early."""
         token = uuid.uuid4().hex
         dest = _part(folder, {'id': token})
         keep = False
@@ -1157,16 +1310,18 @@ class DownloadQueue:
             try:
                 with self.lock:
                     self._save()
-                mux = mobile_remux.Progressive(src, dst, lambda: self._check(item),
-                                              self._mux_progress(item), offset)
+                mux = mobile_remux.Progressive(
+                    src, dst, lambda: self._check(item), self._mux_progress(item, dst),
+                    offset, item['hls_ext'], item['ext'],
+                )
                 try:
                     receive(mux)
                     self._check(item)
                     started = time.monotonic()
                     try:
                         mux.finish()
-                        self._verify_output(item, dst)
-                        mobile_http_diagnostics.pipeline('sealed', item, started)
+                        sync_ms = self._verify_output(item, dst)
+                        mobile_http_diagnostics.pipeline('sealed', item, started, sync_ms=sync_ms)
                     except DownloadError as exc:
                         # An unusual transport can need seekable input. Keep every
                         # committed byte and retry locally once, without network I/O.

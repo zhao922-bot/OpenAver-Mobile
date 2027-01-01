@@ -152,6 +152,7 @@ GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "core/mobile_cast.py",
             "core/mobile_insights.py",
             "core/mobile_download.py",
+            "core/mobile_download_state.py",
             "core/mobile_hls.py",
             "core/mobile_http_diagnostics.py",
             "core/mobile_media.py",

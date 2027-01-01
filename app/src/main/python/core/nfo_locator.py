@@ -78,7 +78,7 @@ def _matching_sidecars(candidates: list[Path], stem: str) -> list[Path]:
 def writable_nfo(
     media: Path, root: Path, video_extensions: set[str], *,
     directory_index: dict[Path, dict[str, list[Path]]] | None = None,
-    video=None, repo=None, mappings=None, group=None, expected_number=None,
+    video=None, repo=None, mappings=None, group=None, expected_number=None, conflict=None,
 ) -> tuple[Path | None, str | None]:
     """Return the existing sidecar, or the checked path at which one can be created."""
     try:
@@ -97,7 +97,7 @@ def writable_nfo(
         if len(candidates) > 1:
             return None, "nfo_ambiguous"
         if not candidates and video is not None and part_token(media.name):
-            # Only title/plot callers opt in. An exact per-part NFO always wins.
+            # Shared reads are opt-in. An exact per-part NFO always wins.
             stem = strip_part_token(media.stem)
             pool = files if directory_index is None else directory_index[media.parent].get(stem.casefold(), [])
             shared = [path for path in pool if path.stem.casefold() == stem.casefold()]
@@ -105,7 +105,7 @@ def writable_nfo(
                 if group is None and repo is not None:
                     group = resolve_group(repo, video.path, mappings or {})
                 if group is not None and group.part_tokens:
-                    return _shared_part_nfo(media, root, shared, group, video_extensions)
+                    return _shared_part_nfo(media, root, shared, group, video_extensions, conflict)
         if candidates and candidates[0].stem != media.stem:
             sidecar_stem = candidates[0].stem
             known_extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
@@ -125,12 +125,12 @@ def writable_nfo(
     candidate = checked_nfo(candidate, root)
     if candidates and (video is not None or expected_number is not None):
         number = expected_number or getattr(video, "number", "") or extract_number(media.name)
-        if nfo_conflicts(candidate, number):
-            return None, "nfo_ambiguous"
+        if nfo_conflicts(candidate, number, conflict=conflict):
+            return None, "nfo_number_conflict"
     return candidate, None if candidates else "no_nfo"
 
 
-def _shared_part_nfo(media, root, shared, group, video_extensions):
+def _shared_part_nfo(media, root, shared, group, video_extensions, conflict=None):
     """Allow a unique common stem only for an identified, unambiguous multipart work."""
     if len(shared) != 1:
         return None, "nfo_ambiguous"
@@ -144,8 +144,8 @@ def _shared_part_nfo(media, root, shared, group, video_extensions):
         return None, "nfo_ambiguous"
     numbers = {normalize_number_impl(m.number) for m in group.members if m.number}
     number = next(iter(numbers), "") or extract_number(media.name)
-    if len(numbers) > 1 or nfo_conflicts(target, number):
-        return None, "nfo_ambiguous"
+    if len(numbers) > 1 or nfo_conflicts(target, number, conflict=conflict):
+        return None, "nfo_number_conflict"
     return target, None
 
 
@@ -169,13 +169,25 @@ def resolve_current_output_nfo_dir(output_dir: str, output_uri: str, mappings: d
 _CATALOGUE = re.compile(r"(?:[A-Z0-9]{1,14}-[0-9]{2,12}|[A-Z][0-9]{4}|[0-9]{6}[-_][0-9]{2,4})")
 
 
-def catalogue_conflict(expected: str | None, declared: str | None) -> bool:
+def catalogue_conflict(expected: str | None, declared: str | None, *, conflict=None) -> bool:
     """Missing or opaque provider IDs do not prove a conflict."""
     if not expected or not declared:
         return False
     first = normalize_number_impl(expected).replace("_", "-")
     second = normalize_number_impl(declared).replace("_", "-")
-    return bool(first != second and _CATALOGUE.fullmatch(first) and _CATALOGUE.fullmatch(second))
+    differs = bool(first != second and _CATALOGUE.fullmatch(first) and _CATALOGUE.fullmatch(second))
+    if differs and conflict is not None:
+        conflict.update(video_number=first, nfo_number=second)
+    return differs
+
+
+def describe_conflict(result: dict, conflict: dict) -> dict:
+    """Add only verified catalogue IDs, never raw XML, paths or account details."""
+    if result.get('error') == 'nfo_number_conflict' and conflict.get('nfo_number'):
+        expected, declared = conflict['video_number'], conflict['nfo_number']
+        result.update(video_number=expected, nfo_number=declared)
+        result['message'] += f' ({expected} ≠ NFO {declared})'
+    return result
 
 
 class ConflictingCatalogueIds(ValueError):
@@ -202,9 +214,9 @@ def nfo_catalogue(root: ET.Element) -> str:
     return known or preferred
 
 
-def nfo_conflicts(path: Path, expected: str | None) -> bool:
+def nfo_conflicts(path: Path, expected: str | None, *, conflict=None) -> bool:
     try:
-        return catalogue_conflict(expected, _nfo_number(path, expected or ''))
+        return catalogue_conflict(expected, _nfo_number(path, expected or ''), conflict=conflict)
     except ConflictingCatalogueIds:
         return True
 
@@ -254,7 +266,8 @@ def managed_output_peers(repo, video, folder: Path, mappings: dict, *, file_path
     return peers
 
 
-def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=None, file_path="", mappings=None):
+def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=None, file_path="",
+                      mappings=None, conflict=None):
     """Prefer a sidecar belonging to the requested edition in its managed output."""
     try:
         candidates = _list_nfos(folder)
@@ -272,13 +285,20 @@ def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=
         return None, "nfo_ambiguous" if stem in peer_stems else "no_nfo"
 
     number = normalize_number_impl(getattr(video, "number", "") or extract_number(media_name) or "")
+    single_candidate = len(candidates) == 1
+    conflicting = False
     sidecars = _matching_sidecars(candidates, stem)
     if sidecars:
         if len(sidecars) != 1:
             return None, "nfo_ambiguous"
         nfo = checked_nfo(sidecars[0], folder)
-        nfo_number = _nfo_number(nfo, number) if number else ""
-        if nfo.stem not in peer_stems and (not nfo_number or nfo_number == number):
+        try:
+            nfo_number = _nfo_number(nfo, number)
+            conflicting = catalogue_conflict(number, nfo_number, conflict=conflict if single_candidate else None)
+        except ConflictingCatalogueIds:
+            nfo_number = ""
+            conflicting = True
+        if not conflicting and nfo.stem not in peer_stems and (not number or not nfo_number or nfo_number == number):
             return nfo, None
         candidates.remove(sidecars[0])
 
@@ -300,7 +320,12 @@ def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=
         if candidate.stem in peer_stems or (len(candidates) > 1 and candidate.is_symlink()):
             continue
         target = checked_nfo(candidate, folder)
-        candidate_number = _nfo_number(target, number) or normalize_number_impl(extract_number(candidate.name) or "")
+        try:
+            candidate_number = _nfo_number(target, number) or normalize_number_impl(extract_number(candidate.name) or "")
+        except ConflictingCatalogueIds:
+            conflicting = True
+            continue
+        conflicting |= catalogue_conflict(number, candidate_number, conflict=conflict if single_candidate else None)
         if number and candidate_number == number:
             matches.append(target)
         elif not candidate_number:
@@ -308,19 +333,23 @@ def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=
     if len(matches) == 1:
         return matches[0], None
 
+    if single_candidate and conflicting:
+        return None, "nfo_number_conflict"
+
     # An unnumbered sidecar is only attributable within one title's directory.
     if not peer_rows and not sidecars and folder != root and len(candidates) == len(unknown) == 1:
         return unknown[0], None
     return None, "nfo_ambiguous"
 
 
-def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None):
+def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None, conflict=None):
     if not video.output_dir:
         return None, "no_nfo"
     try:
         folder, root = resolve_current_output_nfo_dir(video.output_dir, output_uri, path_mappings)
         media = Path(uri_to_local_fs_path(video.path, path_mappings))
-        path, error = locate_output_nfo(video, media.name, folder, root, repo=repo, mappings=path_mappings)
+        path, error = locate_output_nfo(video, media.name, folder, root, repo=repo,
+                                        mappings=path_mappings, conflict=conflict)
     except (ValueError, OSError, RuntimeError):
         return None, "invalid_path"
     return (str(path) if path is not None else None), error
@@ -328,12 +357,12 @@ def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None
 
 def locate_nfo_for_video(
     video, config: dict, path_mappings: dict, *, repo=None, directory_index=None,
-    allow_shared_parts=False, group=None,
+    allow_shared_parts=False, group=None, conflict=None,
 ):
     """Return ``(nfo_path, error_code)`` for one database video row."""
     owning = resolve_owning_output_root(video.path, config)
     if owning is not None:
-        return _locate_output_nfo(video, owning[2], path_mappings, repo=repo)
+        return _locate_output_nfo(video, owning[2], path_mappings, repo=repo, conflict=conflict)
 
     try:
         video_path = uri_to_local_fs_path(video.path, path_mappings)
@@ -345,7 +374,7 @@ def locate_nfo_for_video(
         path, error = writable_nfo(
             media, root, get_video_extensions(config), directory_index=directory_index,
             video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,
-            expected_number=getattr(video, "number", "") or "",
+            expected_number=getattr(video, "number", "") or "", conflict=conflict,
         )
     except (ValueError, OSError, RuntimeError):
         return None, "invalid_path"

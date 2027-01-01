@@ -382,3 +382,66 @@ def test_unique_catalogue_id_beats_unrelated_site_id_when_scanning(tmp_path):
     path.write_text("<movie><uniqueid type='num'>SYN-123</uniqueid>"
                     "<id>provider_lookup_key</id></movie>", encoding="utf-8")
     assert VideoScanner().parse_nfo(str(path)).num == "SYN-123"
+
+@pytest.mark.parametrize("title", ["TST-105", "TST105-CD1.mp4", "[TST-105] [CD 1]", "ＴＳＴ－１０５", "FC2-PPV-1234567"])
+def test_identifier_only_title_not_sent_even_if_forced(library, title, monkeypatch):
+    add, _, calls, config = library
+    monkeypatch.setattr(translate, "load_config", lambda: config)
+    number = "FC2-PPV-1234567" if title.startswith("FC2") else "TST-105"
+    add("TST-105", title, number)
+    data = scanner.title_translation_preview()["data"]
+    assert data["untranslated_titles"] == data["matched_titles"] == 0
+    assert data["number_only_titles"] == 1
+    assert data["number_only_numbers"] == [number]
+    app = FastAPI()
+    app.include_router(translate.router)
+    with TestClient(app) as client:
+        response = client.post("/api/translate", json={"text": title, "force": True, "number": number})
+        assert response.json()["reason"] == "missing_title"
+    assert not calls
+
+
+def test_old_model_messages_and_wrong_prefix_are_review_only(library):
+    add, _, calls, _ = library
+    add("TST-101", "请提供您需要翻译的日文原文。", "TST-101", TITLE)
+    add("TST-102", "XYZ-999 来自山上的信", "TST-102", TITLE)
+    add("TST-103", "Apollo 13", "TST-103")
+    data = scanner.title_translation_preview()["data"]
+    assert data["review_numbers"] == ["TST-101", "TST-102"]
+    assert data["untranslated_titles"] == 1
+    assert not calls
+
+
+def test_mobile_title_preview_separates_unsafe_targets_and_rechecks_scope(library, tmp_path):
+    add, repo, calls, _ = library
+    a = add("SYN-123")
+    b = add("SYN-777", number="SYN-777")
+    conflict = sidecar(tmp_path, "SYN-123", number="XYZ-999")
+    before = conflict.read_bytes()
+    plan = scanner.title_translation_preview(check_files=True)["data"]
+    assert plan["untranslated_titles"] == 1
+    assert plan["blocked_titles"] == 1 and plan["blocked_numbers"] == ["SYN-123"]
+    assert not calls and conflict.read_bytes() == before
+    conflict.unlink()
+    events = drain(scanner._title_backfill_generator(
+        Event(), library_scope=plan["scope_id"], check_files=True,
+    ))
+    assert events[-1]["code"] == "scope_changed"
+    assert not calls and repo.get_by_path(a).title == repo.get_by_path(b).title == TITLE
+
+
+def test_checked_title_preview_prioritizes_mismatched_nfo_over_identifier_only(library, tmp_path):
+    add, _, calls, _ = library
+    add("TST-105", "TST-105", "TST-105")
+    add("TST-106", "TST-106", "TST-106")
+    conflict = sidecar(tmp_path, "TST-106", number="XYZ-999")
+    before = conflict.read_bytes()
+    # The quick preview never needs to open media or NFO files.
+    quick = scanner.title_translation_preview()["data"]
+    assert quick["number_only_titles"] == 2 and quick["blocked_titles"] == 0
+    checked = scanner.title_translation_preview(check_files=True)["data"]
+    assert checked["number_only_numbers"] == ["TST-105"]
+    assert checked["blocked_numbers"] == ["TST-106"]
+    assert checked["blocked_titles"] == checked["number_only_titles"] == 1
+    assert not checked["untranslated_titles"] and not calls
+    assert conflict.read_bytes() == before

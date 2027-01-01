@@ -43,7 +43,10 @@ from core.gallery_scanner import (
     fast_scan_directory,
     find_stale_video_paths,
     is_nas_system_dir_name,
+    prepare_scanned_video,
     scan_entry_needs_refresh,
+    scan_nfo_unchanged,
+    ScanIdentityConflict,
     scan_source_path_filter,
     sync_scan_sizes,
     video_matches_scan_filters,
@@ -117,7 +120,8 @@ from core.cloud_translate import TranslateError, translation_error_key
 from core.translate_service import OllamaTranslateService, validated_translation
 from core.user_tags_write import hold_nfo_write
 from core.title_language import (
-    looks_like_saved_refusal,
+    needs_translation_review,
+    title_is_placeholder,
     normalize_translation_text,
     plot_needs_translation,
     title_needs_translation,
@@ -446,6 +450,39 @@ def _skipped_scan_warning(
     )
 
 
+def _visible_scan_values(row):
+    # Reading a file again or changing a timestamp does not change the work.
+    return tuple(getattr(row, name, None) for name in (
+        "id", "title", "original_title", "number", "maker", "director", "series",
+        "label", "release_date", "actresses", "tags", "user_tags", "cover_path",
+        "sample_images", "duration", "size_bytes",
+    ))
+
+
+def _scan_work_counts(before, after, previous_values, surviving_paths):
+    """Count a work once, including when one disc was added or removed."""
+    owners = {}
+    deleted = 0
+    for group in before:
+        members = frozenset(item.path for item in group.members)
+        if members.isdisjoint(surviving_paths):
+            deleted += 1
+        else:
+            owners.update(dict.fromkeys(members, members))
+    new_paths = set()
+    inserted = updated = 0
+    for group in after:
+        paths = {item.path for item in group.members}
+        if paths.isdisjoint(owners):
+            inserted += 1
+            new_paths.update(paths)
+        elif any(owners.get(item.path) != paths or (
+            item.path in previous_values and previous_values[item.path] != _visible_scan_values(item)
+        ) for item in group.members):
+            updated += 1
+    return {"inserted": inserted, "updated": updated, "deleted": deleted}, new_paths
+
+
 def _empty_source_scan_stats() -> dict[str, Any]:
     return {
         "inserted": 0,
@@ -453,6 +490,8 @@ def _empty_source_scan_stats() -> dict[str, Any]:
         "deleted": 0,
         "scan_errors": 0,
         "session_added_paths": [],
+        "previous_values": {},
+        "file_stats": {"scanned": 0, "cached": 0, "parsed": 0, "ambiguous_folders": 0},
         "long_paths": [],
     }
 
@@ -463,6 +502,7 @@ def _collect_scan_refresh_sets(
     path_mappings: dict,
     scan_index: Optional[ScanDirectoryIndex] = None,
     should_abort: Optional[Callable[[], bool]] = None,
+    force: bool = False,
 ) -> tuple[list[dict[str, Any]], set[str], set[str]]:
     """Classify scanned files without mutating the database."""
     needs_scan = []
@@ -476,16 +516,14 @@ def _collect_scan_refresh_sets(
         current_paths.add(file_uri)
 
         db_entry = db_index.get(file_uri)
-        refresh = scan_entry_needs_refresh(db_entry, file_info, path_mappings)
-        if not refresh and scan_index is not None and len(db_entry) >= 5:
+        refresh = force or scan_entry_needs_refresh(db_entry, file_info, path_mappings)
+        if (not refresh and scan_index is not None and len(db_entry) >= 5
+                and db_entry[3] and not file_info.get("scan_signature")):
             refresh = scan_index.cover_selection_changed(path, db_entry[3], path_mappings)
         if refresh:
             # 新檔案、mtime/NFO/劇照變更，或 DB 仍缺基本資料／可服務封面。
             needs_scan.append(file_info)
-            if (
-                db_entry is not None
-                and db_entry[1] == file_info.get('nfo_mtime', 0)
-            ):
+            if scan_nfo_unchanged(db_entry, file_info):
                 nfo_unchanged_paths.add(file_uri)
     return needs_scan, current_paths, nfo_unchanged_paths
 
@@ -524,27 +562,18 @@ def _scan_changed_files(
             video_info = scanner.scan_file(file_info['path'], None)
             video = Video.from_video_info(video_info)
             existing = existing_by_uri.get(video.path)
-            if existing is not None:
-                if video.path in nfo_unchanged_paths:
-                    video.preserve_existing_metadata(existing)
-                else:
-                    video.preserve_missing_metadata(existing)
-                if not video_info.img and existing.cover_path:
-                    # Preserve unavailable/managed paths, but do not advertise a
-                    # deleted sidecar in a local folder we just scanned.
-                    old = Path(uri_to_local_fs_path(existing.cover_path, scanner.path_mappings))
-                    if old.parent == Path(file_info['path']).parent:
-                        try:
-                            old.stat()
-                        except FileNotFoundError:
-                            video.cover_path = ""
-                        except OSError:
-                            pass
-            video.mtime = file_info['mtime']
-            video.nfo_mtime = file_info.get('nfo_mtime', 0)
+            prepare_scanned_video(video, video_info, existing, file_info,
+                                  video.path in nfo_unchanged_paths, getattr(scanner, "path_mappings", {}))
             videos_to_upsert.append(video)
             session_added_paths.append(video.path)
             cache_misses += 1
+        except ScanIdentityConflict:
+            scan_error_paths.append(file_info["path"])
+            scan_error_count += 1
+            yield _sse_event({
+                "type": "log", "level": "warn",
+                "message": _runtime_text("scanner", "scan_identity_conflict", locale, name=video_name),
+            })
         except Exception:
             logger.exception("掃描檔案失敗: %s", file_info.get('path', ''))
             scan_error_paths.append(file_info['path'])
@@ -605,6 +634,7 @@ def _scan_regular_source(
     min_size_mb: int,
     path_mappings: dict,
     should_abort: Optional[Callable[[], bool]],
+    force: bool = False,
 ) -> Generator[str, None, dict[str, Any]]:
     """Scan one writable source while preserving SSE and cancellation semantics."""
     stats = _empty_source_scan_stats()
@@ -681,7 +711,7 @@ def _scan_regular_source(
             db_index,
             path_mappings,
             getattr(scanner, "scan_index", None),
-            should_abort=should_abort,
+            should_abort=should_abort, force=force,
         )
         if should_abort and should_abort():
             return stats
@@ -721,6 +751,14 @@ def _scan_regular_source(
                 })
 
         cache_hits = len(all_files) - len(needs_scan)
+        ambiguous_folders = {os.path.dirname(item["path"]) for item in all_files if item.get("ambiguous_art")}
+        stats["file_stats"].update(scanned=len(all_files), cached=cache_hits,
+                                   ambiguous_folders=len(ambiguous_folders))
+        if ambiguous_folders:
+            yield _sse_event({
+                "type": "log", "level": "warn",
+                "message": _runtime_text("scanner", "mixed_folder_art", locale, count=len(ambiguous_folders)),
+            })
         scan_uris = [
             to_file_uri(file_info['path'], path_mappings)
             for file_info in needs_scan
@@ -741,7 +779,11 @@ def _scan_regular_source(
             locale,
         )
 
+        stats["file_stats"]["parsed"] = len(needs_scan)
         if videos_to_upsert:
+            stats["previous_values"] = {
+                key: _visible_scan_values(row) for key, row in existing_by_uri.items()
+            }
             inserted, updated = repo.upsert_batch(videos_to_upsert, scan_rows=existing_by_uri)
             for video in videos_to_upsert:
                 old = existing_by_uri.get(video.path)
@@ -805,7 +847,7 @@ def _scan_regular_source(
                 path=directory,
                 count=current_logical_count,
                 hits=cache_hits,
-                misses=cache_misses,
+                misses=len(needs_scan),
             ),
         })
     except Exception:
@@ -821,7 +863,7 @@ def _scan_regular_source(
     return stats
 
 
-def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Generator[str, None, None]:
+def generate_avlist(should_abort: Optional[Callable[[], bool]] = None, *, force: bool = False) -> Generator[str, None, None]:
     """產生影片列表（SSE 串流）- 使用 SQLite 儲存"""
 
     locale = _active_locale()
@@ -918,6 +960,9 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
         # 初始化資料庫
         init_db(db_path)
         repo = VideoRepository(db_path)
+        before_groups = logical_video_groups(repo.get_count_rows(), path_mappings)
+        previous_values = {}
+        file_stats = {"scanned": 0, "cached": 0, "parsed": 0, "ambiguous_folders": 0}
 
         yield _sse_event({
             "type": "log",
@@ -926,7 +971,7 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                 "scanner",
                 "db_count",
                 locale,
-                count=logical_video_count(repo.get_count_rows(), path_mappings),
+                count=len(before_groups),
             ),
         })
 
@@ -1015,12 +1060,16 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                 min_size_mb=min_size_mb,
                 path_mappings=path_mappings,
                 should_abort=should_abort,
+                force=force,
             )
             total_inserted += source_stats["inserted"]
             total_updated += source_stats["updated"]
             total_deleted += source_stats["deleted"]
             scan_error_count += source_stats["scan_errors"]
             session_added_paths.extend(source_stats["session_added_paths"])
+            previous_values.update(source_stats.get("previous_values", {}))
+            for name, value in source_stats.get("file_stats", {}).items():
+                file_stats[name] += value
             long_paths.extend(source_stats["long_paths"])
 
         # TASK-90b-T4 / PR#90b Codex P1: 尾段每個外顯副作用（HTML 檔、完成通知、
@@ -1048,8 +1097,9 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
         # skipped for indexing after a filter change.
         video_extensions = get_video_extensions(config)
         min_size_bytes = min_size_mb * 1024 * 1024
+        indexed_videos = repo.get_all()
         all_db_videos = [
-            v for v in repo.get_all()
+            v for v in indexed_videos
             if any(is_path_under_dir(v.path, uri) for uri in configured_dir_uris)
             and video_matches_scan_filters(v, video_extensions, min_size_bytes)
         ]
@@ -1061,6 +1111,9 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
         # discovers it while translating a title.
         all_db_groups = logical_video_groups(
             all_db_videos, path_mappings
+        )
+        work_stats, new_paths = _scan_work_counts(
+            before_groups, all_db_groups, previous_values, {row.path for row in indexed_videos},
         )
         missing_nfo_count = sum(
             1
@@ -1157,17 +1210,16 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                     "items": grouped_session_items,
                     "physical_paths": session_stats["paths"],
                 }
-                if session_update['count'] > 0:
-                    yield _sse_event({
-                        "type": "log",
-                        "level": "warn",
-                        "message": _runtime_text(
-                            "scanner",
-                            "new_videos_incomplete",
-                            locale,
-                            count=session_update['count'],
-                        ),
-                    })
+                new_count = sum(not new_paths.isdisjoint(paths) for _, paths in session_groups)
+                for key, count in (
+                    ("new_videos_incomplete", new_count),
+                    ("existing_videos_incomplete", len(session_groups) - new_count),
+                ):
+                    if count:
+                        yield _sse_event({
+                            "type": "log", "level": "warn",
+                            "message": _runtime_text("scanner", key, locale, count=count),
+                        })
 
         yield _sse_event({
             "type": "log",
@@ -1384,6 +1436,9 @@ def generate_avlist(should_abort: Optional[Callable[[], bool]] = None) -> Genera
                 "video_count": len(all_videos),
                 "output_path": str(html_path),
                 "session_update": session_update,
+                "work_stats": work_stats,
+                "file_stats": file_stats,
+                "scan_errors": scan_error_count,
                 "missing_nfo": missing_nfo_count,
                 "long_paths": long_paths,  # a5
                 "stats": {
@@ -1585,7 +1640,7 @@ async def _reserve_scan(request: Request, token: _ScanCancel) -> bool:
 
 
 @router.get("/generate")
-async def generate(request: Request):
+async def generate(request: Request, force: bool = False):
     """Stream scan progress while preserving the worker's exclusive write lease."""
     cancel_event = _ScanCancel()
     if not await _reserve_scan(request, cancel_event):
@@ -1606,7 +1661,7 @@ async def generate(request: Request):
     stream, watcher_task, _cleanup_watcher, worker_thread = (
         _stream_cancelable_generator(
             request,
-            lambda event: generate_avlist(should_abort=event.is_set),
+            lambda event: generate_avlist(should_abort=event.is_set, force=force),
             cancel_event,
         )
     )
@@ -1635,12 +1690,15 @@ def get_stats():
     try:
         db_path = get_db_path()
 
-        if not db_path.exists():
-            return {"success": True, "data": {"total": 0, "last_run": None, "last_added": None}}
-
-        repo = VideoRepository(db_path)
         config = load_config()
         gallery_config = config.get("gallery", {})
+        has_directories = bool(get_gallery_source_paths(gallery_config))
+        if not db_path.exists():
+            return {"success": True, "data": {
+                "total": 0, "last_run": None, "last_added": None, "has_directories": has_directories,
+            }}
+
+        repo = VideoRepository(db_path)
         path_mappings = gallery_config.get("path_mappings", {})
         video_extensions = get_video_extensions(config)
         min_size_bytes = gallery_config.get("min_size_mb", 0) * 1024 * 1024
@@ -1655,7 +1713,8 @@ def get_stats():
                 "total": total,
                 "last_run": None,  # SQLite 版本不追蹤 last_run
                 "last_added": None,  # SQLite 版本不追蹤 last_added
-                "last_total": total
+                "last_total": total,
+                "has_directories": has_directories,
             }
         }
     except Exception as e:
@@ -2018,6 +2077,7 @@ def _is_untranslated_title_candidate(
     title = (video.title or "").strip()
     return bool(
         title
+        and not title_is_placeholder(title, video.number or "")
         and title_needs_translation(
             title,
             locale or _active_locale(),
@@ -2272,6 +2332,7 @@ _TITLE_ERROR_KEYS = {
     "nfo_rollback_failed": "error_nfo_rollback_failed",
     "no_nfo": "error_no_nfo",
     "nfo_ambiguous": "error_nfo_ambiguous",
+    "nfo_number_conflict": "error_nfo_number_conflict",
     "nfo_unreadable": "error_nfo_unreadable",
     "storage_permission_required": "error_storage_permission_required",
     "nfo_write_failed": "error_nfo_write_failed",
@@ -2363,7 +2424,7 @@ def _localized_plot_error(
     *,
     number: str = "",
 ) -> str:
-    if error_code in ("nfo_ambiguous", "nfo_rollback_failed", "invalid_path"):
+    if error_code in ("nfo_ambiguous", "nfo_number_conflict", "nfo_rollback_failed", "invalid_path"):
         return _localized_title_error(locale, error_code)
     key = _PLOT_ERROR_KEYS.get(error_code)
     if key:
@@ -2485,27 +2546,47 @@ def _iter_title_translations(
         loop.close()
 
 
-def _title_translation_plan(rows, path_mappings: dict, locale: str):
+def _title_translation_plan(rows, path_mappings: dict, locale: str, *, check_files=False, repo=None, config=None):
     # Use one local snapshot for the counts, request text and write targets.
     # Complete multipart groups translate once, as in the library browser.
     candidates = []
     groups = {}
     matched = empty = multipart = 0
     review_numbers = []
-    digest = hashlib.sha256(("titles:" + locale).encode("utf-8"))
+    number_only = []
+    blocked = []
+    prefix = "titles.checked:" if check_files else "titles:"
+    digest = hashlib.sha256((prefix + locale).encode("utf-8"))
     for group in logical_video_groups(rows, path_mappings):
-        pending_review = [m for m in group.members if looks_like_saved_refusal(m.title or "")]
+        pending_review = [m for m in group.members if needs_translation_review(
+            m.title or "", m.original_title or "", m.number or ""
+        )]
         if pending_review:
             review_numbers.append(_candidate_number(pending_review[0]))
         targets = [m for m in group.members if m not in pending_review
                    and _is_untranslated_title_candidate(m, locale)]
+        to_check = targets
         if not targets:
             if pending_review:
                 continue
-            if any((m.title or "").strip() for m in group.members):
-                matched += 1
-            else:
+            named = [m for m in group.members if (m.title or "").strip()]
+            if not named:
                 empty += 1
+                continue
+            if any(not title_is_placeholder(m.title, m.number or "") for m in named):
+                matched += 1
+                continue
+            # A scanner rejecting a mismatched NFO may leave only a catalogue
+            # number. Resolve that conflict before suggesting a missing title.
+            to_check = named
+        if check_files:
+            try:
+                capture_title_sources(repo, group.members, to_check, config, path_mappings)
+            except TitleSourceError:
+                blocked.append(_candidate_number(to_check[0]))
+                continue
+        if not targets:
+            number_only.append(_candidate_number(to_check[0]))
             continue
         if len(group.members) > 1:
             multipart += 1
@@ -2521,6 +2602,11 @@ def _title_translation_plan(rows, path_mappings: dict, locale: str):
         "untranslated_titles": len(candidates),
         "matched_titles": matched,
         "empty_titles": empty,
+        "checked_files": check_files,
+        "blocked_titles": len(blocked),
+        "blocked_numbers": sorted({number for number in blocked if number}),
+        "number_only_titles": len(number_only),
+        "number_only_numbers": sorted({number for number in number_only if number}),
         "multipart_titles": multipart,
         "review_count": len(review_numbers),
         "review_numbers": sorted({number for number in review_numbers if number}),
@@ -2528,7 +2614,7 @@ def _title_translation_plan(rows, path_mappings: dict, locale: str):
 
 
 def _title_backfill_generator(
-    cancel_event: threading.Event, *, library_scope: str | None = None,
+    cancel_event: threading.Event, *, library_scope: str | None = None, check_files: bool = False,
 ) -> Generator[str, None, None]:
     """Translate every title that is not in the active UI language."""
     locale = _active_locale()
@@ -2560,7 +2646,7 @@ def _title_backfill_generator(
         repo = VideoRepository(db_path)
         path_mappings = config.get("gallery", {}).get("path_mappings", {})
         candidates, group_by_candidate_path, plan = _title_translation_plan(
-            repo.get_all(), path_mappings, locale,
+            repo.get_all(), path_mappings, locale, check_files=check_files, repo=repo, config=config,
         )
         if library_scope is not None and library_scope != plan["scope_id"]:
             yield _sse_event({
@@ -3313,18 +3399,16 @@ def _plot_backfill_generator(
             translated_plot = source_plot
             if translating:
                 try:
+                    context = {
+                        "cancel_event": cancel_event,
+                        "actors": list(candidate.actors),
+                        "number": number,
+                    }
                     translated_plot = asyncio.run(
-                        translate_service.translate_plot_or_raise(
-                            source_plot,
-                            {
-                                "cancel_event": cancel_event,
-                                "actors": list(candidate.actors),
-                                "number": number,
-                            },
-                        )
+                        translate_service.translate_plot_or_raise(source_plot, context)
                     )
                     translated_plot = validated_translation(
-                        source_plot, translated_plot, locale, {"actors": candidate.actors}, plot=True,
+                        source_plot, translated_plot, locale, context, plot=True,
                     )
                 except TranslateError as exc:
                     error_code = _translation_error_code(exc)
@@ -3710,17 +3794,20 @@ async def rescrape_elements(request: Request, body: ElementRescrapeRequest):
 
 
 class LibraryTranslationRequest(BaseModel):
+    check_files: StrictBool = False
     scope_id: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
 
 
 @router.get("/title-translation-preview")
-def title_translation_preview():
-    """Count logical titles without reading sidecars, preparing AI or returning paths."""
+def title_translation_preview(check_files: bool = False):
+    """Count logical works. The mobile preflight also checks write targets, with no model calls."""
     config = load_config()
     db_path = get_db_path()
-    rows = VideoRepository(db_path).get_all() if db_path.exists() else []
+    repo = VideoRepository(db_path) if db_path.exists() else None
+    rows = repo.get_all() if repo is not None else []
     mappings = config.get("gallery", {}).get("path_mappings", {})
-    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config))
+    _, _, plan = _title_translation_plan(rows, mappings, _active_locale(config),
+                                        check_files=check_files, repo=repo, config=config)
     return {"success": True, "data": plan}
 
 
@@ -3728,7 +3815,9 @@ def title_translation_preview():
 async def backfill_titles(request: Request, body: LibraryTranslationRequest):
     """SSE: recheck the confirmed list before making any title translation request."""
     return await _cancelable_sse_response(
-        request, lambda cancel: _title_backfill_generator(cancel, library_scope=body.scope_id),
+        request, lambda cancel: _title_backfill_generator(
+            cancel, library_scope=body.scope_id, check_files=body.check_files,
+        ),
     )
 
 

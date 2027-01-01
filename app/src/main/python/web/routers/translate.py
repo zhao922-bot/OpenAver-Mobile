@@ -18,7 +18,7 @@ from core.cloud_translate import TranslateError, failure_category, translation_e
 from core.translate_service import create_translate_service, validated_translation
 from core.logger import get_logger
 from core.i18n import get_config_locale, t as i18n_t
-from core.title_language import title_needs_translation, plot_needs_translation
+from core.title_language import title_is_placeholder, title_needs_translation, plot_needs_translation
 
 logger = get_logger(__name__)
 
@@ -103,6 +103,11 @@ async def translate_title(request: TranslateRequest) -> dict:
         }
 
     plot = request.kind == "plot"
+    if not plot and request.mode == "translate" and title_is_placeholder(request.text, request.number or ""):
+        return {
+            "success": False, "reason": "missing_title",
+            "error": _translate_text(locale, "missing_source_title"),
+        }
     needs_translation = plot_needs_translation if plot else title_needs_translation
     if (
         request.mode == "translate"

@@ -37,6 +37,55 @@ class _LocalApi extends ApiClient {
 }
 
 void main() {
+  for (final op in ['index_file', 'remove_record', 'recover']) {
+    testWidgets('download review requires explicit confirmation for $op', (tester) async {
+      const channel = MethodChannel('dev.openaver.mobile/bridge');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final operations = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method != 'videoDownloads') return null;
+        final request = jsonDecode(call.arguments['request']) as Map;
+        if (request['op'] != 'list') operations.add(request['op'] as String);
+        return jsonEncode({
+          'notice': op == 'recover' && operations.isEmpty ? 'rebuild' : '',
+          'items': [
+            if (op != 'recover' && operations.isEmpty)
+              {
+                'id': '1', 'name': 'Coast', 'root': '/Movies',
+                'state': op == 'index_file' ? 'unindexed' : 'paused',
+                'error': op == 'index_file' ? 'nfo_conflict' : '',
+                'can_match_file': op == 'index_file',
+                'record_only': op == 'remove_record',
+                'received': 123, 'total': 123, 'speed': 0, 'ext': '.mp4',
+              },
+          ],
+        });
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await tester.binding.setSurfaceSize(const Size(328, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(const ProviderScope(child: MaterialApp(home: DownloadsPage())));
+      await tester.pumpAndSettle();
+      final button = find.byKey(ValueKey('download-$op'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(operations, isEmpty);
+      expect(find.byType(AlertDialog), findsOneWidget);
+      Navigator.of(tester.element(find.byType(AlertDialog))).pop(false);
+      await tester.pumpAndSettle();
+      expect(operations, isEmpty);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      final confirm = find.byKey(const ValueKey('confirm-download-action'));
+      await tester.ensureVisible(confirm);
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+      expect(operations, [op]);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'checking a playlist previews the inferred output name and resets on a new URL',
     (tester) async {
@@ -557,6 +606,29 @@ void main() {
     );
     expect(find.textContaining('正在封装 · MP4 · 43%'), findsOneWidget);
     expect(find.textContaining('预计剩余'), findsNothing);
+    for (final phase in {
+      'checkpoint': '正在保存分片',
+      'merging': '正在封装 · MP4 · 43%',
+      'syncing': '正在写入存储',
+      'publishing': '正在保存文件',
+    }.entries) {
+      final job = Download({
+        ...data, 'state': 'running', 'error': '', 'local_ready': false,
+        'finish_stage': phase.key, 'output_bytes': 2097152, 'finish_seconds': 12,
+        'mux_progress': 43, 'download_eta': 75, 'segments_done': 10, 'segments_total': 10,
+      });
+      await tester.pumpWidget(ProviderScope(child: MaterialApp(home:
+        Scaffold(body: DownloadCard(item: job)),
+      )));
+      expect(find.textContaining(phase.value), findsOneWidget);
+      expect(find.textContaining('预计剩余'), findsNothing);
+      expect(find.textContaining('100%'), findsNothing);
+      expect(find.textContaining('已用时 00:12'), findsOneWidget);
+      expect(find.textContaining('2.0 MB'), findsOneWidget);
+      expect(job.progress, phase.key == 'merging' ? .43 : null);
+      expect(find.text('暂停'), phase.key == 'publishing' ? findsNothing : findsOneWidget);
+    }
+    expect(find.textContaining('预计剩余'), findsNothing);
     for (final hls in [false, true]) {
       await tester.pumpWidget(ProviderScope(child: MaterialApp(home: Scaffold(
         body: DownloadCard(item: Download({
@@ -593,6 +665,14 @@ void main() {
     expect(find.textContaining('4 秒后重试'), findsOneWidget);
     expect(find.textContaining('同步封装 MP4'), findsOneWidget);
     expect(find.textContaining('01:15'), findsNothing);
+    await tester.pumpWidget(ProviderScope(child: MaterialApp(home: Scaffold(
+      body: DownloadCard(item: Download({
+        ...data, 'state': 'running', 'error': '', 'ext': '.mkv',
+        'inline_mux': true, 'local_ready': false, 'segments_done': 3,
+      })),
+    ))));
+    expect(find.textContaining('同步封装 MKV'), findsOneWidget);
+    expect(find.textContaining('同步封装 MP4'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

@@ -135,6 +135,77 @@ def test_simultaneous_title_and_plot_preserve_both(library):
     assert repo.get_by_path(path).title == GOOD
 
 
+def test_slow_plot_read_does_not_race_atomic_title_replace(library, monkeypatch):
+    from core import title_writeback
+
+    client, path, nfo, repo, _ = library
+    reading, writing, replacing = Event(), Event(), Event()
+    overlap = []
+    read = showcase_plot._read_plots
+    apply_title = showcase.apply_title_writeback
+    rewrite = title_writeback.rewrite_nfo_titles
+
+    def slow_read(*args, **kwargs):
+        # A concurrent atomic replace can fail while this handle is open on
+        # Windows. Check ordering as well so the regression runs on Android/Linux.
+        with nfo.open('rb'):
+            reading.set()
+            assert writing.wait(4)
+            overlap.append(replacing.wait(.35))
+            return read(*args, **kwargs)
+
+    def save_title(*args, **kwargs):
+        writing.set()
+        return apply_title(*args, **kwargs)
+
+    def publish(*args, **kwargs):
+        replacing.set()
+        return rewrite(*args, **kwargs)
+
+    monkeypatch.setattr(showcase_plot, '_read_plots', slow_read)
+    monkeypatch.setattr(showcase, 'apply_title_writeback', save_title)
+    monkeypatch.setattr(title_writeback, 'rewrite_nfo_titles', publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        plot_job = pool.submit(client.post, '/api/showcase/video/plot', json={
+            'file_path': path, 'plot': COMPLETE, 'expected_plot': SOURCE,
+        })
+        assert reading.wait(4)
+        title_job = pool.submit(client.post, '/api/showcase/video/title', json={
+            'file_path': path, 'title': GOOD, 'expected_title': TITLE,
+        })
+        results = [job.result(timeout=10).json() for job in (title_job, plot_job)]
+    assert overlap == [False] and replacing.is_set(), results
+    assert all(r['success'] for r in results), results
+    doc = ET.parse(nfo)
+    assert doc.findtext('plot') == COMPLETE and doc.findtext('tag') == 'Keep'
+    assert GOOD in doc.findtext('title') and repo.get_by_path(path).title == GOOD
+
+
+def test_plot_save_rechecks_catalogue_after_read(library, monkeypatch):
+    client, path, nfo, *_ = library
+    read = showcase_plot._read_plots
+    replacement = []
+
+    def swap(*args, **kwargs):
+        result = read(*args, **kwargs)
+        doc = ET.parse(nfo)
+        root = doc.getroot()
+        for item in root.findall('num'):
+            root.remove(item)
+        ET.SubElement(root, 'num').text = 'OTHER-999'
+        doc.write(nfo, encoding='utf-8')
+        replacement.append(nfo.read_bytes())
+        return result
+
+    monkeypatch.setattr(showcase_plot, '_read_plots', swap)
+    result = client.post('/api/showcase/video/plot', json={
+        'file_path': path, 'plot': COMPLETE, 'expected_plot': SOURCE,
+    }).json()
+    assert not result['success'] and result['error'] == 'nfo_number_conflict'
+    assert result['video_number'] == CODE and result['nfo_number'] == 'OTHER-999'
+    assert replacement == [nfo.read_bytes()]
+
+
 def _batch(db, nfo, path, kind):
     if kind == "title":
         return scanner._title_backfill_generator(Event()), None
@@ -541,3 +612,19 @@ def test_title_preflight_excludes_failed_work_without_blocking_the_other_request
     assert len(results) == 3
     assert sorted(calls) == ["SYN-101", "SYN-103"]
     assert sum(isinstance(error, ValueError) for _, _, error in results) == 1
+
+@pytest.mark.parametrize('bad', [
+    '请提供您需要翻译的日文原文。', '該內容暫時無法提供翻譯，請更換其他文本。',
+    '很抱歉，我没办法处理这个请求。', '好的，我来帮你翻译。冬日清晨与朋友重逢。',
+    'XYZ-999 冬日清晨与朋友重逢。',
+])
+def test_unusable_service_text_or_invented_catalogue_prefix(bad):
+    from core.title_language import plot_translation_result_issue, translation_result_issue
+    for check in (translation_result_issue, plot_translation_result_issue):
+        assert check("冬の朝に友達と再会する。", bad, "zh-CN", number="SYN-123")
+
+
+def test_title_with_actual_dialogue_or_an_existing_code_is_kept():
+    from core.title_language import translation_result_issue
+    assert not translation_result_issue("再会の朝", "我没办法说出口的早晨", "zh-CN", number="TST-100")
+    assert not translation_result_issue("ABC-120 日本の春", "ABC-120 日本的春天", "zh-CN", number="TST-100")

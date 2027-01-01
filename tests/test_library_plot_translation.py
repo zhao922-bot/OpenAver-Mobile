@@ -283,3 +283,14 @@ def test_short_existing_synopses_are_advisory_and_never_translated(library):
     assert plan["untranslated_plots"] == 0
     assert source not in json.dumps(plan, ensure_ascii=False)
     assert not calls and before == [p.read_bytes() for p in originals]
+
+def test_bad_number_in_unbracketed_plot_never_published(library):
+    add, _, model, _ = library
+    p = add("SYN-123")
+    before = p.read_bytes()
+    model.reply = lambda *_: "XYZ-999 冬日清晨，在北海的安静小镇里与朋友重逢。"
+    result = run(preview())[-1]["summary"]
+    assert result["failed"] == 1
+    assert result["failed_items"][0]["number"] == "SYN-123"
+    assert p.read_bytes() == before
+    assert preview()["untranslated_plots"] == 1

@@ -14,6 +14,7 @@ import '../../core/native_bridge.dart';
 import '../../core/rating_audit_page.dart';
 import '../../core/rating_audit_strings.dart';
 import '../settings/ai_backfill_bar.dart';
+import '../shared/browse_dir_sheet.dart';
 import '../shared/openaver_image.dart';
 import '../shared/hidden_tags.dart';
 import '../shared/thumbnail_warmup.dart';
@@ -34,6 +35,8 @@ enum _LibraryTranslation { titles, plots }
 
 class _ScannerPageState extends ConsumerState<ScannerPage> {
   int _totalVideos = 0;
+  bool _choosingFolder = false;
+  bool _needsFolder = false;
   (ApiClient, int)? _statsFor;
   int _statsRequest = 0;
   bool _choosingSources = false;
@@ -68,6 +71,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       final data = (resp['data'] as Map?) ?? const {};
       setState(() {
         _totalVideos = (data['total'] as num?)?.toInt() ?? 0;
+        _needsFolder = data['has_directories'] == false;
         _loadError = null;
       });
     } catch (e) {
@@ -78,11 +82,63 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     }
   }
 
+  Future<void> _startScan() async {
+    if (_runningTask || _choosingFolder) return;
+    final strings = ref.read(stringsProvider);
+    final api = ref.read(apiClientProvider);
+    if (_needsFolder) {
+      setState(() => _choosingFolder = true);
+      try {
+        final native = NativeBridge.instance;
+        if (!await native.hasStorageAccess() && !await native.openStoragePermission()) {
+          if (mounted) _toast(strings.grantFolderAccess);
+          return;
+        }
+        if (!mounted || ref.read(apiClientProvider) != api) return;
+        final path = await BrowseDirSheet.pickFolder(context, api);
+        if (!mounted || path == null || path.isEmpty || ref.read(apiClientProvider) != api) return;
+        final response = await api.putJson('/api/config/first-library-folder', data: {'path': path});
+        if (!mounted || ref.read(apiClientProvider) != api) return;
+        if (response['success'] != true) {
+          if (response['reason'] == 'configured') {
+            await _loadStats();
+          } else {
+            _toast((response['error'] ?? strings.saveFailed).toString());
+          }
+          return;
+        }
+        setState(() => _needsFolder = false);
+        ref.read(firstLibraryFolderProvider.notifier).added(path);
+        ref.read(libraryRevisionProvider.notifier).bump();
+        final scan = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(strings.saved),
+            scrollable: true,
+            content: Text(path),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(strings.cancel)),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(strings.scanNow)),
+            ],
+          ),
+        );
+        if (scan != true || !mounted || ref.read(apiClientProvider) != api) return;
+      } catch (_) {
+        if (mounted) _toast(strings.saveFailed);
+        return;
+      } finally {
+        if (mounted) setState(() => _choosingFolder = false);
+      }
+    }
+    await _runSseTask(label: strings.scanLibrary, path: '/api/gallery/generate');
+  }
+
   Future<void> _runSseTask({
     required String label,
     required String path,
     String method = 'GET',
     Object? data,
+    Map<String, dynamic>? queryParameters,
     String? taskSubject,
   }) async {
     if (!mounted || _runningTask) return;
@@ -143,6 +199,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       await for (final event in api.streamSse(
         path,
         method: method,
+        queryParameters: queryParameters,
         data: data,
         cancelToken: cancel,
       )) {
@@ -159,7 +216,7 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           final total = kind == TaskKind.metadataBackfill
               ? job?.total
               : _taskInt(summary['total']);
-          final failed = _taskInt(summary['failed']);
+          final failed = _taskInt(summary['failed'] ?? event.data['scan_errors']);
           final failedItems = summary['failed_items'];
           final items = failedItems is List ? failedItems.whereType<Map>() : null;
           final hasFailures = failed != null && failed > 0;
@@ -213,13 +270,22 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           }
           if (!cancelled && doneLine.isEmpty &&
               (event.data['video_count'] is num || event.data['stats'] is Map)) {
-            final stats = (event.data['stats'] as Map?) ?? const {};
+            final value = event.data['work_stats'] ?? event.data['stats'];
+            final stats = value is Map ? value : const {};
             doneLine = strings.scanSummary(
               _taskInt(event.data['video_count']) ?? 0,
               _taskInt(stats['inserted']) ?? 0,
               _taskInt(stats['updated']) ?? 0,
               _taskInt(stats['deleted']) ?? 0,
             );
+            if (event.data['file_stats'] case {
+              'scanned': final int scanned,
+              'cached': final int cached,
+              'parsed': final int parsed,
+            }) {
+              doneLine = '$doneLine\n${strings.scanFileSummary(scanned, cached, parsed)}';
+            }
+            if (hasFailures) doneLine = '$doneLine\n${strings.scanSkipped(failed)}';
           }
           final status = switch ((cancelled, allFailed)) {
             (true, _) => TaskStatus.cancelled,
@@ -477,9 +543,10 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     final label = titles ? strings.backfillTitles : strings.translatePendingPlots;
     setState(() => _loadingTranslation = kind);
     try {
-      final resp = await api.getJson(titles
-          ? '/api/gallery/title-translation-preview'
-          : '/api/gallery/plot-translation-preview');
+      final resp = await api.getJson(
+        titles ? '/api/gallery/title-translation-preview' : '/api/gallery/plot-translation-preview',
+        queryParameters: titles ? {'check_files': true} : null,
+      );
       if (!mounted || ref.read(apiClientProvider) != api || _runningTask) return;
       if (resp['success'] != true) {
         _toast((resp['error'] ?? strings.taskFailed).toString());
@@ -497,6 +564,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
           ? strings.libraryTitlesConfirm
           : count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty;
       final summary = _translationSummary(kind, data, strings);
+      final skippedTitles = <String, String>{
+        if (titles && (_taskInt(data['number_only_titles']) ?? 0) > 0)
+          'number_only_numbers': strings.numberOnlyTitles(_taskInt(data['number_only_titles'])!),
+        if (titles && (_taskInt(data['blocked_titles']) ?? 0) > 0)
+          'blocked_numbers': strings.blockedTitles(_taskInt(data['blocked_titles'])!),
+      };
       final reviewCount = _taskInt(data['review_count']) ?? 0;
       final numbers = (data['review_numbers'] as List?)?.whereType<String>().join('  ·  ') ?? '';
       final shortNumbers = !titles && data['short_plot_numbers'] is List
@@ -529,6 +602,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                               : summary,
                           style: theme.textTheme.bodySmall?.copyWith(color: OpenAverPalette.of(ctx).textMuted)),
                     ],
+                    for (final group in skippedTitles.entries)
+                      _skippedTitleGroup(ctx, group.key, group.value, data[group.key]),
                     if (reviewCount > 0) ...[
                       const SizedBox(height: 12),
                       DecoratedBox(
@@ -600,7 +675,10 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         label: label,
         path: titles ? '/api/gallery/backfill-titles' : '/api/gallery/translate-library-plots',
         method: 'POST',
-        data: {'scope_id': scope},
+        data: {
+          'scope_id': scope,
+          if (titles && data['checked_files'] == true) 'check_files': true,
+        },
       );
     } catch (e) {
       if (mounted) _toast(strings.requestFailed('$e'));
@@ -609,10 +687,42 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     }
   }
 
+  Widget _skippedTitleGroup(BuildContext context, String key, String label, Object? raw) {
+    final theme = Theme.of(context).textTheme;
+    final numbers = raw is List ? raw.whereType<String>().toList() : const <String>[];
+    final title = Text(label, style: theme.bodySmall);
+    final entries = SelectableText(
+      numbers.join('  ·  '),
+      minLines: 1,
+      maxLines: 8,
+      style: theme.labelLarge,
+    );
+    if (numbers.length <= 12) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [title, if (numbers.isNotEmpty) entries],
+        ),
+      );
+    }
+    return ExpansionTile(
+      key: Key('translation-$key'),
+      tilePadding: EdgeInsets.zero,
+      collapsedShape: const Border(),
+      shape: const Border(),
+      title: title,
+      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [entries],
+    );
+  }
+
   String _translationSummary(_LibraryTranslation kind, Map data, AppStrings strings) {
     int count(String key) => _taskInt(data[key]) ?? 0;
     if (kind == _LibraryTranslation.titles) {
-      return strings.titleScanSummary(count('matched_titles'), count('empty_titles'), count('multipart_titles'));
+      return strings.titleScanSummary(
+        count('matched_titles'), count('empty_titles'), count('multipart_titles'),
+      );
     }
     final protected = count('protected_plots');
     final other = count('other_plots');
@@ -1051,11 +1161,9 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                     children: [
                       Expanded(
                         child: FilledButton.icon(
-                          onPressed: _runningTask
-                              ? null
-                              : () => _runSseTask(label: strings.scanLibrary, path: '/api/gallery/generate'),
-                          icon: const Icon(Icons.radar_rounded),
-                          label: Text(strings.scanLibrary),
+                          onPressed: _runningTask || _choosingFolder ? null : _startScan,
+                          icon: Icon(_needsFolder ? Icons.create_new_folder_outlined : Icons.radar_rounded),
+                          label: Text(_needsFolder ? strings.firstLibraryFolder : strings.scanLibrary),
                         ),
                       ),
                       if (_runningTask) ...[
@@ -1207,6 +1315,19 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                   key: const PageStorageKey('scannerMaintenance'),
                   title: Text(strings.advancedMaintenance, style: const TextStyle(fontWeight: FontWeight.w700)),
                   children: [
+                    _BackfillTile(
+                      key: const Key('scan-recheck-files'),
+                      icon: Icons.manage_search_outlined,
+                      title: strings.forceScan,
+                      subtitle: strings.forceScanHelp,
+                      onTap: _runningTask || _needsFolder
+                          ? null
+                          : () => _runSseTask(
+                              label: strings.forceScan,
+                              path: '/api/gallery/generate',
+                              queryParameters: {'force': true},
+                            ),
+                    ),
                     _BackfillTile(
                       icon: Icons.drive_file_rename_outline_rounded,
                       title: strings.renameNormalize,

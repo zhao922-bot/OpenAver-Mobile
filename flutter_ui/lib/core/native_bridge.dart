@@ -145,6 +145,7 @@ class LatestPlayback {
     required this.title,
     required this.partLabel,
     required this.partIndex,
+    this.duration = Duration.zero,
     required this.position,
     required this.revision,
   });
@@ -154,6 +155,7 @@ class LatestPlayback {
   final String partLabel;
   final int partIndex;
   final Duration position;
+  final Duration duration;
   final int revision;
 }
 
@@ -269,6 +271,7 @@ class NativeBridge {
       return LatestPlayback(
         path: path,
         position: Duration(milliseconds: milliseconds),
+        duration: Duration(milliseconds: raw?['durationMs'] as int? ?? 0),
         revision: revision,
         title: raw?['title'] as String? ?? '',
         partLabel: raw?['partLabel'] as String? ?? '',
@@ -291,6 +294,7 @@ class NativeBridge {
     String? title,
     String? partLabel,
     int? partIndex,
+    Duration? duration,
   }) async {
     try {
       await _channel.invokeMethod<void>('savePlaybackPosition', {
@@ -299,6 +303,7 @@ class NativeBridge {
         'title': ?title,
         'partLabel': ?partLabel,
         'partIndex': ?partIndex,
+        'durationMs': ?duration?.inMilliseconds,
       });
     } catch (error) {
       debugPrint('Unable to save playback position: ${error.runtimeType}');

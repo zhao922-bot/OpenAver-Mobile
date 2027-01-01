@@ -4983,7 +4983,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2741,463 @@
+@@ -1976,5 +2741,468 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -5011,8 +5011,10 @@
 +      "files_found": "{path}: found {count} files",
 +      "paths_skipped": "  {path}: {count} paths could not be read; deletion detection was skipped to avoid false removals (see debug.log)",
 +      "deleted_cleaned": "  Removed {count} deleted files",
-+      "source_done": "{path}: {count} videos (cache: {hits}, added/updated: {misses})",
++      "source_done": "{path} · {count} works · {hits} files cached · {misses} files parsed",
 +      "folder_scan_failed": "Scan failed; folder skipped",
++      "scan_identity_conflict": "{name} is unchanged but its NFO ID conflicts with the library. Existing details kept. Check the NFO.",
++      "mixed_folder_art": "{count} folders contain multiple works. Generic art was left unassigned. Match cover filenames or set the NFO thumbnail.",
 +      "file_scan_failed": "  [{index}] scan failed; skipped",
 +      "no_directories": "No scan folders configured",
 +      "output_path": "Output path: {path}",
@@ -5022,7 +5024,8 @@
 +      "db_total": "Total videos in library: {count}",
 +      "path_convert_failed": "Path conversion failed",
 +      "scanning": "Scanning: {path}",
-+      "missing_nfo": "{count} videos have no NFO. Translating a title creates one automatically; you can also fill them in Batch Maintenance.",
++      "missing_nfo": "{count} videos have no NFO. Use Metadata Backfill to add missing titles and details.",
++      "existing_videos_incomplete": "{count} existing videos rechecked still have missing details.",
 +      "new_videos_incomplete": "Found {count} newly added videos with incomplete metadata",
 +      "orphan_samples_cleaned": "Cleaned {count} orphaned sample-image records",
 +      "generating_html": "Generating page...",
@@ -5123,11 +5126,12 @@
 +      "error_source_changed": "The text changed during translation. Your changes were kept.",
 +      "error_title_empty": "Title cannot be empty",
 +      "error_no_nfo": "NFO not found",
-+      "error_nfo_ambiguous": "Multiple NFO files found in the output folder",
++      "error_nfo_number_conflict": "Conflicting NFO catalogue numbers. Check the video and NFO before saving.",
++      "error_nfo_ambiguous": "Multiple files or videos may share this NFO. Check the matching file.",
 +      "error_nfo_unreadable": "NFO could not be read or parsed",
 +      "error_storage_permission_required": "External storage is not writable. Open the top-left menu, choose App tools, and authorize the SD-card folder containing the videos.",
 +      "error_nfo_write_failed": "Failed to write NFO",
-+      "error_db_write_failed": "Database write failed (NFO was updated; try again)",
++      "error_db_write_failed": "Library update failed. The title change was rolled back. Please retry.",
 +      "error_invalid_path": "Invalid file path"
 +    },
 +    "samples": {
@@ -5400,6 +5404,7 @@
 +      "wrong_language": "The reply was in the wrong language. The original was kept.",
 +      "source_echo": "The model repeated the source text. No translation was saved.",
 +      "incomplete": "The translation appears incomplete. The original was kept.",
++      "missing_source_title": "Add a title before translating this video.",
 +      "number_mismatch": "Numbers, episode or catalogue ID changed. No translation was saved.",
 +      "invalid": "The reply was not a usable translation. The original was kept.",
 +      "timeout": "Translation timed out. Try again later.",
@@ -6918,7 +6923,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2741,463 @@
+@@ -1976,5 +2741,468 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -6946,8 +6951,10 @@
 +      "files_found": "{path}：{count} 件のファイルが見つかりました",
 +      "paths_skipped": "  {path}：{count} 件のパスを読み取れず、誤削除を避けるため削除検出をスキップしました（debug.log を参照）",
 +      "deleted_cleaned": "  削除済みファイルを {count} 件整理しました",
-+      "source_done": "{path}：{count} 本（キャッシュ：{hits}、追加/更新：{misses}）",
++      "source_done": "{path} · {count} 作品 · ファイル {hits} 件はキャッシュ、{misses} 件を解析",
 +      "folder_scan_failed": "スキャン中にエラーが発生したため、このフォルダーをスキップしました",
++      "scan_identity_conflict": "{name} の動画は同じですが NFO の品番が異なります。既存の情報を保持しました。NFO を確認してください。",
++      "mixed_folder_art": "{count} フォルダには複数の作品があるため、共通画像は割り当てません。同名の画像または NFO で指定してください。",
 +      "file_scan_failed": "  [{index}] スキャン中にエラーが発生したためスキップしました",
 +      "no_directories": "スキャンフォルダーが設定されていません",
 +      "output_path": "出力パス：{path}",
@@ -6957,7 +6964,8 @@
 +      "db_total": "ライブラリの総作品数：{count}",
 +      "path_convert_failed": "パスの変換に失敗しました",
 +      "scanning": "スキャン中：{path}",
-+      "missing_nfo": "{count} 本の動画に NFO がありません。タイトル翻訳時に自動作成できます。バッチメンテナンスから補完することもできます。",
++      "missing_nfo": "{count} 件に NFO がありません。メタデータ補完でタイトルと情報を追加できます。",
++      "existing_videos_incomplete": "再確認した既存作品のうち {count} 件に不足項目があります。",
 +      "new_videos_incomplete": "新しく追加された {count} 本の情報が不足しています",
 +      "orphan_samples_cleaned": "孤立したサンプル画像レコードを {count} 件整理しました",
 +      "generating_html": "ページを生成しています...",
@@ -7058,11 +7066,12 @@
 +      "error_source_changed": "翻訳中に原文が変更されたため、新しい内容を保持しました。",
 +      "error_title_empty": "タイトルを空にはできません",
 +      "error_no_nfo": "NFO が見つかりません",
-+      "error_nfo_ambiguous": "出力フォルダーに複数の NFO があり、対象を特定できません",
++      "error_nfo_number_conflict": "作品と NFO の品番が一致しません。保存前に品番を確認してください。",
++      "error_nfo_ambiguous": "複数のファイルまたは作品があり、対応する NFO を特定できません。",
 +      "error_nfo_unreadable": "NFO を読み取れないか解析できません",
 +      "error_storage_permission_required": "外部ストレージに書き込めません。左上のメニューの「アプリツール」から、動画がある SD カードのフォルダーへの書き込みを許可してください。",
 +      "error_nfo_write_failed": "NFO の書き込みに失敗しました",
-+      "error_db_write_failed": "データベースの書き込みに失敗しました（NFO は更新済みです。再試行してください）",
++      "error_db_write_failed": "ライブラリの更新に失敗し、タイトルを元に戻しました。もう一度お試しください。",
 +      "error_invalid_path": "ファイルパスの形式が無効です"
 +    },
 +    "samples": {
@@ -7335,6 +7344,7 @@
 +      "wrong_language": "指定した言語と異なるため原文を保持しました。",
 +      "source_echo": "原文がそのまま返されたため、保存しませんでした。",
 +      "incomplete": "訳文に抜けがある可能性があります。原文を保持しました。",
++      "missing_source_title": "先に作品のタイトルを追加してください。",
 +      "number_mismatch": "数字、話数または品番が原文と異なるため、保存しませんでした。",
 +      "invalid": "有効な訳文が得られませんでした。原文を保持しました。",
 +      "timeout": "翻訳がタイムアウトしました。しばらくしてから再試行してください。",
@@ -7384,7 +7394,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3203 @@
+@@ -0,0 +1,3208 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -10152,8 +10162,10 @@
 +      "files_found": "{path}: {count} 파일을 찾았습니다.",
 +      "paths_skipped": "{path}: {count} 경로를 읽을 수 없습니다. 잘못된 제거를 피하기 위해 삭제 감지를 건너뛰었습니다(debug.log 참조).",
 +      "deleted_cleaned": "{count} 삭제된 파일을 제거했습니다.",
-+      "source_done": "{path}: {count} 동영상(캐시: {hits}, 추가/업데이트: {misses})",
++      "source_done": "{path} · {count}편 · 파일 {hits}개 캐시, {misses}개 분석",
 +      "folder_scan_failed": "스캔에 실패했습니다. 폴더를 건너뛰었습니다.",
++      "scan_identity_conflict": "{name} 동영상은 그대로지만 NFO 번호가 다릅니다. 기존 정보를 유지했습니다. NFO를 확인하세요.",
++      "mixed_folder_art": "{count}개 폴더에 여러 작품이 있어 공통 이미지를 할당하지 않았습니다. 파일명을 맞추거나 NFO에 지정하세요.",
 +      "file_scan_failed": "[{index}] 스캔이 실패했습니다. 건너뛰었습니다",
 +      "no_directories": "구성된 스캔 폴더가 없습니다.",
 +      "output_path": "출력 경로: {path}",
@@ -10163,7 +10175,8 @@
 +      "db_total": "라이브러리의 총 동영상 수: {count}",
 +      "path_convert_failed": "경로 변환 실패",
 +      "scanning": "스캔 중: {path}",
-+      "missing_nfo": "{count} 동영상에는 NFO가 없습니다. 제목을 번역하면 자동으로 제목이 생성됩니다. 일괄 유지 관리에서도 채울 수 있습니다.",
++      "missing_nfo": "영상 {count}개에 NFO가 없습니다. 메타데이터 보완으로 제목과 정보를 추가할 수 있습니다.",
++      "existing_videos_incomplete": "다시 확인한 기존 작품 중 {count}편에 정보가 부족합니다.",
 +      "new_videos_incomplete": "불완전한 메타데이터가 있는 새로 추가된 {count} 동영상을 발견했습니다.",
 +      "orphan_samples_cleaned": "{count} 분리된 샘플 이미지 레코드를 정리했습니다.",
 +      "generating_html": "페이지 생성 중...",
@@ -10264,11 +10277,12 @@
 +      "error_source_changed": "번역 중 원문이 변경되어 새 내용을 유지했습니다.",
 +      "error_title_empty": "제목은 비워둘 수 없습니다.",
 +      "error_no_nfo": "NFO를 찾을 수 없습니다",
-+      "error_nfo_ambiguous": "출력 폴더에서 여러 NFO 파일이 발견되었습니다.",
++      "error_nfo_number_conflict": "NFO 품번이 일치하지 않습니다. 저장하기 전에 품번을 확인하세요.",
++      "error_nfo_ambiguous": "파일 또는 영상이 여러 개 있어 해당 NFO를 확인할 수 없습니다.",
 +      "error_nfo_unreadable": "NFO를 읽거나 구문 분석할 수 없습니다.",
 +      "error_storage_permission_required": "외부 저장소에 쓸 수 없습니다. 왼쪽 상단 메뉴의 앱 도구에서 동영상이 있는 SD 카드 폴더를 승인하세요.",
 +      "error_nfo_write_failed": "NFO를 작성하지 못했습니다.",
-+      "error_db_write_failed": "데이터베이스 쓰기 실패(NFO가 업데이트되었습니다. 다시 시도하십시오)",
++      "error_db_write_failed": "라이브러리 업데이트에 실패해 제목 변경을 취소했습니다. 다시 시도하세요.",
 +      "error_invalid_path": "잘못된 파일 경로"
 +    },
 +    "samples": {
@@ -10541,6 +10555,7 @@
 +      "wrong_language": "요청한 언어와 달라 원문을 유지했습니다.",
 +      "source_echo": "모델이 원문을 그대로 반환해 저장하지 않았습니다.",
 +      "incomplete": "번역이 불완전해 보여 원문을 유지했습니다.",
++      "missing_source_title": "번역하기 전에 제목을 추가하세요.",
 +      "number_mismatch": "숫자, 회차 또는 품번이 달라 저장하지 않았습니다.",
 +      "invalid": "올바른 번역이 없어 원문을 유지했습니다.",
 +      "timeout": "번역 요청 시간이 초과됐습니다. 잠시 후 다시 시도하세요.",
@@ -12059,7 +12074,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2741,463 @@
+@@ -1976,5 +2741,468 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -12087,8 +12102,10 @@
 +      "files_found": "{path}：找到 {count} 个文件",
 +      "paths_skipped": "  {path}：{count} 个路径读取失败，已跳过删除检测以免误删（详见 debug.log）",
 +      "deleted_cleaned": "  清理 {count} 个已删除文件",
-+      "source_done": "{path}：{count} 部（缓存：{hits}，新增/更新：{misses}）",
++      "source_done": "{path} 共 {count} 部，缓存命中 {hits} 个文件，重新解析 {misses} 个文件",
 +      "folder_scan_failed": "扫描发生错误，已跳过此文件夹",
++      "scan_identity_conflict": "{name} 的视频未变，NFO 番号与片库冲突。已保留原资料，请核对 NFO。",
++      "mixed_folder_art": "{count} 个目录混放多部影片，通用图片未自动分配。请使用与视频同名的封面，或在 NFO 中指定。",
 +      "file_scan_failed": "  [{index}] 扫描发生错误，已跳过",
 +      "no_directories": "未设置扫描文件夹",
 +      "output_path": "输出路径：{path}",
@@ -12098,7 +12115,8 @@
 +      "db_total": "片库总作品数：{count}",
 +      "path_convert_failed": "路径转换失败",
 +      "scanning": "扫描：{path}",
-+      "missing_nfo": "发现 {count} 部视频没有 NFO；翻译标题时会自动创建 NFO，也可以先到批量维护中补全",
++      "missing_nfo": "有 {count} 部影片缺少 NFO。可先用「元数据补全」补齐片名和资料。",
++      "existing_videos_incomplete": "重新检查的旧片中有 {count} 部资料不全",
 +      "new_videos_incomplete": "发现 {count} 部新增视频信息不全",
 +      "orphan_samples_cleaned": "已清理 {count} 条孤立剧照记录",
 +      "generating_html": "正在生成网页...",
@@ -12199,11 +12217,12 @@
 +      "error_source_changed": "翻译期间原文已更改，已保留新内容。",
 +      "error_title_empty": "标题不能为空",
 +      "error_no_nfo": "找不到 NFO",
-+      "error_nfo_ambiguous": "输出文件夹中有多个 NFO，无法确定要修改哪一个",
++      "error_nfo_number_conflict": "NFO 番号与影片不一致或文件内有冲突，已停止写入，请先核对番号。",
++      "error_nfo_ambiguous": "有多个候选文件或影片共用目录，无法确定对应的 NFO。",
 +      "error_nfo_unreadable": "无法读取或解析 NFO",
 +      "error_storage_permission_required": "外部存储不可写。请打开左上角菜单的“应用工具”，授权视频所在的 SD 卡文件夹。",
 +      "error_nfo_write_failed": "NFO 写入失败",
-+      "error_db_write_failed": "数据库写入失败（NFO 已更新，请重试）",
++      "error_db_write_failed": "片库更新失败，标题更改已撤销，请重试。",
 +      "error_invalid_path": "文件路径格式无效"
 +    },
 +    "samples": {
@@ -12476,6 +12495,7 @@
 +      "wrong_language": "返回的内容不是目标语言，已保留原文。",
 +      "source_echo": "模型重复了原文，未保存译文。",
 +      "incomplete": "译文可能不完整，已保留原文。",
++      "missing_source_title": "没有可翻译的片名，请先补齐片名。",
 +      "number_mismatch": "译文中的数字、集数或番号与原文不符，未保存。",
 +      "invalid": "模型返回的内容不是有效译文，已保留原文。",
 +      "timeout": "翻译请求超时，请稍后重试。",
@@ -14242,7 +14262,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2741,463 @@
+@@ -1976,5 +2741,468 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -14270,8 +14290,10 @@
 +      "files_found": "{path}：找到 {count} 個檔案",
 +      "paths_skipped": "  {path}：{count} 個路徑讀取失敗，跳過刪除偵測以免誤刪（詳見 debug.log）",
 +      "deleted_cleaned": "  清理 {count} 個已刪除檔案",
-+      "source_done": "{path}：{count} 部（快取：{hits}，新增/更新：{misses}）",
++      "source_done": "{path} 共 {count} 部，快取命中 {hits} 個檔案，重新解析 {misses} 個檔案",
 +      "folder_scan_failed": "掃描發生錯誤，已跳過此資料夾",
++      "scan_identity_conflict": "{name} 的影片未變，NFO 番號與片庫衝突。已保留原資料，請核對 NFO。",
++      "mixed_folder_art": "{count} 個目錄混放多部影片，通用圖片未自動分配。請使用與影片同名的封面，或在 NFO 中指定。",
 +      "file_scan_failed": "  [{index}] 掃描發生錯誤，已跳過",
 +      "no_directories": "未設定掃描資料夾",
 +      "output_path": "輸出路徑：{path}",
@@ -14281,7 +14303,8 @@
 +      "db_total": "片庫總作品數：{count}",
 +      "path_convert_failed": "路徑轉換失敗",
 +      "scanning": "掃描：{path}",
-+      "missing_nfo": "發現 {count} 部影片沒有 NFO；翻譯標題時會自動建立 NFO，也可以先到批次維護中補全",
++      "missing_nfo": "有 {count} 部影片缺少 NFO。可先用「中繼資料補全」補齊片名和資料。",
++      "existing_videos_incomplete": "重新檢查的舊片中有 {count} 部資料不全",
 +      "new_videos_incomplete": "發現 {count} 部新增影片資訊不全",
 +      "orphan_samples_cleaned": "已清除 {count} 筆孤兒劇照記錄",
 +      "generating_html": "產生網頁...",
@@ -14382,11 +14405,12 @@
 +      "error_source_changed": "翻譯期間原文已變更，已保留新內容。",
 +      "error_title_empty": "標題不可為空",
 +      "error_no_nfo": "找不到 NFO",
-+      "error_nfo_ambiguous": "輸出夾有多份 NFO，無法判斷要改哪一份",
++      "error_nfo_number_conflict": "NFO 番號與影片不符或檔案內有衝突，已停止寫入，請先核對番號。",
++      "error_nfo_ambiguous": "有多個候選檔案或影片共用目錄，無法確定對應的 NFO。",
 +      "error_nfo_unreadable": "NFO 無法讀取或解析",
 +      "error_storage_permission_required": "外部儲存空間無法寫入。請開啟左上角選單的「應用工具」，授權影片所在的 SD 卡資料夾。",
 +      "error_nfo_write_failed": "NFO 寫入失敗",
-+      "error_db_write_failed": "資料庫寫入失敗（NFO 已更新，請再試一次）",
++      "error_db_write_failed": "片庫更新失敗，已復原標題變更，請重試。",
 +      "error_invalid_path": "檔案路徑格式無效"
 +    },
 +    "samples": {
@@ -14659,6 +14683,7 @@
 +      "wrong_language": "回傳內容未使用目標語言，已保留原文。",
 +      "source_echo": "模型重複了原文，未儲存譯文。",
 +      "incomplete": "譯文可能不完整，已保留原文。",
++      "missing_source_title": "沒有可翻譯的片名，請先補齊片名。",
 +      "number_mismatch": "譯文中的數字、集數或番號與原文不符，未儲存。",
 +      "invalid": "模型未回傳有效譯文，已保留原文。",
 +      "timeout": "翻譯請求逾時，請稍後重試。",

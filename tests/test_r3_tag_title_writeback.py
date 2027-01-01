@@ -223,7 +223,11 @@ def test_readonly_casefold_sidecar_belongs_to_exact_peer(library, tmp_path):
     assert write_title(media)["error"] == "nfo_ambiguous"
     assert nfo_tags(nfo) == ["peer"]
     assert add_tags(peer, "second")["nfo_updated"] is True
-    assert nfo_tags(nfo) == ["second"]
+    # The peer's own edit must keep its unscanned on-disk tag, without
+    # importing the earlier edit from the other video.
+    assert nfo_tags(nfo) == ["peer", "second"]
+    assert library.repo.get_by_path(uri(peer)).user_tags == ["peer", "second"]
+    assert library.repo.get_by_path(uri(media)).user_tags == ["first"]
 
 
 def test_readonly_custom_nfo_number_remains_valid_with_unrelated_peer(library, tmp_path):
@@ -402,3 +406,83 @@ def test_title_distinguishes_unproduced_row_from_missing_sidecar(library, tmp_pa
     assert result["nfo_created"] is True and result["nfo_updated"] is True
     assert ET.parse(output / "ABC-123.nfo").findtext("tag") == "Existing tag"
     assert not library.media.with_suffix(".nfo").exists()
+
+def test_conflicting_exact_nfo_is_not_an_edit_target(library):
+    p = library.media.with_suffix(".nfo")
+    original = b"<movie><num>XYZ-999</num><user_tag>Keep</user_tag></movie>"
+    p.write_bytes(original)
+    key = uri(library.media)
+    library.repo.upsert(Video(path=key, number="ABC-123", title="First"))
+    result = add_tags(library.media, "db-only")
+    assert result["success"] and not result["nfo_updated"]
+    assert result["nfo_write_blocked"] and result["nfo_error"] == "nfo_number_conflict"
+    assert result["user_tags"] == ["db-only"]
+    responses = [
+        write_title(library.media),
+        showcase_plot.get_video_plot(key),
+        showcase_plot.write_video_plot(showcase_plot.PlotWritebackRequest(
+            file_path=key, plot="New plot", allow_empty_existing=True,
+        )),
+    ]
+    for response in responses:
+        assert response["error"] == "nfo_number_conflict"
+        assert response["video_number"] == "ABC-123" and response["nfo_number"] == "XYZ-999"
+        assert "ABC-123" in response["message"] and "XYZ-999" in response["message"]
+        assert str(library.media.parent) not in response["message"]
+    assert p.read_bytes() == original
+
+
+def test_personal_tag_edits_merge_unscanned_additions(library):
+    key = uri(library.media)
+    library.repo.upsert(Video(path=key, number="ABC-123", user_tags=["Db"]))
+    sidecar = library.media.with_suffix(".nfo")
+    sidecar.write_text("<movie><num>ABC-123</num><user_tag>Outside</user_tag>"
+                       "<genre>Keep</genre></movie>", encoding="utf-8")
+    result = add_tags(library.media, "New")
+    assert result["nfo_updated"]
+    assert nfo_tags(sidecar) == result["user_tags"] == ["Db", "Outside", "New"]
+    assert ET.parse(sidecar).findtext("genre") == "Keep"
+
+
+def test_number_conflict_in_managed_output_is_explained(library, tmp_path):
+    output = tmp_path / "managed"
+    output.mkdir()
+    set_readonly(library, output)
+    library.repo.upsert(Video(path=uri(library.media), number="ABC-123", output_dir=uri(output)))
+    sidecar = output / "ABC-123.nfo"
+    sidecar.write_text("<movie><num>XYZ-999</num></movie>", encoding="utf-8")
+    assert write_title(library.media)["error"] == "nfo_number_conflict"
+    assert not add_tags(library.media, "Local")["nfo_updated"]
+    assert nfo_tags(sidecar) == []
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_single_title_write_rolls_back_on_db_failure(library, monkeypatch, existing):
+    key = uri(library.media)
+    library.repo.upsert(Video(path=key, number="ABC-123", title="Original"))
+    p = library.media.with_suffix(".nfo")
+    old = b"<movie><num>ABC-123</num><title>Original</title></movie>"
+    if existing:
+        p.write_bytes(old)
+    def fail(*args, **kwargs):
+        raise OSError("database unavailable")
+    monkeypatch.setattr(VideoRepository, "update_titles", fail)
+    result = write_title(library.media)
+    assert result["error"] == "db_write_failed"
+    assert (p.read_bytes() if p.exists() else None) == (old if existing else None)
+    assert library.repo.get_by_path(key).title == "Original"
+
+
+def test_single_title_shared_parts_update_one_transaction(library):
+    keys = []
+    for token in ("CD1", "CD2"):
+        media = library.source / ("TST-101-" + token + ".mp4")
+        media.touch()
+        keys.append(uri(media))
+        library.repo.upsert(Video(path=keys[-1], number="TST-101", title="First"))
+    p = library.source / "TST-101.nfo"
+    p.write_text("<movie><num>TST-101</num><title>First</title></movie>", encoding="utf-8")
+    assert write_title(media, "New title")["success"]
+    assert [library.repo.get_by_path(k).title for k in keys] == ["New title"] * 2
+    p.write_text("<movie><num>TST-101</num><title>Outside edit</title></movie>", encoding="utf-8")
+    assert write_title(media, "Conflicting edit")["error"] == "source_changed"
+    assert ET.parse(p).findtext("title") == "Outside edit"

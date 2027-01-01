@@ -320,7 +320,11 @@ void main() {
       await tester.tap(save);
       await tester.pumpAndSettle();
       expect(server.writes.single.data, {
-        'file_path': _path, 'title':'Title with full ending', 'original_title': desired,
+        'file_path': _path,
+        'title': 'Title with full ending',
+        'original_title': desired,
+        'expected_title': 'Current video',
+        'expected_original_title': original,
       });
       expect(server.updated.last.originalTitle, desired);
       expect(find.text('Old truncated original'), findsNothing);

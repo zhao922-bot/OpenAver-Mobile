@@ -337,10 +337,10 @@ class _TaskKeys:
         self.values.clear()
 
 
-def _read_part(response, reader, writer, threads, offset, stop):
+def _read_part(response, reader, writer, threads, offset, stop, chunk_size):
     owner = writer.queue
     transferred = 0
-    for chunk in response.iter_content(min(65536, owner._chunk_size(threads))):
+    for chunk in response.iter_content(min(chunk_size, owner._chunk_size(threads))):
         writer.check()
         transferred += len(chunk)
         remainder = len(chunk)
@@ -368,18 +368,20 @@ def _read_part(response, reader, writer, threads, offset, stop):
             yield tail
 
 
-def _part_attempt(index, session, keys, segments, fragmented, threads, get, writer, put):
+def _part_attempt(index, session, keys, segments, fragmented, threads, get, writer, put, chunk_size):
     url, offset, stop = segments[index]
     seq = index + 1 - int(fragmented)
     stage = 'init' if seq == 0 else 'segment'
     reader = keys.reader(segments.keys[index], session, get, writer)
     with get(session, url, offset, stop, stage=stage, seq=seq) as response:
-        chunks = _read_part(response, reader, writer, threads, offset, stop)
-        header = bytearray()
-        for chunk in chunks:
-            header.extend(chunk)
-            if len(header) >= 512:
-                break
+        chunks = _read_part(response, reader, writer, threads, offset, stop, chunk_size)
+        header = next(chunks, b'')
+        if len(header) < 512:
+            header = bytearray(header)
+            for chunk in chunks:
+                header.extend(chunk)
+                if len(header) >= 512:
+                    break
         _validate(header, fragmented, index)
         total = 0
         for data in chain((header,), chunks):
@@ -390,8 +392,21 @@ def _part_attempt(index, session, keys, segments, fragmented, threads, get, writ
             raise TransientSegment('incomplete')
 
 
+def _prefetch_depth(threads, files):
+    # In 64 KiB units, bound queued payload to 12 MiB across the configured
+    # transfers and at most 1 MiB per pending segment.
+    return max(2, min(16, 192 // max(1, threads * files)))
+
+
+def _prefetch_plan(threads, files):
+    units = _prefetch_depth(threads, files)
+    chunk = 4 if units >= 12 else 2 if units >= 6 else 1
+    pending = min(2 * threads, 192 // (files * units)) if threads > 1 else 1
+    return pending, units // chunk, chunk * 65536
+
+
 def download_segments(writer, segments, fragmented, threads, get, on_segment=None):
-    """Bound each producer to two chunks, then consume in playlist order.
+    """Prefetch into bounded FIFOs, then consume only in playlist order.
 
     This also works with a single SAF file descriptor. Pausing drops just the
     current unfinished segment, never a completed file or a neighbouring item.
@@ -410,6 +425,9 @@ def download_segments(writer, segments, fragmented, threads, get, on_segment=Non
     local = threading.local()
     last_save = time.monotonic()
     window = RetryWindow(owner, item, threads, 'segment')
+    pending, depth, chunk_size = _prefetch_plan(threads, owner.settings['max_files'])
+    scheduling = threading.Lock()
+    failed = threading.Event()
 
     def produce(index, pipe):
         def put(value):
@@ -433,7 +451,7 @@ def download_segments(writer, segments, fragmented, threads, get, on_segment=Non
             for attempt in range(6):
                 try:
                     _part_attempt(index, local.session, keys, segments, fragmented,
-                                  threads, get, writer, put)
+                                  threads, get, writer, put, chunk_size)
                     window.stable()
                     break
                 except (TransientSegment, requests.Timeout, requests.ConnectionError,
@@ -450,11 +468,19 @@ def download_segments(writer, segments, fragmented, threads, get, on_segment=Non
                                           budget=2 if reason == 'http' else 5):
                         raise
         except Exception as exc:
+            failed.set()
             put(exc)
         finally:
             with owner.lock:
                 item['connections'] -= 1
-        put(None)
+
+    def wake_reader(pipe):
+        # The future is already done. A full pipe already wakes the reader,
+        # so never park an otherwise free network worker on the end marker.
+        try:
+            pipe.put_nowait(None)
+        except queue.Full:
+            pass
 
     def checkpoint():
         output.flush()
@@ -465,21 +491,48 @@ def download_segments(writer, segments, fragmented, threads, get, on_segment=Non
 
     pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix='oa-stream')
     next_index = initial
+    in_flight = 0
+
+    def fill():
+        # Called under scheduling. Keep the first pipe in the budget until
+        # the writer actually consumed its final chunk. Completed later
+        # segments free a worker, not a slot in the ordered memory window.
+        nonlocal next_index, in_flight
+        while (in_flight < window.limit and len(active) < pending
+               and next_index < len(segments) and not failed.is_set()
+               and not writer.cancel.is_set()):
+            pipe = queue.Queue(maxsize=depth)
+            future = pool.submit(fetch, next_index, pipe)
+            future.add_done_callback(lambda _, p=pipe: wake_reader(p))
+            active.append((pipe, future))
+            in_flight += 1
+            next_index += 1
+
+    def fetch(index, pipe):
+        nonlocal in_flight
+        try:
+            produce(index, pipe)
+        except Exception:
+            failed.set()
+            raise
+        finally:
+            with scheduling:
+                in_flight -= 1
+                fill()
+
     try:
         while saved_count < len(segments):
             writer.check()
-            while len(active) < window.limit and next_index < len(segments):
-                pipe = queue.Queue(maxsize=2)
-                active.append((pipe, pool.submit(produce, next_index, pipe)))
-                next_index += 1
-            pipe, future = active.popleft()
+            with scheduling:
+                fill()
+                pipe, future = active[0]
             while True:
                 writer.check()
+                if future.done() and pipe.empty():
+                    break
                 try:
                     data = pipe.get(timeout=.1)
                 except queue.Empty:
-                    if future.done():
-                        future.result()
                     continue
                 if data is rewind:
                     output.seek(saved_size)
@@ -495,18 +548,23 @@ def download_segments(writer, segments, fragmented, threads, get, on_segment=Non
                     raise DownloadError('io')
                 with owner.lock:
                     item['received'] += len(data)
+            future.result()
+            with scheduling:
+                active.popleft()
+                fill()
             saved_count += 1
             saved_size = output.tell()
             if on_segment:
                 on_segment(saved_size)
-            if time.monotonic() - last_save > 3:
+            if saved_count < len(segments) and time.monotonic() - last_save > 3:
                 checkpoint()
                 last_save = time.monotonic()
         writer.check()
         if saved_count != len(segments) or output.tell() != saved_size:
             raise DownloadError('incomplete')
     finally:
-        writer.cancel.set()
+        with scheduling:
+            writer.cancel.set()
         pool.shutdown(wait=True, cancel_futures=True)
         keys.clear()
         for session in sessions:

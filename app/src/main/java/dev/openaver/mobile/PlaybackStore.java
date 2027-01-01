@@ -16,6 +16,7 @@ final class PlaybackStore {
     private static final String TITLE = "#latest.title";
     private static final String PART_LABEL = "#latest.partLabel";
     private static final String PART_INDEX = "#latest.partIndex";
+    private static final String DURATION = "#latest.durationMs";
     private static final String REVISION = "#latest.revision";
 
     private PlaybackStore() {
@@ -97,6 +98,10 @@ final class PlaybackStore {
             String title = call.argument("title");
             String label = call.argument("partLabel");
             Number index = call.argument("partIndex");
+            Number duration = call.argument("durationMs");
+            if (!samePath || duration != null) {
+                editor.putLong(DURATION, duration == null ? 0L : Math.max(0L, duration.longValue()));
+            }
             editor.putLong(key, milliseconds.longValue());
             editor.putString(PATH, path);
             editor.putLong(REVISION, prefs.getLong(REVISION, 0L) + 1L);
@@ -128,12 +133,13 @@ final class PlaybackStore {
         entry.put("title", prefs.getString(TITLE, ""));
         entry.put("partLabel", prefs.getString(PART_LABEL, ""));
         entry.put("partIndex", prefs.getInt(PART_INDEX, 0));
+        entry.put("durationMs", prefs.getLong(DURATION, 0L));
         entry.put("revision", prefs.getLong(REVISION, 0L));
         return entry;
     }
 
     private static SharedPreferences.Editor clearLatest(SharedPreferences.Editor editor) {
         // Keep the counter so a later save of the same path gets a distinct revision.
-        return editor.remove(PATH).remove(TITLE).remove(PART_LABEL).remove(PART_INDEX);
+        return editor.remove(PATH).remove(TITLE).remove(PART_LABEL).remove(PART_INDEX).remove(DURATION);
     }
 }

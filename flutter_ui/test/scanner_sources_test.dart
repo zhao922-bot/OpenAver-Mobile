@@ -34,6 +34,16 @@ class _ScannerApi extends ApiClient {
 
   final reads = <String>[];
   FutureOr<int> count = 2;
+  bool? configured;
+  final saves = <Object?>[];
+
+  @override
+  Future<Map<String, dynamic>> putJson(String path, {Object? data}) async {
+    expect(path, '/api/config/first-library-folder');
+    saves.add(data);
+    configured = true;
+    return {'success': true};
+  }
   final requests = <(String, Map<String, dynamic>?)>[];
   FutureOr<Map<String, dynamic>> catalog = _catalog([
     {'id': 'custom:test', 'label': 'Custom'},
@@ -49,9 +59,12 @@ class _ScannerApi extends ApiClient {
   }) async {
     reads.add(path);
     if (path == _catalogPath) return catalog;
+    if (path == '/api/gallery/browse-dir') {
+      return {'current_path': '/storage/Example', 'entries': []};
+    }
     if (path == '/api/gallery/stats') {
       return {
-        'data': {'total': await count},
+        'data': {'total': await count, 'has_directories': ?configured},
       };
     }
     throw StateError('Unexpected request $path');
@@ -100,6 +113,35 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   setUp(() => messenger.setMockMethodCallHandler(_channel, (_) async => null));
+
+  testWidgets('empty setup handles missing permission, cancel and a single folder save', (tester) async {
+    final api = _ScannerApi()..configured = false;
+    var granted = false;
+    var prompted = 0;
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      if (call.method == 'hasStorageAccess') return granted;
+      if (call.method == 'openStoragePermission') prompted++;
+      return false;
+    });
+    await _mount(tester, api);
+    await _tap(tester, 'Choose library folder');
+    expect(prompted, 1);
+    expect(api.reads, ['/api/gallery/stats']);
+    granted = true;
+    await _tap(tester, 'Choose library folder');
+    await tester.tap(find.byIcon(Icons.close_rounded).last);
+    await tester.pumpAndSettle();
+    expect(api.saves, isEmpty);
+    await _tap(tester, 'Choose library folder');
+    await _tap(tester, _strings.selectCurrentFolder);
+    expect(api.saves, [{'path': '/storage/Example'}]);
+    expect(find.text('Scan now'), findsOneWidget);
+    expect(api.requests, isEmpty);
+    await _tap(tester, _strings.cancel);
+    expect(find.text(_strings.scanLibrary), findsOneWidget);
+    expect(api.requests, isEmpty);
+  });
+
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
   testWidgets(
@@ -183,6 +225,12 @@ void main() {
     expect(find.text('Batch Fetch / Replace Tags'), findsNothing);
     expect(find.text(_strings.tagBlacklist), findsOneWidget);
     expect(api.reads, isNot(contains(_catalogPath)));
+    await tester.scrollUntilVisible(
+      find.text(_strings.metadataBackfill),
+      -300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     await _tap(tester, _strings.metadataBackfill);
     await tester.tap(find.byKey(const ValueKey('tags')));
     await tester.pumpAndSettle();

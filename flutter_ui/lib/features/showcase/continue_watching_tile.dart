@@ -122,18 +122,25 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
             target.index < tokens.length && tokens[target.index].isNotEmpty
             ? tokens[target.index]
             : target.entry.partLabel;
-        final partIndex = target.video.isMultipart
-            ? target.index
-            : target.entry.partIndex;
-        final part = label.isEmpty
-            ? strings.playbackPart(partIndex + 1)
-            : label.toUpperCase();
+        // A filter can leave a single *real* CD visible. Keep its label but
+        // never manufacture a disc number for an ordinary single file.
+        final part = label.isNotEmpty
+            ? label.toUpperCase()
+            : target.video.isMultipart ? strings.playbackPart(target.index + 1) : '';
+        String clock(Duration value) {
+          final seconds = (value.inSeconds % 60).toString().padLeft(2, '0');
+          final minutes = value.inMinutes;
+          if (minutes < 60) return '$minutes:$seconds';
+          final mm = (minutes % 60).toString().padLeft(2, '0');
+          return '${value.inHours}:$mm:$seconds';
+        }
         final position = target.entry.position;
-        final seconds = (position.inSeconds % 60).toString().padLeft(2, '0');
-        final minutes = position.inMinutes;
-        final time = minutes < 60
-            ? '$minutes:$seconds'
-            : '${position.inHours}:${(minutes % 60).toString().padLeft(2, '0')}:$seconds';
+        final remaining = target.entry.duration - position;
+        final progress = [
+          if (part.isNotEmpty) part,
+          clock(position),
+          if (part.isEmpty && remaining.inSeconds > 0) strings.timeLeft(clock(remaining)),
+        ].join(' · ');
         final scheme = Theme.of(context).colorScheme;
         return Card(
           margin: const EdgeInsets.fromLTRB(10, 2, 10, 5),
@@ -173,7 +180,7 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
                   overflow: TextOverflow.ellipsis,
                 ),
                 Text(
-                  '$part · $time',
+                  progress,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),

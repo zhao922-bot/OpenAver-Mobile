@@ -1884,7 +1884,7 @@
 +    return results
 --- /dev/null
 +++ b/core/mobile_download.py
-@@ -0,0 +1,1447 @@
+@@ -0,0 +1,1602 @@
 +"""Phone-only direct video queue. Called by the native bridge, never by HTTP.
 +
 +Workers transfer into a non-scannable sibling or an app-private checkpoint
@@ -1915,6 +1915,7 @@
 +
 +from core import android_storage, mobile_hls, mobile_http_diagnostics, mobile_remux
 +from core.config import iter_gallery_sources, load_config
++from core.mobile_download_state import atomic_snapshot, file_stamp, restore_snapshot
 +from core.video_extensions import SAFE_PROXY_EXTENSIONS
 +from core.mobile_transfer import (
 +    DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
@@ -1936,16 +1937,23 @@
 +            and private.stat().st_dev != root.stat().st_dev)
 +
 +
-+def _space_plan(private, root, source, target, amount, slots, *, split=None, offset=0):
++def _staging_claim(estimate, offset):
++    # Leave extra room for variable bitrate estimates and unknown playlists.
++    budget = estimate + estimate//10 + _HEADROOM if estimate else 2048 * _MIB
++    return max(_HEADROOM, budget - offset)
++
++
++def _space_plan(private, root, source, target, amount, reserved=0, *, split=None, offset=0):
 +    available = shutil.disk_usage(root).free
 +    remux = bool(source and source != target)
++    claim = _staging_claim(amount, offset)
 +    amount = max(amount, offset)
 +    expected = max(0, amount - offset)
 +    if split is None:
 +        split = False
-+        if source == '.ts' and target == '.mp4' and separate_storage(private, root):
-+            room = (shutil.disk_usage(private).free - _INTERNAL_RESERVE) // slots
-+            split = room >= max(2 * 1024 * _MIB, expected + _HEADROOM)
++        if remux and source in ('.ts', '.mp4') and separate_storage(private, root):
++            room = shutil.disk_usage(private).free - _INTERNAL_RESERVE - reserved
++            split = room >= claim
 +    # A source on another volume never needs a second full allocation on the SD card.
 +    required = 0 if split else expected
 +    if remux or split:
@@ -2159,7 +2167,7 @@
 +    return meta
 +
 +
-+def _index(path: Path, meta: dict):
++def _index(path: Path, meta: dict, *, ignore_nfo=False):
 +    """Insert just the finished file. Do not trigger a full scan or a scrape."""
 +    from core.database import Video, VideoRepository, get_db_path
 +    from core.gallery_scanner import VideoScanner
@@ -2168,8 +2176,22 @@
 +        path_mappings=config.get('gallery', {}).get('path_mappings', {}),
 +        nfo_title_format=config.get('scraper', {}).get('nfo_title_format', '[{num}]{title}'),
 +    )
++    from core.nfo_locator import catalogue_conflict, nfo_conflicts
++    from core.nfo_utils import find_sidecar_nfos
++    from core.scrapers.utils import extract_number
 +    stat = path.stat()
-+    row = scanner.scan_file(str(path))
++    card_number = meta.get("number") or extract_number(meta.get("title") or "")
++    file_number = extract_number(path.name)
++    if catalogue_conflict(file_number, card_number):
++        raise DownloadError("name_conflict")
++    expected = file_number or card_number
++    if not ignore_nfo:
++        sidecars = find_sidecar_nfos(path)
++        if len(sidecars) > 1 or any(nfo_conflicts(nfo, expected) for nfo in sidecars):
++            raise DownloadError("nfo_conflict")
++    row = scanner.scan_file(str(path), skip_nfo=ignore_nfo)
++    if catalogue_conflict(expected, row.num):
++        raise DownloadError("nfo_conflict")
 +    if not row.size:
 +        raise DownloadError('changed')
 +    if meta.get('number'):
@@ -2178,7 +2200,6 @@
 +        row.title = meta['title']
 +        if not row.num:
 +            # The separate disk name may be shorter than the entered title.
-+            from core.scrapers.utils import extract_number
 +            row.num = extract_number(row.title) or ''
 +    for field in ('maker', 'actor', 'director', 'date', 'label', 'series'):
 +        if meta.get(field) and not getattr(row, field):
@@ -2191,10 +2212,9 @@
 +    candidate.mtime = stat.st_mtime
 +    if meta.get('import_tags'):
 +        from core.cover_attributes import effective_tags
-+        from core.nfo_utils import find_sidecar_nfos
 +        # Preserve local NFO tags. Filename attributes alone (4K, VR, etc.)
 +        # should coexist with an explicitly requested set of search tags.
-+        if not candidate.tags or not find_sidecar_nfos(path):
++        if ignore_nfo or not candidate.tags or not find_sidecar_nfos(path):
 +            candidate.tags = effective_tags(path.name, meta['import_tags'])
 +    if (candidate.size_bytes != stat.st_size or path.is_symlink()
 +            or path.stat().st_mtime_ns != stat.st_mtime_ns):
@@ -2300,50 +2320,76 @@
 +        self.last_progress = {}
 +        # Progress for the screen only. Never persist a resume cursor before fsync.
 +        self.live_segments = {}
++        self.finishing = {}
++        self.staging_lock = threading.Lock()
++        self.staging_claims = {}
 +        self.settings = DEFAULTS.copy()
 +        self.preferred_format = 'mp4'
 +        self.closed = False
 +        self.items = {}
-+        if self.journal.is_file():
-+            doc = json.loads(self.journal.read_text('utf-8'))
-+            # The first queue format was a list with no tuning preferences.
-+            rows = doc if isinstance(doc, list) else doc['items']
-+            if isinstance(doc, dict):
-+                self.settings = settings(doc.get('settings', DEFAULTS))
-+                self.preferred_format = mobile_remux.preference(doc.get('preferred_format', 'mp4'))
-+            for item in rows:
-+                if not re.fullmatch(r'[a-f0-9]{32}', item.get('id', '')):
-+                    continue
-+                if item.get('ext', '') and item['ext'] not in SAFE_PROXY_EXTENSIONS:
-+                    continue
-+                # Old rows retain their original output and checkpoint convention.
-+                if item.get('hls_ext') not in (None, '', '.ts', '.mp4'):
-+                    continue
-+                if item.get('mux_id') and not re.fullmatch('[0-9a-f]{32}', item['mux_id']):
-+                    continue
-+                item['hls_format'] = mobile_remux.preference(item.get('hls_format', 'auto'))
-+                item['meta'] = _download_meta(item.get('meta'))
-+                item.pop('mux_eta', None)
-+                item.update(mux_progress=None, inline_mux=False)
-+                if item['state'] in _ACTIVE:
-+                    item['state'] = 'unindexed' if item['state'] == 'indexing' else 'paused'
-+                item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
-+                if item.get('hls_id') and item['state'] not in _FINAL and not item.get('publishing'):
-+                    item['received'] = item['hls_size']
-+                if item.get('ranges'):
-+                    item['received'] = item['ranges'][0][0] + sum(c-a for a, b, c in item['ranges'])
-+                self.items[item['id']] = item
++        self.backup = private / "video-downloads.bak"
++        self.damaged = private / "video-downloads.damaged"
++        self.notice = ""
++        self._checkpoint = None
++        self._checkpoint_time = 0
++        restore_snapshot(self)
++        for item in self.items.values():
++            item["hls_format"] = mobile_remux.preference(item.get("hls_format", "auto"))
++            item["meta"] = _download_meta(item.get("meta"))
++            item.pop("mux_eta", None)
++            item.update(mux_progress=None, inline_mux=False)
++            if item["state"] in _ACTIVE:
++                item["state"] = "unindexed" if item["state"] == "indexing" else "paused"
++            item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
++            if item.get("hls_id") and item["state"] not in _FINAL and not item.get("publishing"):
++                item["received"] = item["hls_size"]
++            if item.get("ranges"):
++                item["received"] = item["ranges"][0][0] + sum(c-a for a, b, c in item["ranges"])
++        if self.notice:
++            try:
++                if self.journal.is_file():
++                    atomic_snapshot(self.damaged, self.journal.read_bytes())
++                if self.notice != "rebuild":
++                    self._save()
++            except OSError:
++                # Leave the source and all parts untouched until storage is available.
++                self.notice = "rebuild"
 +        self.bandwidth = Bandwidth(self.settings['limit_kib'])
 +
 +    def _save(self):
-+        stage = self.journal.with_suffix('.tmp')
-+        with stage.open('w', encoding='utf-8') as fp:
-+            json.dump({'settings': self.settings, 'preferred_format': self.preferred_format,
-+                       'items': list(self.items.values())},
-+                      fp, ensure_ascii=False)
-+            fp.flush()
-+            os.fsync(fp.fileno())
-+        os.replace(stage, self.journal)
++        if self.notice == "rebuild":
++            raise DownloadError("journal")
++        data = json.dumps({"settings": self.settings, "preferred_format": self.preferred_format,
++                           "items": list(self.items.values())}, ensure_ascii=False).encode("utf-8")
++        atomic_snapshot(self.journal, data)
++        # Back up state transitions immediately. Coalesce progress-only writes,
++        # especially on a six-job queue. Never retain stale signed links on completion.
++        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(
++            (row["id"], row["state"], row.get("url"), row.get("publishing"),
++             row.get("name"), row.get("hls_format"), row.get("mux_id"), row.get("private_stage"))
++            for row in self.items.values()
++        ))
++        now = time.monotonic()
++        if checkpoint != self._checkpoint or now - self._checkpoint_time > 10:
++            try:
++                atomic_snapshot(self.backup, data)
++                self._checkpoint, self._checkpoint_time = checkpoint, now
++            except OSError:
++                self._checkpoint = None
++                try:
++                    self.backup.unlink(missing_ok=True)
++                except OSError:
++                    pass
++
++    @staticmethod
++    def _record_only(row, config):
++        if row["state"] not in ("paused", "failed"):
++            return False
++        try:
++            _folder(config, row["root"], row["name"])
++        except (DownloadError, OSError, RuntimeError, ValueError):
++            return True
++        return False
 +
 +    def _remaining(self, row, init, now, parts_done):
 +        key = row['id']
@@ -2364,7 +2410,13 @@
 +        fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
 +                  'ext', 'resumable')
 +        items = []
++        config = None
 +        for row in reversed(self.items.values()):
++            if config is None and row['state'] in ('paused', 'failed'):
++                try:
++                    config = self.config() or {}
++                except (OSError, RuntimeError, ValueError):
++                    config = {}
 +            total = row.get('segments_total', 0)
 +            # The journal counts all writes, including fMP4 initialization.
 +            # Preview and queue count only media segments (EXTINF entries).
@@ -2373,9 +2425,12 @@
 +            live = self.live_segments.get(row['id'], saved) if row['state'] == 'running' else saved
 +            parts_done = max(0, live - init)
 +            now = time.monotonic()
++            phase, since, written = self.finishing.get(row['id'], ('', now, 0))
++            if row['state'] != 'running':
++                phase, since, written = '', now, 0
 +            last = self.last_progress.get(row["id"])
 +            stalled = last is not None and now - last >= SPEED_IDLE_SECONDS
-+            active = (row["state"] == "running" and row.get("mux_progress") is None
++            active = (row["state"] == "running" and not phase and row.get("mux_progress") is None
 +                      and not row.get("publishing") and row.get("retry_until", 0) <= now)
 +            if stalled or not active:
 +                self.estimates.pop(row["id"], None)
@@ -2383,13 +2438,19 @@
 +                {key: row[key] for key in fields}, path=row.get('path', ''),
 +                speed=row["speed"] if active and not stalled else 0,
 +                folder_name=row.get('folder_name',row['name']),
++                record_only=self._record_only(row, config),
++                can_match_file=(row["state"] == "unindexed" and (
++                    row["error"] in ("name_conflict", "nfo_conflict") or
++                    (row["error"] == "saved_changed" and bool(row.get("pending_stamp")))
++                )),
 +                connections=row.get('connections', 0),
 +                retries=row.get('retries', 0), network_reason=row.get('network_reason', ''),
 +                retry_seconds=max(0, math.ceil(row.get('retry_until', 0)-time.monotonic())),
 +                thread_limit=row.get('thread_limit', 0),
 +                hls=_is_hls(row), hls_format=row.get('hls_format', 'auto'),
 +                download_eta=None if stalled or not active else self._remaining(row, init, now, parts_done),
-+                inline_mux=row.get('inline_mux', False),
++                inline_mux=row.get('inline_mux', False) and not phase,
++                finish_stage=phase, output_bytes=written, finish_seconds=max(0, int(now - since)),
 +                private_stage=bool(row.get('private_stage')),
 +                space_required=row.get('space_required', 0), space_free=row.get('space_free', 0),
 +                source_ext=row.get('hls_ext', ''), mux_progress=row.get('mux_progress'),
@@ -2403,9 +2464,27 @@
 +
 +    def _reply(self, key=None):
 +        return {'items': self._public(), 'settings': self.settings.copy(), 'id': key,
-+                'preferred_format': self.preferred_format}
++                'preferred_format': self.preferred_format, 'notice': self.notice}
 +
 +    def command(self, op: str, args: dict):
++        if op == "recover":
++            with self.lock:
++                if self.closed or _restoring_database:
++                    raise DownloadError("busy")
++                previous = self.notice
++                if previous == "rebuild":
++                    if self.journal.is_file():
++                        atomic_snapshot(self.damaged, self.journal.read_bytes())
++                    self.notice = ""
++                    try:
++                        self._save()
++                    except OSError:
++                        self.notice = previous
++                        raise
++                self.notice = ""
++                return self._reply()
++        if self.notice == "rebuild" and op != "list":
++            raise DownloadError("journal")
 +        if op == 'space':
 +            root = _folder(self.config(), args['root'], 'capacity').parent
 +            amount = args.get('size', 0)
@@ -2413,7 +2492,9 @@
 +                raise DownloadError('settings')
 +            source = args.get('source_ext', '')
 +            target = mobile_remux.extension(source, args.get('hls_format', 'auto')) if source else ''
-+            return _space_plan(self.journal.parent, root, source, target, amount, self.settings['max_files'])
++            with self.staging_lock:
++                return _space_plan(self.journal.parent, root, source, target, amount,
++                                   sum(self.staging_claims.values()))
 +        if op == 'probe':
 +            with self.lock:
 +                url = args.get('url') or self.items.get(args.get('id'), {}).get('url', '')
@@ -2461,8 +2542,23 @@
 +            elif key in self.items:
 +                item = self.items[key]
 +                state = item['state']
++                if state == 'running' and self.finishing.get(key, ('',))[0] == 'publishing':
++                    # The final no-replace rename is already committed to the journal.
++                    raise DownloadError('busy')
 +                if op == 'pause' and state in ('running','queued'):
 +                    item['state'] = 'pausing' if state == 'running' else 'paused'
++                elif (op == "index_file" and state == "unindexed"
++                      and item["error"] in ("name_conflict", "nfo_conflict", "saved_changed")):
++                    # A human chose the disk filename or the original search card
++                    # as appropriate. Never rewrite the unrelated NFO.
++                    if item["error"] == "saved_changed":
++                        if not item.get("pending_stamp"):
++                            raise DownloadError("saved_changed")
++                        item["file_stamp"] = item.pop("pending_stamp")
++                        item["total"] = item["file_stamp"]["size"]
++                    if item["error"] != "nfo_conflict":
++                        item["meta"] = {}
++                    item.update(state="queued", error="", ignore_nfo=True)
 +                elif op == 'resume' and state in ('paused', 'failed', 'unindexed'):
 +                    item.update(state='queued', error='')
 +                elif (op == 'output' and state in ('paused', 'failed') and
@@ -2486,6 +2582,8 @@
 +                                hls_ext='', mux_progress=None,
 +                                validator='', resumable=False, publishing=False, ranges=[],
 +                                hls_id='', hls_size=0, segments_done=0, segments_total=0)
++                elif op == "remove_record" and state in ("paused", "failed"):
++                    del self.items[key]
 +                elif op == 'remove' and state != 'indexing':
 +                    if state in _FINAL or not item['url']:
 +                        del self.items[key]
@@ -2506,7 +2604,7 @@
 +                self.preferred_format = previous_format
 +                if op == 'create':
 +                    del self.items[key]
-+                elif before and op in ('output', 'replace', 'resume'):
++                elif before and op in ('output', 'replace', 'resume', 'remove', 'remove_record', 'index_file'):
 +                    self.items[key] = before
 +                raise DownloadError('io') from None
 +            if op == 'settings':
@@ -2540,7 +2638,12 @@
 +
 +    def _discard(self, item):
 +        if item['ext'] or item['owned']:
-+            folder = _folder(self.config(), item['root'], item['name'])
++            try:
++                folder = _folder(self.config(), item['root'], item['name'])
++            except (DownloadError, OSError, RuntimeError):
++                # A detached or read-only root is not authorization to unlink.
++                del self.items[item["id"]]
++                return
 +            self._finish_relocation(item, folder)
 +            if item.get('mux_id'):
 +                _delete_part(_conversion_part(folder, item))
@@ -2583,7 +2686,10 @@
 +                isinstance(exc, android_storage.AndroidStorageError) else 'io')
 +        except Exception:
 +            code = 'io'
++        with self.staging_lock:
++            self.staging_claims.pop(item['id'], None)
 +        with self.lock:
++            self.finishing.pop(item['id'], None)
 +            self.workers.pop(item['id'], None)
 +            self.estimates.pop(item['id'], None)
 +            self.last_progress.pop(item['id'], None)
@@ -2599,7 +2705,8 @@
 +            elif item['state'] == 'pausing' or (self.closed and item['state'] == 'running'):
 +                item.update(state='paused', error='')
 +            elif item['state'] == 'indexing':
-+                item.update(state='unindexed', error=code if code == 'index_conflict' else 'index')
++                reasons = {"index_conflict", "name_conflict", "nfo_conflict", "saved_changed"}
++                item.update(state='unindexed', error=code if code in reasons else 'index')
 +            elif item['state'] == 'running':
 +                item.update(state='failed', error=code or 'io', cipher=cipher)
 +            try:
@@ -2664,18 +2771,36 @@
 +                item.update(space_required=required, space_free=available)
 +            raise DownloadError('space')
 +
-+    def _mux_progress(self, item):
++    def _finish_stage(self, item, phase, written=0, progress=None):
++        # Volatile UI state only. The durable resume point is the TS checkpoint.
++        with self.lock:
++            key = item['id']
++            since = self.finishing[key][1] if key in self.finishing else time.monotonic()
++            self.finishing[key] = (phase, since, written)
++            item['mux_progress'] = progress
++            if phase != 'checkpoint':
++                item.update(speed=0, connections=0)
++
++    def _mux_progress(self, item, dst):
++        last = None
++
 +        def progress(percent):
++            nonlocal last
 +            self._check(item)
-+            with self.lock:
-+                item.update(mux_progress=min(99, max(0, int(percent))), inline_mux=False,
-+                            speed=0, connections=0)
++            now = time.monotonic()
++            if last is None or now - last >= .2 or percent >= 100:
++                last = now
++                self._finish_stage(item, 'merging', os.fstat(dst.fileno()).st_size,
++                                   min(99, max(0, int(percent))))
 +        return progress
 +
 +    def _verify_output(self, item, dst):
 +        self._check(item)
 +        dst.flush()
++        self._finish_stage(item, 'syncing', os.fstat(dst.fileno()).st_size)
++        started = time.monotonic()
 +        os.fsync(dst.fileno())
++        self._check(item)
 +        dst.seek(0)
 +        try:
 +            actual = extension_for(dst.read(512), '')
@@ -2683,6 +2808,7 @@
 +            raise DownloadError('remux') from None
 +        if actual != item['ext']:
 +            raise DownloadError('remux')
++        return round((time.monotonic() - started) * 1000)
 +
 +    def _prepare_output(self, item, folder, part):
 +        source = item.get('hls_ext')
@@ -2695,17 +2821,18 @@
 +        dest = _part(folder, {'id': token})
 +
 +        self._require_space(item, folder, item['hls_size'] + _HEADROOM)
-+        progress = self._mux_progress(item)
 +
 +        # Use the same exclusive-create/SAF path as a normal download. The
 +        # source remains intact through cancellation, EIO or muxer rejection.
 +        with _open_part(part, True) as src, _open_part(dest, False) as dst:
 +            with self.lock:
-+                item.update(mux_id=token, mux_progress=0, speed=0, connections=0)
++                item.update(mux_id=token)
++                self._finish_stage(item, 'merging', progress=0)
 +                self._save()
 +            if os.fstat(src.fileno()).st_size != item['hls_size']:
 +                raise DownloadError('changed')
 +            started = time.monotonic()
++            progress = self._mux_progress(item, dst)
 +            if source == item['ext']:
 +                # A private checkpoint may be saved as the original TS after a
 +                # failed conversion, even with the phone offline.
@@ -2717,8 +2844,8 @@
 +                    raise DownloadError('changed')
 +            else:
 +                mobile_remux.convert(src, dst, source, item['ext'], progress)
-+            self._verify_output(item, dst)
-+            mobile_http_diagnostics.pipeline('sealed', item, started)
++            sync_ms = self._verify_output(item, dst)
++            mobile_http_diagnostics.pipeline('sealed', item, started, sync_ms=sync_ms)
 +        return dest
 +
 +    def _publish_download(self, item, folder, part, threads):
@@ -2746,6 +2873,10 @@
 +        published = False
 +        try:
 +            staging = ready or self._prepare_output(item, folder, part)
++            self._check(item)
++            if staging.is_symlink() or not staging.is_file():
++                raise DownloadError('changed')
++            stamp = file_stamp(staging)
 +            with self.lock:
 +                self._check(item)
 +                if _folder(self.config(), item['root'], item['name']) != folder:
@@ -2755,16 +2886,21 @@
 +                if staging.is_symlink() or not staging.is_file():
 +                    raise DownloadError('changed')
 +                size = staging.stat().st_size
-+                if size <= 0 or (staging == part and size != item['received']):
++                if size != stamp['size'] or size <= 0 or (staging == part and size != item['received']):
 +                    raise DownloadError('incomplete')
-+                item.update(publishing=True, received=size, total=size, mux_progress=None)
++                item.update(publishing=True, received=size, total=size, file_stamp=stamp)
++                self._finish_stage(item, 'publishing', size)
 +                self._save()
-+                started = time.monotonic()
-+                _publish(staging, final)
-+                mobile_http_diagnostics.pipeline('published', item, started)
-+                published = True
-+                # A successful rename can no longer be cancelled as a partial.
++            # Document providers may block here. Other jobs and status polls must
++            # remain responsive while this particular job cannot be interrupted.
++            started = time.monotonic()
++            _publish(staging, final)
++            published = True
++            mobile_http_diagnostics.pipeline('published', item, started)
++            with self.lock:
 +                item.update(url='', validator='', state='indexing', speed=0)
++                # Some document providers assign a fresh mtime during rename.
++                item["file_stamp"]["mtime_ns"] = final.stat().st_mtime_ns
 +        finally:
 +            if not published and item.get('mux_id'):
 +                _delete_part(_conversion_part(folder, item))
@@ -2781,8 +2917,13 @@
 +            item.update(url='', validator='', state='indexing', speed=0, received=item['total'])
 +            self._save()
 +        final = folder/(folder.name + item['ext'])
-+        if final.is_symlink() or not final.is_file() or final.stat().st_size != item['total']:
-+            raise DownloadError('changed')
++        item.pop("pending_stamp", None)
++        current = file_stamp(final)
++        if current != item.get("file_stamp") or current["size"] != item["total"]:
++            # Older journals also require confirmation before attaching metadata.
++            # An explicit retry on a replacement indexes only that local file.
++            item["pending_stamp"] = current
++            raise DownloadError("saved_changed")
 +        if item.get('mux_id'):
 +            # Only a fully published movie allows removal of the raw download.
 +            _delete_part(self._source_part(folder, item))
@@ -2791,7 +2932,10 @@
 +                item.pop('private_stage', None)
 +                self._save()
 +        started = time.monotonic()
-+        path = self.index(final, item['meta'])
++        if item.get("ignore_nfo"):
++            path = self.index(final, item['meta'], ignore_nfo=True)
++        else:
++            path = self.index(final, item['meta'])
 +        mobile_http_diagnostics.pipeline('indexed', item, started)
 +        indexed_mtime = final.stat().st_mtime
 +        with self.lock:
@@ -2957,15 +3101,20 @@
 +        estimate = summary.get('bytes', summary.get('estimate', 0))
 +        offset = item.get('hls_size', 0)
 +        split = bool(item.get('private_stage')) if item.get('hls_id') or part.exists() else None
-+        relocate = split and (
-+            shutil.disk_usage(self.journal.parent).free - _INTERNAL_RESERVE
-+            < max(_HEADROOM, estimate - offset)
-+        )
-+        planned = _space_plan(
-+            self.journal.parent, folder.parent, source, target, max(estimate, offset),
-+            self.settings['max_files'], offset=0 if relocate else offset,
-+            split=False if relocate else split,
-+        )
++        # Claim only storage needed by concurrent jobs. Do not divide free
++        # space by the user-configured limit when the other slots are idle.
++        with self.staging_lock:
++            reserved = sum(self.staging_claims.values())
++            relocate = split and (
++                shutil.disk_usage(self.journal.parent).free - _INTERNAL_RESERVE - reserved
++                < max(_HEADROOM, estimate - offset)
++            )
++            planned = _space_plan(
++                self.journal.parent, folder.parent, source, target, estimate, reserved,
++                offset=0 if relocate else offset, split=False if relocate else split,
++            )
++            if planned['private_stage']:
++                self.staging_claims[item['id']] = _staging_claim(estimate, offset)
 +        if not planned['enough']:
 +            self._require_space(item, folder.parent, planned['required'])
 +        self._ensure_folder(item, folder)
@@ -3012,9 +3161,13 @@
 +                        self._require_space(item, folder, _HEADROOM)
 +                        if item.get('private_stage'):
 +                            self._require_space(item, self.journal.parent, _INTERNAL_RESERVE)
++                            with self.staging_lock:
++                                self.staging_claims[item['id']] = _staging_claim(estimate, size)
 +                        checked = size
 +                    if mux is not None:
 +                        mux.commit(size)
++                    if completed_here == len(segments):
++                        self._finish_stage(item, 'checkpoint')
 +                try:
 +                    mobile_hls.download_segments(writer, segments, fragmented, threads, get, commit)
 +                finally:
@@ -3022,7 +3175,7 @@
 +                        self.live_segments.pop(item['id'], None)
 +                mobile_http_diagnostics.pipeline('received', item, started)
 +
-+            if planned['private_stage'] and source == '.ts' and target == '.mp4':
++            if target != source and mobile_remux.supports_live(source, target):
 +                ready = self._overlap(item, folder, out, offset, receive)
 +            else:
 +                receive()
@@ -3034,7 +3187,7 @@
 +        return ready
 +
 +    def _overlap(self, item, folder, src, offset, receive):
-+        """Keep a local checkpoint, overlap SD output with transfer, and never expose it early."""
++        """Keep a local checkpoint, overlap output with transfer, and never expose it early."""
 +        token = uuid.uuid4().hex
 +        dest = _part(folder, {'id': token})
 +        keep = False
@@ -3044,16 +3197,18 @@
 +            try:
 +                with self.lock:
 +                    self._save()
-+                mux = mobile_remux.Progressive(src, dst, lambda: self._check(item),
-+                                              self._mux_progress(item), offset)
++                mux = mobile_remux.Progressive(
++                    src, dst, lambda: self._check(item), self._mux_progress(item, dst),
++                    offset, item['hls_ext'], item['ext'],
++                )
 +                try:
 +                    receive(mux)
 +                    self._check(item)
 +                    started = time.monotonic()
 +                    try:
 +                        mux.finish()
-+                        self._verify_output(item, dst)
-+                        mobile_http_diagnostics.pipeline('sealed', item, started)
++                        sync_ms = self._verify_output(item, dst)
++                        mobile_http_diagnostics.pipeline('sealed', item, started, sync_ms=sync_ms)
 +                    except DownloadError as exc:
 +                        # An unusual transport can need seekable input. Keep every
 +                        # committed byte and retry locally once, without network I/O.
@@ -3333,8 +3488,153 @@
 +        reply = {'error': 'io'}
 +    return json.dumps(reply, ensure_ascii=False)
 --- /dev/null
++++ b/core/mobile_download_state.py
+@@ -0,0 +1,142 @@
++"""Private download journal recovery and bounded checks of published files."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import re
++from pathlib import Path
++from urllib.parse import urlsplit
++
++from core import mobile_remux
++from core.mobile_transfer import DEFAULTS, DownloadError, settings
++from core.video_extensions import SAFE_PROXY_EXTENSIONS
++
++_SAMPLE = 16 * 1024
++
++
++def file_stamp(path: Path) -> dict:
++    """Detect stale retries without hashing a multi-GB movie on every resume."""
++    if path.is_symlink() or not path.is_file():
++        raise DownloadError("saved_changed")
++    digest = hashlib.sha256()
++    with path.open("rb") as stream:
++        before = os.fstat(stream.fileno())
++        size = before.st_size
++        if size <= 0:
++            raise DownloadError("saved_changed")
++        for offset in sorted({0, max(0, (size - _SAMPLE) // 2), max(0, size - _SAMPLE)}):
++            stream.seek(offset)
++            chunk = stream.read(_SAMPLE)
++            if len(chunk) != min(_SAMPLE, size - offset):
++                raise DownloadError("saved_changed")
++            digest.update(chunk)
++        after = path.stat(follow_symlinks=False)
++        if (not os.path.samestat(before, after) or before.st_size != after.st_size
++                or before.st_mtime_ns != after.st_mtime_ns):
++            raise DownloadError("saved_changed")
++    return {"size": size, "mtime_ns": before.st_mtime_ns, "sample": digest.hexdigest()}
++
++
++def atomic_snapshot(target, data):
++    stage = target.with_name(target.name + ".tmp")
++    with stage.open("wb") as stream:
++        stream.write(data)
++        stream.flush()
++        os.fsync(stream.fileno())
++    os.replace(stage, target)
++
++
++def _valid_item(item):
++    if not isinstance(item, dict) or not all(
++        isinstance(item.get(k), str) for k in ("id", "name", "root", "state", "ext")
++    ):
++        return False
++    if (not re.fullmatch(r"[a-f0-9]{32}", item["id"])
++            or item["state"] not in {"queued", "running", "indexing", "pausing", "removing",
++                                     "paused", "failed", "unindexed", "done"}
++            or (item["ext"] and item["ext"] not in SAFE_PROXY_EXTENSIONS)
++            or item.get("hls_ext") not in (None, "", ".ts", ".mp4")
++            or item.get("hls_format", "auto") not in ("auto", "ts", "mp4", "mkv")):
++        return False
++    if item.get("mux_id") and not re.fullmatch("[0-9a-f]{32}", str(item["mux_id"])):
++        return False
++    for key in ("url", "error", "path", "validator", "folder_name", "network_reason", "cipher"):
++        if not isinstance(item.get(key, ""), str):
++            return False
++    for key in ("received", "total", "hls_size", "retries", "space_required", "space_free",
++                "segments_total", "segments_done"):
++        if type(item.get(key, 0)) is not int or not 0 <= item.get(key, 0) < 2**63:
++            return False
++    try:
++        urlsplit(item.get("url", ""))
++    except ValueError:
++        return False
++    for key in ("pending_stamp", "file_stamp"):
++        if key not in item:
++            continue
++        stamp = item[key]
++        if (not isinstance(stamp, dict) or type(stamp.get("size")) is not int
++                or not 0 < stamp["size"] < 2**63 or type(stamp.get("mtime_ns")) is not int
++                or not isinstance(stamp.get("sample"), str)
++                or not re.fullmatch("[0-9a-f]{64}", stamp["sample"])):
++            return False
++    if not all(isinstance(item.get(k, False), bool) for k in (
++        "owned", "resumable", "private_stage", "publishing", "relocating", "ignore_nfo"
++    )):
++        return False
++    ranges = item.get("ranges") or []
++    if not isinstance(ranges, list) or not all(
++        isinstance(r, list) and len(r) == 3 and all(type(n) is int and n >= 0 for n in r)
++        for r in ranges
++    ):
++        return False
++    if item["state"] in ("done", "indexing", "unindexed"):
++        item.update(url="", validator="")
++    elif not item.get("url") and not (item.get("publishing") and item.get("ext")):
++        return False
++    for key, default in (("received", 0), ("total", 0), ("resumable", False),
++                         ("owned", False), ("error", ""), ("hls_size", 0), ("url", "")):
++        item.setdefault(key, default)
++    return True
++
++
++def _read_doc(path):
++    doc = json.loads(path.read_text(encoding="utf-8"))
++    if isinstance(doc, list):
++        doc = {"items": doc}
++    if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
++        raise ValueError("missing queue")
++    partial = False
++    try:
++        limits = settings(doc.get("settings", DEFAULTS))
++        output = mobile_remux.preference(doc.get("preferred_format", "mp4"))
++    except (TypeError, AttributeError, DownloadError):
++        limits, output, partial = DEFAULTS.copy(), "mp4", True
++    valid = {}
++    for row in doc["items"]:
++        if _valid_item(row) and row["id"] not in valid:
++            valid[row["id"]] = row
++        else:
++            partial = True
++    if doc["items"] and not valid:
++        raise ValueError("no valid records")
++    return valid, limits, output, partial
++
++
++def restore_snapshot(queue):
++    """Recover healthy entries independently. Never touch videos or partial files."""
++    if not queue.journal.is_file() and not queue.backup.is_file():
++        return
++    for path in (queue.journal, queue.backup):
++        try:
++            rows, limits, output, partial = _read_doc(path)
++        except (ValueError, OSError, RecursionError, OverflowError):
++            continue
++        queue.settings = limits
++        queue.preferred_format = output
++        queue.items = rows
++        if partial or path != queue.journal:
++            queue.notice = "partial" if partial else "recovered"
++        return
++    queue.notice = "rebuild"
+--- /dev/null
 +++ b/core/mobile_hls.py
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,575 @@
 +"""On-demand HLS, with bounded memory and no playlist or key files on disk."""
 +from __future__ import annotations
 +
@@ -3674,10 +3974,10 @@
 +        self.values.clear()
 +
 +
-+def _read_part(response, reader, writer, threads, offset, stop):
++def _read_part(response, reader, writer, threads, offset, stop, chunk_size):
 +    owner = writer.queue
 +    transferred = 0
-+    for chunk in response.iter_content(min(65536, owner._chunk_size(threads))):
++    for chunk in response.iter_content(min(chunk_size, owner._chunk_size(threads))):
 +        writer.check()
 +        transferred += len(chunk)
 +        remainder = len(chunk)
@@ -3705,18 +4005,20 @@
 +            yield tail
 +
 +
-+def _part_attempt(index, session, keys, segments, fragmented, threads, get, writer, put):
++def _part_attempt(index, session, keys, segments, fragmented, threads, get, writer, put, chunk_size):
 +    url, offset, stop = segments[index]
 +    seq = index + 1 - int(fragmented)
 +    stage = 'init' if seq == 0 else 'segment'
 +    reader = keys.reader(segments.keys[index], session, get, writer)
 +    with get(session, url, offset, stop, stage=stage, seq=seq) as response:
-+        chunks = _read_part(response, reader, writer, threads, offset, stop)
-+        header = bytearray()
-+        for chunk in chunks:
-+            header.extend(chunk)
-+            if len(header) >= 512:
-+                break
++        chunks = _read_part(response, reader, writer, threads, offset, stop, chunk_size)
++        header = next(chunks, b'')
++        if len(header) < 512:
++            header = bytearray(header)
++            for chunk in chunks:
++                header.extend(chunk)
++                if len(header) >= 512:
++                    break
 +        _validate(header, fragmented, index)
 +        total = 0
 +        for data in chain((header,), chunks):
@@ -3727,8 +4029,21 @@
 +            raise TransientSegment('incomplete')
 +
 +
++def _prefetch_depth(threads, files):
++    # In 64 KiB units, bound queued payload to 12 MiB across the configured
++    # transfers and at most 1 MiB per pending segment.
++    return max(2, min(16, 192 // max(1, threads * files)))
++
++
++def _prefetch_plan(threads, files):
++    units = _prefetch_depth(threads, files)
++    chunk = 4 if units >= 12 else 2 if units >= 6 else 1
++    pending = min(2 * threads, 192 // (files * units)) if threads > 1 else 1
++    return pending, units // chunk, chunk * 65536
++
++
 +def download_segments(writer, segments, fragmented, threads, get, on_segment=None):
-+    """Bound each producer to two chunks, then consume in playlist order.
++    """Prefetch into bounded FIFOs, then consume only in playlist order.
 +
 +    This also works with a single SAF file descriptor. Pausing drops just the
 +    current unfinished segment, never a completed file or a neighbouring item.
@@ -3747,6 +4062,9 @@
 +    local = threading.local()
 +    last_save = time.monotonic()
 +    window = RetryWindow(owner, item, threads, 'segment')
++    pending, depth, chunk_size = _prefetch_plan(threads, owner.settings['max_files'])
++    scheduling = threading.Lock()
++    failed = threading.Event()
 +
 +    def produce(index, pipe):
 +        def put(value):
@@ -3770,7 +4088,7 @@
 +            for attempt in range(6):
 +                try:
 +                    _part_attempt(index, local.session, keys, segments, fragmented,
-+                                  threads, get, writer, put)
++                                  threads, get, writer, put, chunk_size)
 +                    window.stable()
 +                    break
 +                except (TransientSegment, requests.Timeout, requests.ConnectionError,
@@ -3787,11 +4105,19 @@
 +                                          budget=2 if reason == 'http' else 5):
 +                        raise
 +        except Exception as exc:
++            failed.set()
 +            put(exc)
 +        finally:
 +            with owner.lock:
 +                item['connections'] -= 1
-+        put(None)
++
++    def wake_reader(pipe):
++        # The future is already done. A full pipe already wakes the reader,
++        # so never park an otherwise free network worker on the end marker.
++        try:
++            pipe.put_nowait(None)
++        except queue.Full:
++            pass
 +
 +    def checkpoint():
 +        output.flush()
@@ -3802,21 +4128,48 @@
 +
 +    pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix='oa-stream')
 +    next_index = initial
++    in_flight = 0
++
++    def fill():
++        # Called under scheduling. Keep the first pipe in the budget until
++        # the writer actually consumed its final chunk. Completed later
++        # segments free a worker, not a slot in the ordered memory window.
++        nonlocal next_index, in_flight
++        while (in_flight < window.limit and len(active) < pending
++               and next_index < len(segments) and not failed.is_set()
++               and not writer.cancel.is_set()):
++            pipe = queue.Queue(maxsize=depth)
++            future = pool.submit(fetch, next_index, pipe)
++            future.add_done_callback(lambda _, p=pipe: wake_reader(p))
++            active.append((pipe, future))
++            in_flight += 1
++            next_index += 1
++
++    def fetch(index, pipe):
++        nonlocal in_flight
++        try:
++            produce(index, pipe)
++        except Exception:
++            failed.set()
++            raise
++        finally:
++            with scheduling:
++                in_flight -= 1
++                fill()
++
 +    try:
 +        while saved_count < len(segments):
 +            writer.check()
-+            while len(active) < window.limit and next_index < len(segments):
-+                pipe = queue.Queue(maxsize=2)
-+                active.append((pipe, pool.submit(produce, next_index, pipe)))
-+                next_index += 1
-+            pipe, future = active.popleft()
++            with scheduling:
++                fill()
++                pipe, future = active[0]
 +            while True:
 +                writer.check()
++                if future.done() and pipe.empty():
++                    break
 +                try:
 +                    data = pipe.get(timeout=.1)
 +                except queue.Empty:
-+                    if future.done():
-+                        future.result()
 +                    continue
 +                if data is rewind:
 +                    output.seek(saved_size)
@@ -3832,18 +4185,23 @@
 +                    raise DownloadError('io')
 +                with owner.lock:
 +                    item['received'] += len(data)
++            future.result()
++            with scheduling:
++                active.popleft()
++                fill()
 +            saved_count += 1
 +            saved_size = output.tell()
 +            if on_segment:
 +                on_segment(saved_size)
-+            if time.monotonic() - last_save > 3:
++            if saved_count < len(segments) and time.monotonic() - last_save > 3:
 +                checkpoint()
 +                last_save = time.monotonic()
 +        writer.check()
 +        if saved_count != len(segments) or output.tell() != saved_size:
 +            raise DownloadError('incomplete')
 +    finally:
-+        writer.cancel.set()
++        with scheduling:
++            writer.cancel.set()
 +        pool.shutdown(wait=True, cancel_futures=True)
 +        keys.clear()
 +        for session in sessions:
@@ -3854,7 +4212,7 @@
 +        checkpoint()
 --- /dev/null
 +++ b/core/mobile_http_diagnostics.py
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,228 @@
 +"""Bounded download diagnostics. Never emit URLs, IDs, headers or body text."""
 +from __future__ import annotations
 +
@@ -4067,7 +4425,7 @@
 +        pass
 +
 +
-+def pipeline(stage, item, started=None):
++def pipeline(stage, item, started=None, *, sync_ms=None):
 +    """Timing for local HLS work. No arbitrary identifiers, paths or HTTP values."""
 +    try:
 +        if stage not in ('start', 'progress', 'received', 'fallback', 'sealed',
@@ -4078,6 +4436,8 @@
 +                      done=int(item.get('segments_done', 0)), total=int(item.get('segments_total', 0)),
 +                      bytes=int(item.get('received', 0)), speed=int(item.get('speed', 0)),
 +                      threads=int(item.get('thread_limit', 0)), retries=int(item.get('retries', 0)))
++        if sync_ms is not None:
++            fields['sync_ms'] = max(0, int(sync_ms))
 +        print('OA_PIPE ' + json.dumps(fields, separators=(',', ':')), flush=True)
 +    except Exception:
 +        pass
@@ -6839,7 +7199,7 @@
 +        yield {"type": "done", **counts, "items": pending}
 --- /dev/null
 +++ b/core/mobile_remux.py
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,158 @@
 +"""Lossless on-device HLS remuxing, confined to two borrowed file descriptors."""
 +from __future__ import annotations
 +
@@ -6875,11 +7235,26 @@
 +    if not sibling or not os.path.isabs(sibling):
 +        raise DownloadError('remux')
 +    lib = ctypes.CDLL(str(Path(sibling).with_name('libopenaver_remux.so')))
-+    fn = lib.openaver_remux_live if live else lib.openaver_remux
-+    fn.argtypes = ([ctypes.c_int, ctypes.c_int, _READY] if live else
-+                   [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _PROGRESS])
++    fn = lib.openaver_remux_stream if live else lib.openaver_remux
++    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
++                   _READY if live else _PROGRESS]
 +    fn.restype = ctypes.c_int
 +    return fn
++
++
++def supports_live(source, target):
++    """Only use the growing-file ABI for HLS conversions the reader accepts."""
++    if source not in ('.ts', '.mp4') or source == target or target not in _CONTAINERS:
++        return False
++    try:
++        _library(True)
++    except (DownloadError, OSError, AttributeError, ctypes.ArgumentError):
++        return False
++    return True
++
++
++# Bound cancellation and progress granularity even when a long prefix is resumed.
++_READ_WINDOW = (4 * 1024 * 1024 // 188) * 188
 +
 +
 +def convert(src, dst, before, after, progress):
@@ -6908,8 +7283,8 @@
 +        raise DownloadError({-2: 'space', -3: 'io'}.get(status, 'remux'))
 +
 +
-+def convert_live(src, dst, advance):
-+    """Borrow both descriptors. The native TS reader uses position-independent reads."""
++def convert_live(src, dst, advance, source, target):
++    """The HLS reader uses pread to avoid changing the downloader's cursor."""
 +    def ready(offset):
 +        try:
 +            return advance(offset)
@@ -6917,7 +7292,8 @@
 +            return -1
 +
 +    try:
-+        status = _library(True)(src.fileno(), dst.fileno(), _READY(ready))
++        status = _library(True)(src.fileno(), dst.fileno(), _CONTAINERS[source],
++                                _CONTAINERS[target], _READY(ready))
 +    except (OSError, AttributeError, MemoryError, ctypes.ArgumentError):
 +        raise DownloadError('remux') from None
 +    if status:
@@ -6925,9 +7301,10 @@
 +
 +
 +class Progressive:
-+    """Allow the muxer to consume the committed TS prefix while the writer continues."""
-+    def __init__(self, src, dst, check, report, initial):
++    """Allow the muxer to consume the committed HLS prefix while the writer continues."""
++    def __init__(self, src, dst, check, report, initial, source, target):
 +        self.src, self.dst = src, dst
++        self.source, self.target = source, target
 +        self.check, self.report = check, report
 +        self.cv = threading.Condition()
 +        self.committed = initial
@@ -6946,11 +7323,11 @@
 +            if self.abort or pos > self.committed:
 +                return -1
 +            self.check()
-+            return self.committed if pos < self.committed else 0
++            return min(self.committed, pos + _READ_WINDOW) if pos < self.committed else 0
 +
 +    def _convert(self):
 +        try:
-+            convert_live(self.src, self.dst, self._advance)
++            convert_live(self.src, self.dst, self._advance, self.source, self.target)
 +            if self.finished and self.read == self.committed:
 +                self.error = ''
 +        except DownloadError as exc:
@@ -8573,7 +8950,7 @@
              maker TEXT,
              director TEXT DEFAULT '',
              series TEXT,
-@@ -151,10 +220,13 @@
+@@ -151,16 +220,35 @@
              release_date TEXT,
              mtime REAL,
              nfo_mtime REAL,
@@ -8587,7 +8964,29 @@
              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
          )
-@@ -310,9 +382,15 @@
+     """)
+ 
+     # 創建索引
++    # Scan-only state never enters public video DTOs or NFO files. Repath keeps
++    # the row id. Removing a library row also removes its private scan state.
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS video_scan_state (
++            video_id INTEGER PRIMARY KEY,
++            signature TEXT NOT NULL,
++            prior_edits TEXT
++        )
++    """)
++    cursor.execute("""
++        CREATE TRIGGER IF NOT EXISTS discard_video_scan_state
++        AFTER DELETE ON videos BEGIN
++            DELETE FROM video_scan_state WHERE video_id = OLD.id;
++        END
++    """)
++
+     cursor.execute("""
+         CREATE INDEX IF NOT EXISTS idx_videos_number ON videos(number)
+     """)
+@@ -310,9 +398,15 @@
              value TEXT NOT NULL
          )
      """)
@@ -8603,13 +9002,14 @@
      if 'director' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN director TEXT DEFAULT ''")
      if 'label' not in existing_cols:
-@@ -323,10 +401,14 @@
+@@ -323,10 +417,15 @@
      # Migration: 加入 Phase 41b user_tags 欄位
      if 'user_tags' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN user_tags TEXT DEFAULT '[]'")
 +    # Until an NFO tag observation has been recorded, scans use the legacy nfo_mtime.
 +    if 'nfo_user_tags_mtime' not in existing_cols:
 +        cursor.execute("ALTER TABLE videos ADD COLUMN nfo_user_tags_mtime REAL")
++        cursor.execute("UPDATE video_scan_state SET signature = ''")
  
      # Migration: 加入 89a output_dir 欄位
      if 'output_dir' not in existing_cols:
@@ -8618,7 +9018,7 @@
  
      # Migration: 加入 89b scrape_attempted_at 欄位 + 一次性 backfill
      if 'scrape_attempted_at' not in existing_cols:
-@@ -359,6 +441,16 @@
+@@ -359,6 +458,16 @@
      # 每次重掃無限重排。nullable：NULL = 從未偵測過，非 NULL = 偵測跑過（不論有臉/無臉）。
      if 'focal_attempted_at' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN focal_attempted_at TIMESTAMP DEFAULT NULL")
@@ -8635,7 +9035,7 @@
  
      # Migration: 加入 user_rating 欄位（videos，spec-123 精選標記；0=未精選，>0=已精選。
      # 只由 set_user_rating()/set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入，
-@@ -381,5 +473,43 @@
+@@ -381,5 +490,43 @@
      if 'photo_fp_size' not in existing_actress_cols:
          cursor.execute("ALTER TABLE actresses ADD COLUMN photo_fp_size INTEGER DEFAULT 0")
  
@@ -8696,7 +9096,7 @@
  from datetime import datetime
  
  from core.logger import get_logger
-@@ -17,6 +18,43 @@
+@@ -17,6 +18,44 @@
  # 算出來的張數恆為 >= 0，兩者永遠不相等，比對式會自然觸發重掃（見
  # get_mtime_index() docstring，TASK-118b-T9 Opus 裁決④）。
  _SAMPLE_COUNT_UNKNOWN = -1
@@ -8728,6 +9128,7 @@
 +    sample_count: int
 +    cover_path: str
 +    metadata_complete: bool
++    scan_signature: str = ""
 +
 +
 +def _decode_video_json(raw):
@@ -8740,7 +9141,7 @@
  
  
  @dataclass
-@@ -47,9 +85,11 @@
+@@ -47,9 +86,11 @@
      crop_mode: str = 'auto'
      focal_attempted_at: Optional[str] = None  # NULL=從未偵測過；非 NULL=偵測跑過（Codex PR#105 P2）
      user_rating: int = 0  # 精選標記（spec-123）；判準恆為 > 0，只由 set_user_rating()/
@@ -8753,7 +9154,7 @@
  
      @classmethod
      def from_video_info(cls, info) -> 'Video':
-@@ -76,6 +116,7 @@
+@@ -76,6 +117,7 @@
              title=info.title,
              original_title=info.originaltitle,
              actresses=actresses,
@@ -8761,7 +9162,7 @@
              maker=info.maker,
              director=info.director or '',
              series=info.series or None,
-@@ -88,12 +129,15 @@
+@@ -88,12 +130,15 @@
              cover_path=info.img,
              release_date=info.date,
              mtime=mtime_unix,
@@ -8778,7 +9179,7 @@
          # 序列化 JSON 欄位
          data['actresses'] = json.dumps(self.actresses, ensure_ascii=False)
          data['tags'] = json.dumps(self.tags, ensure_ascii=False)
-@@ -106,43 +150,84 @@
+@@ -106,43 +151,84 @@
              data['updated_at'] = self.updated_at.isoformat()
          return data
  
@@ -8895,7 +9296,7 @@
  
          # 反序列化 datetime
          if 'created_at' in data and data['created_at']:
-@@ -153,7 +238,20 @@
+@@ -153,7 +239,20 @@
              if isinstance(data['updated_at'], str):
                  data['updated_at'] = datetime.fromisoformat(data['updated_at'])
  
@@ -8917,7 +9318,7 @@
  
  
  # preserve-on-conflict 欄位集合（CD-98a-6）：比照 path — 首次 INSERT 帶 dataclass 預設值，
-@@ -168,6 +266,15 @@
+@@ -168,6 +267,15 @@
  #   若 cover_path 不同（用戶換封面 / NFO・sidecar 選了不同封面）→ 重置為未偵測
  #   （auto_focal='' + focal_attempted_at=NULL），否則舊封面的 stale 焦點結果會讓新
  #   封面永遠不被 get_empty_focal_candidates 重新排入偵測，除非手動 force-detect。
@@ -8933,7 +9334,7 @@
  _FOCAL_PRESERVE = frozenset({'auto_focal', 'crop_mode', 'focal_attempted_at'})
  
  # ON CONFLICT DO UPDATE 用的條件式 CASE 片段（cover_path 相同才保留舊值，否則重置）。
-@@ -190,6 +297,114 @@
+@@ -190,6 +298,114 @@
  )
  
  
@@ -9048,7 +9449,7 @@
  class VideoRepository:
      """影片資料存取層"""
  
-@@ -201,16 +416,19 @@
+@@ -201,16 +417,19 @@
          """取得資料庫連線"""
          return connection.get_connection(self.db_path)
  
@@ -9072,7 +9473,7 @@
          return self._columns_cache
  
      def upsert(self, video: Video) -> int:
-@@ -236,6 +454,10 @@
+@@ -236,6 +455,10 @@
              for col in columns:
                  if col == 'path':
                      continue
@@ -9083,7 +9484,7 @@
                  elif col in _FOCAL_PRESERVE:
                      if col == 'crop_mode':
                          # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
-@@ -289,6 +511,56 @@
+@@ -289,6 +512,56 @@
          finally:
              conn.close()
  
@@ -9140,7 +9541,7 @@
      def insert_if_ignore(self, video: Video) -> bool:
          """新增影片，path 已存在時不覆蓋任何既有欄位（TASK-89b-T1）。
  
-@@ -364,270 +636,477 @@
+@@ -364,270 +637,526 @@
              self.upsert(video)
              return
  
@@ -9857,6 +10258,55 @@
 +
 +        return True
 +
++    @staticmethod
++    def _separate_replaced_work(cursor, previous: Video, new_number: str):
++        """Keep prior personal edits off a verified replacement in the same path.
++
++        Read the latest edits under the same write lock as the insert. Only a
++        return to the same catalogue number can reclaim them. A failed insert
++        rolls back the delete, the edits and the embedding together.
++        """
++        from core.scrapers.utils import normalize_number_impl
++
++        if not cursor.connection.in_transaction:
++            cursor.execute("BEGIN IMMEDIATE")
++        row = cursor.execute("""
++            SELECT v.user_rating, v.user_tags, v.cast_original, v.actresses, v.cast_source,
++                   v.crop_mode, v.auto_focal, v.cover_path, s.prior_edits
++              FROM videos v LEFT JOIN video_scan_state s ON s.video_id = v.id
++             WHERE v.id = ? AND v.path = ? AND v.number = ? AND v.mtime IS ?
++        """, (previous.id, previous.path, previous.number, previous.mtime)).fetchone()
++        if not row:
++            raise ValueError("Video changed during scan. Scan again.")
++        rating, tags, original, cast, source, mode, focal, cover, raw = row
++        prior = json.loads(raw) if raw else {}
++        key = normalize_number_impl(previous.number).replace("_", "-")
++        saved = prior.pop(normalize_number_impl(new_number).replace("_", "-"), None)
++        if rating or tags not in (None, "", "[]") or original is not None or mode != "auto":
++            prior[key] = {
++                "rating": rating, "tags": tags, "original": original,
++                "actors": cast if original is not None else None, "source": source,
++                "mode": mode, "focal": focal if mode == "manual" else None,
++                "cover": cover if mode == "manual" else None,
++            }
++        cursor.execute("DELETE FROM video_embeddings WHERE video_id = ?", (previous.id,))
++        cursor.execute("DELETE FROM videos WHERE id = ?", (previous.id,))
++        return json.dumps(prior, ensure_ascii=False) if prior else None, saved
++
++    @staticmethod
++    def _restore_work_edits(cursor, video, saved):
++        tags = list(dict.fromkeys((*_decode_video_json(saved["tags"]), *video.user_tags)))
++        cursor.execute("""
++            UPDATE videos SET user_rating = ?, user_tags = ?, cast_original = ?,
++                actresses = CASE WHEN ? IS NULL THEN actresses ELSE ? END,
++                cast_source = CASE WHEN ? IS NULL THEN cast_source ELSE ? END
++            WHERE path = ?
++        """, (saved["rating"], json.dumps(tags, ensure_ascii=False), saved["original"],
++              saved["original"], saved["actors"], saved["original"], saved["source"], video.path))
++        if saved["mode"] == "manual" and saved["cover"] == video.cover_path:
++            cursor.execute("UPDATE videos SET crop_mode = 'manual', auto_focal = ? WHERE path = ?",
++                           (saved["focal"], video.path))
++
 +    def upsert_batch(
 +        self, videos: List[Video], *, scan_rows: Optional[dict[str, Video]] = None,
 +    ) -> tuple:
@@ -9868,7 +10318,7 @@
  
          Returns:
              Tuple[int, int]: (inserted, updated)
-@@ -639,11 +1118,17 @@
+@@ -639,11 +1168,17 @@
          cursor = conn.cursor()
  
          try:
@@ -9890,7 +10340,7 @@
  
              inserted = 0
              updated = 0
-@@ -655,12 +1140,19 @@
+@@ -655,12 +1190,19 @@
                  video_dict.pop('updated_at', None)
                  video_dict.pop('user_rating', None)  # CD-123-3：只由 set_user_rating() 寫入，排除在動態欄位外
  
@@ -9911,7 +10361,7 @@
                      elif col in _FOCAL_PRESERVE:
                          if col == 'crop_mode':
                              # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
-@@ -671,9 +1163,23 @@
+@@ -671,9 +1213,23 @@
                          elif col == 'focal_attempted_at':
                              update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
                      elif col == 'user_tags':
@@ -9937,23 +10387,34 @@
                          )
                      elif col == 'output_dir':
                          # output_dir = '' 時視同「不更新」，保留 DB 現有值（TASK-89a-T1，須與 upsert() 對稱）
-@@ -697,7 +1203,14 @@
+@@ -697,7 +1253,25 @@
                          updated_at = CURRENT_TIMESTAMP
                  """
  
 -                cursor.execute(sql, list(video_dict.values()))
++                prior_edits = restore = None
 +                if scan_rows is not None:
 +                    scan_row = scan_rows.get(video.path)
++                    if scan_row and getattr(video, "_replaced_work", False):
++                        prior_edits, restore = self._separate_replaced_work(cursor, scan_row, video.number)
 +                    video_dict['scan_row_id'] = scan_row.id if scan_row else None
 +                    tag_mtime = scan_row.nfo_user_tags_mtime if scan_row else None
 +                    if tag_mtime is None and scan_row is not None:
 +                        tag_mtime = scan_row.nfo_mtime
 +                    video_dict['scan_tag_mtime'] = tag_mtime
 +                cursor.execute(sql, video_dict)
++                if restore:
++                    self._restore_work_edits(cursor, video, restore)
++                if scan_rows is not None and hasattr(video, "_scan_signature"):
++                    cursor.execute("""
++                        INSERT INTO video_scan_state (video_id, signature, prior_edits)
++                        SELECT id, ?, ? FROM videos WHERE path = ?
++                        ON CONFLICT(video_id) DO UPDATE SET signature = excluded.signature
++                    """, (video._scan_signature, prior_edits, video.path))
  
                  if video.path in existing_paths:
                      updated += 1
-@@ -717,6 +1230,20 @@
+@@ -717,6 +1291,20 @@
          finally:
              conn.close()
  
@@ -9974,7 +10435,7 @@
      def get_by_path(self, path: str) -> Optional[Video]:
          """根據 path 查詢"""
          conn = self._get_connection()
-@@ -726,8 +1253,30 @@
+@@ -726,8 +1314,30 @@
              cursor.execute("SELECT * FROM videos WHERE path = ?", (path,))
              row = cursor.fetchone()
              if row:
@@ -10006,7 +10467,7 @@
          finally:
              conn.close()
  
-@@ -824,6 +1373,16 @@
+@@ -824,6 +1434,16 @@
          finally:
              conn.close()
  
@@ -10023,7 +10484,7 @@
      def get_all(self) -> List[Video]:
          """取得所有影片"""
          conn = self._get_connection()
-@@ -832,7 +1391,188 @@
+@@ -832,7 +1452,188 @@
          try:
              cursor.execute("SELECT * FROM videos ORDER BY id")
              rows = cursor.fetchall()
@@ -10213,7 +10674,7 @@
          finally:
              conn.close()
  
-@@ -850,8 +1590,8 @@
+@@ -850,8 +1651,8 @@
          finally:
              conn.close()
  
@@ -10224,7 +10685,7 @@
  
          sample_count（TASK-118b-T9）：合法 JSON list → 實際張數。空字串／NULL／
          損毀 JSON／非 list 的合法 JSON 這四種壞值一律回傳哨兵值
-@@ -859,15 +1599,45 @@
+@@ -859,15 +1660,46 @@
          裁決④：壞資料要 fail-safe 成「需要重掃」，不得讓單筆壞資料中止整個
          SELECT／整次掃描）。真實檔案系統算出來的張數恆為 >= 0，-1 必定與任何
          真實張數不相等，呼叫端的比對式因此自然觸發重掃，不需要額外的例外分支。
@@ -10235,9 +10696,8 @@
 -        try:
 -            cursor.execute("SELECT path, mtime, nfo_mtime, sample_images FROM videos")
 +
-+        `cover_path` / `metadata_complete` 是 mobile r29 的加法欄位：即使影片與
-+        NFO 的 mtime 都沒變，只要 DB 仍缺封面、標題、演員、標籤、片商或日期，
-+        呼叫端也應重新讀取該片的 sidecar，避免「已經補完卻一直顯示舊資料」。
++        Sidecar signatures include image names and the NFO stat. Rows written by
++        older versions are rechecked once before trusting negative cache hits.
 +        NamedTuple 保留前三個位置索引，既有呼叫端不需同步改寫。
 +        """
 +        conn = self._get_connection()
@@ -10246,7 +10706,8 @@
 +        try:
 +            cursor.execute(
 +                "SELECT path, mtime, nfo_mtime, sample_images, cover_path, "
-+                "title, number, actresses, tags, maker, release_date FROM videos"
++                "title, number, actresses, tags, maker, release_date, COALESCE(s.signature, '') "
++                "FROM videos v LEFT JOIN video_scan_state s ON s.video_id = v.id"
 +            )
              rows = cursor.fetchall()
              result = {}
@@ -10273,11 +10734,12 @@
 +                tags_raw,
 +                maker,
 +                release_date,
++                scan_signature,
 +            ) in rows:
                  sample_count = _SAMPLE_COUNT_UNKNOWN
                  if sample_images_raw:
                      try:
-@@ -876,7 +1646,22 @@
+@@ -876,7 +1708,23 @@
                              sample_count = len(parsed)
                      except (json.JSONDecodeError, TypeError):
                          pass
@@ -10297,11 +10759,12 @@
 +                    sample_count=sample_count,
 +                    cover_path=cover_path or '',
 +                    metadata_complete=metadata_complete,
++                    scan_signature=scan_signature,
 +                )
              return result
          finally:
              conn.close()
-@@ -885,7 +1670,7 @@
+@@ -885,7 +1733,7 @@
          """取得 {path: scrape_attempted_at} 索引，供 T3 `_should_skip` 冷啟動判斷用（TASK-89b-T1）。
  
          Additive read-only method。回傳的是 {path: int}——**不是** get_mtime_index() 的
@@ -10310,7 +10773,7 @@
          含 scrape_attempted_at == 0 的 row（不過濾）——呼叫端用 `.get(path, 0) > 0`
          統一判斷「從未試過」（key 不存在或值為 0 皆視為未試過）。
          """
-@@ -912,9 +1697,15 @@
+@@ -912,9 +1760,15 @@
          cursor = conn.cursor()
  
          try:
@@ -10329,7 +10792,7 @@
              conn.commit()
  
              # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
-@@ -988,7 +1779,7 @@
+@@ -988,7 +1842,7 @@
              cursor.execute("SELECT * FROM videos WHERE id = ?", (video_id,))
              row = cursor.fetchone()
              if row:
@@ -10338,7 +10801,7 @@
              return None
          finally:
              conn.close()
-@@ -1008,7 +1799,7 @@
+@@ -1008,7 +1862,7 @@
              )
              row = cursor.fetchone()
              if row:
@@ -10347,7 +10810,7 @@
              return None
          finally:
              conn.close()
-@@ -1034,18 +1825,22 @@
+@@ -1034,18 +1888,22 @@
              upper_to_original = {n.upper(): n for n in numbers}
              upper_numbers = list(upper_to_original.keys())
  
@@ -10378,7 +10841,7 @@
                  if video.number:
                      # 找到原始輸入的 key
                      original_key = upper_to_original.get(video.number.upper())
-@@ -1109,7 +1904,8 @@
+@@ -1109,7 +1967,8 @@
                  (actress_name,)
              )
              rows = cursor.fetchall()
@@ -10388,7 +10851,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress json_each failed for %r (returning [])",
-@@ -1136,17 +1932,23 @@
+@@ -1136,17 +1995,23 @@
          if not names:
              return []
  
@@ -10423,7 +10886,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress_names json_each failed for %d names (returning [])",
-@@ -1156,29 +1958,155 @@
+@@ -1156,29 +2021,155 @@
          finally:
              conn.close()
  
@@ -10584,7 +11047,7 @@
          """安全更新 title / original_title / nfo_mtime（不碰其他欄位，鏡射 update_user_tags）。
  
          original_title 原樣寫入，空字串就寫空字串（復原＝改回空原文）；三態判斷是呼叫端的事。
-@@ -1187,15 +2115,44 @@
+@@ -1187,15 +2178,44 @@
          Returns:
              bool: path 是否命中（rowcount > 0）。path 不存在時回 False，不拋例外。
          """
@@ -10637,7 +11100,7 @@
          finally:
              conn.close()
  
-@@ -1289,6 +2246,79 @@
+@@ -1289,6 +2309,79 @@
          finally:
              conn.close()
  
@@ -10717,7 +11180,7 @@
      def set_output_dir_if_empty(self, path: str, output_dir: str) -> bool:
          """安全設定 output_dir 欄位，僅在既有值為空時寫入（P2-B parity closeout）。
  
-@@ -1343,7 +2373,13 @@
+@@ -1343,7 +2436,13 @@
          finally:
              conn.close()
  
@@ -10732,7 +11195,7 @@
          """安全更新 auto_focal 欄位（不碰其他欄位，CD-98a-6 mutator，鏡射 update_user_tags）。
  
          同時蓋章 focal_attempted_at = CURRENT_TIMESTAMP（單條 UPDATE 原子寫，Codex PR#105
-@@ -1383,13 +2419,57 @@
+@@ -1383,13 +2482,57 @@
          cursor = conn.cursor()
          try:
              cursor.execute(
@@ -10792,7 +11255,7 @@
          finally:
              conn.close()
  
-@@ -1459,8 +2539,26 @@
+@@ -1459,8 +2602,26 @@
          try:
              cursor.execute(
                  "UPDATE videos SET cover_path = ?, updated_at = CURRENT_TIMESTAMP "
@@ -10820,7 +11283,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1533,16 +2631,18 @@
+@@ -1533,16 +2694,18 @@
          folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
          """
          assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
@@ -10843,7 +11306,7 @@
              ).fetchone()
              return row[0] if row else 0
          finally:
-@@ -1552,21 +2652,23 @@
+@@ -1552,21 +2715,23 @@
          """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
          分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
          例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
@@ -11265,7 +11728,7 @@
 +                row, self.config, self.mappings, repo=self.repo, allow_shared_parts=allow_shared,
 +                group=self.group if self.group.part_tokens else None, directory_index=directory_index,
 +            )
-+            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error == 'nfo_ambiguous'):
++            if error and error != 'no_nfo' and (defer_output or element != 'cover' or error in ('nfo_ambiguous', 'nfo_number_conflict')):
 +                raise _FieldError('plots.error_nfo_unreadable')
 +            if (allow_shared and located and not owning and
 +                    Path(located).stem.casefold() != video.stem.casefold()):
@@ -14332,8 +14795,12 @@
  \t\t\tif (bytes == 0) return '';
 --- a/core/gallery_scanner.py
 +++ b/core/gallery_scanner.py
-@@ -9,16 +9,21 @@
+@@ -7,18 +7,25 @@
+ 核心方法為 parse_filename、parse_nfo、scan_file、scan_to_sqlite。
+ """
  
++import hashlib
++import json
  import os
  import re
 +import stat
@@ -14356,7 +14823,7 @@
  from core.maker_mapping import load_name_mapping, load_prefix_mapping
  from core.nfo_read import (
      nfo_actor_names,
-@@ -31,9 +36,16 @@
+@@ -31,9 +38,16 @@
  )
  from core.nfo_stat import NFO_MTIME_REFRESH, nfo_mtime_or_none
  from core.nfo_title_format import resolve_title_body
@@ -14376,7 +14843,7 @@
  from core.video_extensions import DEFAULT_VIDEO_EXTENSIONS, ZERO_SIZE_EXTENSIONS
  
  logger = get_logger(__name__)
-@@ -70,6 +82,8 @@
+@@ -70,6 +84,8 @@
      sample_images: List[str] = field(default_factory=list)
      user_tags: List[str] = field(default_factory=list)
      nfo_thumb: Optional[str] = None  # 暫存用途，不序列化進 DB/cache
@@ -14385,19 +14852,69 @@
  
      def to_dict(self) -> dict:
          return {
-@@ -98,6 +112,37 @@
+@@ -98,10 +114,98 @@
          return cls(**{k: v for k, v in d.items() if k in known})
  
  
++class ScanIdentityConflict(ValueError):
++    """Only the sidecar changed its work ID. The library needs confirmation."""
++
++
++def _single_work(media_names, shared) -> bool:
++    return len(media_names) <= 1 or (
++        len(shared) == len(media_names) and len({stem.casefold() for stem in shared.values()}) == 1
++    )
++
++
++def _manifest_key(values) -> str:
++    data = json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode("ascii")
++    return hashlib.blake2s(data, digest_size=12).hexdigest()
++
++
++def scan_nfo_unchanged(entry, file_info) -> bool:
++    if entry is None or entry[1] != file_info.get("nfo_mtime", 0):
++        return False
++    previous = getattr(entry, "scan_signature", "")
++    current = file_info.get("scan_signature", "")
++    return not previous or not current or previous.split(":", 1)[0] == current.split(":", 1)[0]
++
++
++def prepare_scanned_video(video, info, existing, file_info, unchanged, mappings):
++    """Use the same identity, cover and cache rules for both scan entry points."""
++    if existing is not None:
++        if catalogue_conflict(existing.number, video.number):
++            if (existing.mtime == file_info["mtime"] and
++                    (not existing.size_bytes or existing.size_bytes == file_info.get("size"))):
++                raise ScanIdentityConflict("The NFO changed identity without a video change.")
++            video._replaced_work = True
++        else:
++            if unchanged:
++                video.preserve_existing_metadata(existing)
++            else:
++                video.preserve_missing_metadata(existing)
++            if not info.img and existing.cover_path and not existing.output_dir:
++                old = Path(uri_to_local_fs_path(existing.cover_path, mappings))
++                if old.parent == Path(file_info["path"]).parent:
++                    if file_info.get("mixed_art") and old.stem.casefold() in _COMMON_COVERS:
++                        video.cover_path = ""
++                    else:
++                        try:
++                            old.stat()
++                        except FileNotFoundError:
++                            video.cover_path = ""
++                        except OSError:
++                            pass
++    video.mtime = file_info["mtime"]
++    video.nfo_mtime = file_info.get("nfo_mtime", 0)
++    if "scan_signature" in file_info:
++        video._scan_signature = "" if getattr(info, "_scan_incomplete", False) else file_info["scan_signature"]
++
++
 +def scan_entry_needs_refresh(db_entry, file_info: dict, path_mappings: dict = None) -> bool:
 +    """Return whether one cached DB row must be reparsed from its sidecars.
 +
-+    The first three tuple slots are the historical mtime/NFO/sample-image
-+    checks.  ``MtimeIndexEntry`` additionally exposes ``cover_path`` and
-+    ``metadata_complete`` so a cache hit is not blindly trusted when the DB
-+    still lacks a servable cover or basic metadata.  Older tuple-shaped test
-+    doubles remain accepted because the additive checks only run when the
-+    extended fields are present.
++    Keep the historical tuple contract for legacy callers. A successful scan
++    records the observed file set even when metadata is intentionally absent.
 +    """
 +    if db_entry is None:
 +        return True
@@ -14411,7 +14928,13 @@
 +        return False
 +
 +    cover_path = db_entry[3]
-+    if not db_entry[4] or not cover_path:
++    signature = file_info.get("scan_signature")
++    if signature:
++        if signature != getattr(db_entry, "scan_signature", ""):
++            return True
++        if not cover_path:
++            return False
++    elif not db_entry[4] or not cover_path:
 +        return True
 +    try:
 +        cover_fs = uri_to_local_fs_path(cover_path, path_mappings)
@@ -14423,7 +14946,12 @@
  # 支援的影片副檔名（from core.video_extensions Single Source of Truth）
  VIDEO_EXTENSIONS = set(DEFAULT_VIDEO_EXTENSIONS)
  
-@@ -115,6 +160,97 @@
+ # 支援的圖片副檔名（按優先順序排列，JPG 優先）
++_COMMON_COVERS = ("fanart", "poster", "cover", "folder")
+ IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
+ 
+ # 預設緩存檔案名稱
+@@ -115,6 +219,97 @@
      """CD-159-1／CD-159-2 共用：NAS（Synology）系統目錄判斷，索引層（scan_recursive）
      與顯示層（browse_dir）共用同一份規則，避免各自維護排除清單而漂移。"""
      return name.lower() in _NAS_SYSTEM_DIR_NAMES or name.startswith('@')
@@ -14521,7 +15049,7 @@
  
  
  def fast_scan_directory(
-@@ -122,6 +258,10 @@
+@@ -122,6 +317,10 @@
      extensions: set,
      min_size_bytes: int = 0,
      on_skip: Optional[Callable[[str, Exception], None]] = None,
@@ -14532,7 +15060,7 @@
  ) -> List[dict]:
      """快速掃描目錄，一次取得所有檔案資訊
  
-@@ -137,6 +277,11 @@
+@@ -137,6 +336,11 @@
              用於讓呼叫端捕捉「因長路徑/權限而無法存取」的檔案，因為這類 entry
              根本不會進入回傳 results，僅透過 callback 讓呼叫端知道它們存在。
              callback 本身拋的例外會被吞掉，不影響掃描進度。
@@ -14544,7 +15072,50 @@
      """
      logger.debug(f"[FastScan] 掃描目錄: {directory}")
      results = []
-@@ -183,17 +328,23 @@
+@@ -149,51 +353,42 @@
+             # callback 本身出錯不得影響掃描
+             pass
+ 
+-    def _count_extrafanart_images(parent_dir: str) -> int:
+-        """數 `<parent_dir>/extrafanart/` 裡的合格劇照張數（TASK-118b-T9）。
+-
+-        **這裡刻意複製 scan_file() 的定位方式，而不是自己找那個目錄**：
+-        `Path(parent) / 'extrafanart'` ＋ `.is_dir()` 與 scan_file()（見該函式內的
+-        `extrafanart_dir = video_path.parent / 'extrafanart'`）是**逐字相同的表達式**，
+-        所以「哪個目錄算數」在兩端由構造保證一致——不管底下的檔案系統大小寫敏不敏感、
+-        那個目錄是不是 symlink。
+-
+-        走訪端曾用 `entry.name` 比對過兩版（精確 → `.lower()`），兩版都在某一類檔案系統上
+-        與 scan_file() 分岔：精確比對讓大小寫不敏感的 FS（NTFS／APFS）上的 `Extrafanart`
+-        走訪端數 0、DB 數 N；`.lower()` 則讓大小寫敏感的 FS（ext4）上的 `Extrafanart`
+-        走訪端數 N、DB 數 0。**兩種分岔的症狀都是「每次產生都重掃該片且永遠對不上」**。
+-        用同一句表達式就沒有第三種寫錯的方式。
+-
+-        張數本身的過濾（副檔名／隱藏檔／size>0）同樣不另抄——直接呼叫
+-        `VideoScanner._iter_extrafanart_images()`，與撿取端同源。
+-        """
+-        extrafanart_dir = Path(parent_dir) / 'extrafanart'
+-        try:
+-            if not extrafanart_dir.is_dir():
+-                return 0
+-            return sum(1 for _ in VideoScanner._iter_extrafanart_images(extrafanart_dir))
++    def _extrafanart_names(parent_dir: str) -> list[str]:
++        # Use the exact same directory, extension and visibility policy as scan_file.
++        folder = Path(parent_dir) / 'extrafanart'
++        try:
++            if folder.is_dir():
++                return sorted(item.name for item in VideoScanner._iter_extrafanart_images(folder))
+         except OSError as e:
+-            _safe_on_skip(str(extrafanart_dir), e)
+-            return 0
++            _safe_on_skip(str(folder), e)
++        return []
+ 
+     def scan_recursive(path: str):
+         # 每層目錄各自獨立（新的區域變數），天然不會跨目錄污染。
+-        extrafanart_image_count = 0
++        artwork = []
+         try:
              with os.scandir(path) as entries:
                  dir_files = []
                  dir_nfos = {}
@@ -14566,15 +15137,21 @@
  
 +                            if ext in extensions or ext in DEFAULT_VIDEO_EXTENSIONS:
 +                                media_names.append(entry.name)
++                            if ext in IMAGE_EXTENSIONS:
++                                artwork.append(entry.name)
                              if ext == '.nfo':
                                  # 記錄 NFO 的 mtime
                                  _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
-@@ -202,10 +353,12 @@
+@@ -202,10 +397,16 @@
                                      on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                  )
                                  if mt is not None:
 -                                    dir_nfos[stem] = mt
-+                                    dir_nfos.setdefault(stem.casefold(), []).append((entry.name, stem, mt))
++                                    nfo_stat = entry.stat()
++                                    dir_nfos.setdefault(stem.casefold(), []).append(
++                                        (entry.name, stem, mt, nfo_stat.st_size, nfo_stat.st_mtime_ns,
++                                         nfo_stat.st_ctime_ns)
++                                    )
                              elif ext in extensions:
                                  stat = entry.stat()
 -                                if min_size_bytes <= 0 or ext in ZERO_SIZE_EXTENSIONS or stat.st_size >= min_size_bytes:
@@ -14584,13 +15161,29 @@
                                      dir_files.append({
                                          'path': entry.path,
                                          'mtime': stat.st_mtime,
-@@ -223,8 +376,23 @@
-                     extrafanart_image_count = _count_extrafanart_images(path)
- 
-                 # 將 NFO mtime 加入對應的影片資訊
-+                shared = shared_part_stems(media_names) if dir_nfos else {}
+@@ -219,16 +420,36 @@
+                 # 只有「這層真的有影片」才去問 extrafanart/ 在不在（沒有影片的目錄
+                 # 一次 syscall 都不多花）。放在 entry 迴圈**之後**：此時 dir_files 已定，
+                 # 而定位方式與 scan_file() 同源，不依賴走訪順序或 entry 名稱比對。
+-                if dir_files:
+-                    extrafanart_image_count = _count_extrafanart_images(path)
+-
+-                # 將 NFO mtime 加入對應的影片資訊
++                if not dir_files:
++                    return
++                shared = shared_part_stems(media_names)
++                single = _single_work(media_names, shared)
++                samples = _extrafanart_names(path)
++                ambiguous = not single and (bool(samples) or any(
++                    os.path.splitext(item)[0].casefold() in _COMMON_COVERS for item in artwork
++                ))
++                art_key = _manifest_key((single, sorted(artwork), samples, sorted(shared.items())))
                  for f in dir_files:
 -                    f['nfo_mtime'] = dir_nfos.get(f['stem'], 0)
+-                    # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
+-                    # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
+-                    # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
+-                    f['sample_image_count'] = extrafanart_image_count
 +                    if should_abort and should_abort():
 +                        return
 +                    stem = f['stem']
@@ -14606,10 +15199,15 @@
 +                        item[1] != stem, not item[0].endswith('.nfo'), item[0].casefold(),
 +                    ))
 +                    f['nfo_mtime'] = selected[2] if selected else 0
-                     # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
-                     # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
-                     # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
-@@ -240,41 +408,149 @@
++                    f['sample_image_count'] = len(samples) if single else 0
++                    f['mixed_art'] = not single
++                    f['ambiguous_art'] = ambiguous
++                    nfo_key = _manifest_key(selected) if selected else "-"
++                    f['scan_signature'] = f"{nfo_key}:{art_key}:{f['size']}"
+                     del f['stem']  # 不需要保留 stem
+                     results.append(f)
+ 
+@@ -240,41 +461,157 @@
      return results
  
  
@@ -14634,7 +15232,14 @@
 +                    names.setdefault(entry.name.casefold(), []).append(entry.name)
 +                elif ext.lower() in DEFAULT_VIDEO_EXTENSIONS and entry.is_file(follow_symlinks=False):
 +                    media_names.append(entry.name)
-+        return names, nfos, shared_part_stems(media_names)
++        shared = shared_part_stems(media_names)
++        return names, nfos, shared, _single_work(media_names, shared)
++
++    def single_work(self, parent: Path) -> bool:
++        try:
++            return self._lookup(parent)[3]
++        except OSError:
++            return False
 +
 +    def _lookup(self, parent: Path):
 +        info = parent.stat()
@@ -14650,7 +15255,7 @@
 +
 +    def nfos(self, video_path: Path) -> list[Path]:
 +        try:
-+            _, by_stem, parts = self._lookup(video_path.parent)
++            _, by_stem, parts, _ = self._lookup(video_path.parent)
 +        except OSError:
 +            return find_sidecar_nfos(video_path)
 +        matches = []
@@ -14691,14 +15296,15 @@
 +def _named_cover(video: Path, index: Optional[ScanDirectoryIndex]) -> Optional[Path]:
 +    """Prefer the video's own artwork, then shared standard filenames."""
 +    parent = video.parent
-+    if index is None and part_token(video.name):
-+        index = ScanDirectoryIndex()
-+    names = index.image_names(parent) if index else None
++    index = index or ScanDirectoryIndex()
++    names = index.image_names(parent)
 +    stem = video.stem
 +    bases = [stem, f"{stem}-fanart", f"{stem}-poster"]
 +    if index and part_token(video.name) and (common := index.shared_stem(video)):
 +        bases.extend((common, f"{common}-fanart", f"{common}-poster"))
-+    for base in (*bases, "fanart", "poster", "cover", "folder"):
++    if index.single_work(parent):
++        bases.extend(_COMMON_COVERS)
++    for base in bases:
 +        for ext in IMAGE_EXTENSIONS:
 +            name = base + ext
 +            matches = names.get(name.casefold()) if names is not None else None
@@ -14768,7 +15374,7 @@
          self.path_mappings = path_mappings or {}
          self.nfo_title_format = nfo_title_format
          self.prefix_mapping = load_prefix_mapping()
-@@ -308,8 +584,7 @@
+@@ -308,8 +645,7 @@
  
      def find_num_from_filename(self, filename: str) -> str:
          """從檔名提取番號"""
@@ -14778,7 +15384,7 @@
  
          for pattern, extractor in self.NUM_PATTERNS:
              match = re.match(pattern, name, re.IGNORECASE)
-@@ -340,17 +615,21 @@
+@@ -340,17 +676,21 @@
      def parse_nfo(self, nfo_path: str) -> Optional[VideoInfo]:
          """讀取 NFO 檔案"""
          try:
@@ -14803,7 +15409,7 @@
  
              # 片商
              info.maker = nfo_first_text(root, ('maker', 'studio'))
-@@ -361,6 +640,8 @@
+@@ -361,6 +701,8 @@
              # 演員
              actors = nfo_actor_names(root)
              info.actor = ','.join(actors)
@@ -14812,7 +15418,7 @@
  
              # 標題（需在番號/片商/日期/演員之後，resolve_title_body 依賴這些值）
              raw_title = nfo_text(root, 'title')
-@@ -486,28 +767,10 @@
+@@ -486,28 +828,11 @@
          """
          video_path = Path(video_path)
          video_dir = video_path.parent
@@ -14839,13 +15445,32 @@
 -                if img_path.exists():
 -                    return str(img_path)
 +        # L1 / L1.5 / L2 share the same precedence with incremental scans.
-+        named = _named_cover(video_path, self.scan_index)
++        index = self.scan_index or ScanDirectoryIndex()
++        named = _named_cover(video_path, index)
 +        if named:
 +            return str(named)
  
          # L3: NFO <thumb>
          if nfo_thumb:
-@@ -576,18 +839,24 @@
+@@ -516,6 +841,8 @@
+                 return resolved
+ 
+         # L4: 安全 fallback — 雙條件：mp4==1 AND 0<img<=2
++        if not index.single_work(video_dir):
++            return ""
+         videos, images = self._scan_dir(video_dir)
+         if len(videos) == 1 and 0 < len(images) <= 2:
+             return images[0]  # sorted first
+@@ -546,7 +873,7 @@
+                 continue
+             yield img_path
+ 
+-    def scan_file(self, video_path: str, base_path: str = None) -> VideoInfo:
++    def scan_file(self, video_path: str, base_path: str = None, *, skip_nfo=False) -> VideoInfo:
+         """掃描單一影片檔案"""
+         t_start = time.time()
+         video_path = Path(video_path)
+@@ -576,18 +903,26 @@
          except OSError:
              pass
  
@@ -14855,13 +15480,15 @@
 +        index = self.scan_index
 +        if index is None and part_token(video_path.name):
 +            index = ScanDirectoryIndex()
-+        nfo_candidates = index.nfos(video_path) if index else find_sidecar_nfos(video_path)
++        nfo_candidates = [] if skip_nfo else (index.nfos(video_path) if index else find_sidecar_nfos(video_path))
 +        nfo_path = nfo_candidates[0] if nfo_candidates else None
          t_nfo_check = time.time()
 -        if nfo_path.exists():
 +        if nfo_path is not None:
              logger.debug(f"[Scan]   nfo_exists: {t_nfo_check - t_start:.2f}s")
              nfo_info = self.parse_nfo(str(nfo_path))
++            if nfo_info is None:
++                info._scan_incomplete = True
              t_parse = time.time()
              logger.debug(f"[Scan]   parse_nfo: {t_parse - t_nfo_check:.2f}s")
 -            if nfo_info:
@@ -14875,7 +15502,7 @@
                  info.num = nfo_info.num or info.num
                  info.maker = nfo_info.maker or info.maker
                  info.date = nfo_info.date or info.date
-@@ -596,7 +865,8 @@
+@@ -596,7 +931,8 @@
                  info.duration = nfo_info.duration if nfo_info.duration is not None else info.duration
                  info.series = nfo_info.series or info.series
                  info.label = nfo_info.label or info.label
@@ -14885,7 +15512,24 @@
                  info.nfo_thumb = nfo_info.nfo_thumb
  
          # 如果 NFO 沒有資料，從檔名解析
-@@ -679,12 +949,19 @@
+@@ -627,7 +963,7 @@
+ 
+         # 掃描 extrafanart/ 目錄（sample images）
+         extrafanart_dir = video_path.parent / 'extrafanart'
+-        if extrafanart_dir.is_dir():
++        if extrafanart_dir.is_dir() and (index or ScanDirectoryIndex()).single_work(video_path.parent):
+             try:
+                 for img_path in sorted(self._iter_extrafanart_images(extrafanart_dir)):
+                     if base_path:
+@@ -639,6 +975,7 @@
+                     else:
+                         info.sample_images.append(to_file_uri(str(img_path), self.path_mappings))
+             except OSError as e:
++                info._scan_incomplete = True
+                 logger.warning(f"  [!] extrafanart 掃描失敗: {extrafanart_dir} - {e}")
+ 
+         t_end = time.time()
+@@ -679,12 +1016,19 @@
  
          # 步驟 1: 快速掃描檔案取得 mtime
          logger.info("[*] 快速掃描目錄中...")
@@ -14907,7 +15551,7 @@
  
          # 建立 file:/// 路徑到原始路徑的映射，以及原始路徑到 mtime 的映射
          # scan_file 會產生 file:/// 格式的路徑（使用 core.path_utils.to_file_uri）
-@@ -692,6 +969,7 @@
+@@ -692,6 +1036,7 @@
          # 步驟 3: 比對決定需要處理的檔案
          needs_scan = []
          current_file_uris = set()
@@ -14915,7 +15559,7 @@
  
          for file_info in file_infos:
              fs_path = file_info['path']
-@@ -699,29 +977,34 @@
+@@ -699,29 +1044,31 @@
              current_file_uris.add(file_uri)
  
              db_entry = db_index.get(file_uri)
@@ -14938,10 +15582,7 @@
 -        # 步驟 4: 清理已刪除的檔案（比對 file:/// 格式的路徑）
 -        deleted_paths = set(db_index.keys()) - current_file_uris
 -        deleted_count = repo.delete_by_paths(list(deleted_paths))
-+                if (
-+                    db_entry is not None
-+                    and db_entry[1] == file_info.get('nfo_mtime', 0)
-+                ):
++                if scan_nfo_unchanged(db_entry, file_info):
 +                    nfo_unchanged_uris.add(file_uri)
 +
 +        # 步驟 4: 清理已確認從磁碟消失的檔案
@@ -14966,7 +15607,7 @@
  
          for i, file_info in enumerate(needs_scan, 1):
              video_name = os.path.basename(file_info['path'])
-@@ -733,8 +1016,16 @@
+@@ -733,16 +1080,19 @@
              logger.info(f"[{i}/{total_needs_scan}] 處理: {video_name}")
  
              try:
@@ -14975,15 +15616,12 @@
 +                    continue
                  video_info = self.scan_file(file_info['path'], None)
                  video = Video.from_video_info(video_info)
-+                if existing is not None:
-+                    if video.path in nfo_unchanged_uris:
-+                        video.preserve_existing_metadata(existing)
-+                    else:
-+                        video.preserve_missing_metadata(existing)
-                 video.mtime = file_info['mtime']
-                 video.nfo_mtime = file_info.get('nfo_mtime', 0)
+-                video.mtime = file_info['mtime']
+-                video.nfo_mtime = file_info.get('nfo_mtime', 0)
++                prepare_scanned_video(video, video_info, existing, file_info,
++                                      video.path in nfo_unchanged_uris, self.path_mappings)
                  videos_to_upsert.append(video)
-@@ -742,7 +1033,7 @@
+             except Exception as e:
                  logger.warning(f"  [!] 錯誤: {e}")
  
          # 批次寫入
@@ -14992,7 +15630,7 @@
          logger.info(f"[*] 完成: 新增 {inserted}, 更新 {updated}, 刪除 {deleted_count}")
  
          # 掃描 focal trigger（TASK-98b-T2 / Codex PR#105 P2）：與 web/routers/scanner.py
-@@ -765,13 +1056,19 @@
+@@ -765,13 +1115,19 @@
              logger.warning("[*] focal trigger 批次排程失敗（不影響掃描結果）", exc_info=True)
  
          # §b1 AC#2: sample_images 孤兒清理 pass（CLI / 直接呼叫路徑覆蓋）
@@ -15015,7 +15653,7 @@
          }
  
      def scan_directory(self, directory: str, recursive: bool = True,
-@@ -808,7 +1105,12 @@
+@@ -808,7 +1164,12 @@
          # 使用 fast_scan_directory 一次取得所有檔案資訊
          # 這大幅減少對 NAS 的系統呼叫次數
          logger.info("[*] 快速掃描目錄中...")
@@ -15029,7 +15667,7 @@
          logger.info(f"[*] 找到 {len(all_files)} 個影片檔案")
  
          # 統計緩存命中
-@@ -882,7 +1184,7 @@
+@@ -882,7 +1243,7 @@
  
  def _validate_sample_images(sample_images: list, video_path: str = "", path_mappings: dict = None) -> list:
      """驗證 sample_images 中的 file:/// URI 對應磁碟檔案存在性。
@@ -15038,7 +15676,7 @@
      非 file:/// 且非 http:// / https:// 格式（相對路徑、絕對 FS 路徑等）原樣保留 —
      cleanup pass 只管 file:/// URI 的磁碟失效情境。
      http:// / https:// 遠端 URL 為 Codex P1 修前 scraper URL 污染，一律清除。
-@@ -906,18 +1208,21 @@
+@@ -906,18 +1267,21 @@
              fs = uri_to_local_fs_path(uri, path_mappings)
          except Exception as e:
              logger.warning(
@@ -15068,7 +15706,7 @@
      if non_file_purged > 0:
          logger.info(
              "[sample_images cleanup] %s: purged %d non-file:// URI entries",
-@@ -926,15 +1231,29 @@
+@@ -926,15 +1290,29 @@
      return valid
  
  
@@ -15581,7 +16219,7 @@
 +        return restored
 --- /dev/null
 +++ b/core/nfo_locator.py
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,381 @@
 +"""Locate the sidecar NFO used by a library video."""
 +
 +from __future__ import annotations
@@ -15662,7 +16300,7 @@
 +def writable_nfo(
 +    media: Path, root: Path, video_extensions: set[str], *,
 +    directory_index: dict[Path, dict[str, list[Path]]] | None = None,
-+    video=None, repo=None, mappings=None, group=None, expected_number=None,
++    video=None, repo=None, mappings=None, group=None, expected_number=None, conflict=None,
 +) -> tuple[Path | None, str | None]:
 +    """Return the existing sidecar, or the checked path at which one can be created."""
 +    try:
@@ -15681,7 +16319,7 @@
 +        if len(candidates) > 1:
 +            return None, "nfo_ambiguous"
 +        if not candidates and video is not None and part_token(media.name):
-+            # Only title/plot callers opt in. An exact per-part NFO always wins.
++            # Shared reads are opt-in. An exact per-part NFO always wins.
 +            stem = strip_part_token(media.stem)
 +            pool = files if directory_index is None else directory_index[media.parent].get(stem.casefold(), [])
 +            shared = [path for path in pool if path.stem.casefold() == stem.casefold()]
@@ -15689,7 +16327,7 @@
 +                if group is None and repo is not None:
 +                    group = resolve_group(repo, video.path, mappings or {})
 +                if group is not None and group.part_tokens:
-+                    return _shared_part_nfo(media, root, shared, group, video_extensions)
++                    return _shared_part_nfo(media, root, shared, group, video_extensions, conflict)
 +        if candidates and candidates[0].stem != media.stem:
 +            sidecar_stem = candidates[0].stem
 +            known_extensions = video_extensions.union(DEFAULT_VIDEO_EXTENSIONS)
@@ -15709,12 +16347,12 @@
 +    candidate = checked_nfo(candidate, root)
 +    if candidates and (video is not None or expected_number is not None):
 +        number = expected_number or getattr(video, "number", "") or extract_number(media.name)
-+        if nfo_conflicts(candidate, number):
-+            return None, "nfo_ambiguous"
++        if nfo_conflicts(candidate, number, conflict=conflict):
++            return None, "nfo_number_conflict"
 +    return candidate, None if candidates else "no_nfo"
 +
 +
-+def _shared_part_nfo(media, root, shared, group, video_extensions):
++def _shared_part_nfo(media, root, shared, group, video_extensions, conflict=None):
 +    """Allow a unique common stem only for an identified, unambiguous multipart work."""
 +    if len(shared) != 1:
 +        return None, "nfo_ambiguous"
@@ -15728,8 +16366,8 @@
 +        return None, "nfo_ambiguous"
 +    numbers = {normalize_number_impl(m.number) for m in group.members if m.number}
 +    number = next(iter(numbers), "") or extract_number(media.name)
-+    if len(numbers) > 1 or nfo_conflicts(target, number):
-+        return None, "nfo_ambiguous"
++    if len(numbers) > 1 or nfo_conflicts(target, number, conflict=conflict):
++        return None, "nfo_number_conflict"
 +    return target, None
 +
 +
@@ -15753,13 +16391,25 @@
 +_CATALOGUE = re.compile(r"(?:[A-Z0-9]{1,14}-[0-9]{2,12}|[A-Z][0-9]{4}|[0-9]{6}[-_][0-9]{2,4})")
 +
 +
-+def catalogue_conflict(expected: str | None, declared: str | None) -> bool:
++def catalogue_conflict(expected: str | None, declared: str | None, *, conflict=None) -> bool:
 +    """Missing or opaque provider IDs do not prove a conflict."""
 +    if not expected or not declared:
 +        return False
 +    first = normalize_number_impl(expected).replace("_", "-")
 +    second = normalize_number_impl(declared).replace("_", "-")
-+    return bool(first != second and _CATALOGUE.fullmatch(first) and _CATALOGUE.fullmatch(second))
++    differs = bool(first != second and _CATALOGUE.fullmatch(first) and _CATALOGUE.fullmatch(second))
++    if differs and conflict is not None:
++        conflict.update(video_number=first, nfo_number=second)
++    return differs
++
++
++def describe_conflict(result: dict, conflict: dict) -> dict:
++    """Add only verified catalogue IDs, never raw XML, paths or account details."""
++    if result.get('error') == 'nfo_number_conflict' and conflict.get('nfo_number'):
++        expected, declared = conflict['video_number'], conflict['nfo_number']
++        result.update(video_number=expected, nfo_number=declared)
++        result['message'] += f' ({expected} ≠ NFO {declared})'
++    return result
 +
 +
 +class ConflictingCatalogueIds(ValueError):
@@ -15786,9 +16436,9 @@
 +    return known or preferred
 +
 +
-+def nfo_conflicts(path: Path, expected: str | None) -> bool:
++def nfo_conflicts(path: Path, expected: str | None, *, conflict=None) -> bool:
 +    try:
-+        return catalogue_conflict(expected, _nfo_number(path, expected or ''))
++        return catalogue_conflict(expected, _nfo_number(path, expected or ''), conflict=conflict)
 +    except ConflictingCatalogueIds:
 +        return True
 +
@@ -15838,7 +16488,8 @@
 +    return peers
 +
 +
-+def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=None, file_path="", mappings=None):
++def locate_output_nfo(video, media_name: str, folder: Path, root: Path, *, repo=None, file_path="",
++                      mappings=None, conflict=None):
 +    """Prefer a sidecar belonging to the requested edition in its managed output."""
 +    try:
 +        candidates = _list_nfos(folder)
@@ -15856,13 +16507,20 @@
 +        return None, "nfo_ambiguous" if stem in peer_stems else "no_nfo"
 +
 +    number = normalize_number_impl(getattr(video, "number", "") or extract_number(media_name) or "")
++    single_candidate = len(candidates) == 1
++    conflicting = False
 +    sidecars = _matching_sidecars(candidates, stem)
 +    if sidecars:
 +        if len(sidecars) != 1:
 +            return None, "nfo_ambiguous"
 +        nfo = checked_nfo(sidecars[0], folder)
-+        nfo_number = _nfo_number(nfo, number) if number else ""
-+        if nfo.stem not in peer_stems and (not nfo_number or nfo_number == number):
++        try:
++            nfo_number = _nfo_number(nfo, number)
++            conflicting = catalogue_conflict(number, nfo_number, conflict=conflict if single_candidate else None)
++        except ConflictingCatalogueIds:
++            nfo_number = ""
++            conflicting = True
++        if not conflicting and nfo.stem not in peer_stems and (not number or not nfo_number or nfo_number == number):
 +            return nfo, None
 +        candidates.remove(sidecars[0])
 +
@@ -15884,7 +16542,12 @@
 +        if candidate.stem in peer_stems or (len(candidates) > 1 and candidate.is_symlink()):
 +            continue
 +        target = checked_nfo(candidate, folder)
-+        candidate_number = _nfo_number(target, number) or normalize_number_impl(extract_number(candidate.name) or "")
++        try:
++            candidate_number = _nfo_number(target, number) or normalize_number_impl(extract_number(candidate.name) or "")
++        except ConflictingCatalogueIds:
++            conflicting = True
++            continue
++        conflicting |= catalogue_conflict(number, candidate_number, conflict=conflict if single_candidate else None)
 +        if number and candidate_number == number:
 +            matches.append(target)
 +        elif not candidate_number:
@@ -15892,19 +16555,23 @@
 +    if len(matches) == 1:
 +        return matches[0], None
 +
++    if single_candidate and conflicting:
++        return None, "nfo_number_conflict"
++
 +    # An unnumbered sidecar is only attributable within one title's directory.
 +    if not peer_rows and not sidecars and folder != root and len(candidates) == len(unknown) == 1:
 +        return unknown[0], None
 +    return None, "nfo_ambiguous"
 +
 +
-+def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None):
++def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None, conflict=None):
 +    if not video.output_dir:
 +        return None, "no_nfo"
 +    try:
 +        folder, root = resolve_current_output_nfo_dir(video.output_dir, output_uri, path_mappings)
 +        media = Path(uri_to_local_fs_path(video.path, path_mappings))
-+        path, error = locate_output_nfo(video, media.name, folder, root, repo=repo, mappings=path_mappings)
++        path, error = locate_output_nfo(video, media.name, folder, root, repo=repo,
++                                        mappings=path_mappings, conflict=conflict)
 +    except (ValueError, OSError, RuntimeError):
 +        return None, "invalid_path"
 +    return (str(path) if path is not None else None), error
@@ -15912,12 +16579,12 @@
 +
 +def locate_nfo_for_video(
 +    video, config: dict, path_mappings: dict, *, repo=None, directory_index=None,
-+    allow_shared_parts=False, group=None,
++    allow_shared_parts=False, group=None, conflict=None,
 +):
 +    """Return ``(nfo_path, error_code)`` for one database video row."""
 +    owning = resolve_owning_output_root(video.path, config)
 +    if owning is not None:
-+        return _locate_output_nfo(video, owning[2], path_mappings, repo=repo)
++        return _locate_output_nfo(video, owning[2], path_mappings, repo=repo, conflict=conflict)
 +
 +    try:
 +        video_path = uri_to_local_fs_path(video.path, path_mappings)
@@ -15929,7 +16596,7 @@
 +        path, error = writable_nfo(
 +            media, root, get_video_extensions(config), directory_index=directory_index,
 +            video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,
-+            expected_number=getattr(video, "number", "") or "",
++            expected_number=getattr(video, "number", "") or "", conflict=conflict,
 +        )
 +    except (ValueError, OSError, RuntimeError):
 +        return None, "invalid_path"
@@ -17384,7 +18051,7 @@
      except ValueError:
 --- /dev/null
 +++ b/core/plot_backfill.py
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,262 @@
 +"""Helpers shared by the missing-plot check and batch backfill."""
 +
 +from __future__ import annotations
@@ -17403,7 +18070,7 @@
 +from core.plot_writeback import read_nfo_plots
 +from core.scrapers.utils import extract_number
 +from core.title_language import (
-+    is_untranslated_japanese_plot, looks_like_saved_refusal, looks_like_short_saved_plot,
++    is_untranslated_japanese_plot, needs_translation_review, looks_like_short_saved_plot,
 +)
 +
 +
@@ -17622,17 +18289,15 @@
 +            if not source:
 +                scan.empty_plots += 1
 +                continue
-+            if plot and looks_like_saved_refusal(plot):
++            number = next((candidate_number(m) for m in group.members if m.path in owners), "")
++            if plot and needs_translation_review(plot, original, number):
 +                # A user can check the source on the detail page. Do not auto-replace it.
-+                scan.review_numbers.append(next((
-+                    candidate_number(m) for m in group.members if m.path in owners
-+                ), ""))
++                scan.review_numbers.append(number)
 +                scan.protected_plots += 1
 +                continue
 +            if plot and original and "".join(plot.split()) != "".join(original.split()):
 +                # This may be a translation or a manual edit, including in Japanese.
 +                if looks_like_short_saved_plot(original, plot, locale, actors):
-+                    number = next((candidate_number(m) for m in group.members if m.path in owners), "")
 +                    if number:
 +                        scan.short_plot_numbers.add(number)
 +                scan.protected_plots += 1
@@ -17651,7 +18316,7 @@
 +    return scan
 --- /dev/null
 +++ b/core/plot_writeback.py
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,284 @@
 +"""Read and update ``<plot>`` / ``<originalplot>`` in an existing NFO.
 +
 +Only these two elements are changed.  The write goes through the shared atomic
@@ -17668,7 +18333,9 @@
 +from core.atomic_write import atomic_write
 +from core.logger import get_logger
 +from core.nfo_journal import NfoJournal
-+from core.nfo_locator import catalogue_conflict, locate_nfo_for_video
++from core.nfo_locator import (
++    ConflictingCatalogueIds, catalogue_conflict, catalogue_from_root, locate_nfo_for_video,
++)
 +from core.user_tags_write import hold_nfo_write
 +from core.nfo_updater import set_element_text
 +from core.nfo_utils import sanitize_nfo_bytes
@@ -17689,6 +18356,19 @@
 +
 +class PlotChangedError(Exception):
 +    """The plot no longer matches the original saved by this batch."""
++
++
++def _check_plot_owner(root, expected_number, conflict=None):
++    # A sidecar can be replaced while waiting for a remote result. Check the
++    # same bytes being edited, even when both movies have an empty/same plot.
++    if expected_number is None:
++        return
++    try:
++        declared = catalogue_from_root(root, expected_number)
++    except ConflictingCatalogueIds as exc:
++        raise TitleSourceError("nfo_number_conflict") from exc
++    if catalogue_conflict(expected_number, declared, conflict=conflict):
++        raise TitleSourceError("nfo_number_conflict")
 +
 +
 +def read_nfo_plots(nfo_path: Union[str, Path]) -> Tuple[str, str]:
@@ -17715,6 +18395,8 @@
 +    expected_plots: Optional[Tuple[str, str]] = None,
 +    allow_empty_existing: bool = False,
 +    expected_bytes: bytes | None = None,
++    expected_number: str | None = None,
++    conflict: dict | None = None,
 +) -> bytes:
 +    """Rewrite plot fields and return the serialized XML.
 +
@@ -17738,6 +18420,7 @@
 +    except ET.ParseError as exc:
 +        raise NfoParseError(str(exc)) from exc
 +
++    _check_plot_owner(root, expected_number, conflict)
 +    plot_elem = root.find("plot")
 +    if expected_source is not None:
 +        expected_plots = (expected_source, expected_source)
@@ -17800,6 +18483,7 @@
 +    new_plot: str,
 +    new_original: str,
 +    expected_bytes: bytes | None = None,
++    expected_number: str | None = None,
 +) -> bool:
 +    """Fill ``<plot>`` only when it is missing or empty.
 +
@@ -17824,6 +18508,7 @@
 +    except ET.ParseError as exc:
 +        raise NfoParseError(str(exc)) from exc
 +
++    _check_plot_owner(root, expected_number)
 +    plot_elem = root.find("plot")
 +    if plot_elem is not None and (plot_elem.text or "").strip():
 +        return False
@@ -17880,11 +18565,12 @@
 +                        name, new_plot=translated,
 +                        new_original=None if expected[1] else source,
 +                        expected_plots=expected, allow_empty_existing=not expected[0],
-+                        expected_bytes=before,
++                        expected_bytes=before, expected_number=candidate.number or "",
 +                    )
 +                else:
 +                    if not fill_empty_nfo_plot(
 +                        name, new_plot=translated, new_original=source, expected_bytes=before,
++                        expected_number=candidate.number or "",
 +                    ):
 +                        continue
 +                    out = file.read_bytes()
@@ -21981,7 +22667,7 @@
  
 --- /dev/null
 +++ b/core/title_language.py
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,646 @@
 +"""Target-language checks for library title translation."""
 +
 +from __future__ import annotations
@@ -22169,11 +22855,31 @@
 +)
 +
 +
++# Require a translation/request object. Ordinary dialogue ("我没办法说出口")
++# and quoted sentences in a plot should not be classified as service messages.
++_SERVICE_REPLY = re.compile(
++    r"^(?:(?:很|非常)?(?:抱歉|不好意思|对不起|對不起)[，,。!！\s]*)?"
++    r"(?:(?:该|該|此|这段|這段)(?:内容|內容|文本)(?:暂时|暫時|目前)?"
++    r"(?:无法|無法|不能)(?:提供|进行|進行)?翻[译譯]"
++    r"|(?:我|我们|我們)?(?:没办法|沒辦法)(?:处理|處理|满足|滿足|完成|接受)"
++    r"(?:这个|這個|此|该|該|您的|你的)(?:翻[译譯])?[请請]求"
++    r"|[请請](?:您|你)?(?:先|重新|再次)?(?:提供|发送|發送|输入|輸入|粘贴|貼上)"
++    r"(?:(?:您|你)?(?:想要|需要|希望|要|待)翻[译譯]的?)?(?:日[文语語]|英文)?原文"
++    r"|(?:please|could you|can you)\s+(?:provide|paste|send|enter)\s+(?:the\s+)?"
++    r"(?:original|source|japanese)\s+(?:text|title|synopsis)\b"
++    r"|翻訳(?:したい|する)(?:日本語の)?原文を(?:入力|送信|提供)"
++    r"|번역할 (?:일본어 )?원문을 (?:입력|보내|제공))",
++    re.I,
++)
++
++
 +def _qualified_decline(text: str) -> bool:
 +    for line in text.replace("’", "'").splitlines():
 +        sample = line.strip(" \t#*")[:650]
 +        if not sample:
 +            continue
++        if _SERVICE_REPLY.search(sample):
++            return True
 +        greeting = _SERVICE_INTRO.search(sample)
 +        alternative = _SERVICE_END.search(sample)
 +        if _DECLINES_CATEGORY.search(sample) and (alternative or _MORE_ASSISTANCE.search(sample)):
@@ -22315,6 +23021,33 @@
 +    return False
 +
 +
++_IDENTIFIER_ONLY = re.compile(
++    r"(?:[A-Z]{2,12}[-_]?\d{2,8}|FC2[-_ ]?(?:PPV[-_ ]?)?\d{4,10}|\d{6}[-_]\d{2,4})",
++    re.I,
++)
++_TITLE_SUFFIX = re.compile(
++    r"[\s._\-\[(【]*(?:(?:cd|disc|disk|part|pt)\s*[-_.]?\s*\d{1,3}|[uc]|uc|4k|1080p|720p)"
++    r"[\s)\]】]*$", re.I,
++)
++
++
++def title_is_placeholder(text: str, number: str = "") -> bool:
++    """Do not ask a language model to supply missing catalogue information."""
++    value = normalize("NFKC", str(text or "")).strip()
++    value = re.sub(r"\.(?:mp4|mkv|avi|mov|wmv|m4v|webm|ts|m2ts|flv)$", "", value, flags=re.I)
++    for _ in range(4):
++        value = value.strip(" \t\r\n[]【】()<>《》._-")
++        if not value or _IDENTIFIER_ONLY.fullmatch(value):
++            return True
++        if number and _comparison_key(value) == _comparison_key(normalize("NFKC", number)):
++            return True
++        base = value[:-48] + _TITLE_SUFFIX.sub("", value[-48:])
++        if base == value or not base:
++            break
++        value = base
++    return False
++
++
 +def title_needs_translation(
 +    title: str,
 +    locale: str | None,
@@ -22324,12 +23057,16 @@
 +    text = str(title or "").strip()
 +    return bool(
 +        text
++        and not title_is_placeholder(text)
 +        and not title_matches_target_language(text, locale, proper_terms)
 +    )
 +
 +
 +_EXPLANATION_RE = re.compile(
 +    r"^(?:\s{0,8}(?:\x60{3}|</?(?:think|thought|analysis)\b|\{\s*['\"](?:translation|result|title|plot)['\"]"
++    r"|(?:好的|当然|當然|可以|没问题|沒問題)[,，。!！\s]+(?:我来|我來|我可以|让我|讓我)"
++    r"(?:帮[你您]|幫[你您]|为[您你]|為[您你])?翻[译譯](?:一下|这段文字|這段文字|这个标题|這個標題)?[，,。.!！:：]"
++    r"|(?:sure|of course)[,!.\s]+(?:here(?:'s| is) (?:the|your) translation|i(?:'ll| can) translate)\b"
 +    r"|(?:以下是|这是|這是|以下為|以下为).{0,24}(?:译文|譯文|翻译|翻譯).{0,12}[:：]"
 +    r"|(?:译者注|譯者註|译注|譯註|翻译说明|翻譯說明|翻译备注|翻訳メモ|訳注|역자 주|"
 +    r"translator['’]s note|translation notes?|here(?:'s| is) (?:the |your )?translation)\s*[:：]))",
@@ -22366,6 +23103,31 @@
 +    return sorted(_ordinal(match[1] or match[2] or match[3]) for match in _EPISODE_RE.finditer(value))
 +
 +
++def _unexpected_prefix(source: str, result: str, number: str) -> bool:
++    if not number:
++        return False
++    text = normalize("NFKC", result).strip().casefold()
++    expected = _FORMATTED_CODE_RE.fullmatch(normalize("NFKC", number).strip().casefold())
++    bracketed = text.startswith(("[", "【", "("))
++    prefix = _FORMATTED_CODE_RE.match(text, 1 if bracketed else 0)
++    if not expected or not prefix or prefix.groups() == expected.groups():
++        return False
++    if not bracketed and not re.search(r"[-_]", prefix[0]) and (
++        " " in prefix[0] or len(prefix[2]) < 3
++    ):
++        return False  # A title such as 'Apollo 13' is not a catalogue prefix.
++    return prefix.groups() not in _FORMATTED_CODE_RE.findall(normalize("NFKC", source).casefold())
++
++
++def needs_translation_review(value: str, original: str, number: str) -> bool:
++    """Report suspicious historical replies without replacing user edits."""
++    if not value:
++        return False
++    clean = normalize_translation_text(value)
++    return bool(_is_refusal_text(clean) or _EXPLANATION_RE.search(clean)
++                or _unexpected_prefix(original or "", clean, number))
++
++
 +def _number_mismatch(source: str, result: str, number: str = "") -> bool:
 +    """Protect explicit episode/catalogue IDs and unambiguous digit substitutions."""
 +    before = normalize("NFKC", source)
@@ -22373,14 +23135,10 @@
 +    ids = set(_CODE_RE.findall(before.casefold()))
 +    if ids and not ids.issubset(_FORMATTED_CODE_RE.findall(after.casefold())):
 +        return True
-+    # A model may invent a bracketed catalogue ID even when the input was
++    # A model may invent a catalogue ID even when the input was
 +    # just the title body. Only compare well-formed IDs at the start.
-+    if number and after.startswith(("[", "【", "(")):
-+        expected = _FORMATTED_CODE_RE.fullmatch(normalize("NFKC", number).strip().casefold())
-+        prefix = _FORMATTED_CODE_RE.match(after.casefold(), 1)
-+        if (expected and prefix and after[prefix.end():].startswith(("]", "】", ")"))
-+                and prefix.groups() != expected.groups() and prefix.groups() not in ids):
-+            return True
++    if _unexpected_prefix(before, after, number):
++        return True
 +    episodes = _episodes(before)
 +    if episodes:
 +        new_episodes = _episodes(after)
@@ -22575,7 +23333,7 @@
 +)
 --- a/core/title_writeback.py
 +++ b/core/title_writeback.py
-@@ -9,11 +9,32 @@
+@@ -9,11 +9,33 @@
  import xml.etree.ElementTree as ET
  from pathlib import Path
  
@@ -22586,6 +23344,7 @@
 +    AndroidStorageWriteError,
 +)
 +from core.atomic_write import atomic_write
++from core.multipart_group import part_token, resolve_group
 +from core.nfo_journal import NfoJournal
 +from core.nfo_locator import (
 +    ConflictingCatalogueIds,
@@ -22610,7 +23369,7 @@
  
  # 公開別名：路由層寫 DB 前用同一支淨化函式（NFO 與 DB 同值）
  strip_illegal_xml_chars = _strip_illegal_xml_chars
-@@ -39,6 +60,7 @@
+@@ -39,6 +61,7 @@
      maker,
      date,
      nfo_title_format,
@@ -22618,7 +23377,7 @@
  ) -> bytes:
      """改寫 NFO 的標題元素並回傳寫出的 bytes。
  
-@@ -58,6 +80,8 @@
+@@ -58,6 +81,8 @@
      actors = [_strip_illegal_xml_chars(a) for a in (actors or [])]
  
      raw = path.read_bytes()
@@ -22627,7 +23386,7 @@
      raw = sanitize_nfo_bytes(raw)
      try:
          root = ET.fromstring(raw)
-@@ -83,5 +107,344 @@
+@@ -83,5 +108,391 @@
          ET.SubElement(rec, "body").text = body
  
      out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -22697,7 +23456,7 @@
 +    return out
 +
 +
-+def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None):
++def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None, *, conflict=None):
 +    """Return a checked existing path or a checked creation path with 'no_nfo'."""
 +    path_mappings = path_mappings or {}
 +    try:
@@ -22711,6 +23470,7 @@
 +                return None, "invalid_path"
 +            return writable_nfo(
 +                media, root, get_video_extensions(config), video=video, repo=repo, mappings=path_mappings,
++                conflict=conflict,
 +            )
 +
 +        if not video.output_dir:
@@ -22719,7 +23479,8 @@
 +            return None, "invalid_path"
 +        folder, output_root = resolve_current_output_nfo_dir(video.output_dir, owning[2], path_mappings)
 +        media_name = Path(local_fs_path).name
-+        nfo_path, error = locate_output_nfo(video, media_name, folder, output_root, repo=repo, mappings=path_mappings)
++        nfo_path, error = locate_output_nfo(video, media_name, folder, output_root, repo=repo,
++                                            mappings=path_mappings, conflict=conflict)
 +        if error == "no_nfo":
 +            target = folder / Path(media_name).with_suffix(".nfo")
 +            return checked_nfo(target, folder), error
@@ -22754,9 +23515,9 @@
 +    try:
 +        number = nfo_catalogue(doc) or nfo_text(doc, "id")
 +    except ConflictingCatalogueIds as exc:
-+        raise TitleSourceError("nfo_ambiguous", video.path) from exc
++        raise TitleSourceError("nfo_number_conflict", video.path) from exc
 +    if catalogue_conflict(video.number, number):
-+        raise TitleSourceError("nfo_ambiguous", video.path)
++        raise TitleSourceError("nfo_number_conflict", video.path)
 +    title = nfo_text(doc, "title")
 +    original = nfo_text(doc, "originaltitle")
 +    record = nfo_title_record(doc)
@@ -22848,6 +23609,47 @@
 +                raise
 +
 +
++def _title_owners(repo, video, sidecar, config, mappings):
++    """Only synchronize parts with this exact, authorized sidecar."""
++    owners = [video]
++    name = Path(uri_to_local_fs_path(video.path, mappings)).name
++    if not part_token(name):
++        return owners
++    group = resolve_group(repo, video.path, mappings)
++    if group is None or not group.part_tokens:
++        return owners
++    for member in group.members:
++        if member.path == video.path:
++            continue
++        target, error = _locate_title_nfo(member, config, mappings, repo)
++        if not error and target == sidecar:
++            if catalogue_conflict(video.number, member.number):
++                raise TitleSourceError("nfo_number_conflict", member.path)
++            owners.append(member)
++    return owners
++
++
++def _save_single_title(repo, owners, path, before, published, body, original, mtime):
++    journal = NfoJournal()
++    journal.written[path] = (before, published)
++    try:
++        if not journal.current():
++            return "source_changed"
++        if len(owners) == 1:
++            owner = owners[0]
++            ok = repo.update_titles(owner.path, body, original, mtime, expected=owner)
++        else:
++            ok = repo.update_title_group([
++                (owner.path, body, original, mtime, owner) for owner in owners
++            ])
++        if ok:
++            return None
++        error = "source_changed"
++    except Exception:
++        error = "db_write_failed"
++    return error if journal.rollback() else "nfo_rollback_failed"
++
++
 +def apply_title_writeback(
 +    repo,
 +    video,
@@ -22904,9 +23706,10 @@
 +            date=video.release_date,
 +            nfo_title_format=fmt,
 +        )
-+        nfo_path, locate_error = _locate_title_nfo(video, config, path_mappings, repo)
++        conflict = {}
++        nfo_path, locate_error = _locate_title_nfo(video, config, path_mappings, repo, conflict=conflict)
 +        if nfo_path is None:
-+            return {"success": False, "error": locate_error}
++            return {"success": False, "error": locate_error, **conflict}
 +        try:
 +            nfo_path = checked_nfo(nfo_path, nfo_path.parent)
 +            shared = batch is not None and nfo_path in batch.written
@@ -22914,8 +23717,12 @@
 +            before = None
 +            if batch is not None:
 +                before = batch.validate(video, nfo_path, fmt)
-+            elif guarded:
-+                _, before = _checked_source(nfo_path, video, fmt)
++            else:
++                owners = _title_owners(repo, video, nfo_path, config, path_mappings)
++                if guarded or (video.title or "").strip():
++                    _, before = _checked_source(nfo_path, video, fmt)
++                elif nfo_path.exists():
++                    before = nfo_path.read_bytes()
 +            created = locate_error == "no_nfo" and not nfo_path.exists()
 +            if created:
 +                try:
@@ -22928,11 +23735,12 @@
 +                        return {"success": False, "error": "source_changed"}
 +                    # A sidecar that appeared after discovery still needs a surgical edit.
 +                    nfo_path = checked_nfo(nfo_path, nfo_path.parent)
++                    _, before = _checked_source(nfo_path, video, fmt)
 +                    created = False
 +            if not shared:
 +                if not created:
 +                    out = rewrite_nfo_titles(nfo_path, expected_bytes=before, **title_fields)
-+                elif batch is not None:
++                else:
 +                    out = nfo_path.read_bytes()
 +                if batch is not None:
 +                    batch.written[nfo_path] = (before, out)
@@ -22952,16 +23760,14 @@
 +        new_mtime = nfo_mtime_or_none(nfo_path)
 +        if new_mtime is None:
 +            new_mtime = video.nfo_mtime
-+        try:
-+            if batch is None:
-+                written = repo.update_titles(video.path, body, new_original, new_mtime)
-+            else:
-+                batch.updates.append((video.path, body, new_original, new_mtime, video))
-+                written = True
-+        except Exception:
-+            return {"success": False, "error": "db_write_failed"}
-+        if not written:
-+            return {"success": False, "error": "not_found"}
++        if batch is None:
++            error = _save_single_title(
++                repo, owners, nfo_path, before, out, body, new_original, new_mtime,
++            )
++            if error:
++                return {"success": False, "error": error}
++        else:
++            batch.updates.append((video.path, body, new_original, new_mtime, video))
 +
 +        result = {
 +            "success": True,

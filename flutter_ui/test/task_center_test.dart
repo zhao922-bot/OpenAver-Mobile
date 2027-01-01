@@ -31,6 +31,8 @@ class _FakeApi extends ApiClient {
   int plotCount = 0;
   List<String> reviewNumbers = [];
   List<String> shortNumbers = [];
+  List<String> blockedTitles = [];
+  List<String> numberOnlyTitles = [];
   int titleCount = 3;
   bool titlePreviewInvalid = false;
   List<Map<String, dynamic>> pendingPlots = [];
@@ -55,6 +57,10 @@ class _FakeApi extends ApiClient {
       return {'success': true, 'data': {
         'review_numbers': reviewNumbers, 'review_count': reviewNumbers.length,
         'untranslated_titles': titleCount,
+        'number_only_numbers': numberOnlyTitles,
+        'number_only_titles': numberOnlyTitles.length,
+        'blocked_numbers': blockedTitles,
+        'blocked_titles': blockedTitles.length,
         if (!titlePreviewInvalid) 'scope_id': 'titles-$titleCount',
         'matched_titles': 4, 'empty_titles': 2, 'multipart_titles': titleCount > 0 ? 1 : 0,
       }};
@@ -712,6 +718,32 @@ void main() {
     expect(find.byKey(const Key('translate-library-plots')), findsNothing);
     await tester.tap(find.text(_strings.close));
     await tester.pumpAndSettle();
+    expect(api.streams, isEmpty);
+  });
+
+  testWidgets('skipped ID lists can be expanded past twelve without starting translation', (tester) async {
+    final api = _FakeApi()
+      ..blockedTitles = List.generate(25, (index) => 'LOCK-${101 + index}')
+      ..numberOnlyTitles = ['ID-223'];
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        apiClientProvider.overrideWithValue(api),
+        stringsProvider.overrideWithValue(_strings),
+      ],
+      child: const MaterialApp(home: ScannerPage()),
+    ));
+    await tester.pumpAndSettle();
+    final tile = find.text(_strings.backfillTitles);
+    await tester.ensureVisible(tile);
+    await tester.tap(tile);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('ID-223', findRichText: true), findsWidgets);
+    final blocked = find.byKey(const Key('translation-blocked_numbers'));
+    await tester.ensureVisible(blocked);
+    await tester.tap(blocked);
+    await tester.pumpAndSettle();
+    expect(find.byWidgetPredicate((w) =>
+        w is SelectableText && (w.data ?? '').contains('LOCK-125')), findsOneWidget);
     expect(api.streams, isEmpty);
   });
 

@@ -96,6 +96,8 @@ class Download {
     : id = raw['id'] as String,
       name = raw['name'] as String,
       folderName = (raw['folder_name'] ?? raw['name']) as String,
+      recordOnly = raw['record_only'] == true,
+      canMatchFile = raw['can_match_file'] == true,
       root = raw['root'] as String,
       state = raw['state'] as String,
       received = raw['received'] as int,
@@ -113,6 +115,9 @@ class Download {
       sourceExt = raw['source_ext'] as String?,
       localReady = raw['local_ready'] == true,
       muxProgress = raw['mux_progress'] as int?,
+      finishStage = raw['finish_stage'] as String? ?? '',
+      finishSeconds = raw['finish_seconds'] as int? ?? 0,
+      outputBytes = raw['output_bytes'] as int? ?? 0,
       downloadEta = raw['download_eta'] as int?,
       inlineMux = raw['inline_mux'] == true,
       retries = raw['retries'] as int? ?? 0,
@@ -124,18 +129,34 @@ class Download {
   final String id, name, folderName, root, state, error, ext, path;
   final String? cipher;
   final int received, total, speed, connections, segmentsDone, segmentsTotal;
-  final bool resumable, hls, localReady;
+  final bool resumable, hls, localReady, recordOnly, canMatchFile;
   final String format;
   final String? sourceExt;
   final int? muxProgress, downloadEta;
+  final String finishStage;
+  final int finishSeconds, outputBytes;
+  bool get finishing =>
+      state == 'running' &&
+      const {
+        'checkpoint',
+        'merging',
+        'syncing',
+        'publishing',
+      }.contains(finishStage);
   bool get showEta =>
-      state == 'running' && !remuxing && !localReady && retrySeconds == 0 &&
+      state == 'running' &&
+      !finishing &&
+      !remuxing &&
+      !localReady &&
+      retrySeconds == 0 &&
       (downloadEta ?? 0) > 0 &&
       (segmentsTotal > 0 ? segmentsDone < segmentsTotal : total > received);
   final bool inlineMux;
   final int retries, retrySeconds, requiredSpace, availableSpace;
   final String networkReason;
-  bool get remuxing => state == 'running' && muxProgress != null;
+  bool get remuxing =>
+      state == 'running' &&
+      (finishStage == 'merging' || (!finishing && muxProgress != null));
   bool get active => const {
     'running',
     'queued',
@@ -144,21 +165,28 @@ class Download {
     'indexing',
   }.contains(state);
   bool get saved => state == 'done' || state == 'unindexed';
-  String get removeLabel => saved
+  String get outputFormat => ext.replaceFirst('.', '').toUpperCase();
+
+  String get removeLabel => recordOnly
+      ? 'recordOnly'
+      : saved
       ? 'remove'
       : localReady
       ? 'deleteTemp'
       : 'cancel';
   String get statusLabel {
     if (remuxing) return 'muxing';
+    if (finishing) return finishStage;
     if (!localReady) return state;
     if (state != 'failed') return 'awaitSave';
     return error == 'remux' ? 'muxFailed' : 'saveFailed';
   }
 
   bool get paused => state == 'paused' || state == 'failed';
-  double? get progress => remuxing
+  double? get progress => remuxing && muxProgress != null
       ? (muxProgress! / 100).clamp(0.0, 1.0)
+      : finishing || state == 'indexing'
+      ? null
       : total > 0
       ? (received / total).clamp(0.0, 1.0)
       : segmentsTotal > 0
@@ -178,6 +206,7 @@ class Downloads extends Notifier<List<Download>> {
   bool _loaded = false;
   _Limits? _limits;
   String _preferredFormat = 'mp4';
+  String _notice = '';
   @override
   List<Download> build() {
     ref.onDispose(() {
@@ -207,6 +236,7 @@ class Downloads extends Notifier<List<Download>> {
           .map(Download.new)
           .toList();
       _applied = sequence;
+      _notice = response['notice'] as String? ?? '';
       _preferredFormat = _knownFormat(
         response['preferred_format'],
         fallback: _preferredFormat,
@@ -244,7 +274,8 @@ class Downloads extends Notifier<List<Download>> {
         // The Android notification expects a pair of signed 32-bit integers.
         final progress = active.length == 1
             ? active.first.progress
-            : size == 0 || active.any((j) => j.total == 0)
+            : size == 0 ||
+                  active.any((j) => j.total == 0 || j.finishing || j.remuxing)
             ? null
             : (done / size).clamp(0.0, 1.0);
         _lease!.updateProgress(
@@ -265,7 +296,11 @@ class Downloads extends Notifier<List<Download>> {
 
   void _poll() {
     _timer?.cancel();
-    _timer = Timer(const Duration(milliseconds: 1150), () => send('list'));
+    final finishing = state.any((job) => job.finishing || job.remuxing);
+    _timer = Timer(
+      Duration(milliseconds: finishing ? 650 : 1150),
+      () => send('list'),
+    );
   }
 }
 
@@ -555,7 +590,10 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
               ),
               if (_needsDiskName) ...[
                 const SizedBox(height: 12),
-                Text(s.dl('diskHint'), style: TextStyle(color: palette.warning)),
+                Text(
+                  s.dl('diskHint'),
+                  style: TextStyle(color: palette.warning),
+                ),
                 const SizedBox(height: 12),
                 TextField(
                   key: const Key('download-disk-name'),
@@ -565,15 +603,18 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
                   enabled: !_busy,
                   decoration: InputDecoration(
                     labelText: s.dl('diskName'),
-                    counterText: '${utf8.encode(stem).length}/$downloadStemBytes B',
+                    counterText:
+                        '${utf8.encode(stem).length}/$downloadStemBytes B',
                     errorText: _tooLong(stem) ? s.dl('diskLong') : null,
                     suffixIcon: IconButton(
                       tooltip: s.dl('suggestName'),
-                      onPressed: _busy ? null : () => setState(() {
-                        _customDiskName = false;
-                        _nameChanged();
-                        _failure = null;
-                      }),
+                      onPressed: _busy
+                          ? null
+                          : () => setState(() {
+                              _customDiskName = false;
+                              _nameChanged();
+                              _failure = null;
+                            }),
                       icon: const Icon(Icons.refresh_rounded),
                     ),
                   ),
@@ -751,7 +792,9 @@ class _CreateDownloadState extends ConsumerState<_CreateDownload> {
               const SizedBox(height: 18),
               FilledButton.icon(
                 key: const Key('start-download'),
-                onPressed: _busy || _loading || !_writable || _tooLong(stem) ? null : _submit,
+                onPressed: _busy || _loading || !_writable || _tooLong(stem)
+                    ? null
+                    : _submit,
                 icon: _busy
                     ? const SizedBox.square(
                         dimension: 18,
@@ -856,24 +899,126 @@ class DownloadShortcut extends ConsumerWidget {
   }
 }
 
+Future<bool> _reviewDownload(
+  BuildContext context,
+  WidgetRef ref,
+  String title,
+  String message,
+  String action,
+) async {
+  final s = ref.read(stringsProvider);
+  return await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: Text(title),
+          content: Text(message),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(s.cancel),
+            ),
+            FilledButton(
+              key: const ValueKey('confirm-download-action'),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(action),
+            ),
+          ],
+        ),
+      ) ==
+      true;
+}
+
+Future<bool> confirmDownloadFolderChange(
+  BuildContext context,
+  WidgetRef ref,
+  String folder,
+) async {
+  await ref.read(downloadsProvider.notifier).send('list');
+  if (!context.mounted) return false;
+  final s = ref.read(stringsProvider);
+  String root(String text) => text.trim().replaceFirst(RegExp(r'/+$'), '');
+  final affected = [
+    for (final task in ref.read(downloadsProvider))
+      if (task.state != 'done' && root(task.root) == root(folder))
+        '• ${task.name} · ${s.dl(task.statusLabel)}',
+  ];
+  if (affected.isEmpty) return true;
+  return _reviewDownload(
+    context,
+    ref,
+    s.dl('detach'),
+    [s.dl('detachAsk'), folder, ...affected].join('\n'),
+    s.dl('continueChange'),
+  );
+}
+
+class _QueueNotice extends ConsumerWidget {
+  const _QueueNotice(this.notice);
+
+  final String notice;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(stringsProvider);
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(s.dl(notice)),
+            TextButton(
+              key: const ValueKey('download-recover'),
+              onPressed: () async {
+                if (notice == 'rebuild' &&
+                    !await _reviewDownload(
+                      context,
+                      ref,
+                      s.dl('recover'),
+                      s.dl(notice),
+                      s.confirm,
+                    )) {
+                  return;
+                }
+                if (!context.mounted) return;
+                final error = await ref
+                    .read(downloadsProvider.notifier)
+                    .send('recover');
+                if (!context.mounted || error == null) return;
+                ScaffoldMessenger.of(
+                  context,
+                ).showSnackBar(SnackBar(content: Text(s.downloadError(error))));
+              },
+              child: Text(notice == 'rebuild' ? s.dl('recover') : s.close),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class DownloadsPage extends ConsumerWidget {
   const DownloadsPage({super.key});
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(stringsProvider);
     final jobs = ref.watch(downloadsProvider);
+    final notice = ref.read(downloadsProvider.notifier)._notice;
     final palette = OpenAverPalette.of(context);
     return Scaffold(
       appBar: AppBar(
         title: Text(s.dl('title')),
         actions: [
-          Builder(
-            builder: (ctx) => IconButton(
-              tooltip: s.dl('newVideo'),
-              icon: const Icon(Icons.add_rounded),
-              onPressed: () => openDownload(ctx),
+          if (notice != 'rebuild')
+            Builder(
+              builder: (ctx) => IconButton(
+                tooltip: s.dl('newVideo'),
+                icon: const Icon(Icons.add_rounded),
+                onPressed: () => openDownload(ctx),
+              ),
             ),
-          ),
         ],
       ),
       body: SafeArea(
@@ -882,9 +1027,9 @@ class DownloadsPage extends ConsumerWidget {
             constraints: const BoxConstraints(maxWidth: 720),
             child: Column(
               children: [
-                const _DownloadSettingsBar(),
+                if (notice != 'rebuild') const _DownloadSettingsBar(),
                 Expanded(
-                  child: jobs.isEmpty
+                  child: jobs.isEmpty && notice.isEmpty
                       ? Center(
                           child: SingleChildScrollView(
                             child: Padding(
@@ -927,13 +1072,19 @@ class DownloadsPage extends ConsumerWidget {
                         )
                       : ListView.separated(
                           padding: const EdgeInsets.fromLTRB(14, 8, 14, 32),
-                          itemCount: jobs.length,
+                          itemCount: jobs.length + (notice.isEmpty ? 0 : 1),
                           separatorBuilder: (_, _) =>
                               const SizedBox(height: 12),
-                          itemBuilder: (_, index) => DownloadCard(
-                            key: ValueKey(jobs[index].id),
-                            item: jobs[index],
-                          ),
+                          itemBuilder: (_, index) {
+                            if (notice.isNotEmpty && index == 0) {
+                              return _QueueNotice(notice);
+                            }
+                            final job = jobs[index - (notice.isEmpty ? 0 : 1)];
+                            return DownloadCard(
+                              key: ValueKey(job.id),
+                              item: job,
+                            );
+                          },
                         ),
                 ),
               ],
@@ -951,7 +1102,22 @@ class DownloadCard extends ConsumerWidget {
 
   Future<void> _command(BuildContext context, WidgetRef ref, String op) async {
     final s = ref.read(stringsProvider);
-    if (op == 'remove') {
+    if (op == 'index_file' || op == 'remove_record') {
+      final removing = op == 'remove_record';
+      final reason = removing
+          ? 'recordOnlyAsk'
+          : item.error == 'nfo_conflict'
+          ? 'matchCardAsk'
+          : 'matchDiskAsk';
+      final ok = await _reviewDownload(
+        context,
+        ref,
+        s.dl(removing ? 'recordOnly' : 'matchFile'),
+        '${item.root}/${item.folderName}\n${item.name}${item.ext}\n\n${s.dl(reason)}',
+        s.confirm,
+      );
+      if (!context.mounted || !ok) return;
+    } else if (op == 'remove') {
       final saved = item.saved;
       final ok = await showDialog<bool>(
         context: context,
@@ -999,12 +1165,24 @@ class DownloadCard extends ConsumerWidget {
     final palette = OpenAverPalette.of(context);
     final job = item;
     final progress = job.progress;
+    final percent = progress == null
+        ? null
+        : job.remuxing
+        ? (progress * 100).round()
+        : (progress * 100).floor();
     final state = job.state;
     final data = [
-      _bytes(job.received),
-      if (job.total > 0 && !job.saved && !job.localReady && !job.remuxing)
+      if (job.finishing && job.outputBytes > 0)
+        "${s.dl('outputBytes')} ${_bytes(job.outputBytes)}"
+      else
+        _bytes(job.received),
+      if (job.total > 0 &&
+          state == 'running' &&
+          !job.finishing &&
+          !job.remuxing)
         '/ ${_bytes(job.total)}',
-      if (job.speed > 0 && state == 'running') ' ·  ${_bytes(job.speed)}/s',
+      if (job.speed > 0 && state == 'running' && !job.finishing)
+        ' ·  ${_bytes(job.speed)}/s',
     ].join(' ');
     final color = job.localReady && state == 'failed'
         ? palette.warning
@@ -1058,7 +1236,10 @@ class DownloadCard extends ConsumerWidget {
             const SizedBox(height: 12),
             if (!job.saved && !job.localReady) ...[
               LinearProgressIndicator(
-                value: state == 'running' ? progress : progress ?? 0,
+                value: state == 'running' || state == 'indexing'
+                    ? progress
+                    : progress ?? 0,
+                semanticsValue: percent != null ? '$percent%' : null,
                 minHeight: 5,
                 borderRadius: BorderRadius.circular(6),
               ),
@@ -1072,12 +1253,11 @@ class DownloadCard extends ConsumerWidget {
                 Text(
                   [
                     s.dl(job.statusLabel),
-                    if (job.remuxing)
-                      job.ext.replaceFirst('.', '').toUpperCase(),
+                    if (job.remuxing) job.outputFormat,
                     if (state == 'running' && job.connections > 0)
                       s.downloadThreads(job.connections),
-                    if (progress != null && !job.saved && !job.localReady)
-                      '${(progress * 100).floor()}%',
+                    if (percent != null && !job.saved && !job.localReady)
+                      '$percent%',
                   ].join(' · '),
                   style: TextStyle(
                     color: color,
@@ -1092,13 +1272,15 @@ class DownloadCard extends ConsumerWidget {
               ],
             ),
             if (job.inlineMux ||
+                job.finishing ||
                 job.retries > 0 ||
                 job.showEta ||
                 (state == 'failed' && job.requiredSpace > 0)) ...[
               const SizedBox(height: 6),
               Text(
                 [
-                  if (job.inlineMux) s.dl('liveMux'),
+                  if (job.inlineMux && !job.finishing) s.liveMux(job.outputFormat),
+                  if (job.finishing) s.finishElapsed(job.finishSeconds),
                   if (job.showEta) s.transferEta(job.downloadEta!),
                   if (job.retrySeconds > 0) ...[
                     s.networkReason(job.networkReason),
@@ -1120,8 +1302,9 @@ class DownloadCard extends ConsumerWidget {
                 ),
               ),
             ],
-            if (job.error.isNotEmpty && (state == 'failed' ||
-                (state == 'unindexed' && job.error == 'index_conflict'))) ...[
+            if (job.error.isNotEmpty &&
+                (state == 'failed' ||
+                    (state == 'unindexed' && job.error != 'index'))) ...[
               const SizedBox(height: 8),
               Text(
                 job.networkReason.isNotEmpty &&
@@ -1146,14 +1329,22 @@ class DownloadCard extends ConsumerWidget {
                 style: TextStyle(color: palette.textSecondary, fontSize: 13),
               ),
             ],
-            if (!const {'indexing', 'pausing', 'removing'}.contains(state)) ...[
+            if (!const {'indexing', 'pausing', 'removing'}.contains(state) &&
+                !(job.finishing && job.finishStage == 'publishing')) ...[
               const SizedBox(height: 6),
               Wrap(
                 alignment: WrapAlignment.end,
                 spacing: 8,
                 children: [
                   TextButton(
-                    onPressed: () => _command(context, ref, 'remove'),
+                    key: job.recordOnly
+                        ? const ValueKey('download-remove_record')
+                        : null,
+                    onPressed: () => _command(
+                      context,
+                      ref,
+                      job.recordOnly ? 'remove_record' : 'remove',
+                    ),
                     style: TextButton.styleFrom(
                       foregroundColor: job.saved
                           ? palette.textSecondary
@@ -1186,6 +1377,13 @@ class DownloadCard extends ConsumerWidget {
                         builder: (_) => _ReplaceLink(job),
                       ),
                       child: Text(s.dl('replace')),
+                    ),
+                  if (job.canMatchFile)
+                    TextButton.icon(
+                      key: const ValueKey('download-index_file'),
+                      onPressed: () => _command(context, ref, 'index_file'),
+                      icon: const Icon(Icons.fact_check_outlined),
+                      label: Text(s.dl('matchFile')),
                     ),
                   if (job.paused || state == 'unindexed')
                     TextButton.icon(

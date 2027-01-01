@@ -210,7 +210,7 @@ def transfer_event(event, stage, reason, *, sequence=0, retry=0, delay=0, thread
         pass
 
 
-def pipeline(stage, item, started=None):
+def pipeline(stage, item, started=None, *, sync_ms=None):
     """Timing for local HLS work. No arbitrary identifiers, paths or HTTP values."""
     try:
         if stage not in ('start', 'progress', 'received', 'fallback', 'sealed',
@@ -221,6 +221,8 @@ def pipeline(stage, item, started=None):
                       done=int(item.get('segments_done', 0)), total=int(item.get('segments_total', 0)),
                       bytes=int(item.get('received', 0)), speed=int(item.get('speed', 0)),
                       threads=int(item.get('thread_limit', 0)), retries=int(item.get('retries', 0)))
+        if sync_ms is not None:
+            fields['sync_ms'] = max(0, int(sync_ms))
         print('OA_PIPE ' + json.dumps(fields, separators=(',', ':')), flush=True)
     except Exception:
         pass

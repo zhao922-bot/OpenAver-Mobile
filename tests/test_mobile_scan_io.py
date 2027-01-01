@@ -255,3 +255,96 @@ def test_full_width_number_is_only_normalized_for_lookup(tmp_path):
         assert info.num == extract_number(path.name) == normalize_number_impl(name) == "QAT-201"
     assert extract_number("ＦＣ２－ＰＰＶ－１２３４５６.mkv") == "FC2-123456"
     assert not extract_number("映画ー2026 夏")
+
+
+def _scan_folder(root, repo, monkeypatch):
+    monkeypatch.setattr(scanner, "_submit_focal_candidates", lambda *args: None)
+    events = scanner._scan_regular_source(
+        directory=str(root), normalized_dir=str(root), repo=repo,
+        scanner=VideoScanner(scan_index=ScanDirectoryIndex()),
+        config={"gallery": {"directories": [str(root)]}}, min_size_mb=0,
+        path_mappings={}, should_abort=None,
+    )
+    try:
+        while True:
+            next(events)
+    except StopIteration as end:
+        return end.value
+
+
+def test_incomplete_cache_changes_on_nfo_add_rename_and_mixed_artwork(tmp_path, monkeypatch):
+    init_db(tmp_path / "cache.db")
+    repo = VideoRepository(tmp_path / "cache.db")
+    a = tmp_path / "QAT-801.mp4"
+    a.write_bytes(b"one")
+    uri = to_file_uri(str(a))
+    samples = tmp_path / "extrafanart"
+    samples.mkdir()
+    (samples / "01.jpg").write_bytes(b"frame")
+    scan = lambda: _scan_folder(tmp_path, repo, monkeypatch)
+    assert scan()["inserted"] == 1
+    assert scan()["updated"] == 0
+    a.with_suffix(".nfo").write_text("<movie><title>Short</title></movie>")
+    (tmp_path / "poster.jpg").write_bytes(b"poster")
+    assert scan()["updated"] == 1
+    assert repo.get_by_path(uri).title == "Short"
+    assert repo.get_by_path(uri).cover_path.endswith("poster.jpg")
+    assert scan()["updated"] == 0
+    nfo = a.with_suffix(".nfo")
+    stamp = nfo.stat().st_mtime_ns
+    nfo.write_text("<movie><title>Expanded</title></movie>")
+    os.utime(nfo, ns=(stamp, stamp))
+    (samples / "01.jpg").rename(samples / "02.jpg")
+    assert scan()["updated"] == 1
+    current = repo.get_by_path(uri)
+    assert current.title == "Expanded" and current.sample_images[0].endswith("02.jpg")
+    b = tmp_path / "XYZ-999.mp4"
+    b.write_bytes(b"two")
+    b.with_suffix(".jpg").write_bytes(b"own")
+    assert scan()["inserted"] == 1
+    current = repo.get_by_path(uri)
+    assert not current.cover_path and not current.sample_images
+    assert repo.get_by_path(to_file_uri(str(b))).cover_path.endswith("XYZ-999.jpg")
+    assert scan()["updated"] == 0
+    b.with_suffix(".jpg").unlink()
+    nfo.write_text("<movie><thumb>poster.jpg</thumb></movie>")
+    scan()
+    assert repo.get_by_path(uri).cover_path.endswith("poster.jpg")
+    assert not repo.get_by_path(to_file_uri(str(b))).cover_path
+
+
+def test_swap_at_same_path_isolates_and_restores_manual_data(tmp_path, monkeypatch):
+    init_db(tmp_path / "state.db")
+    repo = VideoRepository(tmp_path / "state.db")
+    p = tmp_path / "movie.mp4"
+    uri = to_file_uri(str(p))
+    scan = lambda: _scan_folder(tmp_path, repo, monkeypatch)
+    def put(num, stamp, payload):
+        p.write_bytes(payload)
+        os.utime(p, (stamp, stamp))
+        nfo = p.with_suffix(".nfo")
+        nfo.write_text(f"<movie><num>{num}</num><title>Title {num}</title></movie>")
+        os.utime(nfo, (stamp, stamp))
+        scan()
+        return repo.get_by_path(uri)
+    a = put("ABC-123", 1600000010, b"111")
+    repo.set_user_rating(uri, 2)
+    assert put("ABC-123", 1600000011, b"222").user_rating == 2
+    p.with_suffix(".nfo").write_text("<movie><num>XYZ-999</num></movie>")
+    assert scan()["scan_errors"] == 1
+    assert repo.get_by_path(uri).number == "ABC-123"
+    b = put("XYZ-999", 1600000020, b"333")
+    assert b.number == "XYZ-999" and b.id != a.id and not b.user_rating
+    repo.set_user_rating(uri, 1)
+    assert put("ABC-123", 1600000030, b"111").user_rating == 2
+    assert put("XYZ-999", 1600000040, b"333").user_rating == 1
+
+
+def test_shared_art_still_available_to_parts(tmp_path):
+    paths, _ = _parts(tmp_path)
+    (tmp_path / "poster.jpg").write_bytes(b"poster")
+    (tmp_path / "extrafanart").mkdir()
+    (tmp_path / "extrafanart" / "01.jpg").write_bytes(b"sample")
+    for item in paths:
+        row = VideoScanner(scan_index=ScanDirectoryIndex()).scan_file(item)
+        assert row.img.endswith("poster.jpg") and len(row.sample_images) == 1

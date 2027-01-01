@@ -25,7 +25,7 @@ from core.logger import get_logger
 from core.multipart_group import resolve_group
 from core.path_utils import uri_to_local_fs_path
 from core.title_language import (
-    title_needs_translation as _title_needs_translation,
+    title_is_placeholder, title_needs_translation as _title_needs_translation,
     translation_result_issue,
 )
 from core.title_writeback import (
@@ -101,6 +101,8 @@ def _decide_translate(cfg: dict, row, skip_translate: bool = False) -> Verdict:
     if skip_translate:
         return Verdict(False, "preserve_title")
     locale = (cfg.get("general") or {}).get("locale") or "zh-CN"
+    if title_is_placeholder(row.title, getattr(row, "number", "") or ""):
+        return Verdict(False, "missing_title")
     if not _title_needs_translation(
         row.title or "", locale, row.actresses or ()
     ):
@@ -281,6 +283,7 @@ def _job_translate(ctx: IngestContext) -> Optional[str]:
         translated,
         locale,
         proper_terms=ctx.row.actresses or (),
+        number=ctx.row.number or "",
     )
     if issue is not None:
         return issue

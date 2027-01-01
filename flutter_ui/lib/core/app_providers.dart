@@ -124,6 +124,19 @@ final libraryRevisionProvider = NotifierProvider<LibraryRevisionNotifier, int>(
   LibraryRevisionNotifier.new,
 );
 
+// Let an already-open settings draft merge a folder added on the library tab.
+class FirstLibraryFolderNotifier extends Notifier<String?> {
+  @override
+  String? build() => null;
+  void added(String path) => state = path;
+  @override
+  bool updateShouldNotify(String? previous, String? next) => true;
+}
+
+final firstLibraryFolderProvider = NotifierProvider<FirstLibraryFolderNotifier, String?>(
+  FirstLibraryFolderNotifier.new,
+);
+
 class ActiveTabNotifier extends Notifier<int> {
   @override
   int build() => 0;

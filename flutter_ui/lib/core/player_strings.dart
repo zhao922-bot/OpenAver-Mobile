@@ -22,6 +22,14 @@ String? subtitleLanguageName(String? code) => switch (code) {
 };
 
 extension PlayerText on AppStrings {
+  String get playbackStalled => tr(
+    zhCn: '播放长时间没有进展，请重试或使用外部播放器。',
+    zhTw: '播放長時間沒有進展，請重試或使用外部播放器。',
+    en: 'Playback stalled. Retry or open in an external player.',
+    ja: '再生が止まっています。再試行するか、外部プレーヤーをお使いください。',
+    ko: '재생이 멈췄습니다. 다시 시도하거나 외부 플레이어를 사용하세요.',
+  );
+
   String get playbackSpeed => tr(
     zhCn: '播放速度',
     zhTw: '播放速度',

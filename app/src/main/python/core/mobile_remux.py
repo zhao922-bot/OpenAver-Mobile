@@ -33,11 +33,26 @@ def _library(live=False):
     if not sibling or not os.path.isabs(sibling):
         raise DownloadError('remux')
     lib = ctypes.CDLL(str(Path(sibling).with_name('libopenaver_remux.so')))
-    fn = lib.openaver_remux_live if live else lib.openaver_remux
-    fn.argtypes = ([ctypes.c_int, ctypes.c_int, _READY] if live else
-                   [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, _PROGRESS])
+    fn = lib.openaver_remux_stream if live else lib.openaver_remux
+    fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                   _READY if live else _PROGRESS]
     fn.restype = ctypes.c_int
     return fn
+
+
+def supports_live(source, target):
+    """Only use the growing-file ABI for HLS conversions the reader accepts."""
+    if source not in ('.ts', '.mp4') or source == target or target not in _CONTAINERS:
+        return False
+    try:
+        _library(True)
+    except (DownloadError, OSError, AttributeError, ctypes.ArgumentError):
+        return False
+    return True
+
+
+# Bound cancellation and progress granularity even when a long prefix is resumed.
+_READ_WINDOW = (4 * 1024 * 1024 // 188) * 188
 
 
 def convert(src, dst, before, after, progress):
@@ -66,8 +81,8 @@ def convert(src, dst, before, after, progress):
         raise DownloadError({-2: 'space', -3: 'io'}.get(status, 'remux'))
 
 
-def convert_live(src, dst, advance):
-    """Borrow both descriptors. The native TS reader uses position-independent reads."""
+def convert_live(src, dst, advance, source, target):
+    """The HLS reader uses pread to avoid changing the downloader's cursor."""
     def ready(offset):
         try:
             return advance(offset)
@@ -75,7 +90,8 @@ def convert_live(src, dst, advance):
             return -1
 
     try:
-        status = _library(True)(src.fileno(), dst.fileno(), _READY(ready))
+        status = _library(True)(src.fileno(), dst.fileno(), _CONTAINERS[source],
+                                _CONTAINERS[target], _READY(ready))
     except (OSError, AttributeError, MemoryError, ctypes.ArgumentError):
         raise DownloadError('remux') from None
     if status:
@@ -83,9 +99,10 @@ def convert_live(src, dst, advance):
 
 
 class Progressive:
-    """Allow the muxer to consume the committed TS prefix while the writer continues."""
-    def __init__(self, src, dst, check, report, initial):
+    """Allow the muxer to consume the committed HLS prefix while the writer continues."""
+    def __init__(self, src, dst, check, report, initial, source, target):
         self.src, self.dst = src, dst
+        self.source, self.target = source, target
         self.check, self.report = check, report
         self.cv = threading.Condition()
         self.committed = initial
@@ -104,11 +121,11 @@ class Progressive:
             if self.abort or pos > self.committed:
                 return -1
             self.check()
-            return self.committed if pos < self.committed else 0
+            return min(self.committed, pos + _READ_WINDOW) if pos < self.committed else 0
 
     def _convert(self):
         try:
-            convert_live(self.src, self.dst, self._advance)
+            convert_live(self.src, self.dst, self._advance, self.source, self.target)
             if self.finished and self.read == self.committed:
                 self.error = ''
         except DownloadError as exc:

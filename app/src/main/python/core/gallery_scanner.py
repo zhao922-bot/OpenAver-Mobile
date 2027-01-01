@@ -7,6 +7,8 @@ generator 則負責靜態 HTML 的輸出。VideoScanner 是主要入口，
 核心方法為 parse_filename、parse_nfo、scan_file、scan_to_sqlite。
 """
 
+import hashlib
+import json
 import os
 import re
 import stat
@@ -112,15 +114,65 @@ class VideoInfo:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+class ScanIdentityConflict(ValueError):
+    """Only the sidecar changed its work ID. The library needs confirmation."""
+
+
+def _single_work(media_names, shared) -> bool:
+    return len(media_names) <= 1 or (
+        len(shared) == len(media_names) and len({stem.casefold() for stem in shared.values()}) == 1
+    )
+
+
+def _manifest_key(values) -> str:
+    data = json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.blake2s(data, digest_size=12).hexdigest()
+
+
+def scan_nfo_unchanged(entry, file_info) -> bool:
+    if entry is None or entry[1] != file_info.get("nfo_mtime", 0):
+        return False
+    previous = getattr(entry, "scan_signature", "")
+    current = file_info.get("scan_signature", "")
+    return not previous or not current or previous.split(":", 1)[0] == current.split(":", 1)[0]
+
+
+def prepare_scanned_video(video, info, existing, file_info, unchanged, mappings):
+    """Use the same identity, cover and cache rules for both scan entry points."""
+    if existing is not None:
+        if catalogue_conflict(existing.number, video.number):
+            if (existing.mtime == file_info["mtime"] and
+                    (not existing.size_bytes or existing.size_bytes == file_info.get("size"))):
+                raise ScanIdentityConflict("The NFO changed identity without a video change.")
+            video._replaced_work = True
+        else:
+            if unchanged:
+                video.preserve_existing_metadata(existing)
+            else:
+                video.preserve_missing_metadata(existing)
+            if not info.img and existing.cover_path and not existing.output_dir:
+                old = Path(uri_to_local_fs_path(existing.cover_path, mappings))
+                if old.parent == Path(file_info["path"]).parent:
+                    if file_info.get("mixed_art") and old.stem.casefold() in _COMMON_COVERS:
+                        video.cover_path = ""
+                    else:
+                        try:
+                            old.stat()
+                        except FileNotFoundError:
+                            video.cover_path = ""
+                        except OSError:
+                            pass
+    video.mtime = file_info["mtime"]
+    video.nfo_mtime = file_info.get("nfo_mtime", 0)
+    if "scan_signature" in file_info:
+        video._scan_signature = "" if getattr(info, "_scan_incomplete", False) else file_info["scan_signature"]
+
+
 def scan_entry_needs_refresh(db_entry, file_info: dict, path_mappings: dict = None) -> bool:
     """Return whether one cached DB row must be reparsed from its sidecars.
 
-    The first three tuple slots are the historical mtime/NFO/sample-image
-    checks.  ``MtimeIndexEntry`` additionally exposes ``cover_path`` and
-    ``metadata_complete`` so a cache hit is not blindly trusted when the DB
-    still lacks a servable cover or basic metadata.  Older tuple-shaped test
-    doubles remain accepted because the additive checks only run when the
-    extended fields are present.
+    Keep the historical tuple contract for legacy callers. A successful scan
+    records the observed file set even when metadata is intentionally absent.
     """
     if db_entry is None:
         return True
@@ -134,7 +186,13 @@ def scan_entry_needs_refresh(db_entry, file_info: dict, path_mappings: dict = No
         return False
 
     cover_path = db_entry[3]
-    if not db_entry[4] or not cover_path:
+    signature = file_info.get("scan_signature")
+    if signature:
+        if signature != getattr(db_entry, "scan_signature", ""):
+            return True
+        if not cover_path:
+            return False
+    elif not db_entry[4] or not cover_path:
         return True
     try:
         cover_fs = uri_to_local_fs_path(cover_path, path_mappings)
@@ -147,6 +205,7 @@ def scan_entry_needs_refresh(db_entry, file_info: dict, path_mappings: dict = No
 VIDEO_EXTENSIONS = set(DEFAULT_VIDEO_EXTENSIONS)
 
 # 支援的圖片副檔名（按優先順序排列，JPG 優先）
+_COMMON_COVERS = ("fanart", "poster", "cover", "folder")
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
 
 # 預設緩存檔案名稱
@@ -294,36 +353,19 @@ def fast_scan_directory(
             # callback 本身出錯不得影響掃描
             pass
 
-    def _count_extrafanart_images(parent_dir: str) -> int:
-        """數 `<parent_dir>/extrafanart/` 裡的合格劇照張數（TASK-118b-T9）。
-
-        **這裡刻意複製 scan_file() 的定位方式，而不是自己找那個目錄**：
-        `Path(parent) / 'extrafanart'` ＋ `.is_dir()` 與 scan_file()（見該函式內的
-        `extrafanart_dir = video_path.parent / 'extrafanart'`）是**逐字相同的表達式**，
-        所以「哪個目錄算數」在兩端由構造保證一致——不管底下的檔案系統大小寫敏不敏感、
-        那個目錄是不是 symlink。
-
-        走訪端曾用 `entry.name` 比對過兩版（精確 → `.lower()`），兩版都在某一類檔案系統上
-        與 scan_file() 分岔：精確比對讓大小寫不敏感的 FS（NTFS／APFS）上的 `Extrafanart`
-        走訪端數 0、DB 數 N；`.lower()` 則讓大小寫敏感的 FS（ext4）上的 `Extrafanart`
-        走訪端數 N、DB 數 0。**兩種分岔的症狀都是「每次產生都重掃該片且永遠對不上」**。
-        用同一句表達式就沒有第三種寫錯的方式。
-
-        張數本身的過濾（副檔名／隱藏檔／size>0）同樣不另抄——直接呼叫
-        `VideoScanner._iter_extrafanart_images()`，與撿取端同源。
-        """
-        extrafanart_dir = Path(parent_dir) / 'extrafanart'
+    def _extrafanart_names(parent_dir: str) -> list[str]:
+        # Use the exact same directory, extension and visibility policy as scan_file.
+        folder = Path(parent_dir) / 'extrafanart'
         try:
-            if not extrafanart_dir.is_dir():
-                return 0
-            return sum(1 for _ in VideoScanner._iter_extrafanart_images(extrafanart_dir))
+            if folder.is_dir():
+                return sorted(item.name for item in VideoScanner._iter_extrafanart_images(folder))
         except OSError as e:
-            _safe_on_skip(str(extrafanart_dir), e)
-            return 0
+            _safe_on_skip(str(folder), e)
+        return []
 
     def scan_recursive(path: str):
         # 每層目錄各自獨立（新的區域變數），天然不會跨目錄污染。
-        extrafanart_image_count = 0
+        artwork = []
         try:
             with os.scandir(path) as entries:
                 dir_files = []
@@ -345,6 +387,8 @@ def fast_scan_directory(
 
                             if ext in extensions or ext in DEFAULT_VIDEO_EXTENSIONS:
                                 media_names.append(entry.name)
+                            if ext in IMAGE_EXTENSIONS:
+                                artwork.append(entry.name)
                             if ext == '.nfo':
                                 # 記錄 NFO 的 mtime
                                 _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
@@ -353,7 +397,11 @@ def fast_scan_directory(
                                     on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                 )
                                 if mt is not None:
-                                    dir_nfos.setdefault(stem.casefold(), []).append((entry.name, stem, mt))
+                                    nfo_stat = entry.stat()
+                                    dir_nfos.setdefault(stem.casefold(), []).append(
+                                        (entry.name, stem, mt, nfo_stat.st_size, nfo_stat.st_mtime_ns,
+                                         nfo_stat.st_ctime_ns)
+                                    )
                             elif ext in extensions:
                                 stat = entry.stat()
                                 if observed_sizes is not None:
@@ -372,11 +420,15 @@ def fast_scan_directory(
                 # 只有「這層真的有影片」才去問 extrafanart/ 在不在（沒有影片的目錄
                 # 一次 syscall 都不多花）。放在 entry 迴圈**之後**：此時 dir_files 已定，
                 # 而定位方式與 scan_file() 同源，不依賴走訪順序或 entry 名稱比對。
-                if dir_files:
-                    extrafanart_image_count = _count_extrafanart_images(path)
-
-                # 將 NFO mtime 加入對應的影片資訊
-                shared = shared_part_stems(media_names) if dir_nfos else {}
+                if not dir_files:
+                    return
+                shared = shared_part_stems(media_names)
+                single = _single_work(media_names, shared)
+                samples = _extrafanart_names(path)
+                ambiguous = not single and (bool(samples) or any(
+                    os.path.splitext(item)[0].casefold() in _COMMON_COVERS for item in artwork
+                ))
+                art_key = _manifest_key((single, sorted(artwork), samples, sorted(shared.items())))
                 for f in dir_files:
                     if should_abort and should_abort():
                         return
@@ -393,10 +445,11 @@ def fast_scan_directory(
                         item[1] != stem, not item[0].endswith('.nfo'), item[0].casefold(),
                     ))
                     f['nfo_mtime'] = selected[2] if selected else 0
-                    # 同目錄下所有影片本來就共用同一個 extrafanart/（scan_file()
-                    # 也是用 video_path.parent / 'extrafanart' 算路徑，既有行為）
-                    # ——均等掛給本層每部片，不是只掛給其中一部（TASK-118b-T9）。
-                    f['sample_image_count'] = extrafanart_image_count
+                    f['sample_image_count'] = len(samples) if single else 0
+                    f['mixed_art'] = not single
+                    f['ambiguous_art'] = ambiguous
+                    nfo_key = _manifest_key(selected) if selected else "-"
+                    f['scan_signature'] = f"{nfo_key}:{art_key}:{f['size']}"
                     del f['stem']  # 不需要保留 stem
                     results.append(f)
 
@@ -429,7 +482,14 @@ class ScanDirectoryIndex:
                     names.setdefault(entry.name.casefold(), []).append(entry.name)
                 elif ext.lower() in DEFAULT_VIDEO_EXTENSIONS and entry.is_file(follow_symlinks=False):
                     media_names.append(entry.name)
-        return names, nfos, shared_part_stems(media_names)
+        shared = shared_part_stems(media_names)
+        return names, nfos, shared, _single_work(media_names, shared)
+
+    def single_work(self, parent: Path) -> bool:
+        try:
+            return self._lookup(parent)[3]
+        except OSError:
+            return False
 
     def _lookup(self, parent: Path):
         info = parent.stat()
@@ -445,7 +505,7 @@ class ScanDirectoryIndex:
 
     def nfos(self, video_path: Path) -> list[Path]:
         try:
-            _, by_stem, parts = self._lookup(video_path.parent)
+            _, by_stem, parts, _ = self._lookup(video_path.parent)
         except OSError:
             return find_sidecar_nfos(video_path)
         matches = []
@@ -486,14 +546,15 @@ class ScanDirectoryIndex:
 def _named_cover(video: Path, index: Optional[ScanDirectoryIndex]) -> Optional[Path]:
     """Prefer the video's own artwork, then shared standard filenames."""
     parent = video.parent
-    if index is None and part_token(video.name):
-        index = ScanDirectoryIndex()
-    names = index.image_names(parent) if index else None
+    index = index or ScanDirectoryIndex()
+    names = index.image_names(parent)
     stem = video.stem
     bases = [stem, f"{stem}-fanart", f"{stem}-poster"]
     if index and part_token(video.name) and (common := index.shared_stem(video)):
         bases.extend((common, f"{common}-fanart", f"{common}-poster"))
-    for base in (*bases, "fanart", "poster", "cover", "folder"):
+    if index.single_work(parent):
+        bases.extend(_COMMON_COVERS)
+    for base in bases:
         for ext in IMAGE_EXTENSIONS:
             name = base + ext
             matches = names.get(name.casefold()) if names is not None else None
@@ -768,7 +829,8 @@ class VideoScanner:
         video_path = Path(video_path)
         video_dir = video_path.parent
         # L1 / L1.5 / L2 share the same precedence with incremental scans.
-        named = _named_cover(video_path, self.scan_index)
+        index = self.scan_index or ScanDirectoryIndex()
+        named = _named_cover(video_path, index)
         if named:
             return str(named)
 
@@ -779,6 +841,8 @@ class VideoScanner:
                 return resolved
 
         # L4: 安全 fallback — 雙條件：mp4==1 AND 0<img<=2
+        if not index.single_work(video_dir):
+            return ""
         videos, images = self._scan_dir(video_dir)
         if len(videos) == 1 and 0 < len(images) <= 2:
             return images[0]  # sorted first
@@ -809,7 +873,7 @@ class VideoScanner:
                 continue
             yield img_path
 
-    def scan_file(self, video_path: str, base_path: str = None) -> VideoInfo:
+    def scan_file(self, video_path: str, base_path: str = None, *, skip_nfo=False) -> VideoInfo:
         """掃描單一影片檔案"""
         t_start = time.time()
         video_path = Path(video_path)
@@ -843,12 +907,14 @@ class VideoScanner:
         index = self.scan_index
         if index is None and part_token(video_path.name):
             index = ScanDirectoryIndex()
-        nfo_candidates = index.nfos(video_path) if index else find_sidecar_nfos(video_path)
+        nfo_candidates = [] if skip_nfo else (index.nfos(video_path) if index else find_sidecar_nfos(video_path))
         nfo_path = nfo_candidates[0] if nfo_candidates else None
         t_nfo_check = time.time()
         if nfo_path is not None:
             logger.debug(f"[Scan]   nfo_exists: {t_nfo_check - t_start:.2f}s")
             nfo_info = self.parse_nfo(str(nfo_path))
+            if nfo_info is None:
+                info._scan_incomplete = True
             t_parse = time.time()
             logger.debug(f"[Scan]   parse_nfo: {t_parse - t_nfo_check:.2f}s")
             if nfo_info and not catalogue_conflict(extract_number(video_path.name), nfo_info.num):
@@ -897,7 +963,7 @@ class VideoScanner:
 
         # 掃描 extrafanart/ 目錄（sample images）
         extrafanart_dir = video_path.parent / 'extrafanart'
-        if extrafanart_dir.is_dir():
+        if extrafanart_dir.is_dir() and (index or ScanDirectoryIndex()).single_work(video_path.parent):
             try:
                 for img_path in sorted(self._iter_extrafanart_images(extrafanart_dir)):
                     if base_path:
@@ -909,6 +975,7 @@ class VideoScanner:
                     else:
                         info.sample_images.append(to_file_uri(str(img_path), self.path_mappings))
             except OSError as e:
+                info._scan_incomplete = True
                 logger.warning(f"  [!] extrafanart 掃描失敗: {extrafanart_dir} - {e}")
 
         t_end = time.time()
@@ -980,10 +1047,7 @@ class VideoScanner:
             if scan_entry_needs_refresh(db_entry, file_info, self.path_mappings):
                 # 新檔案、mtime/NFO/劇照變更，或 DB 仍缺基本資料／可服務封面。
                 needs_scan.append(file_info)
-                if (
-                    db_entry is not None
-                    and db_entry[1] == file_info.get('nfo_mtime', 0)
-                ):
+                if scan_nfo_unchanged(db_entry, file_info):
                     nfo_unchanged_uris.add(file_uri)
 
         # 步驟 4: 清理已確認從磁碟消失的檔案
@@ -1021,13 +1085,8 @@ class VideoScanner:
                     continue
                 video_info = self.scan_file(file_info['path'], None)
                 video = Video.from_video_info(video_info)
-                if existing is not None:
-                    if video.path in nfo_unchanged_uris:
-                        video.preserve_existing_metadata(existing)
-                    else:
-                        video.preserve_missing_metadata(existing)
-                video.mtime = file_info['mtime']
-                video.nfo_mtime = file_info.get('nfo_mtime', 0)
+                prepare_scanned_video(video, video_info, existing, file_info,
+                                      video.path in nfo_unchanged_uris, self.path_mappings)
                 videos_to_upsert.append(video)
             except Exception as e:
                 logger.warning(f"  [!] 錯誤: {e}")

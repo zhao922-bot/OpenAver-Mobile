@@ -247,3 +247,20 @@ def test_load_config_readonly_returns_cached_snapshot_without_deepcopy(
     assert first is second
     assert first["marker"] == "readonly"
 
+
+
+def test_first_folder_is_atomic_and_does_not_replace_other_settings(tmp_path, monkeypatch):
+    from web.routers import config as api
+    folder = tmp_path / "library"
+    folder.mkdir()
+    cfg = {"gallery": {"directories": [], "min_size_mb": 13}, "general": {"theme": "preserve"}}
+    monkeypatch.setattr(api, "mutate_config", lambda update: update(cfg))
+    result = api.set_first_library_folder(api.FirstLibraryFolder(path=str(folder)))
+    assert result["success"]
+    assert cfg["gallery"]["directories"] == [{"path": str(folder), "readonly": False, "output_path": ""}]
+    assert cfg["gallery"]["min_size_mb"] == 13 and cfg["general"]["theme"] == "preserve"
+    second = api.set_first_library_folder(api.FirstLibraryFolder(path=str(tmp_path)))
+    assert not second["success"] and second["reason"] == "configured"
+    assert cfg["gallery"]["directories"][0]["path"] == str(folder)
+    bad = api.set_first_library_folder(api.FirstLibraryFolder(path="relative/missing"))
+    assert not bad["success"]

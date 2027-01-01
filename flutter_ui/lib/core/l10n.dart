@@ -298,6 +298,30 @@ class AppStrings {
   String get addTag => tr(zhCn: '添加标签', zhTw: '新增標籤', ja: 'タグ追加', en: 'Add tag', ko: '태그 추가');
   String get addUserTagTitle => tr(zhCn: '添加个人标签', zhTw: '新增個人標籤', ja: 'カスタムタグを追加', en: 'Add Personal Tag', ko: '개인 태그 추가');
   String get tagNameHint => tr(zhCn: '输入标签名称', zhTw: '輸入標籤名稱', ja: 'タグ名を入力', en: 'Enter tag name', ko: '태그 이름 입력');
+  String get tagsSavedToNfo => tr(
+        zhCn: '个人标签已同步到 NFO', zhTw: '個人標籤已同步到 NFO',
+        ja: '個人タグを NFO に保存しました', en: 'Personal tags saved to NFO',
+        ko: '개인 태그가 NFO에 저장되었습니다',
+      );
+  String get tagsSavedLocal => tr(
+        zhCn: '个人标签仅保存在本机', zhTw: '個人標籤僅儲存在本機',
+        ja: '個人タグは端末のみに保存しました', en: 'Personal tags saved on this device only',
+        ko: '개인 태그가 이 기기에만 저장되었습니다',
+      );
+  String get tagsSharedNfo => tr(
+        zhCn: '分段共用 NFO，本段个人标签仅保存在本机',
+        zhTw: '分段共用 NFO，本段個人標籤僅儲存在本機',
+        ja: '共有 NFO のため、このパートのタグは端末のみに保存しました',
+        en: 'Shared NFO. Tags for this part were saved on this device only.',
+        ko: '공유 NFO입니다. 이 파트의 태그는 기기에만 저장했습니다.',
+      );
+  String get tagsNfoConflict => tr(
+        zhCn: 'NFO 番号冲突，个人标签仅保存在本机',
+        zhTw: 'NFO 番號衝突，個人標籤僅儲存在本機',
+        ja: 'NFO の品番が一致しないため、タグは端末のみに保存しました',
+        en: 'NFO number conflict. Tags saved on this device only.',
+        ko: 'NFO 품번 불일치로 태그를 이 기기에만 저장했습니다.',
+      );
   String get tagsSavedReadOnlyNfo => tr(
         zhCn: '标签已保存到片库数据库。只读来源的 NFO 未更新。',
         zhTw: '標籤已儲存到片庫資料庫。唯讀來源的 NFO 未更新。',
@@ -481,12 +505,19 @@ class AppStrings {
     en: 'Only existing NFO synopses are checked. Use Metadata Backfill for missing ones.',
     ko: 'NFO에 있는 줄거리만 확인합니다. 줄거리가 없으면 먼저 메타데이터를 채워 주세요.',
   );
+  String numberOnlyTitles(int count) => tr(
+    zhCn: '仅有番号 $count 部，补齐片名后可翻译',
+    zhTw: '僅有番號 $count 部，補齊片名後可翻譯',
+    en: '$count with only an ID. Add titles before translating.',
+    ja: '品番のみ $count 件。タイトルを追加してから翻訳してください。',
+    ko: '품번만 있는 작품 $count개. 제목을 추가한 뒤 번역하세요.',
+  );
   String translationReview(int count) => tr(
-    zhCn: '有 $count 条内容疑似模型拒译，已跳过。请在影片详情页核对原文后重新翻译。',
-    zhTw: '有 $count 筆內容疑似模型拒譯，已略過。請在影片詳情頁核對原文後重新翻譯。',
-    en: 'Skipped $count possible model refusals. Check the originals in video details before translating again.',
-    ja: '翻訳が拒否された可能性がある $count 件を除外しました。作品の詳細で原文を確認して再翻訳してください。',
-    ko: '번역 거부로 의심되는 항목 $count개를 건너뛰었습니다. 영상 상세에서 원문을 확인한 후 다시 번역하세요.',
+    zhCn: '已跳过 $count 条疑似拒译或异常回复。请在影片详情页核对原文后重译。',
+    zhTw: '已略過 $count 筆疑似拒譯或異常回覆。請在影片詳情頁核對原文後重譯。',
+    en: 'Skipped $count possible refusals or errors. Check originals in video details and retry.',
+    ja: '拒否や不正な翻訳の可能性がある $count 件を除外しました。作品の詳細で原文を確認して再翻訳してください。',
+    ko: '번역 거부 또는 오류로 의심되는 항목 $count개를 건너뛰었습니다. 영상 상세에서 원문을 확인한 후 다시 번역하세요.',
   );
   String shortPlotHint(int count) => tr(
     zhCn: '$count 部影片的简介明显短于原文', zhTw: '$count 部影片的簡介明顯短於原文',
@@ -567,6 +598,25 @@ class AppStrings {
   String get insightsEmpty => tr(zhCn: '暂无可分析的片库数据', zhTw: '暫無可分析的片庫資料', ja: '分析可能なデータがありません', en: 'No library records yet', ko: '분석할 데이터가 없습니다');
 
   // Browse directory picker
+  String timeLeft(String time) => tr(zhCn: '剩余 $time', zhTw: '剩餘 $time', ja: '残り $time', en: '$time left', ko: '$time 남음');
+  String get firstLibraryFolder => tr(zhCn: '选择片库文件夹', zhTw: '選擇片庫資料夾', ja: 'ライブラリフォルダを選択', en: 'Choose library folder', ko: '라이브러리 폴더 선택');
+  String get forceScan => tr(zhCn: '重新检查全部文件', zhTw: '重新檢查全部檔案', ja: 'すべてのファイルを再確認', en: 'Recheck all files', ko: '모든 파일 다시 확인');
+  String get forceScanHelp => tr(
+        zhCn: '忽略扫描缓存，重新读取普通目录的本地资料和图片。大容量片库需要更长时间。',
+        zhTw: '忽略掃描快取，重新讀取一般目錄的本機資料和圖片。大型片庫需要較長時間。',
+        en: 'Skip the scan cache for local metadata and images in regular folders. Large libraries take longer.',
+        ja: '通常フォルダのローカル情報と画像をキャッシュを使わず再確認します。大規模なライブラリでは時間がかかります。',
+        ko: '일반 폴더의 정보와 이미지를 캐시 없이 다시 확인합니다. 큰 라이브러리는 시간이 더 걸립니다.',
+      );
+  String blockedTitles(int count) => tr(
+        zhCn: '无法安全写入 $count 部，已跳过。请核对 NFO 和目录权限。',
+        zhTw: '無法安全寫入 $count 部，已略過。請核對 NFO 與目錄權限。',
+        en: '$count skipped. Check the NFO files and folder access before saving.',
+        ja: '安全に保存できない $count 件を除外しました。NFO と権限を確認してください。',
+        ko: '안전하게 저장할 수 없는 $count편을 제외했습니다. NFO와 폴더 권한을 확인하세요.',
+      );
+  String get scanNow => tr(zhCn: '立即扫描', zhTw: '立即掃描', ja: '今すぐスキャン', en: 'Scan now', ko: '지금 스캔');
+  String get grantFolderAccess => tr(zhCn: '请先授予存储权限，然后再选择片库文件夹。', zhTw: '請先授予儲存權限，再選擇片庫資料夾。', ja: 'ストレージへのアクセスを許可してフォルダを選択してください。', en: 'Allow storage access, then choose a library folder.', ko: '저장소 권한을 허용한 후 폴더를 선택하세요.');
   String get chooseFolder => tr(zhCn: '选择目录', zhTw: '選擇目錄', ja: 'フォルダ選択', en: 'Select Folder', ko: '폴더 선택');
   String get parentFolder => tr(zhCn: '上一层', zhTw: '上一層', ja: '上の階層', en: 'Up', ko: '상위 폴더');
   String get backToRoot => tr(zhCn: '返回根目录', zhTw: '返回根目錄', ja: 'ルートへ戻る', en: 'Back to Root', ko: '루트로');
@@ -830,6 +880,22 @@ class AppStrings {
         en: 'Load More Results',
         ko: '더 불러오기',
       );
+  String scanFileSummary(int scanned, int cached, int parsed) => tr(
+        zhCn: '$scanned 个文件 · 缓存命中 $cached · 重新解析 $parsed',
+        zhTw: '$scanned 個檔案 · 快取命中 $cached · 重新解析 $parsed',
+        ja: 'ファイル $scanned 件 · キャッシュ $cached · 解析 $parsed',
+        en: '$scanned files · $cached cached · $parsed parsed',
+        ko: '파일 $scanned개 · 캐시 $cached · 분석 $parsed',
+      );
+
+  String scanSkipped(int count) => tr(
+        zhCn: '$count 项未完成，请查看上方提示',
+        zhTw: '$count 項未完成，請查看上方提示',
+        ja: '$count 件が未完了です。上のメッセージをご確認ください',
+        en: '$count items incomplete. See the messages above.',
+        ko: '$count개 미완료. 위의 안내를 확인하세요.',
+      );
+
   String scanSummary(int total, int inserted, int updated, int deleted) => tr(
         zhCn: '共 $total 部（新增 $inserted / 更新 $updated / 移除 $deleted）',
         zhTw: '共 $total 部（新增 $inserted / 更新 $updated / 移除 $deleted）',

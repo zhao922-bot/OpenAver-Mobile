@@ -20,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, StrictBool, StrictStr
 from typing import Literal
 from pathlib import Path
+import os
 import asyncio
 import copy
 import httpx
@@ -29,6 +30,7 @@ from core.logger import get_logger
 from core.loopback import is_loopback_host
 from core.config import (
     AppConfig,
+    DirectoryConfig,
     FocalDeviceState,
     ShowcaseDisplayConfig,
     add_computed_source_fields,
@@ -271,6 +273,41 @@ def update_config(config: AppConfig) -> dict:
         except Exception as e:
             logger.error("儲存設定失敗: %s", e)
             return {"success": False, "error": _config_text("save_failed", response_locale)}
+    finally:
+        end_config_save(save_token)
+
+
+class FirstLibraryFolder(BaseModel):
+    path: StrictStr
+
+
+@router.put("/config/first-library-folder")
+def set_first_library_folder(request: FirstLibraryFolder) -> dict:
+    """Only initialize an empty folder list, preserving newer unrelated preferences."""
+    path = Path(request.path)
+    if not path.is_absolute() or not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
+        return {"success": False, "reason": "directory"}
+    save_token = object()
+    reason = try_begin_config_save(save_token)
+    if reason is not None:
+        return {"success": False, "reason": reason, "error": _config_text("config_save_in_progress")}
+
+    class AlreadyConfigured(Exception):
+        pass
+
+    def _write(cfg):
+        gallery = cfg.setdefault("gallery", {})
+        if gallery.get("directories"):
+            raise AlreadyConfigured()
+        gallery["directories"] = [DirectoryConfig(path=str(path)).model_dump()]
+
+    try:
+        mutate_config(_write)
+        return {"success": True}
+    except AlreadyConfigured:
+        return {"success": False, "reason": "configured"}
+    except OSError:
+        return {"success": False, "reason": "directory"}
     finally:
         end_config_save(save_token)
 

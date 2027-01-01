@@ -19,7 +19,7 @@ enum { TS = 1, MP4 = 2, MKV = 3 };
 enum { OK = 0, STOP = 1, INVALID = -1, FULL = -2, IO_ERROR = -3 };
 enum { BUF_SIZE = 512 * 1024, MAX_TRACKS = 32 };
 
-// The TS producer publishes only complete, validated segments. A zero
+// The HLS producer publishes only complete, validated segments. A zero
 // watermark seals the input. Negative means pause/cancel or producer failure.
 typedef int64_t (*Watermark)(int64_t);
 
@@ -61,7 +61,7 @@ static int read_input(void *opaque, uint8_t *buf, int length) {
                 f->sealed = 1;
                 return AVERROR_EOF;
             }
-            if (end <= f->position || end % 188) {
+            if (end <= f->position || (f->transport && end % 188)) {
                 f->error = INVALID;
                 return AVERROR_INVALIDDATA;
             }
@@ -293,4 +293,12 @@ int openaver_remux(int src_fd, int dst_fd, int source, int target, int (*progres
 __attribute__((visibility("default")))
 int openaver_remux_live(int src_fd, int dst_fd, Watermark ready) {
     return remux(src_fd, dst_fd, TS, MP4, NULL, ready);
+}
+
+/* The general streaming entry accepts only the four HLS container changes.
+ * Keep openaver_remux_live above for clients with the original MP4 ABI. */
+__attribute__((visibility("default")))
+int openaver_remux_stream(int src_fd, int dst_fd, int source, int target, Watermark ready) {
+    if (!ready || source == target) return INVALID;
+    return remux(src_fd, dst_fd, source, target, NULL, ready);
 }

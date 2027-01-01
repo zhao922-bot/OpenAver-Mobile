@@ -99,6 +99,56 @@ class PlaybackProgress {
   }
 }
 
+@visibleForTesting
+bool isVideoOutputFailure(String prefix, String message) {
+  // EGL may try several configurations. Only fall back after the final
+  // failure, never on a decoder warning or a single failed GLES attempt.
+  return (prefix == 'vo/gpu' &&
+          message.contains('Failed initializing any suitable GPU context')) ||
+      (prefix == 'cplayer' &&
+          (message.contains(
+                'Error opening/initializing the selected video_out',
+              ) ||
+              message.contains('Error opening/initializing the VO window')));
+}
+
+@visibleForTesting
+bool prematurePlaybackEnd(
+  Duration elapsed,
+  Duration length,
+  Duration position,
+) {
+  if (length > Duration.zero && length <= const Duration(seconds: 2)) {
+    return false;
+  }
+  return elapsed < const Duration(seconds: 1) &&
+      position < const Duration(milliseconds: 400);
+}
+
+@visibleForTesting
+class PlaybackWatch {
+  Duration? _changedAt;
+  Duration? _position;
+
+  void reset() {
+    _changedAt = null;
+    _position = null;
+  }
+
+  bool stalled(Duration now, Duration position, {required bool active}) {
+    if (!active) {
+      reset();
+      return false;
+    }
+    if (_position != position || _changedAt == null) {
+      _position = position;
+      _changedAt = now;
+    }
+    final seconds = position == Duration.zero ? 12 : 18;
+    return now - _changedAt! >= Duration(seconds: seconds);
+  }
+}
+
 class _LocalPlayer extends Player {
   final progress = PlaybackProgress();
   final surfaceStart = SurfaceStart();
@@ -111,7 +161,7 @@ class _LocalPlayer extends Player {
   }
 }
 
-class BuiltInPlayerPage extends ConsumerStatefulWidget {
+class BuiltInPlayerPage extends StatefulWidget {
   const BuiltInPlayerPage({
     super.key,
     required this.api,
@@ -128,10 +178,52 @@ class BuiltInPlayerPage extends ConsumerStatefulWidget {
   final int initialPartIndex;
 
   @override
-  ConsumerState<BuiltInPlayerPage> createState() => _BuiltInPlayerPageState();
+  State<BuiltInPlayerPage> createState() => _BuiltInPlayerPageState();
 }
 
-class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
+class _BuiltInPlayerPageState extends State<BuiltInPlayerPage> {
+  ({int part, double speed, bool landscape})? _fallback;
+
+  void _retryOutput(int part, double speed, bool landscape) {
+    if (!mounted || _fallback != null) return;
+    setState(
+      () => _fallback = (part: part, speed: speed, landscape: landscape),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => _PlaybackSession(
+    key: ValueKey(_fallback != null),
+    options: widget,
+    fallback: _fallback,
+    retryOutput: _retryOutput,
+  );
+}
+
+// A video controller binds its output backend at creation. Replacing the
+// session disposes the old surface and subscriptions before retrying once.
+class _PlaybackSession extends ConsumerStatefulWidget {
+  const _PlaybackSession({
+    required super.key,
+    required this.options,
+    required this.fallback,
+    required this.retryOutput,
+  });
+
+  final BuiltInPlayerPage options;
+  final ({int part, double speed, bool landscape})? fallback;
+  final void Function(int, double, bool) retryOutput;
+  ApiClient get api => options.api;
+  String get title => options.title;
+  List<String> get partPaths => options.partPaths;
+  List<String> get partTokens => options.partTokens;
+  int get initialPartIndex => fallback?.part ?? options.initialPartIndex;
+
+  @override
+  ConsumerState<_PlaybackSession> createState() => _PlaybackSessionState();
+}
+
+class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
   late final _LocalPlayer _player;
   late final PlayerSubtitles _subtitles;
   late final Future<void> _playbackSetup;
@@ -140,6 +232,11 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   PlayerDiagnostics? _diagnostics;
   late final StreamSubscription<bool> _completedSub;
   late final StreamSubscription<String> _errorSub;
+  StreamSubscription<PlayerLog>? _outputSub;
+  final _watch = PlaybackWatch();
+  final _openTime = Stopwatch();
+  bool _switchingOutput = false;
+  bool _stalled = false;
   late final AppLifecycleListener _lifecycleListener;
   late final Timer _saveTimer;
   late int _currentPart;
@@ -165,7 +262,26 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _releaseWarmup = ref.read(thumbnailWarmupProvider).pause();
     _player = _LocalPlayer();
     _subtitles = PlayerSubtitles(widget.api, _player);
-    _controller = VideoController(_player);
+    final fallback = widget.fallback;
+    _rate = fallback?.speed ?? 1.0;
+    _landscape = fallback?.landscape ?? false;
+    _controller = VideoController(
+      _player,
+      configuration: fallback == null
+          ? const VideoControllerConfiguration()
+          : const VideoControllerConfiguration(
+              vo: 'mediacodec_embed',
+              hwdec: 'mediacodec',
+            ),
+    );
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      _outputSub = _player.stream.log.listen((event) {
+        if ((event.level == 'error' || event.level == 'fatal') &&
+            isVideoOutputFailure(event.prefix, event.text)) {
+          _onOutputFailure();
+        }
+      });
+    }
     _playbackSetup = _configureAndroidPlayer();
     if (performanceEnabled) {
       _diagnostics = PlayerDiagnostics(
@@ -189,10 +305,45 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
       }
     });
     _lifecycleListener = AppLifecycleListener(onHide: _onAppHide);
-    _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      _savePosition();
+    _saveTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (timer.tick % 5 == 0) _savePosition();
+      _checkPlayback();
     });
     unawaited(_loadPart(_currentPart));
+  }
+
+  void _onOutputFailure() {
+    if (_disposed || _switchingOutput || !mounted || _activeStreamUrl == null) {
+      return;
+    }
+    if (widget.fallback != null || _externalHandoffPending || _choosingFrame) {
+      _showPlaybackFailure();
+      return;
+    }
+    _switchingOutput = true;
+    _diagnostics?.error('video_output');
+    _savePosition();
+    _loadGeneration++;
+    _loadedPath = null;
+    _activeStreamUrl = null;
+    unawaited(_player.pause());
+    widget.retryOutput(_currentPart, _rate, _landscape);
+  }
+
+  void _checkPlayback() {
+    final video = _player.state;
+    final active =
+        !_disposed &&
+        !_switchingOutput &&
+        !_playbackFailed &&
+        !_externalHandoffPending &&
+        !_choosingFrame &&
+        widget.partPaths.isNotEmpty &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        (_loadedPath == null || (video.playing && !video.completed));
+    if (_watch.stalled(_openTime.elapsed, video.position, active: active)) {
+      _showPlaybackFailure(stalled: true);
+    }
   }
 
   Future<void> _configureAndroidPlayer() async {
@@ -222,6 +373,10 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   Future<void> _loadPart(int index) async {
     _savePosition();
     final generation = ++_loadGeneration;
+    _watch.reset();
+    _openTime
+      ..reset()
+      ..start();
     _player.surfaceStart.cancel();
     _subtitles.clearPart();
     _loadedPath = null;
@@ -229,13 +384,16 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     setState(() {
       _currentPart = index;
       _playbackFailed = widget.partPaths.isEmpty;
+      _stalled = false;
     });
     if (widget.partPaths.isEmpty) return;
     _diagnostics?.start();
 
     final path = widget.partPaths[index];
     final native = _player.platform;
-    final audio = defaultTargetPlatform == TargetPlatform.android && native is NativePlayer
+    final audio =
+        defaultTargetPlatform == TargetPlatform.android &&
+            native is NativePlayer
         ? NativeBridge.instance.playbackHasAudio(path)
         : null;
     var savedPosition = await NativeBridge.instance.readPlaybackPosition(path);
@@ -268,7 +426,23 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         start,
       );
       _activeStreamUrl = media.uri;
-      await _player.open(media);
+      await _player.open(media, play: widget.fallback == null);
+      if (widget.fallback != null) {
+        // MediaCodec direct output needs a valid Android surface before
+        // unpausing, particularly on the first part of a silent clip.
+        await _waitForPlayerState(
+          generation,
+          const Duration(seconds: 2),
+          (state) =>
+              _controller.rect.value?.isEmpty == false &&
+              (state.width ?? state.videoParams.dw ?? 0) > 0,
+        );
+        if (!_ownsLoad(generation)) return;
+        if (WidgetsBinding.instance.lifecycleState ==
+            AppLifecycleState.resumed) {
+          await _player.play();
+        }
+      }
       if (!_ownsLoad(generation)) return;
       _diagnostics?.opened();
 
@@ -389,6 +563,7 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         position,
         title: widget.title,
         partIndex: _currentPart,
+        duration: _player.state.duration,
         partLabel: _currentPart < widget.partTokens.length
             ? widget.partTokens[_currentPart]
             : '',
@@ -405,6 +580,14 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
         _playbackFailed) {
       return;
     }
+    if (prematurePlaybackEnd(
+      _openTime.elapsed,
+      _player.state.duration,
+      _player.state.position,
+    )) {
+      _showPlaybackFailure();
+      return;
+    }
     _player.progress.reset(Duration.zero);
     _diagnostics?.finish('completed');
     unawaited(NativeBridge.instance.savePlaybackPosition(path, Duration.zero));
@@ -414,15 +597,17 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
   }
 
   void _onAppHide() {
+    _watch.reset();
     _savePosition();
     if (_player.state.playing) {
       unawaited(_player.pause());
     }
   }
 
-  void _showPlaybackFailure() {
-    if (!mounted || _playbackFailed) return;
-    _diagnostics?.error('open');
+  void _showPlaybackFailure({bool stalled = false}) {
+    if (!mounted || _disposed || _playbackFailed || _switchingOutput) return;
+    _stalled = stalled;
+    _diagnostics?.error(stalled ? 'stalled' : 'open');
     _diagnostics?.finish('failed');
     _subtitles.clearPart();
     _savePosition();
@@ -566,7 +751,14 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _diagnostics?.finish('closed');
     // A popped route stays mounted during its exit transition. Flush before
     // Showcase reads the bookmark and prevent a late load from saving again.
-    if (_loadedPath != null && _player.state.completed) {
+    if (!_playbackFailed &&
+        _loadedPath != null &&
+        _player.state.completed &&
+        !prematurePlaybackEnd(
+          _openTime.elapsed,
+          _player.state.duration,
+          _player.state.position,
+        )) {
       unawaited(
         NativeBridge.instance.savePlaybackPosition(_loadedPath!, Duration.zero),
       );
@@ -590,10 +782,13 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
     _lifecycleListener.dispose();
     unawaited(_completedSub.cancel());
     unawaited(_errorSub.cancel());
+    unawaited(_outputSub?.cancel());
     _subtitles.dispose();
     _diagnostics?.dispose();
-    SystemChrome.setPreferredOrientations(const []);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (!_switchingOutput) {
+      SystemChrome.setPreferredOrientations(const []);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     _player.dispose();
     super.dispose();
   }
@@ -661,37 +856,69 @@ class _BuiltInPlayerPageState extends ConsumerState<BuiltInPlayerPage> {
                     ),
                   ),
                   if (_playbackFailed)
-                    Center(
-                      child: Card(
-                        color: playerSurface,
-                        margin: const EdgeInsets.all(24),
-                        child: Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                strings.playbackFailed,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(color: Colors.white),
-                              ),
-                              if (widget.partPaths.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                OutlinedButton.icon(
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: Colors.white,
-                                    iconColor: Colors.white,
-                                    side: const BorderSide(
-                                      color: Colors.white54,
-                                    ),
-                                    minimumSize: const Size(96, 48),
+                    Positioned.fill(
+                      child: Center(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 16,
+                          ),
+                          child: Card(
+                            color: playerSurface,
+                            child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    _stalled
+                                        ? strings.playbackStalled
+                                        : strings.playbackFailed,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(color: Colors.white),
                                   ),
-                                  onPressed: () => _loadPart(_currentPart),
-                                  icon: const Icon(Icons.refresh_rounded),
-                                  label: Text(strings.retry),
-                                ),
-                              ],
-                            ],
+                                  if (widget.partPaths.isNotEmpty) ...[
+                                    const SizedBox(height: 12),
+                                    OutlinedButtonTheme(
+                                      data: OutlinedButtonThemeData(
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: Colors.white,
+                                          iconColor: Colors.white,
+                                          side: const BorderSide(
+                                            color: Colors.white54,
+                                          ),
+                                          minimumSize: const Size(96, 48),
+                                        ),
+                                      ),
+                                      child: Wrap(
+                                        alignment: WrapAlignment.center,
+                                        spacing: 12,
+                                        runSpacing: 8,
+                                        children: [
+                                          OutlinedButton.icon(
+                                            onPressed: () =>
+                                                _loadPart(_currentPart),
+                                            icon: const Icon(
+                                              Icons.refresh_rounded,
+                                            ),
+                                            label: Text(strings.retry),
+                                          ),
+                                          OutlinedButton.icon(
+                                            onPressed: _externalHandoffPending
+                                                ? null
+                                                : _openInExternalPlayer,
+                                            icon: const Icon(
+                                              Icons.open_in_new_rounded,
+                                            ),
+                                            label: Text(strings.externalPlayer),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
                           ),
                         ),
                       ),

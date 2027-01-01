@@ -14,7 +14,9 @@ from core.android_storage import AndroidStoragePermissionError
 from core.atomic_write import atomic_write
 from core.logger import get_logger
 from core.nfo_journal import NfoJournal
-from core.nfo_locator import catalogue_conflict, locate_nfo_for_video
+from core.nfo_locator import (
+    ConflictingCatalogueIds, catalogue_conflict, catalogue_from_root, locate_nfo_for_video,
+)
 from core.user_tags_write import hold_nfo_write
 from core.nfo_updater import set_element_text
 from core.nfo_utils import sanitize_nfo_bytes
@@ -35,6 +37,19 @@ class PlotEmptyError(Exception):
 
 class PlotChangedError(Exception):
     """The plot no longer matches the original saved by this batch."""
+
+
+def _check_plot_owner(root, expected_number, conflict=None):
+    # A sidecar can be replaced while waiting for a remote result. Check the
+    # same bytes being edited, even when both movies have an empty/same plot.
+    if expected_number is None:
+        return
+    try:
+        declared = catalogue_from_root(root, expected_number)
+    except ConflictingCatalogueIds as exc:
+        raise TitleSourceError("nfo_number_conflict") from exc
+    if catalogue_conflict(expected_number, declared, conflict=conflict):
+        raise TitleSourceError("nfo_number_conflict")
 
 
 def read_nfo_plots(nfo_path: Union[str, Path]) -> Tuple[str, str]:
@@ -61,6 +76,8 @@ def rewrite_nfo_plot(
     expected_plots: Optional[Tuple[str, str]] = None,
     allow_empty_existing: bool = False,
     expected_bytes: bytes | None = None,
+    expected_number: str | None = None,
+    conflict: dict | None = None,
 ) -> bytes:
     """Rewrite plot fields and return the serialized XML.
 
@@ -84,6 +101,7 @@ def rewrite_nfo_plot(
     except ET.ParseError as exc:
         raise NfoParseError(str(exc)) from exc
 
+    _check_plot_owner(root, expected_number, conflict)
     plot_elem = root.find("plot")
     if expected_source is not None:
         expected_plots = (expected_source, expected_source)
@@ -146,6 +164,7 @@ def fill_empty_nfo_plot(
     new_plot: str,
     new_original: str,
     expected_bytes: bytes | None = None,
+    expected_number: str | None = None,
 ) -> bool:
     """Fill ``<plot>`` only when it is missing or empty.
 
@@ -170,6 +189,7 @@ def fill_empty_nfo_plot(
     except ET.ParseError as exc:
         raise NfoParseError(str(exc)) from exc
 
+    _check_plot_owner(root, expected_number)
     plot_elem = root.find("plot")
     if plot_elem is not None and (plot_elem.text or "").strip():
         return False
@@ -226,11 +246,12 @@ def publish_plot_targets(repo, candidate, config, mappings, source, translated, 
                         name, new_plot=translated,
                         new_original=None if expected[1] else source,
                         expected_plots=expected, allow_empty_existing=not expected[0],
-                        expected_bytes=before,
+                        expected_bytes=before, expected_number=candidate.number or "",
                     )
                 else:
                     if not fill_empty_nfo_plot(
                         name, new_plot=translated, new_original=source, expected_bytes=before,
+                        expected_number=candidate.number or "",
                     ):
                         continue
                     out = file.read_bytes()

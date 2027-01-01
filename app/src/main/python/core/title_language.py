@@ -185,11 +185,31 @@ _MORE_ASSISTANCE = re.compile(
 )
 
 
+# Require a translation/request object. Ordinary dialogue ("我没办法说出口")
+# and quoted sentences in a plot should not be classified as service messages.
+_SERVICE_REPLY = re.compile(
+    r"^(?:(?:很|非常)?(?:抱歉|不好意思|对不起|對不起)[，,。!！\s]*)?"
+    r"(?:(?:该|該|此|这段|這段)(?:内容|內容|文本)(?:暂时|暫時|目前)?"
+    r"(?:无法|無法|不能)(?:提供|进行|進行)?翻[译譯]"
+    r"|(?:我|我们|我們)?(?:没办法|沒辦法)(?:处理|處理|满足|滿足|完成|接受)"
+    r"(?:这个|這個|此|该|該|您的|你的)(?:翻[译譯])?[请請]求"
+    r"|[请請](?:您|你)?(?:先|重新|再次)?(?:提供|发送|發送|输入|輸入|粘贴|貼上)"
+    r"(?:(?:您|你)?(?:想要|需要|希望|要|待)翻[译譯]的?)?(?:日[文语語]|英文)?原文"
+    r"|(?:please|could you|can you)\s+(?:provide|paste|send|enter)\s+(?:the\s+)?"
+    r"(?:original|source|japanese)\s+(?:text|title|synopsis)\b"
+    r"|翻訳(?:したい|する)(?:日本語の)?原文を(?:入力|送信|提供)"
+    r"|번역할 (?:일본어 )?원문을 (?:입력|보내|제공))",
+    re.I,
+)
+
+
 def _qualified_decline(text: str) -> bool:
     for line in text.replace("’", "'").splitlines():
         sample = line.strip(" \t#*")[:650]
         if not sample:
             continue
+        if _SERVICE_REPLY.search(sample):
+            return True
         greeting = _SERVICE_INTRO.search(sample)
         alternative = _SERVICE_END.search(sample)
         if _DECLINES_CATEGORY.search(sample) and (alternative or _MORE_ASSISTANCE.search(sample)):
@@ -331,6 +351,33 @@ def title_matches_target_language(
     return False
 
 
+_IDENTIFIER_ONLY = re.compile(
+    r"(?:[A-Z]{2,12}[-_]?\d{2,8}|FC2[-_ ]?(?:PPV[-_ ]?)?\d{4,10}|\d{6}[-_]\d{2,4})",
+    re.I,
+)
+_TITLE_SUFFIX = re.compile(
+    r"[\s._\-\[(【]*(?:(?:cd|disc|disk|part|pt)\s*[-_.]?\s*\d{1,3}|[uc]|uc|4k|1080p|720p)"
+    r"[\s)\]】]*$", re.I,
+)
+
+
+def title_is_placeholder(text: str, number: str = "") -> bool:
+    """Do not ask a language model to supply missing catalogue information."""
+    value = normalize("NFKC", str(text or "")).strip()
+    value = re.sub(r"\.(?:mp4|mkv|avi|mov|wmv|m4v|webm|ts|m2ts|flv)$", "", value, flags=re.I)
+    for _ in range(4):
+        value = value.strip(" \t\r\n[]【】()<>《》._-")
+        if not value or _IDENTIFIER_ONLY.fullmatch(value):
+            return True
+        if number and _comparison_key(value) == _comparison_key(normalize("NFKC", number)):
+            return True
+        base = value[:-48] + _TITLE_SUFFIX.sub("", value[-48:])
+        if base == value or not base:
+            break
+        value = base
+    return False
+
+
 def title_needs_translation(
     title: str,
     locale: str | None,
@@ -340,12 +387,16 @@ def title_needs_translation(
     text = str(title or "").strip()
     return bool(
         text
+        and not title_is_placeholder(text)
         and not title_matches_target_language(text, locale, proper_terms)
     )
 
 
 _EXPLANATION_RE = re.compile(
     r"^(?:\s{0,8}(?:\x60{3}|</?(?:think|thought|analysis)\b|\{\s*['\"](?:translation|result|title|plot)['\"]"
+    r"|(?:好的|当然|當然|可以|没问题|沒問題)[,，。!！\s]+(?:我来|我來|我可以|让我|讓我)"
+    r"(?:帮[你您]|幫[你您]|为[您你]|為[您你])?翻[译譯](?:一下|这段文字|這段文字|这个标题|這個標題)?[，,。.!！:：]"
+    r"|(?:sure|of course)[,!.\s]+(?:here(?:'s| is) (?:the|your) translation|i(?:'ll| can) translate)\b"
     r"|(?:以下是|这是|這是|以下為|以下为).{0,24}(?:译文|譯文|翻译|翻譯).{0,12}[:：]"
     r"|(?:译者注|譯者註|译注|譯註|翻译说明|翻譯說明|翻译备注|翻訳メモ|訳注|역자 주|"
     r"translator['’]s note|translation notes?|here(?:'s| is) (?:the |your )?translation)\s*[:：]))",
@@ -382,6 +433,31 @@ def _episodes(value: str) -> list[int]:
     return sorted(_ordinal(match[1] or match[2] or match[3]) for match in _EPISODE_RE.finditer(value))
 
 
+def _unexpected_prefix(source: str, result: str, number: str) -> bool:
+    if not number:
+        return False
+    text = normalize("NFKC", result).strip().casefold()
+    expected = _FORMATTED_CODE_RE.fullmatch(normalize("NFKC", number).strip().casefold())
+    bracketed = text.startswith(("[", "【", "("))
+    prefix = _FORMATTED_CODE_RE.match(text, 1 if bracketed else 0)
+    if not expected or not prefix or prefix.groups() == expected.groups():
+        return False
+    if not bracketed and not re.search(r"[-_]", prefix[0]) and (
+        " " in prefix[0] or len(prefix[2]) < 3
+    ):
+        return False  # A title such as 'Apollo 13' is not a catalogue prefix.
+    return prefix.groups() not in _FORMATTED_CODE_RE.findall(normalize("NFKC", source).casefold())
+
+
+def needs_translation_review(value: str, original: str, number: str) -> bool:
+    """Report suspicious historical replies without replacing user edits."""
+    if not value:
+        return False
+    clean = normalize_translation_text(value)
+    return bool(_is_refusal_text(clean) or _EXPLANATION_RE.search(clean)
+                or _unexpected_prefix(original or "", clean, number))
+
+
 def _number_mismatch(source: str, result: str, number: str = "") -> bool:
     """Protect explicit episode/catalogue IDs and unambiguous digit substitutions."""
     before = normalize("NFKC", source)
@@ -389,14 +465,10 @@ def _number_mismatch(source: str, result: str, number: str = "") -> bool:
     ids = set(_CODE_RE.findall(before.casefold()))
     if ids and not ids.issubset(_FORMATTED_CODE_RE.findall(after.casefold())):
         return True
-    # A model may invent a bracketed catalogue ID even when the input was
+    # A model may invent a catalogue ID even when the input was
     # just the title body. Only compare well-formed IDs at the start.
-    if number and after.startswith(("[", "【", "(")):
-        expected = _FORMATTED_CODE_RE.fullmatch(normalize("NFKC", number).strip().casefold())
-        prefix = _FORMATTED_CODE_RE.match(after.casefold(), 1)
-        if (expected and prefix and after[prefix.end():].startswith(("]", "】", ")"))
-                and prefix.groups() != expected.groups() and prefix.groups() not in ids):
-            return True
+    if _unexpected_prefix(before, after, number):
+        return True
     episodes = _episodes(before)
     if episodes:
         new_episodes = _episodes(after)

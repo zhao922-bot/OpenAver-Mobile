@@ -420,6 +420,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
   final TextEditingController _plotCtrl = TextEditingController();
 
   bool _editingTitle = false;
+  VideoItem? _titleEditSource;
   bool _savingTitle = false;
   bool _translatingTitle = false;
   late final TextEditingController _titleCtrl;
@@ -892,7 +893,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
     if (trimmed.isEmpty || _savingTitle) return;
     final api = ref.read(apiClientProvider);
     final path = expected?.path ?? widget.video.path;
-    final notice = expected == null ? _showToast : _translationNotice;
+    final notice = original != null ? _showToast : _translationNotice;
     setState(() => _savingTitle = true);
     try {
       final resp = await api.postJson('/api/showcase/video/title', data: {
@@ -1086,10 +1087,19 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
             userTags: (resp['user_tags'] as List).map((e) => e.toString()).toList(),
           ),
         );
-        if (showFeedback && resp['readonly_no_output'] == true) {
-          _showToast(strings.tagsSavedReadOnlyNfo);
-        } else if (showFeedback && resp['nfo_write_blocked'] == true) {
-          _showToast(strings.tagsSavedNfoWriteBlocked);
+        if (showFeedback) {
+          final declared = (resp['nfo_number'] ?? '').toString();
+          final mismatch = declared.isNotEmpty && video.number.isNotEmpty
+              ? ' (${video.number} / $declared)'
+              : '';
+          _showToast(switch (resp['nfo_error']) {
+            'shared_nfo' => strings.tagsSharedNfo,
+            'nfo_number_conflict' => strings.tagsNfoConflict + mismatch,
+            _ when resp['readonly_no_output'] == true => strings.tagsSavedReadOnlyNfo,
+            _ when resp['nfo_write_blocked'] == true => strings.tagsSavedNfoWriteBlocked,
+            _ when resp['nfo_updated'] == true => strings.tagsSavedToNfo,
+            _ => strings.tagsSavedLocal,
+          });
         }
       } else if (showFeedback) {
         _showToast(resp['code'] == 'tag_hidden' ? strings.tagAlreadyHidden :
@@ -1575,7 +1585,11 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const Key('save-video-titles'),
-                    onPressed: _savingTitle ? null : () => _saveTitle(_titleCtrl.text, original: _originalCtrl.text),
+                    onPressed: _savingTitle ? null : () => _saveTitle(
+                      _titleCtrl.text,
+                      original: _originalCtrl.text,
+                      expected: _titleEditSource,
+                    ),
                     child: Text(_savingTitle ? strings.saving : strings.save),
                   ),
                 ],
@@ -1609,6 +1623,7 @@ class _VideoDetailBodyState extends ConsumerState<_VideoDetailBody>
           DetailActions(
             children: [
               tool(strings.editTitleLabel, Icons.edit_outlined, _savingTitle || _rescraping || _translatingTitle ? null : () {
+                _titleEditSource = v;
                 _titleCtrl.text = v.title;
                 _originalCtrl.text = v.originalTitle;
                 setState(() => _editingTitle = true);

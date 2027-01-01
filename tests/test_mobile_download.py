@@ -1059,7 +1059,8 @@ def test_parallel_mux_consumes_only_complete_segments_from_private_source(env,mo
     monkeypatch.setattr(mobile_download,'separate_storage',lambda *_:True)
     seen = []
     entered=threading.Event()
-    def convert(src, dst, advance):
+    def convert(src, dst, advance, source, target):
+        assert (source, target) == ('.ts', '.mp4')
         entered.set()
         pos=0
         while True:
@@ -1071,6 +1072,7 @@ def test_parallel_mux_consumes_only_complete_segments_from_private_source(env,mo
             pos=end
             dst.write(MOVIE[:512] if len(seen)==1 else MOVIE[512:640])
             dst.flush()
+    monkeypatch.setattr(mobile_remux, 'supports_live', lambda source, target: target == '.mp4')
     monkeypatch.setattr(mobile_remux,'convert_live',convert)
     create(endpoint='/hls/cut.m3u8', hls_format='mp4')
     assert entered.wait(4)
@@ -1096,6 +1098,7 @@ def test_inline_failure_falls_back_locally_and_format_switch_keeps_source(env,mo
     monkeypatch.setattr(mobile_download,'separate_storage',lambda *_:True)
     def reject(*args):
         raise DownloadError('remux')
+    monkeypatch.setattr(mobile_remux, 'supports_live', lambda source, target: target == '.mp4')
     monkeypatch.setattr(mobile_remux,'convert_live',reject)
     monkeypatch.setattr(mobile_remux,'convert',reject)
     create(endpoint='/hls/vod.m3u8',hls_format='mp4')
@@ -1124,6 +1127,7 @@ def test_low_internal_space_on_resume_moves_only_a_verified_prefix(
     root, private, cfg, q, create, indexed = env
     tune(q, threads=1)
     monkeypatch.setattr(mobile_download, 'separate_storage', lambda *_: True)
+    monkeypatch.setattr(mobile_remux, 'supports_live', lambda source, target: target == '.mp4')
     monkeypatch.setattr(mobile_remux, 'convert_live', lambda *a: None)
     monkeypatch.setattr(mobile_download.shutil, 'disk_usage',
                         lambda p: SimpleNamespace(free=10 * 1024**3))
@@ -1575,3 +1579,423 @@ def test_identifier_conflict_marks_saved_file_for_review_without_retransfer(env,
     queue.command("resume", job)
     assert wait(queue, "done")["path"] == "file:///verified.mp4"
     assert len(origin[1]) == 1
+
+
+def test_detached_removal_retains_unreachable_parts(env):
+    root, private, cfg, queue, create, _ = env
+    create(endpoint="/slow")
+    row = wait(queue, "started")
+    queue.command("pause", row)
+    row = wait(queue, "paused")
+    parts = list(root.rglob("*.part"))
+    assert parts
+    cfg["gallery"]["directories"] = []
+    assert queue.command("list", {})["items"][0]["record_only"]
+    before = [p.read_bytes() for p in parts]
+    assert queue.command("remove", row)["items"] == []
+    assert [p.read_bytes() for p in parts] == before
+    assert "SecretKey" not in queue.backup.read_text(encoding="utf8")
+
+
+def test_unindexed_requires_same_contents_even_if_size_and_timestamp_match(env, origin):
+    import os
+    root, _, _, queue, create, indexed = env
+    write = queue.index
+    queue.index = lambda *a: (_ for _ in ()).throw(OSError("db busy"))
+    create(meta={"number": "QA-123", "actor": "First"})
+    row = wait(queue, "unindexed")
+    target = root / "Fixture" / "Fixture.mp4"
+    stamp = target.stat().st_mtime_ns
+    with target.open("r+b") as stream:
+        stream.seek(len(MOVIE) // 2)
+        stream.write(b"changed")
+    os.utime(target, ns=(stamp, stamp))
+    queue.index = write
+    queue.command("resume", row)
+    assert wait(queue, "unindexed")["error"] == "saved_changed"
+    assert not indexed and len(origin[1]) == 1 and target.is_file()
+
+
+@pytest.mark.parametrize("conflict", ["name", "nfo"])
+def test_index_conflict_allows_explicit_local_recovery(env, origin, monkeypatch, conflict):
+    from core import database, mobile_download
+    from core.path_utils import to_file_uri
+    root, private, cfg, queue, create, _ = env
+    db = private / "library.db"
+    database.init_db(db)
+    repo = database.VideoRepository(db)
+    monkeypatch.setattr(database, "get_db_path", lambda: db)
+    monkeypatch.setattr(mobile_download, "load_config", lambda: cfg)
+    name = "XYZ-999" if conflict == "name" else "Fixture"
+    folder = root / name
+    folder.mkdir()
+    file = folder / (name + ".mp4")
+    uri = to_file_uri(str(file))
+    nfo = file.with_suffix(".nfo")
+    xml = "<movie><num>WRONG-662</num><genre>Other</genre><actor><name>Wrong</name></actor></movie>"
+    nfo.write_text(xml)
+    queue.index = mobile_download._index
+    create(name=name, meta={"number": "ABC-123", "actor": "First"})
+    result = wait(queue, "unindexed", name)
+    assert not repo.get_by_path(uri)
+    assert result["error"] == ("name_conflict" if conflict == "name" else "nfo_conflict")
+    queue.command("index_file", result)
+    assert wait(queue, "done", name)["path"] == uri
+    row = repo.get_by_path(uri)
+    assert row.number == ("XYZ-999" if conflict == "name" else "ABC-123")
+    assert row.actresses == ([] if conflict == "name" else ["First"])
+    assert not row.tags and nfo.read_text() == xml and len(origin[1]) == 1
+
+
+def test_truncated_download_record_falls_back_to_saved_copy(env):
+    root, private, cfg, queue, create, _ = env
+    create()
+    wait(queue, "done")
+    queue.stop()
+    assert "SecretKey" not in queue.backup.read_text(encoding="utf-8")
+    queue.journal.write_bytes(b'{"items":[')
+    restored = DownloadQueue(private, lambda: cfg)
+    try:
+        data = restored.command("list", {})
+        assert data["notice"] == "recovered"
+        assert data["items"][0]["state"] == "done"
+        assert restored.damaged.read_bytes() == b'{"items":['
+        assert (root / "Fixture/Fixture.mp4").read_bytes() == MOVIE
+    finally:
+        restored.stop()
+
+
+def test_unrecoverable_download_queue_needs_explicit_rebuild(tmp_path):
+    damaged = tmp_path / "video-downloads.json"
+    damaged.write_bytes(b"bad")
+    queue = DownloadQueue(tmp_path, lambda: {})
+    try:
+        assert queue.command("list", {})["notice"] == "rebuild"
+        with pytest.raises(DownloadError, match="journal"):
+            queue.command("settings", dict(max_files=1, threads=1, limit_kib=0))
+        queue.command("recover", {})
+        assert queue.command("list", {})["notice"] == ""
+        assert queue.damaged.read_bytes() == b"bad"
+    finally:
+        queue.stop()
+
+
+def test_bad_row_cannot_hide_all_other_downloads(env):
+    _, private, cfg, queue, create, _ = env
+    create()
+    wait(queue, "done")
+    queue.stop()
+    data = json.loads(queue.journal.read_text("utf-8"))
+    data["items"][:0] = [
+        None, {}, {"id": "e" * 32, "state": "paused"}, 4,
+        dict(data["items"][0], id="1" * 32, state="paused", url="https://[broken"),
+        dict(data["items"][0], id="2" * 32, state="paused", url="https://example.test",
+             pending_stamp={"unexpected": "value"}),
+        dict(data["items"][0], id="3" * 32, received=2**72),
+    ]
+    queue.journal.write_text(json.dumps(data), encoding="utf8")
+    repaired = DownloadQueue(private, lambda: cfg)
+    try:
+        reply = repaired.command("list", {})
+        assert reply["notice"] in {"partial", "recovered"}
+        assert len(reply["items"]) == 1 and reply["items"][0]["state"] == "done"
+    finally:
+        repaired.stop()
+
+
+def test_hls_prefetch_depth_is_bounded_with_six_files_and_sixteen_workers():
+    from core.mobile_hls import _prefetch_depth
+
+    assert _prefetch_depth(4, 1) >= 12
+    for files in range(1, 7):
+        for threads in range(1, 17):
+            depth = _prefetch_depth(threads, files)
+            assert 2 <= depth <= 16
+            assert files * threads * depth * 65536 <= 12 * 1024**2
+
+
+def test_same_volume_mp4_overlaps_and_exposes_only_verified_progress(env, monkeypatch, origin):
+    from core import mobile_download, mobile_remux
+    root, private, cfg, q, create, indexed = env
+    seen = []
+    phases = []
+    entered = threading.Event()
+    lock_acquired = threading.Event()
+    release = threading.Event()
+
+    def convert(src, dst, advance, source, target):
+        assert (source, target) == ('.ts', '.mp4')
+        entered.set()
+        pos = 0
+        while True:
+            end = advance(pos)
+            if end <= 0:
+                break
+            source = root/'Fixture'
+            data = next(f for f in source.glob('*.part') if f.stat().st_size >= end).read_bytes()
+            seen.append(data[pos:end])
+            pos = end
+            dst.write(MOVIE[:512] if len(seen) == 1 else MOVIE[512:640])
+            dst.flush()
+        assert release.wait(6)
+
+    def observe():
+        row = q.command('list', {})['items'][0]
+        phases.append(row)
+        return row
+
+    publish = mobile_download._publish
+    def publish_blocked(*args):
+        def poll():
+            observe()
+            lock_acquired.set()
+        t = threading.Thread(target=poll, daemon=True)
+        t.start()
+        assert lock_acquired.wait(2)
+        with pytest.raises(DownloadError, match='busy'):
+            q.command('pause', {'id': phases[-1]['id']})
+        return publish(*args)
+
+    sync = mobile_download.os.fsync
+    def check_sync(fd):
+        row = next(iter(q.items.values()), {})
+        if row.get('mux_id'):
+            for f in (root/'Fixture').glob('*.part'):
+                if f.stem.endswith(row['mux_id']) and f.stat().st_size > 0:
+                    import os
+                    if os.path.samestat(os.fstat(fd), f.stat()):
+                        observe()
+        return sync(fd)
+
+    monkeypatch.setattr(mobile_download, '_publish', publish_blocked)
+    monkeypatch.setattr(mobile_download.os, 'fsync', check_sync)
+    monkeypatch.setattr(mobile_remux, 'supports_live', lambda source, target: target == '.mp4')
+    monkeypatch.setattr(mobile_remux, 'convert_live', convert)
+    create(endpoint='/hls/cut.m3u8', hls_format='mp4')
+    try:
+        assert entered.wait(3)
+        row = q.command('list', {})['items'][0]
+        assert row['inline_mux'] and not row['private_stage']
+        until = time.monotonic() + 5
+        while time.monotonic() < until:
+            row = q.command('list', {})['items'][0]
+            if (row.get('finish_stage') == 'merging' and row.get('output_bytes', 0) > 0
+                    and row.get('mux_progress') == 99):
+                break
+            time.sleep(.02)
+        assert row['finish_stage'] == 'merging'
+        assert row['output_bytes'] >= 512
+        assert row['download_eta'] is None and row['mux_progress'] == 99
+        assert not (root/'Fixture/Fixture.mp4').exists()
+    finally:
+        release.set()
+    row = wait(q, 'done')
+    assert not row['finish_stage'] and not row['output_bytes']
+    assert [x['finish_stage'] for x in phases] == ['syncing', 'publishing']
+    assert all(x['download_eta'] is None and x['mux_progress'] is None for x in phases)
+    assert b''.join(seen) == TS[1]+TS[0]+TS[2] and len(indexed) == 1
+    assert not list(root.rglob('*.part')) and not list(private.glob('*.part'))
+
+
+def test_live_reader_yields_aligned_updates_inside_a_large_committed_prefix(monkeypatch):
+    from core import mobile_remux
+
+    ends = []
+    size = 188 * 75000
+    def convert(src, dst, advance, source, target):
+        assert (source, target) == ('.ts', '.mp4')
+        pos = 0
+        while (end := advance(pos)) > 0:
+            ends.append(end)
+            pos = end
+
+    monkeypatch.setattr(mobile_remux, 'convert_live', convert)
+    mux = mobile_remux.Progressive(None, None, lambda: None, lambda percent: None, size, '.ts', '.mp4')
+    try:
+        mux.finish()
+    finally:
+        mux.close()
+    assert len(ends) >= 4 and ends[-1] == size
+    assert all(n % 188 == 0 and 0 < n-p <= 4*1024*1024 for p, n in zip([0]+ends, ends))
+
+
+def test_sd_stage_uses_active_claims_and_reserves_space_for_the_system(env, monkeypatch):
+    from types import SimpleNamespace
+    from core import mobile_download
+
+    root, private, cfg, q, create, indexed = env
+    monkeypatch.setattr(mobile_download, 'separate_storage', lambda *_: True)
+    mb = 1024 * 1024
+    tune(q, threads=4, files=6)
+    def preview(size, free):
+        monkeypatch.setattr(mobile_download.shutil, 'disk_usage',
+                            lambda p: SimpleNamespace(free=(free if p == private else 8192)*mb))
+        return q.command('space', dict(root=str(root), source_ext='.ts', hls_format='mp4',
+                                       size=size*mb))['private_stage']
+
+    assert preview(1000, 2400)
+    assert not preview(1000, 1900)
+    assert preview(0, 3300)
+    assert not preview(0, 2900)
+    q.staging_claims['another'] = 850 * mb
+    assert not preview(1000, 2400)
+    assert preview(1000, 3400)
+
+
+def test_hls_idle_reader_prefetches_without_waiting_for_the_first_segment(env, monkeypatch):
+    from core import mobile_hls
+    root, _, _, q, create, indexed = env
+    tune(q, threads=2)
+    reached = threading.Event()
+    attempt = mobile_hls._part_attempt
+    running = 0
+    peak = 0
+    guard = threading.Lock()
+    order = []
+    def controlled(index, *args):
+        nonlocal running, peak
+        with guard:
+            running += 1
+            peak = max(peak, running)
+        try:
+            if index == 0:
+                assert reached.wait(2)
+            if index == 2:
+                reached.set()
+            if index == 1:
+                # Fill all payload slots. Finishing a segment must not wait
+                # for the reader to free a slot just to post its sentinel.
+                put = args[-2]
+                size = len(TS[0]) // 4
+                for start in range(0, len(TS[0]), size):
+                    put(TS[0][start:start+size])
+            else:
+                attempt(index, *args)
+            order.append(index)
+        finally:
+            with guard:
+                running -= 1
+
+    monkeypatch.setattr(mobile_hls, '_part_attempt', controlled)
+    create(endpoint='/hls/parallel.m3u8', hls_format='auto')
+    assert reached.wait(3)
+    done = wait(q, 'done')
+    assert peak == 2 and order[0] == 1 and sorted(order) == list(range(23))
+    assert len(indexed) == 1 and done['segments_done'] == 23
+    assert (root/'Fixture/Fixture.ts').read_bytes() == TS[1] + TS[0] + b''.join(TS)*3
+
+
+def test_hls_reader_memory_budget_includes_lookahead():
+    from core.mobile_hls import _prefetch_plan
+    for files in range(1, 7):
+        for threads in range(1, 17):
+            pending, depth, chunk = _prefetch_plan(threads, files)
+            assert threads <= pending <= 2 * threads
+            assert 2 <= depth <= 16
+            assert 65536 <= chunk <= 262144
+            assert pending * depth * chunk * files <= 12 * 1024**2
+    assert _prefetch_plan(1, 1)[0] == 1
+
+
+def test_one_settings_read_per_queue_poll_for_paused_downloads(env):
+    root, _, cfg, q, _, _ = env
+    calls = []
+    def read_config():
+        calls.append(True)
+        return cfg
+
+    q.config = read_config
+    for i in range(16):
+        key = f"{i:032x}"
+        q.items[key] = dict(id=key, root=str(root), name=f"Test{i}", state="paused",
+                            error="", ext=".mp4", resumable=True, received=0, total=30,
+                            speed=0, url="https://example.test/sample")
+    assert not any(row['record_only'] for row in q.command('list', {})['items'])
+    assert len(calls) == 1
+    cfg["gallery"]["directories"] = []
+    assert all(row['record_only'] for row in q.command('list', {})['items'])
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('volume,mode', [
+    ('same', 'live'), ('removable', 'live'), ('same', 'older_library'),
+    ('removable', 'need_seek'), ('same', 'wrong_output'),
+])
+def test_ts_matroska_progressive_and_compatible_local_retry(env, monkeypatch, origin, volume, mode):
+    from core import mobile_download, mobile_remux
+    root, private, _, q, create, indexed = env
+    stream = b''.join(TS)
+    mkv = b'\x1a\x45\xdf\xa3' + b'M' * 508
+    calls = []
+    checks = []
+    monkeypatch.setattr(mobile_download, 'separate_storage', lambda *_: volume == 'removable')
+
+    def supports(source, target):
+        checks.append((source, target))
+        return mode != 'older_library'
+
+    def live(src, dst, advance, source, target):
+        assert source == '.ts'
+        pos = 0
+        while (end := advance(pos)) > 0:
+            pos = end
+        calls.append(('stream', target, pos))
+        if mode == 'need_seek':
+            raise DownloadError('remux')
+        dst.write(MOVIE[:512] if mode == 'wrong_output' else mkv)
+
+    def local(src, dst, before, after, progress):
+        data = src.read()
+        assert data == stream
+        calls.append(('local', before, after))
+        dst.write(mkv)
+
+    monkeypatch.setattr(mobile_remux, 'supports_live', supports)
+    monkeypatch.setattr(mobile_remux, 'convert_live', live)
+    monkeypatch.setattr(mobile_remux, 'convert', local)
+    create(endpoint='/hls/vod.m3u8', hls_format='mkv')
+    row = wait(q, 'done')
+    expected = []
+    if mode != 'older_library':
+        expected.append(('stream', '.mkv', len(stream)))
+    if mode != 'live':
+        expected.append(('local', '.ts', '.mkv'))
+    assert calls == expected and set(checks) == {('.ts', '.mkv')}
+    assert row['ext'] == '.mkv' and len(indexed) == 1
+    assert (root/'Fixture'/'Fixture.mkv').read_bytes() == mkv
+    assert not list(root.rglob('*.part')) and not list(private.glob('*.part'))
+
+
+@pytest.mark.parametrize('choice', ['ts', 'mkv', 'mp4', 'auto'])
+def test_fragmented_playlist_overlaps_only_when_changing_container(env, monkeypatch, origin, choice):
+    from core import mobile_download, mobile_remux
+    root, private, _, q, create, indexed = env
+    monkeypatch.setattr(mobile_download, 'separate_storage', lambda *_: True)
+    converted = choice in ('ts', 'mkv')
+    expected = {'ts': TS[0], 'mkv': b'\x1a\x45\xdf\xa3' + b'M'*508}.get(choice, INIT + FRAGMENT)
+    target = '.' + choice if converted else '.mp4'
+    capability = []
+    consumed = []
+
+    def supports(source, dest):
+        capability.append((source, dest))
+        return True
+
+    def live(src, dst, advance, source, dest):
+        pos = 0
+        while (end := advance(pos)) > 0:
+            prefix = next(private.glob('*.part')).read_bytes()
+            consumed.append((source, dest, prefix[pos:end]))
+            pos = end
+        dst.write(expected)
+
+    monkeypatch.setattr(mobile_remux, 'supports_live', supports)
+    monkeypatch.setattr(mobile_remux, 'convert_live', live)
+    create(endpoint='/hls/fmp4.m3u8', hls_format=choice)
+    row = wait(q, 'done')
+    assert row['ext'] == target and row['segments_total'] == 1 and len(indexed) == 1
+    assert capability == ([('.mp4', target)] if converted else [])
+    assert all((a, b) == ('.mp4', target) for a, b, data in consumed)
+    assert b''.join(chunk for _, _, chunk in consumed) == (INIT + FRAGMENT if converted else b'')
+    assert (root/'Fixture'/('Fixture'+target)).read_bytes() == expected
+    assert not list(private.glob('*.part')) and not list(root.rglob('*.part'))

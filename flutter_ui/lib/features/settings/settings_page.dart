@@ -9,6 +9,7 @@ import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
 import '../../core/native_bridge.dart';
+import '../downloads/downloads.dart' show confirmDownloadFolderChange;
 import '../shared/browse_dir_sheet.dart';
 import '../shared/openaver_image.dart';
 import '../shared/thumbnail_warmup.dart';
@@ -28,6 +29,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
   bool _loading = true;
   bool _saving = false;
   int _draftRevision = 0;
+  String? _pendingFirstFolder;
+
+  void _mergeFirstFolder(String path) {
+    final gallery = _section('gallery');
+    final dirs = ((gallery['directories'] as List?) ?? const []).toList();
+    if (dirs.any((entry) => _galleryPath(entry) == path)) return;
+    dirs.insert(0, {'path': path, 'readonly': false, 'output_path': ''});
+    gallery['directories'] = dirs;
+  }
   int _savedRevision = 0;
   // Legacy web configs may say 'light' even when native startup is 'dim'.
   // Discard restores what was actually on screen before the draft.
@@ -89,6 +99,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    ref.listenManual(firstLibraryFolderProvider, (_, folder) {
+      if (folder == null || !mounted) return;
+      if (_loading) {
+        _pendingFirstFolder = folder;
+      } else {
+        setState(() => _mergeFirstFolder(folder));
+        _refreshStorage();
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _loadAll();
     });
@@ -191,6 +210,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
         _savedLocale = ref.read(localeProvider);
         setState(() {
           _config = decoded;
+          if (_pendingFirstFolder case final folder?) {
+            _mergeFirstFolder(folder);
+            _pendingFirstFolder = null;
+          }
           _applyMetatubeStatus(mtStatus, api);
           _savedRevision = _draftRevision;
           _loading = false;
@@ -1498,15 +1521,24 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
                                     children: [
                                       Switch(
                                         value: ro,
-                                        onChanged: (v) => _markDirty(() {
-                                          map['readonly'] = v;
-                                          dirs[i] = map;
-                                          gallery['directories'] = dirs;
-                                        }),
+                                        onChanged: (v) async {
+                                          final revision = _draftRevision;
+                                          if (v && !await confirmDownloadFolderChange(context, ref, path)) return;
+                                          if (!mounted || revision != _draftRevision) return;
+                                          _markDirty(() {
+                                            map['readonly'] = v;
+                                            dirs[i] = map;
+                                            gallery['directories'] = dirs;
+                                          });
+                                          _refreshStorage();
+                                        },
                                       ),
                                       IconButton(
                                         icon: const Icon(Icons.delete_outline_rounded),
-                                        onPressed: () {
+                                        onPressed: () async {
+                                          final revision = _draftRevision;
+                                          if (!await confirmDownloadFolderChange(context, ref, path)) return;
+                                          if (!mounted || revision != _draftRevision) return;
                                           _markDirty(() {
                                             dirs.removeAt(i);
                                             gallery['directories'] = dirs;

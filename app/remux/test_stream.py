@@ -8,12 +8,15 @@ import tempfile
 
 def test_stream(library, source, output):
     fd, cb = c.c_int, c.CFUNCTYPE(c.c_int64, c.c_int64)
-    fn = getattr(c.CDLL(str(library)), 'openaver_remux_live', None)
-    assert fn is not None, 'No progressive TS reader'
-    fn.argtypes = [fd, fd, cb]
+    before = {'.ts': 1, '.mp4': 2}[source.suffix]
+    after = {'.ts': 1, '.mp4': 2, '.mkv': 3}[output.suffix]
+    assert before != after
+    fn = getattr(c.CDLL(str(library)), 'openaver_remux_stream', None)
+    assert fn is not None, 'No progressive reader'
+    fn.argtypes = [fd, fd, fd, fd, cb]
     fn.restype = fd
     total = source.stat().st_size
-    assert total % 188 == 0
+    assert before != 1 or total % 188 == 0
     for stop in (True, False):
         cursor = 0
         positions = []
@@ -33,16 +36,19 @@ def test_stream(library, source, output):
                 # disturb the writer's offset on the same descriptor.
                 if raw.tell() != cursor:
                     return -1
-                chunk = original.read(188 * max(1, min(4096, total // 188 // 5)))
+                unit = 188 if before == 1 else 1
+                chunk = original.read(unit * max(1, min(770048 // unit, total // unit // 5)))
                 raw.write(chunk)
                 cursor += len(chunk)
                 if cursor < total:
                     raw.write(b'x' * 188)
                     raw.seek(cursor)
+                else:
+                    raw.truncate(cursor)
                 raw.flush()
                 return cursor
 
-            rc = fn(raw.fileno(), dst.fileno(), cb(advance))
+            rc = fn(raw.fileno(), dst.fileno(), before, after, cb(advance))
             assert positions and not dst.closed and not raw.closed
             if stop:
                 assert rc == 1 and cursor < total

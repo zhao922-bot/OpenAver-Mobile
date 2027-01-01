@@ -216,6 +216,8 @@ class VideoItem {
 
   String get formattedSize {
     if (size <= 0) return '';
+    if (size < 1024) return '$size B';
+    if (size < 1024 * 1024) return '${(size / 1024).toStringAsFixed(0)} KiB';
     const gb = 1024 * 1024 * 1024;
     if (size >= gb) {
       return '${(size / gb).toStringAsFixed(2)} GB';

@@ -410,6 +410,146 @@ extension DownloadText on AppStrings {
       ja: '失敗',
       ko: '다운로드 실패',
     ),
+    'nameConflict' => tr(
+      zhCn: '文件名与搜索结果的番号不一致，已暂停入库。',
+      zhTw: '檔名與搜尋結果的番號不符，已暫停入庫。',
+      en: 'The filename and search result have different IDs. Import paused.',
+      ja: 'ファイル名と検索結果の品番が異なるため、追加を保留しました。',
+      ko: '파일명과 검색 결과의 품번이 달라 추가를 보류했습니다.',
+    ),
+    'nfoConflict' => tr(
+      zhCn: '本地 NFO 归属不明确，已暂停入库。',
+      zhTw: '本機 NFO 歸屬不明，已暫停入庫。',
+      en: 'The local NFO may belong to another video. Import paused.',
+      ja: 'ローカル NFO の対象が不明なため、追加を保留しました。',
+      ko: '로컬 NFO의 대상이 불명확하여 추가를 보류했습니다.',
+    ),
+    'savedChanged' => tr(
+      zhCn: '文件已变化、丢失或缺少原记录，已停止自动入库。',
+      zhTw: '檔案已變更、遺失或缺少原紀錄，已停止自動入庫。',
+      en: 'The file changed, is missing or could not be verified. Automatic import stopped.',
+      ja: 'ファイルの変更や消失、または照合できないため自動登録を停止しました。',
+      ko: '파일 변경, 누락 또는 확인 실패로 자동 추가를 중지했습니다.',
+    ),
+    'matchFile' => tr(
+      zhCn: '确认归属后入库',
+      zhTw: '確認歸屬後入庫',
+      en: 'Review & import',
+      ja: '確認して追加',
+      ko: '확인 후 추가',
+    ),
+    'matchDiskAsk' => tr(
+      zhCn: '按当前文件名入库，忽略原下载资料和本地 NFO。保留原文件，不会重新下载。',
+      zhTw: '依目前檔名入庫，忽略原下載資料及本機 NFO。保留原檔，不會重新下載。',
+      en: 'Import by the current filename. Ignore download details and local NFO. Files are kept. No new download.',
+      ja: '現在のファイル名で追加し、元の情報と NFO は使いません。ファイルは変更せず再ダウンロードしません。',
+      ko: '현재 파일명으로 추가합니다. 원래 정보와 NFO는 무시합니다. 파일은 보존되며 다시 다운로드하지 않습니다.',
+    ),
+    'matchCardAsk' => tr(
+      zhCn: '按下载时的资料和文件名入库，忽略冲突的 NFO。保留原文件，不会重新下载。',
+      zhTw: '依下載時的資料及檔名入庫，忽略衝突的 NFO。保留原檔，不會重新下載。',
+      en: 'Use the download details and filename, ignoring the conflicting NFO. Files are kept. No new download.',
+      ja: 'ダウンロード時の情報とファイル名で追加し、競合する NFO は無視します。ファイルの変更や再ダウンロードは行いません。',
+      ko: '다운로드 정보와 파일명을 사용하고 충돌하는 NFO는 무시합니다. 파일은 보존되며 다시 다운로드하지 않습니다.',
+    ),
+    'recordOnly' => tr(
+      zhCn: '只移除记录',
+      zhTw: '只移除紀錄',
+      en: 'Remove record only',
+      ja: '記録のみ削除',
+      ko: '기록만 삭제',
+    ),
+    'recordOnlyAsk' => tr(
+      zhCn: '原目录不可用。仅移除记录后无法继续此任务，分片会留在原位置。若要续传或清理，请取消并恢复目录访问。',
+      zhTw: '原目錄無法使用。只移除紀錄後無法繼續此工作，已下載的分段將留在原處。取消並恢復目錄授權即可續傳或清理。',
+      en: 'The folder is unavailable. Removing the entry prevents resume and leaves partial files in place. Cancel and restore folder access to resume or clean up.',
+      ja: 'フォルダにアクセスできません。記録を削除すると再開できず、一時ファイルは残ります。再開・清掃はキャンセルして権限を戻してください。',
+      ko: '폴더에 접근할 수 없습니다. 기록만 삭제하면 임시 파일이 남고 이어받을 수 없습니다. 계속하거나 정리하려면 취소 후 권한을 복원하세요.',
+    ),
+    'detach' => tr(
+      zhCn: '关联的下载任务',
+      zhTw: '關聯的下載工作',
+      en: 'Downloads in this folder',
+      ja: '関連するダウンロード',
+      ko: '관련 다운로드',
+    ),
+    'detachAsk' => tr(
+      zhCn: '更改目录会影响以下任务。保留记录并恢复目录权限后，可以继续下载或入库。',
+      zhTw: '變更目錄會影響以下工作。保留紀錄並恢復目錄權限後，可以續傳或入庫。',
+      en: 'Changing this folder affects the following tasks. Keep the records and restore access to resume or import.',
+      ja: 'このフォルダの変更は以下の項目に影響します。記録を残し、アクセスを復元すると再開できます。',
+      ko: '폴더 변경 시 아래 작업에 영향을 줍니다. 기록을 유지하고 권한을 복원하면 재개하거나 추가할 수 있습니다.',
+    ),
+    'continueChange' => tr(
+      zhCn: '继续更改',
+      zhTw: '繼續變更',
+      en: 'Continue',
+      ja: '変更を続ける',
+      ko: '계속 변경',
+    ),
+    'recovered' => tr(
+      zhCn: '下载记录异常，已从最近的备份恢复。',
+      zhTw: '下載紀錄異常，已從最近的備份復原。',
+      en: 'Downloads restored from the last backup.',
+      ja: '直近のバックアップからダウンロード記録を復元しました。',
+      ko: '최근 백업에서 다운로드 기록을 복원했습니다.',
+    ),
+    'partial' => tr(
+      zhCn: '部分任务记录损坏，已保留其余记录和原文件。',
+      zhTw: '部分工作紀錄損壞，已保留其餘紀錄及原檔。',
+      en: 'Some records are damaged. Healthy records and files were kept.',
+      ja: '破損していない記録と元のファイルを保持しました。',
+      ko: '일부 기록이 손상되었습니다. 나머지 기록과 원본 파일은 유지했습니다.',
+    ),
+    'rebuild' => tr(
+      zhCn: '无法读取下载记录及备份。重建将从空队列开始，原记录会单独保留，视频和分片不会删除。',
+      zhTw: '無法讀取下載紀錄及備份。重建後為空佇列，原紀錄將單獨保留，不會刪除影片或分段。',
+      en: 'The journal and backup are unreadable. Rebuild starts an empty queue and keeps the damaged record, videos and partial files.',
+      ja: '記録とバックアップを読み込めません。再作成すると空のキューになり、旧記録、動画、一時ファイルは残ります。',
+      ko: '기록과 백업을 읽을 수 없습니다. 다시 만들면 빈 대기열이 되며 이전 기록, 동영상 및 임시 파일은 유지됩니다.',
+    ),
+    'recover' => tr(
+      zhCn: '重建下载队列',
+      zhTw: '重建下載佇列',
+      en: 'Rebuild queue',
+      ja: 'キューを再作成',
+      ko: '대기열 다시 만들기',
+    ),
+    'checkpoint' => tr(
+      zhCn: '正在保存分片',
+      zhTw: '正在儲存分片',
+      en: 'Saving segments',
+      ja: 'セグメントを保存中',
+      ko: '조각 저장 중',
+    ),
+    'syncing' => tr(
+      zhCn: '正在写入存储',
+      zhTw: '正在寫入儲存空間',
+      en: 'Flushing to storage',
+      ja: 'ストレージに書き込み中',
+      ko: '저장소에 쓰는 중',
+    ),
+    'publishing' => tr(
+      zhCn: '正在保存文件',
+      zhTw: '正在儲存檔案',
+      en: 'Saving file',
+      ja: 'ファイルを保存中',
+      ko: '파일 저장 중',
+    ),
+    'elapsed' => tr(
+      zhCn: '已用时',
+      zhTw: '已用時',
+      en: 'Elapsed',
+      ja: '経過',
+      ko: '경과 시간',
+    ),
+    'outputBytes' => tr(
+      zhCn: '已写入',
+      zhTw: '已寫入',
+      en: 'Written',
+      ja: '書き込み済み',
+      ko: '쓰기 완료',
+    ),
     'indexConflict' => tr(
       zhCn: '同一路径已有其他片库记录。请核对番号并重新扫描片库，文件已保留。',
       zhTw: '同一路徑已有其他片庫記錄。請核對番號並重新掃描片庫，檔案已保留。',
@@ -622,13 +762,6 @@ extension DownloadText on AppStrings {
       ja: "容量不明のためダウンロード中も確認します",
       ko: "크기를 알 수 없어 다운로드 중에도 확인합니다",
     ),
-    'liveMux' => tr(
-      zhCn: "同步封装 MP4",
-      zhTw: "同步封裝 MP4",
-      en: "Writing MP4 while downloading",
-      ja: "MP4 に同時変換中",
-      ko: "MP4로 동시 저장 중",
-    ),
     'estimated' => tr(
       zhCn: "预计剩余",
       zhTw: "預計剩餘",
@@ -714,7 +847,19 @@ extension DownloadText on AppStrings {
     if (required != null) "${dl('required')} $required",
   ].join('  ·  ');
 
-  String transferEta(int seconds) {
+  String liveMux(String format) => tr(
+    zhCn: '同步封装 $format',
+    zhTw: '同步封裝 $format',
+    en: 'Writing $format while downloading',
+    ja: '$format に同時変換中',
+    ko: '$format로 동시 저장 중',
+  );
+
+  String transferEta(int seconds) => "${dl('estimated')} ${_transferTime(seconds)}";
+
+  String finishElapsed(int seconds) => "${dl('elapsed')} ${_transferTime(seconds)}";
+
+  String _transferTime(int seconds) {
     final time = Duration(seconds: seconds);
     String two(int n) => n.toString().padLeft(2, '0');
     final left = [
@@ -722,7 +867,7 @@ extension DownloadText on AppStrings {
       two(time.inMinutes % 60),
       two(time.inSeconds % 60),
     ].join(':');
-    return "${dl('estimated')} $left";
+    return left;
   }
 
   String retryNotice(int n) => tr(
@@ -797,6 +942,10 @@ extension DownloadText on AppStrings {
     }
     return dl(switch (code) {
       'index_conflict' => 'indexConflict',
+      'saved_changed' => 'savedChanged',
+      'journal' => 'rebuild',
+      'name_conflict' => 'nameConflict',
+      'nfo_conflict' => 'nfoConflict',
       'settings' => 'badLimit',
       'output' => 'badOutput',
       'remux' => 'remux',

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/core/api_client.dart';
+import 'package:flutter_ui/core/models/video_item.dart';
 import 'package:flutter_ui/core/app_providers.dart';
 import 'package:flutter_ui/features/player/builtin_player_page.dart';
 import 'package:flutter_ui/features/showcase/showcase_page.dart';
@@ -138,6 +139,27 @@ Future<void> _pump(
 }
 
 void main() {
+  test('small videos have a nonzero size', () {
+    String shown(int n) => VideoItem.fromJson({'size': n}).formattedSize;
+    expect(shown(0), isEmpty);
+    expect(shown(16), '16 B');
+    expect(shown(488864), '477 KiB');
+    expect(shown(1048576), '1 MB');
+  });
+
+  testWidgets('single-file playback has time left without a fictitious disc', (tester) async {
+    final library = _Library()..lookup = () => {
+      'success': true,
+      'video': {'path': _disc1, 'title': _title},
+    };
+    final playback = _Playback()..latest = {
+      ..._latest, 'path': _disc1, 'partIndex': 0, 'partLabel': '', 'durationMs': 185000,
+    };
+    await _pump(tester, library, playback);
+    expect(find.text('1:05 · 2:00 left'), findsOneWidget);
+    expect(find.textContaining('Part 1'), findsNothing);
+  });
+
   testWidgets('empty history skips the library lookup', (tester) async {
     final library = _Library();
     final playback = _Playback()..latest = null;

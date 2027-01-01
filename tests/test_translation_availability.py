@@ -34,7 +34,8 @@ def test_title_translation_without_nfo_creates_nfo_and_saves_database(tmp_path):
             assert path == video.path
             return video
 
-        def update_titles(self, path, title, original_title, nfo_mtime):
+        def update_titles(self, path, title, original_title, nfo_mtime, *, expected):
+            assert expected is video
             calls["path"] = path
             calls["title"] = title
             calls["original_title"] = original_title
