@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -51,6 +52,38 @@ def resolve_library_media(local_fs_path, config, mappings, *, favorite_root="", 
         # Internal callers with no gallery policy supplied are scoped to the media's folder.
         return media, media.parent, None
     raise ValueError("Outside configured libraries")
+
+
+def local_media_error(media, root, source):
+    """A writable sidecar requires a real local video, even when the NFO exists."""
+    if source is None or source.readonly:
+        return None
+    try:
+        if stat.S_ISREG(media.stat().st_mode):
+            return None
+    except PermissionError:
+        return "storage_permission_required"
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            if not stat.S_ISDIR(root.stat().st_mode):
+                return "source_offline"
+        except PermissionError:
+            return "storage_permission_required"
+        except OSError:
+            return "source_offline"
+    except OSError:
+        return "source_offline"
+    return "media_missing"
+
+
+def media_path_error(uri, config, mappings):
+    try:
+        local = uri_to_local_fs_path(uri, mappings)
+        return local_media_error(*resolve_library_media(local, config, mappings, allow_unconfigured=True))
+    except PermissionError:
+        return "storage_permission_required"
+    except (OSError, ValueError, RuntimeError):
+        return "invalid_path"
 
 
 def checked_nfo(candidate: Path, root: Path) -> Path:
@@ -357,7 +390,7 @@ def _locate_output_nfo(video, output_uri: str, path_mappings: dict, *, repo=None
 
 def locate_nfo_for_video(
     video, config: dict, path_mappings: dict, *, repo=None, directory_index=None,
-    allow_shared_parts=False, group=None, conflict=None,
+    allow_shared_parts=False, group=None, conflict=None, require_media=False,
 ):
     """Return ``(nfo_path, error_code)`` for one database video row."""
     owning = resolve_owning_output_root(video.path, config)
@@ -371,6 +404,8 @@ def locate_nfo_for_video(
         )
         if source is not None and source.readonly:
             return None, "invalid_path"
+        if require_media and (problem := local_media_error(media, root, source)):
+            return None, problem
         path, error = writable_nfo(
             media, root, get_video_extensions(config), directory_index=directory_index,
             video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,

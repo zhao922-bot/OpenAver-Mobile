@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +23,7 @@ class BootstrapInfo {
     required this.hasTreeAccess,
     required this.treeDescription,
     this.openaverCommit = '',
+    this.preferDirectVideo = false,
     this.accentColor = '',
     this.galleryRevision = 0,
     this.uiChoices = '',
@@ -35,6 +37,7 @@ class BootstrapInfo {
   final String version;
   final String openaverRelease;
   final String openaverCommit;
+  final bool preferDirectVideo;
   final String abi;
   final String uiLocale;
   final String theme;
@@ -56,6 +59,7 @@ class BootstrapInfo {
       openaverRelease: (map['openaverRelease'] as String?) ?? '',
       openaverCommit: (map['openaverCommit'] as String?) ?? '',
       abi: (map['abi'] as String?) ?? '',
+      preferDirectVideo: map['preferDirectVideo'] == true,
       uiLocale: (map['uiLocale'] as String?) ?? 'zh-CN',
       theme: (map['theme'] as String?) ?? 'dim',
       accentColor: map['accentColor'] is String ? map['accentColor'] as String : '',
@@ -148,9 +152,11 @@ class LatestPlayback {
     this.duration = Duration.zero,
     required this.position,
     required this.revision,
+    this.identity = '',
   });
 
   final String path;
+  final String identity;
   final String title;
   final String partLabel;
   final int partIndex;
@@ -235,11 +241,13 @@ class NativeBridge {
     }
   }
 
-  Future<Duration> readPlaybackPosition(String path) async {
+  Future<Duration> readPlaybackPosition(String path, {
+    String? identity, String? title, String? originalTitle,
+  }) async {
     try {
       final milliseconds = await _channel.invokeMethod<int>(
         'readPlaybackPosition',
-        {'path': path},
+        {'path': path, 'identity': ?identity, 'title': ?title, 'originalTitle': ?originalTitle},
       );
       return Duration(milliseconds: milliseconds ?? 0);
     } catch (_) {
@@ -270,6 +278,7 @@ class NativeBridge {
       }
       return LatestPlayback(
         path: path,
+        identity: raw?['identity'] as String? ?? '',
         position: Duration(milliseconds: milliseconds),
         duration: Duration(milliseconds: raw?['durationMs'] as int? ?? 0),
         revision: revision,
@@ -291,6 +300,7 @@ class NativeBridge {
   }
 
   Future<void> savePlaybackPosition(String path, Duration position, {
+    String? identity,
     String? title,
     String? partLabel,
     int? partIndex,
@@ -300,6 +310,7 @@ class NativeBridge {
       await _channel.invokeMethod<void>('savePlaybackPosition', {
         'path': path,
         'milliseconds': position.inMilliseconds,
+        'identity': ?identity,
         'title': ?title,
         'partLabel': ?partLabel,
         'partIndex': ?partIndex,
@@ -453,12 +464,25 @@ class NativeBridge {
     );
   }
 
+  /// Flutter's process temp directory need not be the host application's
+  /// cache directory. Keep the native canonical-path check strict.
+  Future<Directory> createExportDirectory() async {
+    final path = await _channel.invokeMethod<String>('getExportCacheDirectory');
+    if (path == null || path.isEmpty) {
+      if (Platform.isAndroid) throw const FileSystemException('No export cache');
+      return Directory.systemTemp.createTemp('openaver-export-');
+    }
+    return Directory(path).createTemp('openaver-export-');
+  }
+
   Future<String?> saveTempFileToDownloads({
     required String tempPath,
     required String filename,
     required String mimeType,
+    bool verifyCopy = false,
   }) async {
     return _channel.invokeMethod<String>('saveTempFileToDownloads', {
+      if (verifyCopy) 'verifyCopy': true,
       'tempPath': tempPath,
       'filename': filename,
       'mimeType': mimeType,

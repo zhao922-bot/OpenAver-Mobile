@@ -236,6 +236,14 @@ def _apply_db_schema_migrations(conn: sqlite3.Connection) -> None:
     # Scan-only state never enters public video DTOs or NFO files. Repath keeps
     # the row id. Removing a library row also removes its private scan state.
     cursor.execute("""
+        CREATE TABLE IF NOT EXISTS video_edit_archive (
+            path TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            edits TEXT NOT NULL,
+            PRIMARY KEY (path, owner)
+        )
+    """)
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS video_scan_state (
             video_id INTEGER PRIMARY KEY,
             signature TEXT NOT NULL,

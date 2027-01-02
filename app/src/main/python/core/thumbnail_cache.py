@@ -123,6 +123,37 @@ def _encode_android_webp(cover_fs_path: str, metrics: Optional[dict] = None) -> 
     return payload
 
 
+def _cover_signature(cover):
+    path = Path(cover)
+    meta = path.stat()
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(path))))
+    digest.update(f":{meta.st_size}:{meta.st_mtime_ns}:{meta.st_ctime_ns}:{meta.st_ino}".encode())
+    # Some removable filesystems preserve both size and coarse timestamps.
+    # Sample only on platforms with weak change times. Never in the hit path.
+    if os.name == "nt" or meta.st_ctime_ns % 1_000_000_000 == 0:
+        with path.open("rb") as stream:
+            digest.update(stream.read(2048))
+            if meta.st_size > 2048:
+                stream.seek(-1024, os.SEEK_END)
+                digest.update(stream.read(1024))
+    return digest.digest()
+
+
+def _remember_source(dst, signature):
+    if signature is not None:
+        try:
+            with atomic_write(dst.with_suffix(".src")) as target:
+                target.write(signature)
+        except OSError:
+            # No sidecar is preferable to withholding a successfully encoded image.
+            logger.debug("Could not save thumbnail identity")
+
+
+def _discard_thumb(thumb):
+    thumb.unlink(missing_ok=True)
+    thumb.with_suffix(".src").unlink(missing_ok=True)
+
+
 def generate(cover_fs_path: str, dst: Path, *, metrics: Optional[dict] = None) -> bool:
     """從封面 fs path 產出寬 THUMB_WIDTH 的 WebP 縮圖，原子寫到 dst。
 
@@ -146,11 +177,16 @@ def generate(cover_fs_path: str, dst: Path, *, metrics: Optional[dict] = None) -
                 if metrics is not None:
                     acquired = time.perf_counter_ns()
                     metrics["slot_us"] = (acquired - queued) // 1000
+                try:
+                    signature = _cover_signature(cover_fs_path)
+                except OSError:
+                    signature = None
                 if os.environ.get("OPENAVER_MOBILE") == "1" and not features.check("webp"):
                     payload = _encode_android_webp(cover_fs_path, metrics)
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     with atomic_write(dst) as f:
                         f.write(payload)
+                    _remember_source(dst, signature)
                     return True
                 with Image.open(cover_fs_path) as img:
                     img = img.convert("RGB")  # 去 alpha/CMYK，WebP 友善
@@ -167,6 +203,7 @@ def generate(cover_fs_path: str, dst: Path, *, metrics: Optional[dict] = None) -
                         img.save(f, "WEBP", quality=THUMB_QUALITY, method=THUMB_METHOD)
                         if metrics is not None:
                             metrics["encode_us"] = (time.perf_counter_ns() - encode_start) // 1000
+            _remember_source(dst, signature)
             return True
         except Exception as e:
             logger.warning("thumbnail generate failed: cover=%s err=%s", cover_fs_path, e)
@@ -202,8 +239,18 @@ def refresh_cached_covers(videos, path_mappings: dict) -> None:
             with _lock_for_thumb(thumb):
                 cached = thumb.stat().st_mtime_ns
                 cover = Path(uri_to_local_fs_path(video.cover_path, path_mappings))
-                if cover.stat().st_mtime_ns > cached:
-                    thumb.unlink(missing_ok=True)
+                current = _cover_signature(cover)
+                try:
+                    previous = thumb.with_suffix(".src").read_bytes()
+                except FileNotFoundError:
+                    # Adopt older caches once. Never evict an offline cover.
+                    if cover.stat().st_mtime_ns > cached:
+                        _discard_thumb(thumb)
+                    else:
+                        _remember_source(thumb, current)
+                else:
+                    if previous != current:
+                        _discard_thumb(thumb)
         except (OSError, ValueError):
             # A removable source can be temporarily offline. Keep the cache.
             continue
@@ -217,7 +264,7 @@ def invalidate(video_path_uri: str) -> None:
     """
     tf = thumb_file_for(video_path_uri)
     with _lock_for_thumb(tf):
-        tf.unlink(missing_ok=True)
+        _discard_thumb(tf)
 
 
 def clear_all() -> None:

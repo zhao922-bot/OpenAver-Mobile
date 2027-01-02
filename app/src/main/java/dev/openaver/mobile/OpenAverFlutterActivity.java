@@ -349,8 +349,14 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 openFilePicker(mimeTypes, result);
                 break;
             }
+            case "getExportCacheDirectory": {
+                // Use the same app-private root as resolveCachedFile below.
+                result.success(getCacheDir().getAbsolutePath());
+                break;
+            }
             case "saveTempFileToDownloads": {
                 String tempPath = call.argument("tempPath");
+                boolean verifyCopy = Boolean.TRUE.equals(call.argument("verifyCopy"));
                 String filename = call.argument("filename");
                 String mimeType = call.argument("mimeType");
                 synchronized (inFlightIoResults) {
@@ -360,7 +366,7 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                     ioExecutor.execute(() -> {
                         String saved = null;
                         try {
-                            saved = saveToDownloads(tempPath, filename, mimeType);
+                            saved = saveToDownloads(tempPath, filename, mimeType, verifyCopy);
                         } catch (Throwable ignored) {
                             saved = null;
                         }
@@ -707,12 +713,13 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
         return DownloadFileUtils.sanitizeDownloadFilename(rawFilename);
     }
 
-    private String saveToDownloads(String tempPath, String filename, String mimeType) {
+    private String saveToDownloads(String tempPath, String filename, String mimeType, boolean verifyCopy) {
         if (tempPath == null || filename == null || filename.isEmpty()) {
             return null;
         }
         File source = resolveCachedFile(getCacheDir(), tempPath);
         if (source == null) {
+            if (BuildConfig.DEBUG && verifyCopy) android.util.Log.w("IndexBackup", "Missing cache file");
             return null;
         }
         String safeFilename = sanitizeDownloadFilename(filename);
@@ -747,7 +754,18 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 }
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Downloads.IS_PENDING, 0);
-                resolver.update(item, done, null, null);
+                if (resolver.update(item, done, null, null) != 1) {
+                    resolver.delete(item, null, null);
+                    return null;
+                }
+                if (verifyCopy) {
+                    try (InputStream saved = resolver.openInputStream(item)) {
+                        if (!DownloadFileUtils.matchesCopy(source, saved)) {
+                            resolver.delete(item, null, null);
+                            return null;
+                        }
+                    }
+                }
                 String actualName = safeFilename;
                 try (Cursor cursor = resolver.query(
                         item,
@@ -764,6 +782,9 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                 }
                 return "Download/OpenAver/" + actualName;
             } catch (Throwable error) {
+                if (BuildConfig.DEBUG && verifyCopy) {
+                    android.util.Log.w("IndexBackup", "Downloads export " + error.getClass().getSimpleName());
+                }
                 if (item != null) {
                     try {
                         resolver.delete(item, null, null);
@@ -788,8 +809,15 @@ public final class OpenAverFlutterActivity extends FlutterActivity {
                     out.write(buf, 0, read);
                 }
                 out.flush();
-                return target.getAbsolutePath();
             }
+            if (verifyCopy) {
+                try (InputStream saved = new FileInputStream(target)) {
+                    if (!DownloadFileUtils.matchesCopy(source, saved)) {
+                        return null;
+                    }
+                }
+            }
+            return target.getAbsolutePath();
         } catch (Throwable error) {
             return null;
         }

@@ -225,12 +225,21 @@ def _passes_min_size(extension: str, size: int, min_size_bytes: int) -> bool:
     return min_size_bytes <= 0 or extension in ZERO_SIZE_EXTENSIONS or size >= min_size_bytes
 
 
-def video_matches_scan_filters(video, extensions: set, min_size_bytes: int) -> bool:
+def video_matches_scan_filters(video, extensions: set, min_size_bytes: int, mappings=None) -> bool:
     """Apply the scan's eligibility rules to a cached video row."""
     extension = os.path.splitext(file_uri_to_server_path(video.path))[1].lower()
-    return extension != '.nfo' and extension in extensions and (
-        video.size_bytes is None or _passes_min_size(extension, video.size_bytes, min_size_bytes)
-    )
+    if extension == '.nfo' or extension not in extensions:
+        return False
+    size = video.size_bytes
+    if (min_size_bytes > 0 and size == 0 and extension not in ZERO_SIZE_EXTENSIONS
+            and not getattr(video, "mtime", None)):
+        # Imported and pre-scan rows can have the default (0, 0) even for
+        # a full-size file. Only those legacy rows need an extra stat.
+        try:
+            size = os.stat(uri_to_local_fs_path(video.path, mappings or {})).st_size
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return size is None or _passes_min_size(extension, size, min_size_bytes)
 
 
 def scan_source_path_filter(directory: str, gallery_config: dict, path_mappings: dict,
@@ -270,6 +279,13 @@ def scan_source_path_filter(directory: str, gallery_config: dict, path_mappings:
         return not any(is_path_under_dir(comparable, prefix) for prefix in excluded)
 
     return owns_path
+
+
+def scan_deletion_candidates(db_index, present_paths):
+    """An empty mount alone isn't evidence against never-seen imported rows."""
+    if present_paths:
+        return db_index.keys()
+    return (path for path, entry in db_index.items() if getattr(entry, "mtime", 0))
 
 
 def find_stale_video_paths(
@@ -1054,10 +1070,10 @@ class VideoScanner:
         root = str(directory.resolve())
         deleted_count = 0
         present_paths = current_file_uris | observed_uris
-        if present_paths and not skipped_paths:
+        if not skipped_paths:
             deleted_count = repo.delete_by_paths(find_stale_video_paths(
-                db_index, present_paths, root, self.path_mappings,
-            ))
+                scan_deletion_candidates(db_index, present_paths), present_paths, root, self.path_mappings,
+            ), missing=True)
         if deleted_count > 0:
             logger.info(f"[*] 清理 {deleted_count} 個已刪除檔案")
 
@@ -1121,7 +1137,7 @@ class VideoScanner:
         visible_videos = [
             video for video in repo.get_all()
             if not is_path_under_dir(video.path, root_uri)
-            or video_matches_scan_filters(video, extensions, min_size_bytes)
+            or video_matches_scan_filters(video, extensions, min_size_bytes, self.path_mappings)
         ]
         return {
             'inserted': inserted,

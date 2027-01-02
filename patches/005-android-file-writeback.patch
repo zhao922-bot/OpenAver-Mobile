@@ -1884,7 +1884,7 @@
 +    return results
 --- /dev/null
 +++ b/core/mobile_download.py
-@@ -0,0 +1,1602 @@
+@@ -0,0 +1,1769 @@
 +"""Phone-only direct video queue. Called by the native bridge, never by HTTP.
 +
 +Workers transfer into a non-scannable sibling or an app-private checkpoint
@@ -1894,6 +1894,7 @@
 +"""
 +from __future__ import annotations
 +
++from collections import deque
 +import errno
 +import json
 +import math
@@ -1915,7 +1916,7 @@
 +
 +from core import android_storage, mobile_hls, mobile_http_diagnostics, mobile_remux
 +from core.config import iter_gallery_sources, load_config
-+from core.mobile_download_state import atomic_snapshot, file_stamp, restore_snapshot
++from core.mobile_download_state import HistoryPages, atomic_snapshot, file_stamp, restore_snapshot
 +from core.video_extensions import SAFE_PROXY_EXTENSIONS
 +from core.mobile_transfer import (
 +    DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
@@ -2309,6 +2310,8 @@
 +    return 0, size, check
 +
 +class DownloadQueue:
++    _retry_delays = (1.0, 4.0, 12.0)
++
 +    def __init__(self, private: Path, config=load_config, index=_index, server_port=8765):
 +        self.journal = private / 'video-downloads.json'
 +        self.config = config
@@ -2327,18 +2330,28 @@
 +        self.preferred_format = 'mp4'
 +        self.closed = False
 +        self.items = {}
++        self._history = HistoryPages(private)
++        self._epoch = uuid.uuid4().hex
++        self._revision = 0
++        self._events = deque(maxlen=512)
++        self._observed = {}
++        self._active_ids = set()
 +        self.backup = private / "video-downloads.bak"
 +        self.damaged = private / "video-downloads.damaged"
 +        self.notice = ""
 +        self._checkpoint = None
 +        self._checkpoint_time = 0
++        self._retry_timer = None
++        self._retry_attempt = 0
++        self._save_failed = False
 +        restore_snapshot(self)
 +        for item in self.items.values():
++            self._history.order(item)
 +            item["hls_format"] = mobile_remux.preference(item.get("hls_format", "auto"))
 +            item["meta"] = _download_meta(item.get("meta"))
 +            item.pop("mux_eta", None)
 +            item.update(mux_progress=None, inline_mux=False)
-+            if item["state"] in _ACTIVE:
++            if item["state"] in _ACTIVE and item["state"] != "removing":
 +                item["state"] = "unindexed" if item["state"] == "indexing" else "paused"
 +            item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
 +            if item.get("hls_id") and item["state"] not in _FINAL and not item.get("publishing"):
@@ -2355,25 +2368,85 @@
 +                # Leave the source and all parts untouched until storage is available.
 +                self.notice = "rebuild"
 +        self.bandwidth = Bandwidth(self.settings['limit_kib'])
++        self._observe()
++        if self.notice != "rebuild":
++            with self.lock:
++                if self._clean_removals():
++                    self._checkpoint_or_defer()
++
++    def _defer(self):
++        # Only transitions that could not be rolled back enter this state.
++        # Polling is read-only and never drives the retry loop.
++        self._save_failed = True
++        self._observe()
++        if self.closed or self._retry_timer or self._retry_attempt >= len(self._retry_delays):
++            return
++        delay = self._retry_delays[self._retry_attempt]
++        self._retry_attempt += 1
++        timer = threading.Timer(delay, self._retry_save)
++        timer.daemon = True
++        self._retry_timer = timer
++        timer.start()
++
++    def _retry_save(self):
++        with self.lock:
++            if self._retry_timer is not threading.current_thread():
++                return
++            self._retry_timer = None
++            if self.closed or not self._save_failed:
++                return
++            if self._checkpoint_or_defer():
++                self._schedule()
++
++    def _checkpoint_or_defer(self):
++        try:
++            self._save()
++        except OSError:
++            self._defer()
++            return False
++        self._save_failed = False
++        self._retry_attempt = 0
++        if self._retry_timer:
++            self._retry_timer.cancel()
++            self._retry_timer = None
++        return True
++
++    def _clean_removals(self):
++        # 'removing' is already durable. Replay after a crash even if one or
++        # both temporary files have already been unlinked. Never touch finals.
++        changed = False
++        for row in list(self.items.values()):
++            if row["state"] != "removing" or row["id"] in self.workers:
++                continue
++            try:
++                self._discard(row)
++            except (OSError, DownloadError, RuntimeError, ValueError):
++                row["error"] = "permission"
++                self.notice = "cleanup_failed"
++            changed = True
++        return changed
 +
 +    def _save(self):
 +        if self.notice == "rebuild":
 +            raise DownloadError("journal")
++        pending, history = self._history.split(self.items, atomic_snapshot)
 +        data = json.dumps({"settings": self.settings, "preferred_format": self.preferred_format,
-+                           "items": list(self.items.values())}, ensure_ascii=False).encode("utf-8")
++                           "items": pending, "history": history}, ensure_ascii=False).encode("utf-8")
 +        atomic_snapshot(self.journal, data)
++        self._observe()
 +        # Back up state transitions immediately. Coalesce progress-only writes,
 +        # especially on a six-job queue. Never retain stale signed links on completion.
-+        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(
++        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(history), tuple(
 +            (row["id"], row["state"], row.get("url"), row.get("publishing"),
 +             row.get("name"), row.get("hls_format"), row.get("mux_id"), row.get("private_stage"))
-+            for row in self.items.values()
++            for row in pending
 +        ))
 +        now = time.monotonic()
 +        if checkpoint != self._checkpoint or now - self._checkpoint_time > 10:
 +            try:
 +                atomic_snapshot(self.backup, data)
 +                self._checkpoint, self._checkpoint_time = checkpoint, now
++                self._history.committed(history)
 +            except OSError:
 +                self._checkpoint = None
 +                try:
@@ -2406,12 +2479,12 @@
 +        return self.estimates[key].remaining(
 +            done, total, now, (total, row.get('retries', 0), row.get('hls_id')))
 +
-+    def _public(self):
++    def _public(self, selected=None):
 +        fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
 +                  'ext', 'resumable')
 +        items = []
 +        config = None
-+        for row in reversed(self.items.values()):
++        for row in (reversed(self.items.values()) if selected is None else selected):
 +            if config is None and row['state'] in ('paused', 'failed'):
 +                try:
 +                    config = self.config() or {}
@@ -2462,9 +2535,85 @@
 +            ))
 +        return items
 +
-+    def _reply(self, key=None):
-+        return {'items': self._public(), 'settings': self.settings.copy(), 'id': key,
-+                'preferred_format': self.preferred_format, 'notice': self.notice}
++    def _changed(self, key, row):
++        previous = self._observed.get(key)
++        if row is None:
++            self._observed.pop(key, None)
++            self._active_ids.discard(key)
++            completed = False
++        else:
++            state = row["state"]
++            current = (state, row.get("error"), row.get("path"), row.get("name"),
++                       row.get("hls_format"), row.get("ext"), row.get("folder_name"))
++            if previous == current:
++                return
++            self._observed[key] = current
++            if state in _ACTIVE and state != "queued":
++                self._active_ids.add(key)
++            else:
++                self._active_ids.discard(key)
++            completed = state == "done" and (not previous or previous[0] != "done")
++        self._revision += 1
++        self._events.append((self._revision, key, completed))
++
++    def _observe(self):
++        for key in self._observed.keys() - self.items.keys():
++            self._changed(key, None)
++        for key, row in self.items.items():
++            self._changed(key, row)
++
++    def _compact(self, args):
++        # State transitions survive overlapping polls. A process restart or
++        # expired cursor falls back to a bounded, authoritative first page.
++        epoch, _, serial = str(args.get("revision", "")).partition(":")
++        since = int(serial) if serial.isascii() and serial.isdigit() and len(serial) <= 20 else -1
++        oldest = self._events[0][0] - 1 if self._events else self._revision
++        reset = epoch != self._epoch or not oldest <= since <= self._revision
++        if reset:
++            for row in self.items.values():
++                self._history.order(row)
++            self._observe()
++        changed, completed = set(self._active_ids), set()
++        if reset:
++            changed.update(k for k, row in self.items.items() if row['state'] == 'queued')
++        else:
++            for revision, key, done in reversed(self._events):
++                if revision <= since:
++                    break
++                changed.add(key)
++                if done:
++                    completed.add(key)
++        before = args.get("before")
++        cursor = {}
++        if reset or type(before) is int and before > 0:
++            count = 0
++            last = 0
++            for row in reversed(self.items.values()):
++                if row["state"] in _ACTIVE or not reset and row["_order"] >= before:
++                    continue
++                if count >= 40:
++                    cursor["history_before"] = last
++                    break
++                changed.add(row["id"])
++                last = row["_order"]
++                count += 1
++            else:
++                cursor["history_before"] = 0
++        selected = sorted((self.items[k] for k in changed if k in self.items),
++                          key=lambda r: r["_order"], reverse=True)
++        items = self._public(selected)
++        for public, original in zip(items, selected):
++            public["order"] = original["_order"]
++        return dict(items=items, revision=f"{self._epoch}:{self._revision}", reset=reset,
++                    completed=sorted(completed), removed=sorted(k for k in changed if k not in self.items),
++                    **cursor)
++
++    def _reply(self, key=None, *, args=None):
++        payload = self._compact(args) if args and args.get("compact") is True else {"items": self._public()}
++        return {**payload, 'settings': self.settings.copy(), 'id': key,
++                'preferred_format': self.preferred_format,
++                'retrying': self._retry_timer is not None,
++                'notice': 'save_failed' if self._save_failed else self.notice}
 +
 +    def command(self, op: str, args: dict):
 +        if op == "recover":
@@ -2481,8 +2630,16 @@
 +                    except OSError:
 +                        self.notice = previous
 +                        raise
-+                self.notice = ""
-+                return self._reply()
++                if previous == "cleanup_failed":
++                    self.notice = ""
++                    self._clean_removals()
++                if self._save_failed or previous == "cleanup_failed":
++                    if not self._checkpoint_or_defer():
++                        return self._reply(args=args)
++                    self._schedule()
++                if previous != "cleanup_failed":
++                    self.notice = ""
++                return self._reply(args=args)
 +        if self.notice == "rebuild" and op != "list":
 +            raise DownloadError("journal")
 +        if op == 'space':
@@ -2512,9 +2669,11 @@
 +            meta = _download_meta(args.get('meta'))
 +        with self.lock:
 +            if op == 'list':
-+                return self._reply()
++                return self._reply(args=args)
 +            if self.closed or _restoring_database:
 +                raise DownloadError('busy')
++            if self._save_failed and op != 'pause':
++                raise DownloadError('save_failed')
 +            key = args.get('id')
 +            if op in ('create', 'replace', 'output'):
 +                # A link without a suffix may only reveal HLS in its first
@@ -2587,10 +2746,10 @@
 +                elif op == 'remove' and state != 'indexing':
 +                    if state in _FINAL or not item['url']:
 +                        del self.items[key]
-+                    elif state in ('running','pausing','removing'):
-+                        item['state'] = 'removing'
 +                    else:
-+                        self._discard(item)
++                        # Persist intent first. The worker owns its streams until
++                        # it exits. Idle items are cleaned after the same barrier.
++                        item['state'] = 'removing'
 +                else:
 +                    raise DownloadError('busy')
 +            else:
@@ -2604,18 +2763,28 @@
 +                self.preferred_format = previous_format
 +                if op == 'create':
 +                    del self.items[key]
-+                elif before and op in ('output', 'replace', 'resume', 'remove', 'remove_record', 'index_file'):
-+                    self.items[key] = before
++                elif before and op not in ('pause', 'settings'):
++                    # Restore in place. A live worker may hold this exact dict.
++                    item.clear()
++                    item.update(before)
++                    self.items[key] = item
++                elif op == 'pause':
++                    self._defer()
++                    return self._reply(key, args=args)
 +                raise DownloadError('io') from None
++            if op == 'remove' and self._clean_removals():
++                self._checkpoint_or_defer()
 +            if op == 'settings':
 +                self.bandwidth.set_limit(self.settings['limit_kib'])
 +            if op == 'replace' and before.get('private_stage'):
 +                _delete_part(_part(self.journal.parent, before))
 +            self._schedule()
-+            return self._reply(key)
++            return self._reply(key, args=args)
 +
 +    def _schedule(self):
 +        # Caller holds self.lock. Lowering a limit never interrupts a file.
++        if self._save_failed or _restoring_database:
++            return
 +        for item in self.items.values():
 +            if self.closed or len(self.workers) >= self.settings['max_files']:
 +                break
@@ -2627,11 +2796,15 @@
 +            worker = threading.Thread(target=self._run, args=(item, self.settings['threads']),
 +                                      name='oa-download', daemon=True)
 +            self.workers[item['id']] = worker
++            self._changed(item['id'], item)
 +            worker.start()
 +
 +    def stop(self):
 +        with self.lock:
 +            self.closed = True
++            if self._retry_timer:
++                self._retry_timer.cancel()
++                self._retry_timer = None
 +            workers = list(self.workers.values())
 +        for worker in workers:
 +            worker.join(timeout=20)
@@ -2698,10 +2871,7 @@
 +            if item.get('hls_id') and item['state'] in ('running', 'pausing'):
 +                item['received'] = item['hls_size']
 +            if item['state'] == 'removing':
-+                try:
-+                    self._discard(item)
-+                except Exception:
-+                    item.update(state='failed', error='permission')
++                self._clean_removals()
 +            elif item['state'] == 'pausing' or (self.closed and item['state'] == 'running'):
 +                item.update(state='paused', error='')
 +            elif item['state'] == 'indexing':
@@ -2709,11 +2879,8 @@
 +                item.update(state='unindexed', error=code if code in reasons else 'index')
 +            elif item['state'] == 'running':
 +                item.update(state='failed', error=code or 'io', cipher=cipher)
-+            try:
-+                self._save()
-+            except OSError:
-+                return
-+            self._schedule()
++            if self._checkpoint_or_defer():
++                self._schedule()
 +
 +    def _check(self, item):
 +        if self.closed or item['state'] != 'running':
@@ -3489,7 +3656,7 @@
 +    return json.dumps(reply, ensure_ascii=False)
 --- /dev/null
 +++ b/core/mobile_download_state.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,261 @@
 +"""Private download journal recovery and bounded checks of published files."""
 +from __future__ import annotations
 +
@@ -3593,6 +3760,99 @@
 +    return True
 +
 +
++class HistoryPages:
++    """Immutable completed pages. Publish a new manifest only after all pages exist.
++
++    A restart reads the previous all-in-one format as well. Small queues stay
++    in that format. Numbered buckets avoid rewriting every page after a removal.
++    """
++    _PAGE = 128
++
++    def __init__(self, folder):
++        self.folder = folder
++        self.sequence = 0
++        self.cached = {}
++        self.published = None
++        self.owned = set()
++
++    def order(self, row):
++        pos = row.get("_order")
++        if type(pos) is not int or not 0 < pos < 2**62:
++            pos = row["_order"] = self.sequence + 1
++        self.sequence = max(pos, self.sequence)
++        return pos
++
++    @staticmethod
++    def signature(rows):
++        # A finished record is immutable except for rename and reindex.
++        return tuple((r["id"], r.get("path"), r["name"], r.get("folder_name"),
++                      r.get("indexed_mtime")) for r in rows)
++
++    def split(self, items, write):
++        pending, buckets = [], {}
++        for row in items.values():
++            pos = row.get("_order") or self.order(row)
++            if row["state"] == "done" and not row.get("url"):
++                buckets.setdefault((pos - 1) // self._PAGE, []).append(row)
++            else:
++                pending.append(row)
++        # Keep small, legacy-compatible queues in the journal.
++        if not self.cached and len(items) <= 32:
++            return list(items.values()), []
++        pages = {}
++        for bucket, rows in buckets.items():
++            signature = self.signature(rows)
++            cached = self.cached.get(bucket)
++            if cached and cached[0] == signature:
++                pages[bucket] = cached
++                continue
++            content = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
++            name = "video-history-" + hashlib.sha256(content).hexdigest() + ".json"
++            write(self.folder / name, content)
++            self.owned.add(name)
++            pages[bucket] = (signature, name)
++        self.cached = pages
++        return pending, [name for _, name in pages.values()]
++
++    def committed(self, pages):
++        # Both journal copies now reference this generation. Never prune on
++        # a failed save or when a damaged manifest may need manual recovery.
++        if self.published == pages:
++            return
++        self.published = pages
++        try:
++            if (self.folder / "video-downloads.damaged").exists():
++                return
++            # Only collect verified pages we read or wrote. Partial recovery
++            # never authorizes deleting a corrupt or unrelated file.
++            for name in self.owned.difference(pages):
++                (self.folder / name).unlink(missing_ok=True)
++                self.owned.discard(name)
++        except OSError:
++            pass
++
++
++def _read_page(folder, name):
++    if not isinstance(name, str) or not re.fullmatch(r"video-history-[a-f0-9]{64}\.json", name):
++        raise ValueError("invalid history file")
++    page = folder / name
++    if page.is_symlink():
++        raise ValueError("invalid history path")
++    payload = page.read_bytes()
++    if hashlib.sha256(payload).hexdigest() != name[14:-5]:
++        raise ValueError("history changed")
++    rows = json.loads(payload)
++    if not isinstance(rows, list) or not 0 < len(rows) <= HistoryPages._PAGE:
++        raise ValueError("invalid history page")
++    previous = 0
++    for row in rows:
++        if (not _valid_item(row) or row["state"] != "done" or type(row.get("_order")) is not int
++                or not previous < row["_order"] < 2**62):
++            raise ValueError("invalid completed download")
++        previous = row["_order"]
++    return rows
++
++
 +def _read_doc(path):
 +    doc = json.loads(path.read_text(encoding="utf-8"))
 +    if isinstance(doc, list):
@@ -3606,14 +3866,38 @@
 +    except (TypeError, AttributeError, DownloadError):
 +        limits, output, partial = DEFAULTS.copy(), "mp4", True
 +    valid = {}
++    archived = doc.get("history", [])
++    if not isinstance(archived, list):
++        raise ValueError("invalid history")
++    pages = {}
++    for name in archived:
++        try:
++            rows = _read_page(path.parent, name)
++            keys = {row["id"] for row in rows}
++            buckets = {(r["_order"] - 1) // HistoryPages._PAGE for r in rows}
++            if len(keys) != len(rows) or not keys.isdisjoint(valid) or len(buckets) != 1:
++                raise ValueError("overlapping history pages")
++            bucket = buckets.pop()
++            if bucket in pages:
++                raise ValueError("repeated bucket")
++            pages[bucket] = (HistoryPages.signature(rows), name)
++            valid.update((row["id"], row) for row in rows)
++        except (OSError, ValueError, RecursionError, OverflowError):
++            # Both journal copies may reference the damaged page. Keep all
++            # other pages and the separately committed in-progress jobs.
++            partial = True
 +    for row in doc["items"]:
 +        if _valid_item(row) and row["id"] not in valid:
 +            valid[row["id"]] = row
 +        else:
 +            partial = True
-+    if doc["items"] and not valid:
++    if (doc["items"] or archived) and not valid:
 +        raise ValueError("no valid records")
-+    return valid, limits, output, partial
++    if archived:
++        if not all(type(r.get("_order")) is int and 0 < r["_order"] < 2**62 for r in valid.values()):
++            raise ValueError("invalid history order")
++        valid = dict(sorted(valid.items(), key=lambda pair: pair[1]["_order"]))
++    return valid, limits, output, partial, pages
 +
 +
 +def restore_snapshot(queue):
@@ -3622,12 +3906,14 @@
 +        return
 +    for path in (queue.journal, queue.backup):
 +        try:
-+            rows, limits, output, partial = _read_doc(path)
++            rows, limits, output, partial, pages = _read_doc(path)
 +        except (ValueError, OSError, RecursionError, OverflowError):
 +            continue
 +        queue.settings = limits
 +        queue.preferred_format = output
 +        queue.items = rows
++        queue._history.cached = pages
++        queue._history.owned.update(name for _, name in pages.values())
 +        if partial or path != queue.journal:
 +            queue.notice = "partial" if partial else "recovered"
 +        return
@@ -7869,6 +8155,91 @@
 +                    self.checkpoint()
 +            view = view[count:]
 --- /dev/null
++++ b/core/mobile_library.py
+@@ -0,0 +1,82 @@
++"""Shared membership and work identity for scan, batch jobs and library counts."""
++from __future__ import annotations
++
++
++def visible_rows(rows, config, *, extensions=None):
++    from core.config import get_configured_gallery_dirs
++    from core.gallery_scanner import video_matches_scan_filters
++    from core.path_utils import is_path_under_dir
++    from core.video_extensions import get_video_extensions
++
++    gallery = config.get("gallery") or {}
++    roots, mappings = get_configured_gallery_dirs(config)
++    minimum = (gallery.get("min_size_mb") or 0) * 1024 * 1024
++    # An explicit empty selection is empty. Some internal callers provide
++    # pre-scoped rows without a gallery policy.
++    limited = "directories" in gallery
++    if (extensions is None and not limited and not minimum
++            and not (config.get("scraper") or {}).get("video_extensions")):
++        return list(rows)
++    if extensions is None:
++        extensions = get_video_extensions(config)
++    return [
++        v for v in rows
++        if (not limited or any(is_path_under_dir(v.path, root) for root in roots))
++        and video_matches_scan_filters(v, extensions, minimum, mappings)
++    ]
++
++
++def editions(rows, config, *, extensions=None):
++    from core.multipart_group import logical_video_groups
++
++    return logical_video_groups(visible_rows(rows, config, extensions=extensions), (config.get("gallery") or {}).get("path_mappings", {}))
++
++
++def work_groups(groups):
++    """One entry per work. Keep edition boundaries for physical sidecar access."""
++    from core.mobile_works import work_identity
++
++    grouped = {}
++    for group in groups:
++        key = work_identity(group)
++        grouped.setdefault(key, []).append(group)
++    return list(grouped.values())
++
++
++def counts(groups, db_path):
++    from core.mobile_media import library_index
++    from core.mobile_works import group_works
++
++    facts = library_index(db_path).snapshot() if db_path else {}
++    works = group_works(groups, facts, {})
++    return dict(total=len(works), versions=sum(1 + len(w.others) for w in works),
++                files=sum(len(group.members) for group in groups))
++
++
++def maintenance_scope(rows, config):
++    """Count reachable files and bind confirmation to the exact same selection."""
++    import hashlib
++    import json
++    from core.nfo_locator import media_path_error
++
++    visible = visible_rows(rows, config)
++    mappings = (config.get("gallery") or {}).get("path_mappings", {})
++    digest = hashlib.sha256()
++    eligible = []
++    summary = {"filtered_files": len(rows) - len(visible)}
++    for row in visible:
++        if error := media_path_error(row.path, config, mappings):
++            summary[error] = summary.get(error, 0) + 1
++            continue
++        eligible.append(row)
++        digest.update(json.dumps((row.path, row.number, row.size_bytes, row.mtime)).encode())
++    summary.update(scope_id=digest.hexdigest(), eligible_files=len(eligible))
++    return summary, eligible
++
++
++def flattened_works(versions):
++    """For work counts only. Never use this list as a multipart playlist."""
++    from core.multipart_group import VideoGroup
++
++    return [VideoGroup([row for group in work for row in group.members], [])
++            for work in work_groups(versions)]
+--- /dev/null
 +++ b/core/mobile_works.py
 @@ -0,0 +1,183 @@
 +"""Non-destructive mobile view of separate editions and sequential segments.
@@ -7912,7 +8283,7 @@
 +
 +def work_identity(group):
 +    row = group.members[0]
-+    return _key(row.path, row.number or '')
++    return _key(row.path, getattr(row, "number", "") or "")
 +
 +
 +@lru_cache(maxsize=8192)
@@ -8584,7 +8955,7 @@
          """回傳全部 (videos.rowid, actress_name) 配對，供上層（core.database.actress_library）
 --- a/core/database/actress_library.py
 +++ b/core/database/actress_library.py
-@@ -5,10 +5,16 @@
+@@ -5,13 +5,18 @@
  `actress.py` 與 `alias.py` 之間仍然零依賴，這個模組才是組合點。分組是領域邏輯
  （「誰跟誰是同一人、算幾片」），不是 HTTP 關注點，所以不放 router 層。
  """
@@ -8595,13 +8966,16 @@
  from .alias import AliasRepository
 +from .video import VideoRepository
 +from core.config import load_config
-+from core.multipart_group import group_rows
-+from core.path_utils import uri_to_local_fs_path
++from core.mobile_library import editions, work_groups
 +from core.recent_rules import FavStat, effective_score, video_weight
  
  
- def get_library_actresses() -> List[dict]:
-@@ -21,7 +27,9 @@
+-def get_library_actresses() -> List[dict]:
++def get_library_actresses(config=None) -> List[dict]:
+     """依 alias group 聚合庫內全部女優，回傳每筆 { primary_name, names[], video_count,
+     is_favorite }。
+ 
+@@ -21,7 +26,9 @@
        - name → (primary_name, names[]) 由 AliasRepository().get_all() 建一次 lookup dict
          （primary_name 與每個 alias 都指向同一組 (primary_name, [primary_name]+aliases)）；
          lookup miss 時 group_key = name 本身，names = [name]。
@@ -8612,7 +8986,7 @@
        - is_favorite：`favorite_names = {a.name for a in ActressRepository().get_all()}`
          建一次集合，判定 `any(n in favorite_names for n in names)`——讀 `actresses` 表同一欄，
          不查 alias 表是否存在該 group（迴圈內不得逐一呼叫 exists()，Opus 裁決 ②）。
-@@ -50,10 +58,25 @@
+@@ -50,10 +57,17 @@
      排除 0 片（AC-2.7）天然成立：group 只可能由 pairs（有片子的名字）建立，不
      outer join 收藏表。
  
@@ -8623,24 +8997,16 @@
      """
      pairs = ActressRepository().get_video_actress_pairs()
 +    videos = VideoRepository().get_all()
-+    path_mappings = (
-+        load_config().get("gallery", {}).get("path_mappings", {})
-+    )
-+    logical_groups = group_rows(
-+        videos,
-+        fs_path_of=lambda video: uri_to_local_fs_path(
-+            video.path, path_mappings
-+        ),
-+    )
++    logical_groups = work_groups(editions(videos, load_config() if config is None else config))
 +    logical_group_by_rowid = {
 +        video.id: group_index
-+        for group_index, group in enumerate(logical_groups)
-+        for video in group.members
++        for group_index, versions in enumerate(logical_groups)
++        for group in versions for video in group.members
 +    }
  
      # name -> (primary_name, names_list)；names_list 對同一 group 內每個名字共用同一物件
      lookup: dict = {}
-@@ -64,14 +87,22 @@
+@@ -64,14 +78,22 @@
  
      favorite_names = {a.name for a in ActressRepository().get_all()}
  
@@ -8649,6 +9015,8 @@
 +    covers = {v.id: v.cover_path for v in videos if getattr(v, "cover_path", None)}
 +    groups: dict = {}  # primary_name -> {"names": list, "logical_ids": set}
      for rowid, name in pairs:
++        if rowid not in logical_group_by_rowid:
++            continue
          primary_name, names_list = lookup.get(name, (name, [name]))
          group = groups.get(primary_name)
          if group is None:
@@ -8660,13 +9028,11 @@
 +            group["latest_added_at"] = max(group.get("latest_added_at", ""), added[rowid])
 +        if rowid in covers:
 +            group.setdefault("sample_cover", covers[rowid])
-+        group["logical_ids"].add(
-+            logical_group_by_rowid.get(rowid, f"rowid:{rowid}")
-+        )
++        group["logical_ids"].add(logical_group_by_rowid[rowid])
  
      result = []
      for primary_name, group in groups.items():
-@@ -85,9 +116,89 @@
+@@ -85,9 +107,81 @@
              {
                  "primary_name": display_name,
                  "names": names_list,
@@ -8714,20 +9080,12 @@
 +        if custom_repo
 +        else VideoRepository().get_all()
 +    )
-+    path_mappings = (
-+        load_config().get("gallery", {}).get("path_mappings", {})
-+    )
-+    logical_groups = group_rows(
-+        videos,
-+        fs_path_of=lambda video: uri_to_local_fs_path(
-+            video.path, path_mappings
-+        ),
-+    )
++    logical_groups = work_groups(editions(videos, load_config()))
 +    logical_id_by_rowid: dict = {}
 +    group_mtime_by_id: dict = {}
-+    for logical_id, group in enumerate(logical_groups):
++    for logical_id, versions in enumerate(logical_groups):
 +        mtimes = []
-+        for video in group.members:
++        for video in (v for group in versions for v in group.members):
 +            logical_id_by_rowid[video.id] = logical_id
 +            if isinstance(video.mtime, (int, float)):
 +                mtimes.append(video.mtime)
@@ -8950,7 +9308,7 @@
              maker TEXT,
              director TEXT DEFAULT '',
              series TEXT,
-@@ -151,16 +220,35 @@
+@@ -151,16 +220,43 @@
              release_date TEXT,
              mtime REAL,
              nfo_mtime REAL,
@@ -8970,6 +9328,14 @@
 +    # Scan-only state never enters public video DTOs or NFO files. Repath keeps
 +    # the row id. Removing a library row also removes its private scan state.
 +    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS video_edit_archive (
++            path TEXT NOT NULL,
++            owner TEXT NOT NULL,
++            edits TEXT NOT NULL,
++            PRIMARY KEY (path, owner)
++        )
++    """)
++    cursor.execute("""
 +        CREATE TABLE IF NOT EXISTS video_scan_state (
 +            video_id INTEGER PRIMARY KEY,
 +            signature TEXT NOT NULL,
@@ -8986,7 +9352,7 @@
      cursor.execute("""
          CREATE INDEX IF NOT EXISTS idx_videos_number ON videos(number)
      """)
-@@ -310,9 +398,15 @@
+@@ -310,9 +406,15 @@
              value TEXT NOT NULL
          )
      """)
@@ -9002,7 +9368,7 @@
      if 'director' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN director TEXT DEFAULT ''")
      if 'label' not in existing_cols:
-@@ -323,10 +417,15 @@
+@@ -323,10 +425,15 @@
      # Migration: 加入 Phase 41b user_tags 欄位
      if 'user_tags' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN user_tags TEXT DEFAULT '[]'")
@@ -9018,7 +9384,7 @@
  
      # Migration: 加入 89b scrape_attempted_at 欄位 + 一次性 backfill
      if 'scrape_attempted_at' not in existing_cols:
-@@ -359,6 +458,16 @@
+@@ -359,6 +466,16 @@
      # 每次重掃無限重排。nullable：NULL = 從未偵測過，非 NULL = 偵測跑過（不論有臉/無臉）。
      if 'focal_attempted_at' not in existing_cols:
          cursor.execute("ALTER TABLE videos ADD COLUMN focal_attempted_at TIMESTAMP DEFAULT NULL")
@@ -9035,7 +9401,7 @@
  
      # Migration: 加入 user_rating 欄位（videos，spec-123 精選標記；0=未精選，>0=已精選。
      # 只由 set_user_rating()/set_user_rating_bulk() 與 repath() 分支 3 的 max() 合併寫入，
-@@ -381,5 +490,43 @@
+@@ -381,5 +498,43 @@
      if 'photo_fp_size' not in existing_actress_cols:
          cursor.execute("ALTER TABLE actresses ADD COLUMN photo_fp_size INTEGER DEFAULT 0")
  
@@ -9083,7 +9449,7 @@
 +        _ensured_db_dir = None
 --- a/core/database/video.py
 +++ b/core/database/video.py
-@@ -1,9 +1,10 @@
+@@ -1,14 +1,15 @@
  """core.database.video — Video 資料模型與 VideoRepository（spec-87 子模組）。"""
  import sqlite3
  import json
@@ -9096,7 +9462,13 @@
  from datetime import datetime
  
  from core.logger import get_logger
-@@ -17,6 +18,44 @@
+ 
+-from . import connection
++from . import connection, video_edits
+ 
+ logger = get_logger(__name__)
+ 
+@@ -17,6 +18,49 @@
  # 算出來的張數恆為 >= 0，兩者永遠不相等，比對式會自然觸發重掃（見
  # get_mtime_index() docstring，TASK-118b-T9 Opus 裁決④）。
  _SAMPLE_COUNT_UNKNOWN = -1
@@ -9113,6 +9485,11 @@
 +class _CountRow(NamedTuple):
 +    path: str
 +    size_bytes: Optional[int]
++    number: Optional[str]
++    nfo_mtime: float
++    duration: Optional[int]
++    mtime: float
++    cover_path: str
 +
 +
 +class MtimeIndexEntry(NamedTuple):
@@ -9141,7 +9518,7 @@
  
  
  @dataclass
-@@ -47,9 +86,11 @@
+@@ -47,9 +91,11 @@
      crop_mode: str = 'auto'
      focal_attempted_at: Optional[str] = None  # NULL=從未偵測過；非 NULL=偵測跑過（Codex PR#105 P2）
      user_rating: int = 0  # 精選標記（spec-123）；判準恆為 > 0，只由 set_user_rating()/
@@ -9154,7 +9531,7 @@
  
      @classmethod
      def from_video_info(cls, info) -> 'Video':
-@@ -76,6 +117,7 @@
+@@ -76,6 +122,7 @@
              title=info.title,
              original_title=info.originaltitle,
              actresses=actresses,
@@ -9162,7 +9539,7 @@
              maker=info.maker,
              director=info.director or '',
              series=info.series or None,
-@@ -88,12 +130,15 @@
+@@ -88,12 +135,15 @@
              cover_path=info.img,
              release_date=info.date,
              mtime=mtime_unix,
@@ -9179,7 +9556,7 @@
          # 序列化 JSON 欄位
          data['actresses'] = json.dumps(self.actresses, ensure_ascii=False)
          data['tags'] = json.dumps(self.tags, ensure_ascii=False)
-@@ -106,43 +151,84 @@
+@@ -106,43 +156,84 @@
              data['updated_at'] = self.updated_at.isoformat()
          return data
  
@@ -9296,7 +9673,7 @@
  
          # 反序列化 datetime
          if 'created_at' in data and data['created_at']:
-@@ -153,7 +239,20 @@
+@@ -153,7 +244,20 @@
              if isinstance(data['updated_at'], str):
                  data['updated_at'] = datetime.fromisoformat(data['updated_at'])
  
@@ -9318,7 +9695,7 @@
  
  
  # preserve-on-conflict 欄位集合（CD-98a-6）：比照 path — 首次 INSERT 帶 dataclass 預設值，
-@@ -168,6 +267,15 @@
+@@ -168,6 +272,15 @@
  #   若 cover_path 不同（用戶換封面 / NFO・sidecar 選了不同封面）→ 重置為未偵測
  #   （auto_focal='' + focal_attempted_at=NULL），否則舊封面的 stale 焦點結果會讓新
  #   封面永遠不被 get_empty_focal_candidates 重新排入偵測，除非手動 force-detect。
@@ -9334,7 +9711,7 @@
  _FOCAL_PRESERVE = frozenset({'auto_focal', 'crop_mode', 'focal_attempted_at'})
  
  # ON CONFLICT DO UPDATE 用的條件式 CASE 片段（cover_path 相同才保留舊值，否則重置）。
-@@ -190,6 +298,114 @@
+@@ -190,6 +303,114 @@
  )
  
  
@@ -9449,7 +9826,7 @@
  class VideoRepository:
      """影片資料存取層"""
  
-@@ -201,16 +417,19 @@
+@@ -201,16 +422,19 @@
          """取得資料庫連線"""
          return connection.get_connection(self.db_path)
  
@@ -9473,7 +9850,7 @@
          return self._columns_cache
  
      def upsert(self, video: Video) -> int:
-@@ -236,6 +455,10 @@
+@@ -236,6 +460,10 @@
              for col in columns:
                  if col == 'path':
                      continue
@@ -9484,7 +9861,21 @@
                  elif col in _FOCAL_PRESERVE:
                      if col == 'crop_mode':
                          # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
-@@ -289,6 +512,56 @@
+@@ -272,7 +500,13 @@
+                     updated_at = CURRENT_TIMESTAMP
+             """
+ 
++            cursor.execute("BEGIN IMMEDIATE")
++            inserting = not cursor.execute("SELECT 1 FROM videos WHERE path = ?", (video.path,)).fetchone()
+             cursor.execute(sql, list(video_dict.values()))
++            if inserting:
++                restore = video_edits.reclaim(cursor, video)
++                if restore:
++                    self._restore_work_edits(cursor, video, restore)
+             conn.commit()
+ 
+             # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
+@@ -289,6 +523,56 @@
          finally:
              conn.close()
  
@@ -9541,7 +9932,22 @@
      def insert_if_ignore(self, video: Video) -> bool:
          """新增影片，path 已存在時不覆蓋任何既有欄位（TASK-89b-T1）。
  
-@@ -364,270 +637,526 @@
+@@ -319,9 +603,13 @@
+             """
+ 
+             cursor.execute(sql, list(video_dict.values()))
++            inserted = cursor.rowcount > 0
++            if inserted:
++                restore = video_edits.reclaim(cursor, video)
++                if restore:
++                    self._restore_work_edits(cursor, video, restore)
+             conn.commit()
+ 
+-            inserted = cursor.rowcount > 0
+             if inserted:
+                 # invalidate ranker cache（實際插入才 invalidate；DO NOTHING 命中則跳過）
+                 try:
+@@ -364,270 +652,526 @@
              self.upsert(video)
              return
  
@@ -10318,11 +10724,13 @@
  
          Returns:
              Tuple[int, int]: (inserted, updated)
-@@ -639,11 +1168,17 @@
+@@ -639,11 +1183,19 @@
          cursor = conn.cursor()
  
          try:
 -            # 先取得現有 path 列表
++            cursor.execute("BEGIN IMMEDIATE")
++            has_archive = cursor.execute("SELECT 1 FROM video_edit_archive LIMIT 1").fetchone()
 +            # 先取得現有 path 列表（分塊避免超過 SQLite 變數上限）
              paths = [v.path for v in videos]
 -            placeholders = ', '.join(['?'] * len(paths))
@@ -10340,7 +10748,7 @@
  
              inserted = 0
              updated = 0
-@@ -655,12 +1190,19 @@
+@@ -655,12 +1207,19 @@
                  video_dict.pop('updated_at', None)
                  video_dict.pop('user_rating', None)  # CD-123-3：只由 set_user_rating() 寫入，排除在動態欄位外
  
@@ -10361,7 +10769,7 @@
                      elif col in _FOCAL_PRESERVE:
                          if col == 'crop_mode':
                              # 同封面保留；換封面時 manual 座標已失效 → 降回 auto（CD-10/99a-T1b）
-@@ -671,9 +1213,23 @@
+@@ -671,9 +1230,23 @@
                          elif col == 'focal_attempted_at':
                              update_parts.append(_FOCAL_ATTEMPTED_AT_CASE_SQL)
                      elif col == 'user_tags':
@@ -10387,7 +10795,7 @@
                          )
                      elif col == 'output_dir':
                          # output_dir = '' 時視同「不更新」，保留 DB 現有值（TASK-89a-T1，須與 upsert() 對稱）
-@@ -697,7 +1253,25 @@
+@@ -697,7 +1270,28 @@
                          updated_at = CURRENT_TIMESTAMP
                  """
  
@@ -10403,6 +10811,9 @@
 +                        tag_mtime = scan_row.nfo_mtime
 +                    video_dict['scan_tag_mtime'] = tag_mtime
 +                cursor.execute(sql, video_dict)
++                if has_archive and not restore and (video.path not in existing_paths or
++                                                    getattr(video, "_replaced_work", False)):
++                    restore = video_edits.reclaim(cursor, video)
 +                if restore:
 +                    self._restore_work_edits(cursor, video, restore)
 +                if scan_rows is not None and hasattr(video, "_scan_signature"):
@@ -10414,7 +10825,7 @@
  
                  if video.path in existing_paths:
                      updated += 1
-@@ -717,6 +1291,20 @@
+@@ -717,6 +1311,20 @@
          finally:
              conn.close()
  
@@ -10435,7 +10846,7 @@
      def get_by_path(self, path: str) -> Optional[Video]:
          """根據 path 查詢"""
          conn = self._get_connection()
-@@ -726,8 +1314,30 @@
+@@ -726,8 +1334,30 @@
              cursor.execute("SELECT * FROM videos WHERE path = ?", (path,))
              row = cursor.fetchone()
              if row:
@@ -10467,7 +10878,7 @@
          finally:
              conn.close()
  
-@@ -824,6 +1434,16 @@
+@@ -824,6 +1454,16 @@
          finally:
              conn.close()
  
@@ -10476,7 +10887,7 @@
 +        conn = self._get_connection()
 +        try:
 +            return [_CountRow(*row) for row in conn.execute(
-+                "SELECT path, size_bytes FROM videos ORDER BY id"
++                "SELECT path, size_bytes, number, nfo_mtime, duration, mtime, cover_path FROM videos ORDER BY id"
 +            )]
 +        finally:
 +            conn.close()
@@ -10484,7 +10895,7 @@
      def get_all(self) -> List[Video]:
          """取得所有影片"""
          conn = self._get_connection()
-@@ -832,7 +1452,188 @@
+@@ -832,7 +1472,188 @@
          try:
              cursor.execute("SELECT * FROM videos ORDER BY id")
              rows = cursor.fetchall()
@@ -10527,13 +10938,13 @@
 +        try:
 +            cursor = conn.execute(
 +                """
-+                SELECT path, number, title, sample_images
++                SELECT path, number, title, sample_images, size_bytes, mtime
 +                FROM videos
 +                ORDER BY id
 +                """
 +            )
 +            candidates: List[Video] = []
-+            for path, number, title, raw_samples in cursor.fetchall():
++            for path, number, title, raw_samples, size, mtime in cursor.fetchall():
 +                parsed = []
 +                if raw_samples:
 +                    try:
@@ -10548,7 +10959,7 @@
 +                )
 +                if not has_sample:
 +                    candidates.append(
-+                        Video(path=path, number=number, title=title or '')
++                        Video(path=path, number=number, title=title or '', size_bytes=size, mtime=mtime)
 +                    )
 +            return candidates
 +        finally:
@@ -10674,7 +11085,7 @@
          finally:
              conn.close()
  
-@@ -850,8 +1651,8 @@
+@@ -850,8 +1671,8 @@
          finally:
              conn.close()
  
@@ -10685,7 +11096,7 @@
  
          sample_count（TASK-118b-T9）：合法 JSON list → 實際張數。空字串／NULL／
          損毀 JSON／非 list 的合法 JSON 這四種壞值一律回傳哨兵值
-@@ -859,15 +1660,46 @@
+@@ -859,15 +1680,46 @@
          裁決④：壞資料要 fail-safe 成「需要重掃」，不得讓單筆壞資料中止整個
          SELECT／整次掃描）。真實檔案系統算出來的張數恆為 >= 0，-1 必定與任何
          真實張數不相等，呼叫端的比對式因此自然觸發重掃，不需要額外的例外分支。
@@ -10739,7 +11150,7 @@
                  sample_count = _SAMPLE_COUNT_UNKNOWN
                  if sample_images_raw:
                      try:
-@@ -876,7 +1708,23 @@
+@@ -876,7 +1728,23 @@
                              sample_count = len(parsed)
                      except (json.JSONDecodeError, TypeError):
                          pass
@@ -10764,7 +11175,7 @@
              return result
          finally:
              conn.close()
-@@ -885,7 +1733,7 @@
+@@ -885,7 +1753,7 @@
          """取得 {path: scrape_attempted_at} 索引，供 T3 `_should_skip` 冷啟動判斷用（TASK-89b-T1）。
  
          Additive read-only method。回傳的是 {path: int}——**不是** get_mtime_index() 的
@@ -10773,16 +11184,28 @@
          含 scrape_attempted_at == 0 的 row（不過濾）——呼叫端用 `.get(path, 0) > 0`
          統一判斷「從未試過」（key 不存在或值為 0 皆視為未試過）。
          """
-@@ -912,9 +1760,15 @@
+@@ -899,7 +1767,7 @@
+         finally:
+             conn.close()
+ 
+-    def delete_by_paths(self, paths: List[str]) -> int:
++    def delete_by_paths(self, paths: List[str], *, missing=False) -> int:
+         """批次刪除
+ 
+         Returns:
+@@ -912,9 +1780,18 @@
          cursor = conn.cursor()
  
          try:
 -            placeholders = ', '.join(['?'] * len(paths))
 -            cursor.execute(f"DELETE FROM videos WHERE path IN ({placeholders})", paths)
 -            deleted_count = cursor.rowcount
++            cursor.execute("BEGIN IMMEDIATE")
 +            deleted_count = 0
 +            for start in range(0, len(paths), _SQLITE_IN_CHUNK):
 +                chunk = paths[start:start + _SQLITE_IN_CHUNK]
++                if missing:
++                    video_edits.archive_edits(cursor, chunk)
 +                placeholders = ', '.join(['?'] * len(chunk))
 +                cursor.execute(
 +                    f"DELETE FROM videos WHERE path IN ({placeholders})",
@@ -10792,7 +11215,33 @@
              conn.commit()
  
              # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
-@@ -988,7 +1842,7 @@
+@@ -950,7 +1827,7 @@
+         finally:
+             conn.close()
+ 
+-    def clear_all(self) -> int:
++    def clear_all(self, *, reset_revision: bytes | None = None) -> int:
+         """清除所有影片快取
+ 
+         Returns:
+@@ -960,8 +1837,16 @@
+         cursor = conn.cursor()
+ 
+         try:
++            cursor.execute("BEGIN IMMEDIATE")
+             cursor.execute("SELECT COUNT(*) FROM videos")
+             count = cursor.fetchone()[0]
++            if reset_revision is None:
++                video_edits.archive_edits(cursor)
++            elif reset_revision == video_edits.reset_revision(conn):
++                cursor.execute("DELETE FROM video_edit_archive")
++            else:
++                raise ValueError("library_changed")
++            cursor.execute("DELETE FROM video_embeddings")
+             cursor.execute("DELETE FROM videos")
+             conn.commit()
+ 
+@@ -988,7 +1873,7 @@
              cursor.execute("SELECT * FROM videos WHERE id = ?", (video_id,))
              row = cursor.fetchone()
              if row:
@@ -10801,7 +11250,7 @@
              return None
          finally:
              conn.close()
-@@ -1008,7 +1862,7 @@
+@@ -1008,7 +1893,7 @@
              )
              row = cursor.fetchone()
              if row:
@@ -10810,7 +11259,7 @@
              return None
          finally:
              conn.close()
-@@ -1034,18 +1888,22 @@
+@@ -1034,18 +1919,22 @@
              upper_to_original = {n.upper(): n for n in numbers}
              upper_numbers = list(upper_to_original.keys())
  
@@ -10841,7 +11290,7 @@
                  if video.number:
                      # 找到原始輸入的 key
                      original_key = upper_to_original.get(video.number.upper())
-@@ -1109,7 +1967,8 @@
+@@ -1109,7 +1998,8 @@
                  (actress_name,)
              )
              rows = cursor.fetchall()
@@ -10851,7 +11300,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress json_each failed for %r (returning [])",
-@@ -1136,17 +1995,23 @@
+@@ -1136,17 +2026,23 @@
          if not names:
              return []
  
@@ -10886,7 +11335,7 @@
          except sqlite3.OperationalError:
              logger.exception(
                  "get_videos_by_actress_names json_each failed for %d names (returning [])",
-@@ -1156,29 +2021,155 @@
+@@ -1156,29 +2052,155 @@
          finally:
              conn.close()
  
@@ -11047,7 +11496,7 @@
          """安全更新 title / original_title / nfo_mtime（不碰其他欄位，鏡射 update_user_tags）。
  
          original_title 原樣寫入，空字串就寫空字串（復原＝改回空原文）；三態判斷是呼叫端的事。
-@@ -1187,15 +2178,44 @@
+@@ -1187,15 +2209,44 @@
          Returns:
              bool: path 是否命中（rowcount > 0）。path 不存在時回 False，不拋例外。
          """
@@ -11100,7 +11549,7 @@
          finally:
              conn.close()
  
-@@ -1289,6 +2309,79 @@
+@@ -1289,6 +2340,79 @@
          finally:
              conn.close()
  
@@ -11180,7 +11629,7 @@
      def set_output_dir_if_empty(self, path: str, output_dir: str) -> bool:
          """安全設定 output_dir 欄位，僅在既有值為空時寫入（P2-B parity closeout）。
  
-@@ -1343,7 +2436,13 @@
+@@ -1343,7 +2467,13 @@
          finally:
              conn.close()
  
@@ -11195,7 +11644,7 @@
          """安全更新 auto_focal 欄位（不碰其他欄位，CD-98a-6 mutator，鏡射 update_user_tags）。
  
          同時蓋章 focal_attempted_at = CURRENT_TIMESTAMP（單條 UPDATE 原子寫，Codex PR#105
-@@ -1383,13 +2482,57 @@
+@@ -1383,13 +2513,57 @@
          cursor = conn.cursor()
          try:
              cursor.execute(
@@ -11255,7 +11704,7 @@
          finally:
              conn.close()
  
-@@ -1459,8 +2602,26 @@
+@@ -1459,8 +2633,26 @@
          try:
              cursor.execute(
                  "UPDATE videos SET cover_path = ?, updated_at = CURRENT_TIMESTAMP "
@@ -11283,7 +11732,7 @@
              )
              conn.commit()
              return cursor.rowcount > 0
-@@ -1533,16 +2694,18 @@
+@@ -1533,16 +2725,18 @@
          folder_uri_prefix 必須以 '/' 結尾，例如 'file:///A/'。
          """
          assert folder_uri_prefix.endswith('/'), "prefix 必須以 '/' 結尾"
@@ -11306,7 +11755,7 @@
              ).fetchone()
              return row[0] if row else 0
          finally:
-@@ -1552,21 +2715,23 @@
+@@ -1552,21 +2746,23 @@
          """取得「直接在此目錄下」的全部影片列（不含子目錄），供 feature/122
          分集片分組使用（同資料夾候選列）。folder_uri_prefix 必須以 '/' 結尾，
          例如 'file:///A/'。與 `count_videos_in_folder()` 同構，但回傳 Video 列表
@@ -11337,6 +11786,94 @@
              return [Video.from_row(row, columns) for row in cursor.fetchall()]
          finally:
              conn.close()
+--- /dev/null
++++ b/core/database/video_edits.py
+@@ -0,0 +1,85 @@
++"""Personal data held outside the disposable video index, in the same DB backup."""
++from __future__ import annotations
++
++import hashlib
++import json
++
++
++def _owner(number, size, mtime):
++    from core.scrapers.utils import normalize_number_impl
++    number = normalize_number_impl(number or "").replace("_", "-")
++    if number:
++        return number
++    if size and mtime:
++        return f"file:{size}:{mtime:.6f}"
++    return None
++
++
++def archive_edits(cursor, paths=None):
++    """Called under the same write transaction as pruning the rows.
++
++    Keep the path as part of the key. Multiple parts and multiple versions may
++    share a catalogue number but not the cast overrides, crop or user tags.
++    """
++    where = ""
++    if paths is not None:
++        where = " AND v.path IN (" + ",".join("?" for _ in paths) + ")"
++    rows = cursor.execute("""
++        SELECT v.path, v.number, v.size_bytes, v.mtime, v.user_rating, v.user_tags,
++               v.cast_original, v.actresses, v.cast_source, v.crop_mode,
++               v.auto_focal, v.cover_path, s.prior_edits
++        FROM videos v LEFT JOIN video_scan_state s ON s.video_id = v.id
++        WHERE (v.user_rating > 0 OR v.user_tags NOT IN ('', '[]') OR v.cast_original IS NOT NULL
++               OR v.crop_mode != 'auto' OR s.prior_edits IS NOT NULL)
++    """ + where, paths or ()).fetchall()
++    snapshots = []
++    for path, num, size, mtime, rating, tags, original, actors, source, mode, focal, cover, prior in rows:
++        for key, saved in (json.loads(prior) if prior else {}).items():
++            snapshots.append((path, key, json.dumps(saved, ensure_ascii=False)))
++        owner = _owner(num, size, mtime)
++        if rating or tags not in (None, "", "[]") or original is not None or mode != "auto":
++            # Unidentified legacy rows can be backed up but must not auto-attach.
++            saved = dict(rating=rating, tags=tags, original=original, actors=actors if original is not None else None,
++                         source=source, mode=mode, focal=focal, cover=cover)
++            snapshots.append((path, owner or "", json.dumps(saved, ensure_ascii=False)))
++    if snapshots:
++        cursor.executemany("""
++            INSERT OR REPLACE INTO video_edit_archive (path, owner, edits) VALUES (?, ?, ?)
++        """, snapshots)
++
++
++def reclaim(cursor, video):
++    owner = _owner(video.number, video.size_bytes, video.mtime)
++    if not owner:
++        return None
++    args = (video.path, owner)
++    row = cursor.execute(
++        "SELECT edits FROM video_edit_archive WHERE path = ? AND owner = ?", args,
++    ).fetchone()
++    if not row:
++        return None
++    cursor.execute("DELETE FROM video_edit_archive WHERE path = ? AND owner = ?", args)
++    return json.loads(row[0])
++
++
++def impact(conn):
++    total, favorites, cast, tags, crops = conn.execute("""
++        SELECT COUNT(*), COUNT(CASE WHEN user_rating > 0 THEN 1 END),
++               COUNT(cast_original), COUNT(CASE WHEN user_tags NOT IN ('', '[]') THEN 1 END),
++               COUNT(CASE WHEN crop_mode = 'manual' THEN 1 END)
++        FROM videos
++    """).fetchone()
++    archived = conn.execute("SELECT COUNT(*) FROM video_edit_archive").fetchone()[0]
++    for prior, in conn.execute("SELECT prior_edits FROM video_scan_state WHERE prior_edits IS NOT NULL"):
++        archived += len(json.loads(prior))
++    return dict(files=total, favorites=favorites, cast=cast, tags=tags, crops=crops, archived=archived)
++
++
++def reset_revision(conn):
++    """Detect edits between exporting the backup and confirming a full reset."""
++    digest = hashlib.sha256()
++    for table in ("videos", "video_scan_state", "video_edit_archive"):
++        digest.update(table.encode())
++        for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid"):
++            digest.update(json.dumps(tuple(row), ensure_ascii=False).encode())
++    return digest.digest()
 --- a/core/database/version_tracker.py
 +++ b/core/database/version_tracker.py
 @@ -36,7 +36,7 @@
@@ -11395,7 +11932,7 @@
                  "try_inflow_upsert: stat NFO 失敗，%r，nfo_mtime 維持 0",
 --- /dev/null
 +++ b/core/element_backfill.py
-@@ -0,0 +1,1073 @@
+@@ -0,0 +1,1083 @@
 +"""Fill explicitly selected library fields from a single source per field."""
 +from collections import Counter, OrderedDict
 +from concurrent.futures import ThreadPoolExecutor
@@ -12274,12 +12811,12 @@
 +
 +
 +def backfill_events(db_path, config, sources, cancel, *, file_path=None, include_details=False,
-+                    review_all_titles=False):
++                    review_all_titles=False, scope_id=None):
 +    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='metadata-site') as pool:
-+        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles)
++        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles, scope_id)
 +
 +
-+def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles):
++def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles, scope_id=None):
 +    locale = get_config_locale(config)
 +    summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
 +               'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
@@ -12292,7 +12829,17 @@
 +        directories, mappings = get_configured_gallery_dirs(config)
 +        movie_type = _Movie
 +        if file_path is None:
-+            groups = logical_video_groups(rows_in_library_dirs(repo.get_all(), directories), mappings)
++            from core.mobile_library import visible_rows, maintenance_scope
++            rows = repo.get_all()
++            if scope_id:
++                scope, rows = maintenance_scope(rows, config)
++                if scope["scope_id"] != scope_id:
++                    yield {"type": "error", "code": "scope_changed",
++                           "message": t("runtime.scanner.maintenance_scope_changed", locale)}
++                    return
++            else:
++                rows = visible_rows(rows, config)
++            groups = logical_video_groups(rows, mappings)
 +        else:
 +            from core.element_rescrape import DetailMovie
 +            row = repo.get_by_path(file_path)
@@ -14951,7 +15498,7 @@
  IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp')
  
  # 預設緩存檔案名稱
-@@ -115,6 +219,97 @@
+@@ -115,6 +219,113 @@
      """CD-159-1／CD-159-2 共用：NAS（Synology）系統目錄判斷，索引層（scan_recursive）
      與顯示層（browse_dir）共用同一份規則，避免各自維護排除清單而漂移。"""
      return name.lower() in _NAS_SYSTEM_DIR_NAMES or name.startswith('@')
@@ -14961,12 +15508,21 @@
 +    return min_size_bytes <= 0 or extension in ZERO_SIZE_EXTENSIONS or size >= min_size_bytes
 +
 +
-+def video_matches_scan_filters(video, extensions: set, min_size_bytes: int) -> bool:
++def video_matches_scan_filters(video, extensions: set, min_size_bytes: int, mappings=None) -> bool:
 +    """Apply the scan's eligibility rules to a cached video row."""
 +    extension = os.path.splitext(file_uri_to_server_path(video.path))[1].lower()
-+    return extension != '.nfo' and extension in extensions and (
-+        video.size_bytes is None or _passes_min_size(extension, video.size_bytes, min_size_bytes)
-+    )
++    if extension == '.nfo' or extension not in extensions:
++        return False
++    size = video.size_bytes
++    if (min_size_bytes > 0 and size == 0 and extension not in ZERO_SIZE_EXTENSIONS
++            and not getattr(video, "mtime", None)):
++        # Imported and pre-scan rows can have the default (0, 0) even for
++        # a full-size file. Only those legacy rows need an extra stat.
++        try:
++            size = os.stat(uri_to_local_fs_path(video.path, mappings or {})).st_size
++        except (OSError, ValueError, RuntimeError):
++            return False
++    return size is None or _passes_min_size(extension, size, min_size_bytes)
 +
 +
 +def scan_source_path_filter(directory: str, gallery_config: dict, path_mappings: dict,
@@ -15006,6 +15562,13 @@
 +        return not any(is_path_under_dir(comparable, prefix) for prefix in excluded)
 +
 +    return owns_path
++
++
++def scan_deletion_candidates(db_index, present_paths):
++    """An empty mount alone isn't evidence against never-seen imported rows."""
++    if present_paths:
++        return db_index.keys()
++    return (path for path, entry in db_index.items() if getattr(entry, "mtime", 0))
 +
 +
 +def find_stale_video_paths(
@@ -15049,7 +15612,7 @@
  
  
  def fast_scan_directory(
-@@ -122,6 +317,10 @@
+@@ -122,6 +333,10 @@
      extensions: set,
      min_size_bytes: int = 0,
      on_skip: Optional[Callable[[str, Exception], None]] = None,
@@ -15060,7 +15623,7 @@
  ) -> List[dict]:
      """快速掃描目錄，一次取得所有檔案資訊
  
-@@ -137,6 +336,11 @@
+@@ -137,6 +352,11 @@
              用於讓呼叫端捕捉「因長路徑/權限而無法存取」的檔案，因為這類 entry
              根本不會進入回傳 results，僅透過 callback 讓呼叫端知道它們存在。
              callback 本身拋的例外會被吞掉，不影響掃描進度。
@@ -15072,7 +15635,7 @@
      """
      logger.debug(f"[FastScan] 掃描目錄: {directory}")
      results = []
-@@ -149,51 +353,42 @@
+@@ -149,51 +369,42 @@
              # callback 本身出錯不得影響掃描
              pass
  
@@ -15142,7 +15705,7 @@
                              if ext == '.nfo':
                                  # 記錄 NFO 的 mtime
                                  _NFO_MTIME_POLICY = NFO_MTIME_REFRESH
-@@ -202,10 +397,16 @@
+@@ -202,10 +413,16 @@
                                      on_error=lambda e, entry=entry: _safe_on_skip(entry.path, e),
                                  )
                                  if mt is not None:
@@ -15161,7 +15724,7 @@
                                      dir_files.append({
                                          'path': entry.path,
                                          'mtime': stat.st_mtime,
-@@ -219,16 +420,36 @@
+@@ -219,16 +436,36 @@
                  # 只有「這層真的有影片」才去問 extrafanart/ 在不在（沒有影片的目錄
                  # 一次 syscall 都不多花）。放在 entry 迴圈**之後**：此時 dir_files 已定，
                  # 而定位方式與 scan_file() 同源，不依賴走訪順序或 entry 名稱比對。
@@ -15207,7 +15770,7 @@
                      del f['stem']  # 不需要保留 stem
                      results.append(f)
  
-@@ -240,41 +461,157 @@
+@@ -240,41 +477,157 @@
      return results
  
  
@@ -15374,7 +15937,7 @@
          self.path_mappings = path_mappings or {}
          self.nfo_title_format = nfo_title_format
          self.prefix_mapping = load_prefix_mapping()
-@@ -308,8 +645,7 @@
+@@ -308,8 +661,7 @@
  
      def find_num_from_filename(self, filename: str) -> str:
          """從檔名提取番號"""
@@ -15384,7 +15947,7 @@
  
          for pattern, extractor in self.NUM_PATTERNS:
              match = re.match(pattern, name, re.IGNORECASE)
-@@ -340,17 +676,21 @@
+@@ -340,17 +692,21 @@
      def parse_nfo(self, nfo_path: str) -> Optional[VideoInfo]:
          """讀取 NFO 檔案"""
          try:
@@ -15409,7 +15972,7 @@
  
              # 片商
              info.maker = nfo_first_text(root, ('maker', 'studio'))
-@@ -361,6 +701,8 @@
+@@ -361,6 +717,8 @@
              # 演員
              actors = nfo_actor_names(root)
              info.actor = ','.join(actors)
@@ -15418,7 +15981,7 @@
  
              # 標題（需在番號/片商/日期/演員之後，resolve_title_body 依賴這些值）
              raw_title = nfo_text(root, 'title')
-@@ -486,28 +828,11 @@
+@@ -486,28 +844,11 @@
          """
          video_path = Path(video_path)
          video_dir = video_path.parent
@@ -15452,7 +16015,7 @@
  
          # L3: NFO <thumb>
          if nfo_thumb:
-@@ -516,6 +841,8 @@
+@@ -516,6 +857,8 @@
                  return resolved
  
          # L4: 安全 fallback — 雙條件：mp4==1 AND 0<img<=2
@@ -15461,7 +16024,7 @@
          videos, images = self._scan_dir(video_dir)
          if len(videos) == 1 and 0 < len(images) <= 2:
              return images[0]  # sorted first
-@@ -546,7 +873,7 @@
+@@ -546,7 +889,7 @@
                  continue
              yield img_path
  
@@ -15470,7 +16033,7 @@
          """掃描單一影片檔案"""
          t_start = time.time()
          video_path = Path(video_path)
-@@ -576,18 +903,26 @@
+@@ -576,18 +919,26 @@
          except OSError:
              pass
  
@@ -15502,7 +16065,7 @@
                  info.num = nfo_info.num or info.num
                  info.maker = nfo_info.maker or info.maker
                  info.date = nfo_info.date or info.date
-@@ -596,7 +931,8 @@
+@@ -596,7 +947,8 @@
                  info.duration = nfo_info.duration if nfo_info.duration is not None else info.duration
                  info.series = nfo_info.series or info.series
                  info.label = nfo_info.label or info.label
@@ -15512,7 +16075,7 @@
                  info.nfo_thumb = nfo_info.nfo_thumb
  
          # 如果 NFO 沒有資料，從檔名解析
-@@ -627,7 +963,7 @@
+@@ -627,7 +979,7 @@
  
          # 掃描 extrafanart/ 目錄（sample images）
          extrafanart_dir = video_path.parent / 'extrafanart'
@@ -15521,7 +16084,7 @@
              try:
                  for img_path in sorted(self._iter_extrafanart_images(extrafanart_dir)):
                      if base_path:
-@@ -639,6 +975,7 @@
+@@ -639,6 +991,7 @@
                      else:
                          info.sample_images.append(to_file_uri(str(img_path), self.path_mappings))
              except OSError as e:
@@ -15529,7 +16092,7 @@
                  logger.warning(f"  [!] extrafanart 掃描失敗: {extrafanart_dir} - {e}")
  
          t_end = time.time()
-@@ -679,12 +1016,19 @@
+@@ -679,12 +1032,19 @@
  
          # 步驟 1: 快速掃描檔案取得 mtime
          logger.info("[*] 快速掃描目錄中...")
@@ -15551,7 +16114,7 @@
  
          # 建立 file:/// 路徑到原始路徑的映射，以及原始路徑到 mtime 的映射
          # scan_file 會產生 file:/// 格式的路徑（使用 core.path_utils.to_file_uri）
-@@ -692,6 +1036,7 @@
+@@ -692,6 +1052,7 @@
          # 步驟 3: 比對決定需要處理的檔案
          needs_scan = []
          current_file_uris = set()
@@ -15559,7 +16122,7 @@
  
          for file_info in file_infos:
              fs_path = file_info['path']
-@@ -699,29 +1044,31 @@
+@@ -699,29 +1060,31 @@
              current_file_uris.add(file_uri)
  
              db_entry = db_index.get(file_uri)
@@ -15589,10 +16152,10 @@
 +        root = str(directory.resolve())
 +        deleted_count = 0
 +        present_paths = current_file_uris | observed_uris
-+        if present_paths and not skipped_paths:
++        if not skipped_paths:
 +            deleted_count = repo.delete_by_paths(find_stale_video_paths(
-+                db_index, present_paths, root, self.path_mappings,
-+            ))
++                scan_deletion_candidates(db_index, present_paths), present_paths, root, self.path_mappings,
++            ), missing=True)
          if deleted_count > 0:
              logger.info(f"[*] 清理 {deleted_count} 個已刪除檔案")
  
@@ -15607,7 +16170,7 @@
  
          for i, file_info in enumerate(needs_scan, 1):
              video_name = os.path.basename(file_info['path'])
-@@ -733,16 +1080,19 @@
+@@ -733,16 +1096,19 @@
              logger.info(f"[{i}/{total_needs_scan}] 處理: {video_name}")
  
              try:
@@ -15630,7 +16193,7 @@
          logger.info(f"[*] 完成: 新增 {inserted}, 更新 {updated}, 刪除 {deleted_count}")
  
          # 掃描 focal trigger（TASK-98b-T2 / Codex PR#105 P2）：與 web/routers/scanner.py
-@@ -765,13 +1115,19 @@
+@@ -765,13 +1131,19 @@
              logger.warning("[*] focal trigger 批次排程失敗（不影響掃描結果）", exc_info=True)
  
          # §b1 AC#2: sample_images 孤兒清理 pass（CLI / 直接呼叫路徑覆蓋）
@@ -15642,7 +16205,7 @@
 +        visible_videos = [
 +            video for video in repo.get_all()
 +            if not is_path_under_dir(video.path, root_uri)
-+            or video_matches_scan_filters(video, extensions, min_size_bytes)
++            or video_matches_scan_filters(video, extensions, min_size_bytes, self.path_mappings)
 +        ]
          return {
              'inserted': inserted,
@@ -15653,7 +16216,7 @@
          }
  
      def scan_directory(self, directory: str, recursive: bool = True,
-@@ -808,7 +1164,12 @@
+@@ -808,7 +1180,12 @@
          # 使用 fast_scan_directory 一次取得所有檔案資訊
          # 這大幅減少對 NAS 的系統呼叫次數
          logger.info("[*] 快速掃描目錄中...")
@@ -15667,7 +16230,7 @@
          logger.info(f"[*] 找到 {len(all_files)} 個影片檔案")
  
          # 統計緩存命中
-@@ -882,7 +1243,7 @@
+@@ -882,7 +1259,7 @@
  
  def _validate_sample_images(sample_images: list, video_path: str = "", path_mappings: dict = None) -> list:
      """驗證 sample_images 中的 file:/// URI 對應磁碟檔案存在性。
@@ -15676,7 +16239,7 @@
      非 file:/// 且非 http:// / https:// 格式（相對路徑、絕對 FS 路徑等）原樣保留 —
      cleanup pass 只管 file:/// URI 的磁碟失效情境。
      http:// / https:// 遠端 URL 為 Codex P1 修前 scraper URL 污染，一律清除。
-@@ -906,18 +1267,21 @@
+@@ -906,18 +1283,21 @@
              fs = uri_to_local_fs_path(uri, path_mappings)
          except Exception as e:
              logger.warning(
@@ -15706,7 +16269,7 @@
      if non_file_purged > 0:
          logger.info(
              "[sample_images cleanup] %s: purged %d non-file:// URI entries",
-@@ -926,15 +1290,29 @@
+@@ -926,15 +1306,29 @@
      return valid
  
  
@@ -16219,12 +16782,13 @@
 +        return restored
 --- /dev/null
 +++ b/core/nfo_locator.py
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,416 @@
 +"""Locate the sidecar NFO used by a library video."""
 +
 +from __future__ import annotations
 +
 +import os
++import stat
 +import re
 +import xml.etree.ElementTree as ET
 +from pathlib import Path
@@ -16273,6 +16837,38 @@
 +        # Internal callers with no gallery policy supplied are scoped to the media's folder.
 +        return media, media.parent, None
 +    raise ValueError("Outside configured libraries")
++
++
++def local_media_error(media, root, source):
++    """A writable sidecar requires a real local video, even when the NFO exists."""
++    if source is None or source.readonly:
++        return None
++    try:
++        if stat.S_ISREG(media.stat().st_mode):
++            return None
++    except PermissionError:
++        return "storage_permission_required"
++    except (FileNotFoundError, NotADirectoryError):
++        try:
++            if not stat.S_ISDIR(root.stat().st_mode):
++                return "source_offline"
++        except PermissionError:
++            return "storage_permission_required"
++        except OSError:
++            return "source_offline"
++    except OSError:
++        return "source_offline"
++    return "media_missing"
++
++
++def media_path_error(uri, config, mappings):
++    try:
++        local = uri_to_local_fs_path(uri, mappings)
++        return local_media_error(*resolve_library_media(local, config, mappings, allow_unconfigured=True))
++    except PermissionError:
++        return "storage_permission_required"
++    except (OSError, ValueError, RuntimeError):
++        return "invalid_path"
 +
 +
 +def checked_nfo(candidate: Path, root: Path) -> Path:
@@ -16579,7 +17175,7 @@
 +
 +def locate_nfo_for_video(
 +    video, config: dict, path_mappings: dict, *, repo=None, directory_index=None,
-+    allow_shared_parts=False, group=None, conflict=None,
++    allow_shared_parts=False, group=None, conflict=None, require_media=False,
 +):
 +    """Return ``(nfo_path, error_code)`` for one database video row."""
 +    owning = resolve_owning_output_root(video.path, config)
@@ -16593,6 +17189,8 @@
 +        )
 +        if source is not None and source.readonly:
 +            return None, "invalid_path"
++        if require_media and (problem := local_media_error(media, root, source)):
++            return None, problem
 +        path, error = writable_nfo(
 +            media, root, get_video_extensions(config), directory_index=directory_index,
 +            video=video if allow_shared_parts else None, repo=repo, mappings=path_mappings, group=group,
@@ -18051,7 +18649,7 @@
      except ValueError:
 --- /dev/null
 +++ b/core/plot_backfill.py
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,282 @@
 +"""Helpers shared by the missing-plot check and batch backfill."""
 +
 +from __future__ import annotations
@@ -18062,7 +18660,7 @@
 +import re
 +import threading
 +import uuid
-+from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
 +from pathlib import Path
 +
 +from core.atomic_write import atomic_write
@@ -18187,13 +18785,16 @@
 +            try:
 +                path, _error = locate_nfo_for_video(
 +                    member, config, path_mappings, repo=repo, directory_index=directory_index,
-+                    allow_shared_parts=True, group=group,
++                    allow_shared_parts=True, group=group, require_media=True,
 +                )
 +            except Exception:
-+                path = None
++                path, _error = None, "invalid_path"
 +            if not path:
 +                if scan is not None:
-+                    scan.unavailable_nfos += 1
++                    if _error in ("media_missing", "source_offline", "storage_permission_required"):
++                        scan.media_errors[_error] = scan.media_errors.get(_error, 0) + 1
++                    else:
++                        scan.unavailable_nfos += 1
 +                continue
 +            if path not in cache:
 +                try:
@@ -18248,6 +18849,7 @@
 +    plots: dict[str, tuple[str, str] | None] = field(default_factory=dict)
 +    empty_plots: int = 0
 +    unavailable_nfos: int = 0
++    media_errors: dict[str, int] = field(default_factory=dict)
 +    protected_plots: int = 0
 +    review_numbers: list[str] = field(default_factory=list)
 +    short_plot_numbers: set[str] = field(default_factory=set)
@@ -18260,7 +18862,7 @@
 +        # or switch the destination language after the user has seen the count.
 +        digest = hashlib.sha256(self.locale.encode("utf-8"))
 +        for item in sorted(self.candidates, key=lambda c: (c.file_path, c.source_plot)):
-+            data = [item.number, item.actors, item.expected_plots]
++            data = [item.number, item.actors, item.expected_plots, sorted(item.member_paths)]
 +            digest.update(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 +        return digest.hexdigest()
 +
@@ -18269,8 +18871,11 @@
 +    groups, config: dict, path_mappings: dict, *, locale: str, repo=None, cancel_event=None,
 +) -> LibraryPlotScan:
 +    """Find untranslated Japanese synopses independent of import path or batch history."""
++    from core.mobile_works import work_identity
++
 +    scan = LibraryPlotScan(locale)
 +    seen = set()
++    requests = {}
 +    for group, targets, plots in _group_plot_files(
 +        groups, config, path_mappings, repo, scan=scan, cancel_event=cancel_event,
 +    ):
@@ -18279,7 +18884,7 @@
 +        if len(group.members) > 1:
 +            scan.has_multipart = True
 +        by_source = {}
-+        actors = tuple(dict.fromkeys(name for row in group.members for name in (row.actresses or ())))
++        by_path = {member.path: member for member in group.members}
 +        for path, owners in targets.items():
 +            if path in seen:
 +                continue
@@ -18289,7 +18894,11 @@
 +            if not source:
 +                scan.empty_plots += 1
 +                continue
-+            number = next((candidate_number(m) for m in group.members if m.path in owners), "")
++            actors = tuple(dict.fromkeys(
++                name for owner in owners for name in (by_path[owner].actresses or ())
++            ))
++            numbers = (candidate_number(by_path[owner]) for owner in owners)
++            number = next((value for value in numbers if value), "")
 +            if plot and needs_translation_review(plot, original, number):
 +                # A user can check the source on the detail page. Do not auto-replace it.
 +                scan.review_numbers.append(number)
@@ -18305,14 +18914,23 @@
 +            if not is_untranslated_japanese_plot(source, locale, actors):
 +                scan.other_plots += 1
 +                continue
-+            by_source.setdefault(source, {})[path] = owners
-+        for source, files in by_source.items():
++            by_source.setdefault((source, number, actors), {})[path] = owners
++        for (source, number, actors), files in by_source.items():
 +            paths = {owner for owners in files.values() for owner in owners}
 +            members = [member for member in group.members if member.path in paths]
-+            scan.candidates.append(_candidate(
-+                members, files, source_plot=source,
-+                expected_plots={path: plots[path] for path in files},
-+            ))
++            item = _candidate(members, files, source_plot=source,
++                              expected_plots={path: plots[path] for path in files})
++            # Deduplicate across editions only after locating each NFO in its
++            # own multipart group. Distinct originals or casts never share a call.
++            item = replace(item, actors=actors)
++            key = work_identity(group), number, actors, source
++            if key in requests:
++                prev = requests[key]
++                item = replace(prev, member_paths=prev.member_paths + item.member_paths,
++                               nfo_targets=prev.nfo_targets + item.nfo_targets,
++                               expected_plots={**prev.expected_plots, **item.expected_plots})
++            requests[key] = item
++    scan.candidates.extend(requests.values())
 +    return scan
 --- /dev/null
 +++ b/core/plot_writeback.py
@@ -18554,7 +19172,7 @@
 +                    if not video or catalogue_conflict(candidate.number, video.number):
 +                        raise PlotChangedError()
 +                    current, error = locate_nfo_for_video(
-+                        video, config, mappings, repo=repo, allow_shared_parts=True,
++                        video, config, mappings, repo=repo, allow_shared_parts=True, require_media=True,
 +                    )
 +                    if error or not current or Path(current) != file:
 +                        raise TitleSourceError(error or "nfo_ambiguous")
@@ -22561,7 +23179,7 @@
      return get_db_path().parent / "thumb"
  
  
-@@ -63,7 +107,23 @@
+@@ -63,7 +107,54 @@
      return _thumb_dir() / h[:2] / f"{h}.webp"
  
  
@@ -22582,11 +23200,42 @@
 +    return payload
 +
 +
++def _cover_signature(cover):
++    path = Path(cover)
++    meta = path.stat()
++    digest = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(path))))
++    digest.update(f":{meta.st_size}:{meta.st_mtime_ns}:{meta.st_ctime_ns}:{meta.st_ino}".encode())
++    # Some removable filesystems preserve both size and coarse timestamps.
++    # Sample only on platforms with weak change times. Never in the hit path.
++    if os.name == "nt" or meta.st_ctime_ns % 1_000_000_000 == 0:
++        with path.open("rb") as stream:
++            digest.update(stream.read(2048))
++            if meta.st_size > 2048:
++                stream.seek(-1024, os.SEEK_END)
++                digest.update(stream.read(1024))
++    return digest.digest()
++
++
++def _remember_source(dst, signature):
++    if signature is not None:
++        try:
++            with atomic_write(dst.with_suffix(".src")) as target:
++                target.write(signature)
++        except OSError:
++            # No sidecar is preferable to withholding a successfully encoded image.
++            logger.debug("Could not save thumbnail identity")
++
++
++def _discard_thumb(thumb):
++    thumb.unlink(missing_ok=True)
++    thumb.with_suffix(".src").unlink(missing_ok=True)
++
++
 +def generate(cover_fs_path: str, dst: Path, *, metrics: Optional[dict] = None) -> bool:
      """從封面 fs path 產出寬 THUMB_WIDTH 的 WebP 縮圖，原子寫到 dst。
  
      成功回 True；損圖/讀取失敗/save 失敗 → logger.warning 後回 False（不拋，D6）。
-@@ -75,17 +135,38 @@
+@@ -75,17 +166,44 @@
      # 整個「讀 cover → 處理 → 原子寫」包進 per-thumb 鎖內，與 invalidate 的 unlink
      # 序列化（Codex round-2 P1 修法 A）。失敗回 False 的語義不變，只是被鎖包住。
      with _lock_for_thumb(dst):
@@ -22611,11 +23260,16 @@
 +                if metrics is not None:
 +                    acquired = time.perf_counter_ns()
 +                    metrics["slot_us"] = (acquired - queued) // 1000
++                try:
++                    signature = _cover_signature(cover_fs_path)
++                except OSError:
++                    signature = None
 +                if os.environ.get("OPENAVER_MOBILE") == "1" and not features.check("webp"):
 +                    payload = _encode_android_webp(cover_fs_path, metrics)
 +                    dst.parent.mkdir(parents=True, exist_ok=True)
 +                    with atomic_write(dst) as f:
 +                        f.write(payload)
++                    _remember_source(dst, signature)
 +                    return True
 +                with Image.open(cover_fs_path) as img:
 +                    img = img.convert("RGB")  # 去 alpha/CMYK，WebP 友善
@@ -22632,10 +23286,11 @@
 +                        img.save(f, "WEBP", quality=THUMB_QUALITY, method=THUMB_METHOD)
 +                        if metrics is not None:
 +                            metrics["encode_us"] = (time.perf_counter_ns() - encode_start) // 1000
++            _remember_source(dst, signature)
              return True
          except Exception as e:
              logger.warning("thumbnail generate failed: cover=%s err=%s", cover_fs_path, e)
-@@ -105,6 +186,29 @@
+@@ -105,6 +223,39 @@
      return None
  
  
@@ -22655,8 +23310,18 @@
 +            with _lock_for_thumb(thumb):
 +                cached = thumb.stat().st_mtime_ns
 +                cover = Path(uri_to_local_fs_path(video.cover_path, path_mappings))
-+                if cover.stat().st_mtime_ns > cached:
-+                    thumb.unlink(missing_ok=True)
++                current = _cover_signature(cover)
++                try:
++                    previous = thumb.with_suffix(".src").read_bytes()
++                except FileNotFoundError:
++                    # Adopt older caches once. Never evict an offline cover.
++                    if cover.stat().st_mtime_ns > cached:
++                        _discard_thumb(thumb)
++                    else:
++                        _remember_source(thumb, current)
++                else:
++                    if previous != current:
++                        _discard_thumb(thumb)
 +        except (OSError, ValueError):
 +            # A removable source can be temporarily offline. Keep the cache.
 +            continue
@@ -22665,6 +23330,15 @@
  def invalidate(video_path_uri: str) -> None:
      """砍掉某影片的縮圖（缺檔 no-op，不拋）。下次進畫面時重生（CD-9/CD-11）。
  
+@@ -113,7 +264,7 @@
+     """
+     tf = thumb_file_for(video_path_uri)
+     with _lock_for_thumb(tf):
+-        tf.unlink(missing_ok=True)
++        _discard_thumb(tf)
+ 
+ 
+ def clear_all() -> None:
 --- /dev/null
 +++ b/core/title_language.py
 @@ -0,0 +1,646 @@
@@ -23333,7 +24007,7 @@
 +)
 --- a/core/title_writeback.py
 +++ b/core/title_writeback.py
-@@ -9,11 +9,33 @@
+@@ -9,11 +9,34 @@
  import xml.etree.ElementTree as ET
  from pathlib import Path
  
@@ -23354,6 +24028,7 @@
 +    locate_output_nfo,
 +    resolve_current_output_nfo_dir,
 +    resolve_library_media,
++    local_media_error,
 +    writable_nfo,
 +)
 +from core.nfo_read import nfo_first_text, nfo_text, nfo_title_record
@@ -23369,7 +24044,7 @@
  
  # 公開別名：路由層寫 DB 前用同一支淨化函式（NFO 與 DB 同值）
  strip_illegal_xml_chars = _strip_illegal_xml_chars
-@@ -39,6 +61,7 @@
+@@ -39,6 +62,7 @@
      maker,
      date,
      nfo_title_format,
@@ -23377,7 +24052,7 @@
  ) -> bytes:
      """改寫 NFO 的標題元素並回傳寫出的 bytes。
  
-@@ -58,6 +81,8 @@
+@@ -58,6 +82,8 @@
      actors = [_strip_illegal_xml_chars(a) for a in (actors or [])]
  
      raw = path.read_bytes()
@@ -23386,7 +24061,7 @@
      raw = sanitize_nfo_bytes(raw)
      try:
          root = ET.fromstring(raw)
-@@ -83,5 +108,391 @@
+@@ -83,5 +109,397 @@
          ET.SubElement(rec, "body").text = body
  
      out = ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -23468,6 +24143,8 @@
 +        if not (source and source.readonly):
 +            if owning is not None:
 +                return None, "invalid_path"
++            if problem := local_media_error(media, root, source):
++                return None, problem
 +            return writable_nfo(
 +                media, root, get_video_extensions(config), video=video, repo=repo, mappings=path_mappings,
 +                conflict=conflict,
@@ -23537,6 +24214,7 @@
 +    sources = {}
 +    owners = set()
 +    target_paths = {v.path for v in targets}
++    shared_text = {}
 +    for member in members:
 +        path, error = _locate_title_nfo(member, config, mappings, repo)
 +        if member.path not in target_paths:
@@ -23545,6 +24223,9 @@
 +            continue
 +        if path is None:
 +            raise TitleSourceError(error or "invalid_path", member.path)
++        context = (member.title, member.number, tuple(member.actresses or ()))
++        if shared_text.setdefault(path, context) != context:
++            raise TitleSourceError("source_changed", member.path)
 +        fields, _ = _checked_source(path, member, fmt)
 +        sources[member.path] = (path, fields)
 +    for member_path, (path, _) in sources.items():

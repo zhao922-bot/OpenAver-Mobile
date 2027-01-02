@@ -559,15 +559,19 @@ class AppStrings {
   String get collectionAnalysis => tr(zhCn: '片库健康分析与番号修复', zhTw: '片庫健康分析與番號修復', ja: 'コレクション分析・品番修正', en: 'Library Health & Number Fix', ko: '컬렉션 분석 및 품번 복구');
   String get actressAliasesManage => tr(zhCn: '女优别名管理', zhTw: '女優別名管理', ja: '女優別名管理', en: 'Actress Aliases', ko: '배우 별명 관리');
   String get tagAliasesManage => tr(zhCn: '标签别名管理', zhTw: '標籤別名管理', ja: 'タグ別名管理', en: 'Tag Aliases', ko: '태그 별명 관리');
-  String get clearCache => tr(zhCn: '清空片库索引', zhTw: '清空片庫索引', ja: 'キャッシュ削除', en: 'Clear Index', ko: '인덱스 초기화');
-  String get clearCacheDesc => tr(zhCn: '清空 SQLite 索引（不删物理文件）', zhTw: '清空 SQLite 索引（不刪實體檔案）', ja: 'SQLite インデックスのみ削除', en: 'Clear SQLite index (keeps files)', ko: 'SQLite 인덱스만 비움');
+  String get clearCache => tr(zhCn: '清空片库索引', zhTw: '清空片庫索引', ja: 'インデックス消去', en: 'Clear Index', ko: '인덱스 비우기');
+  String get clearCacheDesc => tr(
+    zhCn: '保留收藏、手改演员、个人标签和手动封面焦点', zhTw: '保留收藏、手改演員、個人標籤和手動封面焦點',
+    ja: 'お気に入り、出演者編集、個人タグ、手動焦点を維持', en: 'Keep favorites, cast edits, personal tags and cover focus',
+    ko: '즐겨찾기, 출연진 수정, 개인 태그 및 표지 초점 유지',
+  );
   String get clearCacheConfirm => tr(
-        zhCn: '清空本地 SQLite 索引后需重新扫描片库，不会删除您的视频或 NFO 文件。',
-        zhTw: '清空本機 SQLite 索引後需重新掃描片庫，不會刪除您的影片或 NFO 檔案。',
-        ja: 'ローカル DB のみを削除します。動画や NFO ファイルは削除されません。',
-        en: 'Clears the local SQLite database only. Re-scan needed. Files are untouched.',
-        ko: '로컬 SQLite DB만 삭제되며 파일은 유지됩니다. 다시 스캔해야 합니다.',
-      );
+    zhCn: '仅清理索引和缩略图。视频与 NFO 保留。重新扫描后，同一路径且身份匹配的影片会恢复个人资料。',
+    zhTw: '僅清理索引和縮圖。影片與 NFO 保留。重新掃描後，同一路徑且身分相符的影片會還原個人資料。',
+    ja: 'インデックスとサムネイルのみ消去します。動画と NFO は保持され、再スキャンで同じパスの同一作品に編集を復元します。',
+    en: 'Clears the index and thumbnails. Video and NFO files stay intact. Rescan to restore edits for matching videos at the same paths.',
+    ko: '색인과 미리보기만 삭제합니다. 동영상과 NFO는 유지되며 다시 검색하면 같은 경로의 동일 작품에 편집 내용이 복원됩니다.',
+  );
   String get taskDone => tr(zhCn: '任务完成', zhTw: '任務完成', ja: 'タスク完了', en: 'Task completed', ko: '작업 완료');
   String get taskFailed => tr(zhCn: '执行失败', zhTw: '執行失敗', ja: '実行失敗', en: 'Task failed', ko: '실행 실패');
   String get taskAborted => tr(zhCn: '■ 用户已请求中止任务', zhTw: '■ 使用者已請求中止任務', ja: '■ ユーザーにより中止されました', en: '■ Cancelled by user', ko: '■ 사용자에 의해 중지됨');

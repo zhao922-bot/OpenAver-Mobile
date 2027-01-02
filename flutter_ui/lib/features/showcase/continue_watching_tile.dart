@@ -30,11 +30,22 @@ class _ContinueWatchingTileState extends ConsumerState<ContinueWatchingTile> {
     // title match or play paths solely because they were saved locally.
     final result = await widget.api.getJson(
       '/api/showcase/video/lookup',
-      queryParameters: {'path': entry.path, 'mobile_view': true},
+      queryParameters: {
+        'path': entry.path, 'mobile_view': true,
+        if (entry.identity.isNotEmpty) 'include_identity': true,
+      },
     );
     final raw = result['video'];
     if (result['success'] != true || raw is! Map<String, dynamic>) return null;
     final video = VideoItem.fromJson(raw);
+    if (entry.identity.isNotEmpty) {
+      if (result['playback_identity'] != entry.identity) return null;
+    } else if (entry.title.isNotEmpty && video.title.isNotEmpty &&
+        entry.title != video.title && entry.title != video.originalTitle) {
+      // Older installations had only path and title. Preserve the bookmark,
+      // but do not show its position beside an unrelated title.
+      return null;
+    }
     final index = video.playbackPaths.indexOf(entry.path);
     return index < 0 ? null : (entry: entry, video: video, index: index);
   }

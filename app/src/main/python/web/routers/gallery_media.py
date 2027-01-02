@@ -470,7 +470,7 @@ def video_player(
         min_size_bytes = gallery_config.get('min_size_mb', 0) * 1024 * 1024
         eligible_indices = [
             i for i, member in enumerate(members)
-            if video_matches_scan_filters(member, extensions, min_size_bytes)
+            if video_matches_scan_filters(member, extensions, min_size_bytes, path_mappings)
         ]
         if not eligible_indices:
             return HTMLResponse(content=hint_text_network, status_code=404)

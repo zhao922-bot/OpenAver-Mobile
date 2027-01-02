@@ -7,6 +7,7 @@ No app cookies, server token, response bodies or direct links cross into logs.
 """
 from __future__ import annotations
 
+from collections import deque
 import errno
 import json
 import math
@@ -28,7 +29,7 @@ import requests
 
 from core import android_storage, mobile_hls, mobile_http_diagnostics, mobile_remux
 from core.config import iter_gallery_sources, load_config
-from core.mobile_download_state import atomic_snapshot, file_stamp, restore_snapshot
+from core.mobile_download_state import HistoryPages, atomic_snapshot, file_stamp, restore_snapshot
 from core.video_extensions import SAFE_PROXY_EXTENSIONS
 from core.mobile_transfer import (
     DEFAULTS, Bandwidth, DownloadError, RetryWindow, Suspended as _Suspend, TransferWriter,
@@ -422,6 +423,8 @@ def _range(reply, offset, expected, validator, stop=None):
     return 0, size, check
 
 class DownloadQueue:
+    _retry_delays = (1.0, 4.0, 12.0)
+
     def __init__(self, private: Path, config=load_config, index=_index, server_port=8765):
         self.journal = private / 'video-downloads.json'
         self.config = config
@@ -440,18 +443,28 @@ class DownloadQueue:
         self.preferred_format = 'mp4'
         self.closed = False
         self.items = {}
+        self._history = HistoryPages(private)
+        self._epoch = uuid.uuid4().hex
+        self._revision = 0
+        self._events = deque(maxlen=512)
+        self._observed = {}
+        self._active_ids = set()
         self.backup = private / "video-downloads.bak"
         self.damaged = private / "video-downloads.damaged"
         self.notice = ""
         self._checkpoint = None
         self._checkpoint_time = 0
+        self._retry_timer = None
+        self._retry_attempt = 0
+        self._save_failed = False
         restore_snapshot(self)
         for item in self.items.values():
+            self._history.order(item)
             item["hls_format"] = mobile_remux.preference(item.get("hls_format", "auto"))
             item["meta"] = _download_meta(item.get("meta"))
             item.pop("mux_eta", None)
             item.update(mux_progress=None, inline_mux=False)
-            if item["state"] in _ACTIVE:
+            if item["state"] in _ACTIVE and item["state"] != "removing":
                 item["state"] = "unindexed" if item["state"] == "indexing" else "paused"
             item.update(speed=0, connections=0, retry_until=0, thread_limit=0)
             if item.get("hls_id") and item["state"] not in _FINAL and not item.get("publishing"):
@@ -468,25 +481,85 @@ class DownloadQueue:
                 # Leave the source and all parts untouched until storage is available.
                 self.notice = "rebuild"
         self.bandwidth = Bandwidth(self.settings['limit_kib'])
+        self._observe()
+        if self.notice != "rebuild":
+            with self.lock:
+                if self._clean_removals():
+                    self._checkpoint_or_defer()
+
+    def _defer(self):
+        # Only transitions that could not be rolled back enter this state.
+        # Polling is read-only and never drives the retry loop.
+        self._save_failed = True
+        self._observe()
+        if self.closed or self._retry_timer or self._retry_attempt >= len(self._retry_delays):
+            return
+        delay = self._retry_delays[self._retry_attempt]
+        self._retry_attempt += 1
+        timer = threading.Timer(delay, self._retry_save)
+        timer.daemon = True
+        self._retry_timer = timer
+        timer.start()
+
+    def _retry_save(self):
+        with self.lock:
+            if self._retry_timer is not threading.current_thread():
+                return
+            self._retry_timer = None
+            if self.closed or not self._save_failed:
+                return
+            if self._checkpoint_or_defer():
+                self._schedule()
+
+    def _checkpoint_or_defer(self):
+        try:
+            self._save()
+        except OSError:
+            self._defer()
+            return False
+        self._save_failed = False
+        self._retry_attempt = 0
+        if self._retry_timer:
+            self._retry_timer.cancel()
+            self._retry_timer = None
+        return True
+
+    def _clean_removals(self):
+        # 'removing' is already durable. Replay after a crash even if one or
+        # both temporary files have already been unlinked. Never touch finals.
+        changed = False
+        for row in list(self.items.values()):
+            if row["state"] != "removing" or row["id"] in self.workers:
+                continue
+            try:
+                self._discard(row)
+            except (OSError, DownloadError, RuntimeError, ValueError):
+                row["error"] = "permission"
+                self.notice = "cleanup_failed"
+            changed = True
+        return changed
 
     def _save(self):
         if self.notice == "rebuild":
             raise DownloadError("journal")
+        pending, history = self._history.split(self.items, atomic_snapshot)
         data = json.dumps({"settings": self.settings, "preferred_format": self.preferred_format,
-                           "items": list(self.items.values())}, ensure_ascii=False).encode("utf-8")
+                           "items": pending, "history": history}, ensure_ascii=False).encode("utf-8")
         atomic_snapshot(self.journal, data)
+        self._observe()
         # Back up state transitions immediately. Coalesce progress-only writes,
         # especially on a six-job queue. Never retain stale signed links on completion.
-        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(
+        checkpoint = (tuple(self.settings.items()), self.preferred_format, tuple(history), tuple(
             (row["id"], row["state"], row.get("url"), row.get("publishing"),
              row.get("name"), row.get("hls_format"), row.get("mux_id"), row.get("private_stage"))
-            for row in self.items.values()
+            for row in pending
         ))
         now = time.monotonic()
         if checkpoint != self._checkpoint or now - self._checkpoint_time > 10:
             try:
                 atomic_snapshot(self.backup, data)
                 self._checkpoint, self._checkpoint_time = checkpoint, now
+                self._history.committed(history)
             except OSError:
                 self._checkpoint = None
                 try:
@@ -519,12 +592,12 @@ class DownloadQueue:
         return self.estimates[key].remaining(
             done, total, now, (total, row.get('retries', 0), row.get('hls_id')))
 
-    def _public(self):
+    def _public(self, selected=None):
         fields = ('id', 'name', 'root', 'state', 'error', 'received', 'total',
                   'ext', 'resumable')
         items = []
         config = None
-        for row in reversed(self.items.values()):
+        for row in (reversed(self.items.values()) if selected is None else selected):
             if config is None and row['state'] in ('paused', 'failed'):
                 try:
                     config = self.config() or {}
@@ -575,9 +648,85 @@ class DownloadQueue:
             ))
         return items
 
-    def _reply(self, key=None):
-        return {'items': self._public(), 'settings': self.settings.copy(), 'id': key,
-                'preferred_format': self.preferred_format, 'notice': self.notice}
+    def _changed(self, key, row):
+        previous = self._observed.get(key)
+        if row is None:
+            self._observed.pop(key, None)
+            self._active_ids.discard(key)
+            completed = False
+        else:
+            state = row["state"]
+            current = (state, row.get("error"), row.get("path"), row.get("name"),
+                       row.get("hls_format"), row.get("ext"), row.get("folder_name"))
+            if previous == current:
+                return
+            self._observed[key] = current
+            if state in _ACTIVE and state != "queued":
+                self._active_ids.add(key)
+            else:
+                self._active_ids.discard(key)
+            completed = state == "done" and (not previous or previous[0] != "done")
+        self._revision += 1
+        self._events.append((self._revision, key, completed))
+
+    def _observe(self):
+        for key in self._observed.keys() - self.items.keys():
+            self._changed(key, None)
+        for key, row in self.items.items():
+            self._changed(key, row)
+
+    def _compact(self, args):
+        # State transitions survive overlapping polls. A process restart or
+        # expired cursor falls back to a bounded, authoritative first page.
+        epoch, _, serial = str(args.get("revision", "")).partition(":")
+        since = int(serial) if serial.isascii() and serial.isdigit() and len(serial) <= 20 else -1
+        oldest = self._events[0][0] - 1 if self._events else self._revision
+        reset = epoch != self._epoch or not oldest <= since <= self._revision
+        if reset:
+            for row in self.items.values():
+                self._history.order(row)
+            self._observe()
+        changed, completed = set(self._active_ids), set()
+        if reset:
+            changed.update(k for k, row in self.items.items() if row['state'] == 'queued')
+        else:
+            for revision, key, done in reversed(self._events):
+                if revision <= since:
+                    break
+                changed.add(key)
+                if done:
+                    completed.add(key)
+        before = args.get("before")
+        cursor = {}
+        if reset or type(before) is int and before > 0:
+            count = 0
+            last = 0
+            for row in reversed(self.items.values()):
+                if row["state"] in _ACTIVE or not reset and row["_order"] >= before:
+                    continue
+                if count >= 40:
+                    cursor["history_before"] = last
+                    break
+                changed.add(row["id"])
+                last = row["_order"]
+                count += 1
+            else:
+                cursor["history_before"] = 0
+        selected = sorted((self.items[k] for k in changed if k in self.items),
+                          key=lambda r: r["_order"], reverse=True)
+        items = self._public(selected)
+        for public, original in zip(items, selected):
+            public["order"] = original["_order"]
+        return dict(items=items, revision=f"{self._epoch}:{self._revision}", reset=reset,
+                    completed=sorted(completed), removed=sorted(k for k in changed if k not in self.items),
+                    **cursor)
+
+    def _reply(self, key=None, *, args=None):
+        payload = self._compact(args) if args and args.get("compact") is True else {"items": self._public()}
+        return {**payload, 'settings': self.settings.copy(), 'id': key,
+                'preferred_format': self.preferred_format,
+                'retrying': self._retry_timer is not None,
+                'notice': 'save_failed' if self._save_failed else self.notice}
 
     def command(self, op: str, args: dict):
         if op == "recover":
@@ -594,8 +743,16 @@ class DownloadQueue:
                     except OSError:
                         self.notice = previous
                         raise
-                self.notice = ""
-                return self._reply()
+                if previous == "cleanup_failed":
+                    self.notice = ""
+                    self._clean_removals()
+                if self._save_failed or previous == "cleanup_failed":
+                    if not self._checkpoint_or_defer():
+                        return self._reply(args=args)
+                    self._schedule()
+                if previous != "cleanup_failed":
+                    self.notice = ""
+                return self._reply(args=args)
         if self.notice == "rebuild" and op != "list":
             raise DownloadError("journal")
         if op == 'space':
@@ -625,9 +782,11 @@ class DownloadQueue:
             meta = _download_meta(args.get('meta'))
         with self.lock:
             if op == 'list':
-                return self._reply()
+                return self._reply(args=args)
             if self.closed or _restoring_database:
                 raise DownloadError('busy')
+            if self._save_failed and op != 'pause':
+                raise DownloadError('save_failed')
             key = args.get('id')
             if op in ('create', 'replace', 'output'):
                 # A link without a suffix may only reveal HLS in its first
@@ -700,10 +859,10 @@ class DownloadQueue:
                 elif op == 'remove' and state != 'indexing':
                     if state in _FINAL or not item['url']:
                         del self.items[key]
-                    elif state in ('running','pausing','removing'):
-                        item['state'] = 'removing'
                     else:
-                        self._discard(item)
+                        # Persist intent first. The worker owns its streams until
+                        # it exits. Idle items are cleaned after the same barrier.
+                        item['state'] = 'removing'
                 else:
                     raise DownloadError('busy')
             else:
@@ -717,18 +876,28 @@ class DownloadQueue:
                 self.preferred_format = previous_format
                 if op == 'create':
                     del self.items[key]
-                elif before and op in ('output', 'replace', 'resume', 'remove', 'remove_record', 'index_file'):
-                    self.items[key] = before
+                elif before and op not in ('pause', 'settings'):
+                    # Restore in place. A live worker may hold this exact dict.
+                    item.clear()
+                    item.update(before)
+                    self.items[key] = item
+                elif op == 'pause':
+                    self._defer()
+                    return self._reply(key, args=args)
                 raise DownloadError('io') from None
+            if op == 'remove' and self._clean_removals():
+                self._checkpoint_or_defer()
             if op == 'settings':
                 self.bandwidth.set_limit(self.settings['limit_kib'])
             if op == 'replace' and before.get('private_stage'):
                 _delete_part(_part(self.journal.parent, before))
             self._schedule()
-            return self._reply(key)
+            return self._reply(key, args=args)
 
     def _schedule(self):
         # Caller holds self.lock. Lowering a limit never interrupts a file.
+        if self._save_failed or _restoring_database:
+            return
         for item in self.items.values():
             if self.closed or len(self.workers) >= self.settings['max_files']:
                 break
@@ -740,11 +909,15 @@ class DownloadQueue:
             worker = threading.Thread(target=self._run, args=(item, self.settings['threads']),
                                       name='oa-download', daemon=True)
             self.workers[item['id']] = worker
+            self._changed(item['id'], item)
             worker.start()
 
     def stop(self):
         with self.lock:
             self.closed = True
+            if self._retry_timer:
+                self._retry_timer.cancel()
+                self._retry_timer = None
             workers = list(self.workers.values())
         for worker in workers:
             worker.join(timeout=20)
@@ -811,10 +984,7 @@ class DownloadQueue:
             if item.get('hls_id') and item['state'] in ('running', 'pausing'):
                 item['received'] = item['hls_size']
             if item['state'] == 'removing':
-                try:
-                    self._discard(item)
-                except Exception:
-                    item.update(state='failed', error='permission')
+                self._clean_removals()
             elif item['state'] == 'pausing' or (self.closed and item['state'] == 'running'):
                 item.update(state='paused', error='')
             elif item['state'] == 'indexing':
@@ -822,11 +992,8 @@ class DownloadQueue:
                 item.update(state='unindexed', error=code if code in reasons else 'index')
             elif item['state'] == 'running':
                 item.update(state='failed', error=code or 'io', cipher=cipher)
-            try:
-                self._save()
-            except OSError:
-                return
-            self._schedule()
+            if self._checkpoint_or_defer():
+                self._schedule()
 
     def _check(self, item):
         if self.closed or item['state'] != 'running':

@@ -487,6 +487,19 @@ extension DownloadText on AppStrings {
       ja: '変更を続ける',
       ko: '계속 변경',
     ),
+    'save_failed' => tr(
+      zhCn: '无法保存下载进度，已暂停启动新任务。请检查手机剩余空间，释放空间后重试。',
+      zhTw: '無法儲存下載進度，已暫停啟動新工作。請檢查手機剩餘空間，釋放空間後重試。',
+      en: 'Cannot save progress. New downloads are on hold. Check free space and retry.',
+      ja: '進捗を保存できないため、新規ダウンロードを保留しました。空き容量を確認して再試行してください。',
+      ko: '진행 상태를 저장할 수 없어 새 다운로드를 보류했습니다. 여유 공간을 확인한 후 다시 시도하세요.',
+    ),
+    'cleanup_failed' => tr(
+      zhCn: '临时文件清理尚未完成，请检查目录权限后重试。', zhTw: '暫存檔案清理尚未完成，請檢查目錄權限後重試。',
+      en: 'Temporary cleanup is pending. Check folder access and retry.',
+      ja: '一時ファイルの削除が保留中です。フォルダの権限を確認して再試行してください。',
+      ko: '임시 파일 정리 대기 중입니다. 폴더 권한을 확인한 후 다시 시도하세요.',
+    ),
     'recovered' => tr(
       zhCn: '下载记录异常，已从最近的备份恢复。',
       zhTw: '下載紀錄異常，已從最近的備份復原。',
@@ -944,6 +957,7 @@ extension DownloadText on AppStrings {
       'index_conflict' => 'indexConflict',
       'saved_changed' => 'savedChanged',
       'journal' => 'rebuild',
+      'save_failed' || 'cleanup_failed' => code,
       'name_conflict' => 'nameConflict',
       'nfo_conflict' => 'nfoConflict',
       'settings' => 'badLimit',

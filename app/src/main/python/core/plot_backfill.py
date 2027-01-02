@@ -8,7 +8,7 @@ import json
 import re
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.atomic_write import atomic_write
@@ -133,13 +133,16 @@ def _group_plot_files(groups, config, path_mappings, repo, *, scan=None, cancel_
             try:
                 path, _error = locate_nfo_for_video(
                     member, config, path_mappings, repo=repo, directory_index=directory_index,
-                    allow_shared_parts=True, group=group,
+                    allow_shared_parts=True, group=group, require_media=True,
                 )
             except Exception:
-                path = None
+                path, _error = None, "invalid_path"
             if not path:
                 if scan is not None:
-                    scan.unavailable_nfos += 1
+                    if _error in ("media_missing", "source_offline", "storage_permission_required"):
+                        scan.media_errors[_error] = scan.media_errors.get(_error, 0) + 1
+                    else:
+                        scan.unavailable_nfos += 1
                 continue
             if path not in cache:
                 try:
@@ -194,6 +197,7 @@ class LibraryPlotScan:
     plots: dict[str, tuple[str, str] | None] = field(default_factory=dict)
     empty_plots: int = 0
     unavailable_nfos: int = 0
+    media_errors: dict[str, int] = field(default_factory=dict)
     protected_plots: int = 0
     review_numbers: list[str] = field(default_factory=list)
     short_plot_numbers: set[str] = field(default_factory=set)
@@ -206,7 +210,7 @@ class LibraryPlotScan:
         # or switch the destination language after the user has seen the count.
         digest = hashlib.sha256(self.locale.encode("utf-8"))
         for item in sorted(self.candidates, key=lambda c: (c.file_path, c.source_plot)):
-            data = [item.number, item.actors, item.expected_plots]
+            data = [item.number, item.actors, item.expected_plots, sorted(item.member_paths)]
             digest.update(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8"))
         return digest.hexdigest()
 
@@ -215,8 +219,11 @@ def find_library_plot_translations(
     groups, config: dict, path_mappings: dict, *, locale: str, repo=None, cancel_event=None,
 ) -> LibraryPlotScan:
     """Find untranslated Japanese synopses independent of import path or batch history."""
+    from core.mobile_works import work_identity
+
     scan = LibraryPlotScan(locale)
     seen = set()
+    requests = {}
     for group, targets, plots in _group_plot_files(
         groups, config, path_mappings, repo, scan=scan, cancel_event=cancel_event,
     ):
@@ -225,7 +232,7 @@ def find_library_plot_translations(
         if len(group.members) > 1:
             scan.has_multipart = True
         by_source = {}
-        actors = tuple(dict.fromkeys(name for row in group.members for name in (row.actresses or ())))
+        by_path = {member.path: member for member in group.members}
         for path, owners in targets.items():
             if path in seen:
                 continue
@@ -235,7 +242,11 @@ def find_library_plot_translations(
             if not source:
                 scan.empty_plots += 1
                 continue
-            number = next((candidate_number(m) for m in group.members if m.path in owners), "")
+            actors = tuple(dict.fromkeys(
+                name for owner in owners for name in (by_path[owner].actresses or ())
+            ))
+            numbers = (candidate_number(by_path[owner]) for owner in owners)
+            number = next((value for value in numbers if value), "")
             if plot and needs_translation_review(plot, original, number):
                 # A user can check the source on the detail page. Do not auto-replace it.
                 scan.review_numbers.append(number)
@@ -251,12 +262,21 @@ def find_library_plot_translations(
             if not is_untranslated_japanese_plot(source, locale, actors):
                 scan.other_plots += 1
                 continue
-            by_source.setdefault(source, {})[path] = owners
-        for source, files in by_source.items():
+            by_source.setdefault((source, number, actors), {})[path] = owners
+        for (source, number, actors), files in by_source.items():
             paths = {owner for owners in files.values() for owner in owners}
             members = [member for member in group.members if member.path in paths]
-            scan.candidates.append(_candidate(
-                members, files, source_plot=source,
-                expected_plots={path: plots[path] for path in files},
-            ))
+            item = _candidate(members, files, source_plot=source,
+                              expected_plots={path: plots[path] for path in files})
+            # Deduplicate across editions only after locating each NFO in its
+            # own multipart group. Distinct originals or casts never share a call.
+            item = replace(item, actors=actors)
+            key = work_identity(group), number, actors, source
+            if key in requests:
+                prev = requests[key]
+                item = replace(prev, member_paths=prev.member_paths + item.member_paths,
+                               nfo_targets=prev.nfo_targets + item.nfo_targets,
+                               expected_plots={**prev.expected_plots, **item.expected_plots})
+            requests[key] = item
+    scan.candidates.extend(requests.values())
     return scan

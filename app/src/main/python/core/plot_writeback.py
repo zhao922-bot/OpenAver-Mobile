@@ -235,7 +235,7 @@ def publish_plot_targets(repo, candidate, config, mappings, source, translated, 
                     if not video or catalogue_conflict(candidate.number, video.number):
                         raise PlotChangedError()
                     current, error = locate_nfo_for_video(
-                        video, config, mappings, repo=repo, allow_shared_parts=True,
+                        video, config, mappings, repo=repo, allow_shared_parts=True, require_media=True,
                     )
                     if error or not current or Path(current) != file:
                         raise TitleSourceError(error or "nfo_ambiguous")

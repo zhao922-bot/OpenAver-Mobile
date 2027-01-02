@@ -4983,7 +4983,7 @@
        "stale": "(no longer on the server)",
        "remove": "Remove",
        "save_btn": "Save Mapping Table",
-@@ -1976,5 +2741,468 @@
+@@ -1976,5 +2741,471 @@
        "saved": "Mapping table saved",
        "save_failed": "Failed to save the mapping table"
      }
@@ -5071,6 +5071,7 @@
 +      "nfo_no_retry": "No NFO files need retrying",
 +      "nfo_rows_synced": "Synced database data for {count} videos",
 +      "config_switching": "Settings are being switched. Generate the list again in a moment.",
++      "maintenance_scope_changed": "The library selection or available files changed. Review the metadata selection again.",
 +      "stats_failed": "Failed to retrieve statistics",
 +      "cache_clear_failed": "Failed to clear the cache",
 +      "update_check_failed": "Failed to check for updates",
@@ -5123,6 +5124,8 @@
 +      "unexpected_error": "Title backfill failed; check the log",
 +      "error_not_found": "Video not found",
 +      "error_nfo_rollback_failed": "Could not undo all changes. Check the affected NFO files before trying again.",
++      "error_media_missing": "The video file was moved or is missing. Skipped.",
++      "error_source_offline": "The library folder is unavailable. Reconnect the storage device.",
 +      "error_source_changed": "The text changed during translation. Your changes were kept.",
 +      "error_title_empty": "Title cannot be empty",
 +      "error_no_nfo": "NFO not found",
@@ -6923,7 +6926,7 @@
        "stale": "（サーバーにこのソースはもうありません）",
        "remove": "削除",
        "save_btn": "パス対応表を保存",
-@@ -1976,5 +2741,468 @@
+@@ -1976,5 +2741,471 @@
        "saved": "パス対応表を保存しました",
        "save_failed": "パス対応表の保存に失敗しました"
      }
@@ -7011,6 +7014,7 @@
 +      "nfo_no_retry": "再試行が必要な NFO はありません",
 +      "nfo_rows_synced": "{count} 本のデータベース情報を同期しました",
 +      "config_switching": "設定を切り替え中です。後でもう一度リストを生成してください。",
++      "maintenance_scope_changed": "ライブラリの範囲または利用可能なファイルが変わりました。補完対象を再確認してください。",
 +      "stats_failed": "統計情報の取得に失敗しました",
 +      "cache_clear_failed": "キャッシュのクリアに失敗しました",
 +      "update_check_failed": "更新数を確認できませんでした",
@@ -7063,6 +7067,8 @@
 +      "unexpected_error": "タイトル補完に失敗しました。ログを確認してください",
 +      "error_not_found": "動画が見つかりません",
 +      "error_nfo_rollback_failed": "すべての変更を元に戻せませんでした。作品の NFO ファイルを確認してください。",
++      "error_media_missing": "動画ファイルが見つからないためスキップしました。",
++      "error_source_offline": "ライブラリのフォルダーに接続できません。ストレージを再接続してください。",
 +      "error_source_changed": "翻訳中に原文が変更されたため、新しい内容を保持しました。",
 +      "error_title_empty": "タイトルを空にはできません",
 +      "error_no_nfo": "NFO が見つかりません",
@@ -7394,7 +7400,7 @@
  }
 --- /dev/null
 +++ b/locales/ko.json
-@@ -0,0 +1,3208 @@
+@@ -0,0 +1,3211 @@
 +{
 +  "nav": {
 +    "app_tools": "앱 도구",
@@ -10222,6 +10228,7 @@
 +      "nfo_no_retry": "NFO 파일을 다시 시도할 필요가 없습니다.",
 +      "nfo_rows_synced": "{count} 비디오에 대한 동기화된 데이터베이스 데이터",
 +      "config_switching": "설정을 전환하는 중입니다. 잠시 후 목록을 다시 생성해 보세요.",
++      "maintenance_scope_changed": "라이브러리 범위 또는 사용 가능한 파일이 변경되었습니다. 보충할 항목을 다시 확인하세요.",
 +      "stats_failed": "통계를 검색하지 못했습니다.",
 +      "cache_clear_failed": "캐시를 지우지 못했습니다.",
 +      "update_check_failed": "업데이트를 확인하지 못했습니다.",
@@ -10274,6 +10281,8 @@
 +      "unexpected_error": "제목 채우기에 실패했습니다. 로그를 확인하세요",
 +      "error_not_found": "동영상을 찾을 수 없습니다",
 +      "error_nfo_rollback_failed": "모든 변경 사항을 되돌리지 못했습니다. 이 작품의 NFO 파일을 확인하세요.",
++      "error_media_missing": "동영상 파일을 찾을 수 없어 건너뛰었습니다.",
++      "error_source_offline": "라이브러리 폴더를 사용할 수 없습니다. 저장 장치를 다시 연결하세요.",
 +      "error_source_changed": "번역 중 원문이 변경되어 새 내용을 유지했습니다.",
 +      "error_title_empty": "제목은 비워둘 수 없습니다.",
 +      "error_no_nfo": "NFO를 찾을 수 없습니다",
@@ -12074,7 +12083,7 @@
        "stale": "（服务器已无此来源）",
        "remove": "移除",
        "save_btn": "保存对照表",
-@@ -1976,5 +2741,468 @@
+@@ -1976,5 +2741,471 @@
        "saved": "对照表已保存",
        "save_failed": "对照表保存失败"
      }
@@ -12162,6 +12171,7 @@
 +      "nfo_no_retry": "没有需要重试的 NFO",
 +      "nfo_rows_synced": "已同步 {count} 部视频的数据库数据",
 +      "config_switching": "设置切换中，请稍后重新生成列表。",
++      "maintenance_scope_changed": "片库范围或可用文件已变化，请重新确认补全范围。",
 +      "stats_failed": "获取统计信息失败",
 +      "cache_clear_failed": "清除缓存失败",
 +      "update_check_failed": "检查更新数量失败",
@@ -12214,6 +12224,8 @@
 +      "unexpected_error": "标题补齐失败，请查看日志",
 +      "error_not_found": "找不到视频",
 +      "error_nfo_rollback_failed": "未能撤销全部更改，请先检查这部影片的 NFO 文件。",
++      "error_media_missing": "视频文件已移走或无法找到，已跳过。",
++      "error_source_offline": "片库目录暂时不可用，请重新连接存储设备。",
 +      "error_source_changed": "翻译期间原文已更改，已保留新内容。",
 +      "error_title_empty": "标题不能为空",
 +      "error_no_nfo": "找不到 NFO",
@@ -14262,7 +14274,7 @@
        "stale": "（伺服器已無此來源）",
        "remove": "移除",
        "save_btn": "儲存對照表",
-@@ -1976,5 +2741,468 @@
+@@ -1976,5 +2741,471 @@
        "saved": "對照表已儲存",
        "save_failed": "對照表儲存失敗"
      }
@@ -14350,6 +14362,7 @@
 +      "nfo_no_retry": "沒有需要重試的 NFO",
 +      "nfo_rows_synced": "已同步 {count} 部影片的資料庫資料",
 +      "config_switching": "設定切換中，請稍後重新產生列表。",
++      "maintenance_scope_changed": "媒體庫範圍或可用檔案已變更，請重新確認補全範圍。",
 +      "stats_failed": "取得統計資訊失敗",
 +      "cache_clear_failed": "清除快取失敗",
 +      "update_check_failed": "檢查更新數量失敗",
@@ -14402,6 +14415,8 @@
 +      "unexpected_error": "標題補齊失敗，請查閱日誌",
 +      "error_not_found": "找不到影片",
 +      "error_nfo_rollback_failed": "未能復原所有變更，請先檢查這部影片的 NFO 檔案。",
++      "error_media_missing": "影片檔案已移走或找不到，已略過。",
++      "error_source_offline": "媒體庫目錄暫時無法使用，請重新連接儲存裝置。",
 +      "error_source_changed": "翻譯期間原文已變更，已保留新內容。",
 +      "error_title_empty": "標題不可為空",
 +      "error_no_nfo": "找不到 NFO",
@@ -15833,7 +15848,8 @@
 -    """
 +    """Resolve already-known portraits and local covers in a single pass. No scraping."""
      init_db()
-     groups = get_library_actresses()
+-    groups = get_library_actresses()
++    groups = get_library_actresses(load_config())
 +    profiles, extras = cards.list_profiles(), cards.list_extras()
 +    try:
 +        photos = {p.stem for p in GFRIENDS_DIR.iterdir()
@@ -16404,7 +16420,7 @@
  
  
  def _get_actress_videos(name: str) -> list:
-@@ -875,6 +1388,26 @@
+@@ -875,6 +1388,24 @@
      """
      names = list(AliasRepository().resolve(name))
      return VideoRepository().get_videos_by_actress_names(names)
@@ -16420,18 +16436,16 @@
 +    rows = repo.get_videos_by_actress_names(list(names))
 +    if not rows:
 +        return 0
-+    path_mappings = (
-+        load_config().get("gallery", {}).get("path_mappings", {})
-+    )
-+    return len(resolve_logical_video_groups(
-+        repo,
-+        rows,
-+        path_mappings,
-+    ))
++    from core.mobile_library import visible_rows, work_groups
++
++    config = load_config()
++    groups = resolve_logical_video_groups(repo, visible_rows(rows, config),
++                                          config.get("gallery", {}).get("path_mappings", {}))
++    return len(work_groups(groups))
  
  
  def _try_local_crop_photo(name: str, videos: list) -> bool:
-@@ -951,8 +1484,8 @@
+@@ -951,8 +1482,8 @@
      # warn-and-continue 缺的雙胞胎（該處已修，本函式當時漏補）。log 後繼續下一個
      # sibling 檔，不中斷、不上拋。missing_ok=True 保留在 try 內：良性 TOCTOU（併發
      # 寫者搶先刪掉同一殘檔）靜默通過、不留 warning log；try 只負責真異常（PermissionError）。
@@ -16442,7 +16456,7 @@
              try:
                  old.unlink(missing_ok=True)
              except Exception as e:
-@@ -1098,14 +1631,14 @@
+@@ -1098,14 +1629,14 @@
  # NOTE：必須定義在 GET /{name} 之前！
  # ---------------------------------------------------------------------------
  
@@ -16460,7 +16474,7 @@
  
  # P3-1（PR #211 review）：_apply_photo_change 是 set_actress_photo（UI 端點）與
  # submit_actress（AI-facing API 端點）共用的函式。set_actress_photo 沿用下列
-@@ -1115,32 +1648,33 @@
+@@ -1115,32 +1646,33 @@
  # 是 AI 呼叫的 API contract，AGENTS.md:81 要求新增／AI 呼叫路徑一律回固定中文，
  # 不可把內部 code 原樣透給呼叫端——故只在 submit_actress 收到 err 之後做轉譯，
  # 不動 _apply_photo_change 本體（set_actress_photo 既有測試仍斷言舊 code）。
@@ -16506,7 +16520,7 @@
      """Return (URL, error, rollback_safe).
  
      v3（owner 拍板，PR #211 第三輪 followup2）：不追蹤「照片是否已安裝」，改追蹤
-@@ -1155,6 +1689,9 @@
+@@ -1155,6 +1687,9 @@
      其他非預期例外 log 後轉既有固定中文 JSON 500，rollback_safe=False（狀態不
      明，不補償）。
      """
@@ -16516,7 +16530,7 @@
      try:
          if req.source not in CLOUD_SOURCES and req.source != "local_crop":
              return None, JSONResponse(status_code=400, content={"error": "unknown_source"}), True
-@@ -1176,9 +1713,9 @@
+@@ -1176,9 +1711,9 @@
              # 是舊碼 snake_case 就跟著新增一條違規——TASK-100a-T3 已裁決過同一件事）。
              if not validate_photo_url(req.url, req.source):
                  logger.warning("[actress] set_photo URL 不在白名單 source=%s", req.source)
@@ -16528,7 +16542,7 @@
              if err:
                  return None, err, False
              ok = await asyncio.to_thread(download_actress_photo, name, req.url, req.source)
-@@ -1214,7 +1751,7 @@
+@@ -1214,7 +1749,7 @@
                  # （final3.txt：符合 owner 選擇的保守語義，不因它「其實也在寫入前」而放行）。
                  return None, JSONResponse(status_code=500, content={"error": "crop_failed"}), False
              # 🔴 CD-4 pre-invalidate：local_crop 分支插入點——crop 成功之後、寫入之前。
@@ -16537,7 +16551,7 @@
              if err:
                  return None, err, False
              # glob 刪舊副檔名 + 寫入
-@@ -1227,11 +1764,11 @@
+@@ -1227,11 +1762,11 @@
                  await asyncio.to_thread(_write_actress_photo, name, crop_bytes)
              except Exception:
                  logger.exception("[actress] set_photo local_crop 寫檔失敗 name=%s", name)
@@ -16551,7 +16565,7 @@
          if err:
              return None, err, False
  
-@@ -1240,7 +1777,7 @@
+@@ -1240,7 +1775,7 @@
          # 可能回 None（GFRIENDS_DIR 綁定不一致／外部同時刪除）——不 guard 會 None.stat()
          # 拋 AttributeError（mirror T2 review finding）。
          photo_url, err = await _photo_url_with_fp_cache_bust(
@@ -16560,7 +16574,7 @@
          if err:
              return None, err, False
          return photo_url, None, False
-@@ -1248,7 +1785,7 @@
+@@ -1248,7 +1783,7 @@
          raise
      except Exception:
          logger.exception("[actress] set_photo 未預期例外 name=%s", name)
@@ -16569,7 +16583,7 @@
  
  
  @router.post("/{name}/photo")
-@@ -1273,6 +1810,7 @@
+@@ -1273,6 +1808,7 @@
      photo_url；`auto_focal`/`crop_mode` 直接寫死（clear_focal 語意已知，不多一次
      DB round-trip），與 T2 上傳端點回應對稱（plan-100b CD-10 需要）。
      """
@@ -16577,7 +16591,7 @@
      repo, actress = await asyncio.to_thread(_load_actress, name)
      # 🔴 PR #211 第三輪 v3：身分守衛擴及本端點（原本只有 submit_actress／
      # upload_actress_photo 擋，set_actress_photo 完全沒查）——在判斷「女優是否
-@@ -1284,11 +1822,20 @@
+@@ -1284,11 +1820,20 @@
      primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
      if primary_name:
          return JSONResponse(status_code=400, content={
@@ -16602,7 +16616,7 @@
      if err:
          return err
      return JSONResponse(status_code=200, content={
-@@ -1309,10 +1856,10 @@
+@@ -1309,10 +1854,10 @@
  _UPLOAD_FORMAT_TO_EXT = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "GIF": ".gif"}
  
  # CD-8：錯誤訊息一律固定中文，機械分流走 HTTP status（不用 snake_case error code）。
@@ -16617,7 +16631,7 @@
  
  # ruff B008：fastapi.File 不在 ruff 預設 immutable-calls 允許清單內（Query/Depends/Body/
  # Form 都在，File 不在）。用模組層級單例取代 inline File(...) 呼叫，避免逐一 noqa 或改動
-@@ -1336,12 +1883,16 @@
+@@ -1336,12 +1881,16 @@
          (status, error_msg, ext) — 驗證失敗時 status/error_msg 非 None、ext 為 None；
          成功時 status/error_msg 為 None、ext 為 PIL 驗出的真實格式副檔名。
      """
@@ -16635,7 +16649,7 @@
      except Exception:
          # 細節必須進 log（DoD⑨）。不可靜默吞——v0.11.12 的 javdb 事故就是
          # `except ImportError` 靜默吞掉真實失敗、零 log，事後「排查最貴的成本
-@@ -1350,7 +1901,7 @@
+@@ -1350,7 +1899,7 @@
          logger.warning("[actress] upload 圖片驗證失敗（回 415）", exc_info=True)
          return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
  
@@ -16644,7 +16658,7 @@
      if ext is None:
          return 415, _UPLOAD_ERR_UNSUPPORTED_FORMAT, None
      return None, None, ext
-@@ -1381,25 +1932,33 @@
+@@ -1381,25 +1930,33 @@
      HTTPException（別名擋下的 400）原樣放行；其他例外一律 log 後回既有固定
      中文 `_UPLOAD_ERR_FAILED`，不洩漏例外內容。
      """
@@ -16683,7 +16697,7 @@
  
          # 4. 女優存在 + 別名擋下（CD-157 身分守衛，同 submit_actress 的判準，
          # PR #211 Codex P2-2）——必須在任何寫入之前執行，且不論 name 自己有沒有
-@@ -1408,16 +1967,23 @@
+@@ -1408,16 +1965,23 @@
          primary_name = await asyncio.to_thread(_favorited_primary_for_alias, repo, name)
          if primary_name:
              raise HTTPException(
@@ -16710,7 +16724,7 @@
          if err:
              return err
  
-@@ -1425,17 +1991,17 @@
+@@ -1425,17 +1989,17 @@
              await asyncio.to_thread(_write_actress_photo, name, data, ext)
          except Exception:
              logger.exception("[actress] upload 寫檔失敗 name=%s", name)
@@ -16731,7 +16745,7 @@
          if err:
              return err
          return JSONResponse(status_code=200, content={
-@@ -1448,7 +2014,7 @@
+@@ -1448,7 +2012,7 @@
          raise
      except Exception:
          logger.exception("[actress] upload_actress_photo 未預期例外 name=%s", name)
@@ -16740,7 +16754,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1471,11 +2037,11 @@
+@@ -1471,11 +2035,11 @@
  _FOCAL_DETECT_RATIO = 0.75
  _MANUAL_DETECT_TIMEOUT_S = 5.0  # D2/D9: 前景與背景共用同一個 5 秒定義（CD-152d-1），不是批次上限外的安全網
  
@@ -16757,7 +16771,7 @@
  
  
  @router.post("/{name}/detect-focal")
-@@ -1513,14 +2079,21 @@
+@@ -1513,14 +2077,21 @@
      CD-13：不進 `web/routers/capabilities.py`（比照 showcase 的兩支 focal
      端點皆未揭露——同家族純預覽/寫入端點對 AI agent 用起來無明顯優勢）。
      """
@@ -16781,7 +16795,7 @@
  
          # 152d-T-D8：同 showcase，停用時不要進 run_detection 的全域鎖排隊。
          # 這支沒有預先載入的 config，而 is_disabled() 內部會讀檔 + 取鎖 ⇒ 必須 to_thread。
-@@ -1559,7 +2132,10 @@
+@@ -1559,7 +2130,10 @@
          )
      except Exception:
          logger.exception("[actress] 偵測焦點失敗 name=%s", name)
@@ -16793,7 +16807,7 @@
  
  
  @router.post("/{name}/focal")
-@@ -1589,14 +2165,21 @@
+@@ -1589,14 +2163,21 @@
      `async def` + `asyncio.to_thread`（同 detect-focal，理由見該端點 docstring）。
      CD-13：不進 capabilities（同 detect-focal）。
      """
@@ -16817,7 +16831,7 @@
  
          normalized = format_focal(parsed)
          written = await asyncio.to_thread(repo.update_manual_focal, name, normalized)
-@@ -1604,38 +2187,134 @@
+@@ -1604,38 +2185,134 @@
              # 理論不該發生（女優已確認存在）——唯一情境是驗證與寫入之間的 race，
              # spec §1.4 明示接受。無 compare token 可用，故視為一般失敗，非 409。
              logger.warning("[actress] update_manual_focal 回 False（race）name=%s", name)
@@ -16972,7 +16986,7 @@
  
  
  # ---------------------------------------------------------------------------
-@@ -1643,7 +2322,7 @@
+@@ -1643,7 +2320,7 @@
  # ---------------------------------------------------------------------------
  
  @router.delete("/{name}")
@@ -16981,7 +16995,7 @@
      """
      刪除已收藏的女優（DB + 本地照片）。
      """
-@@ -1656,8 +2335,12 @@
+@@ -1656,8 +2333,12 @@
              content={"error": "not_found"}
          )
  

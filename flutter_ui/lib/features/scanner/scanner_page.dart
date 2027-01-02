@@ -8,6 +8,7 @@ import '../../core/api_client.dart';
 import '../../core/app_providers.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/library_maintenance_strings.dart';
 import '../../core/metadata_labels.dart';
 import '../../core/name_check_strings.dart';
 import '../../core/native_bridge.dart';
@@ -20,6 +21,7 @@ import '../shared/hidden_tags.dart';
 import '../shared/thumbnail_warmup.dart';
 import '../shared/prompt_dialog.dart';
 import '../task_center/task_center.dart';
+import 'library_maintenance.dart';
 import 'metadata_source_sheet.dart';
 import 'name_check_page.dart';
 import 'title_review.dart';
@@ -34,7 +36,8 @@ class ScannerPage extends ConsumerStatefulWidget {
 enum _LibraryTranslation { titles, plots }
 
 class _ScannerPageState extends ConsumerState<ScannerPage> {
-  int _totalVideos = 0;
+  int _totalVideos = 0, _versions = 0, _files = 0;
+  bool _resetting = false;
   bool _choosingFolder = false;
   bool _needsFolder = false;
   (ApiClient, int)? _statsFor;
@@ -71,6 +74,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       final data = (resp['data'] as Map?) ?? const {};
       setState(() {
         _totalVideos = (data['total'] as num?)?.toInt() ?? 0;
+        _versions = _taskInt(data['versions']) ?? 0;
+        _files = _taskInt(data['files']) ?? 0;
         _needsFolder = data['has_directories'] == false;
         _loadError = null;
       });
@@ -563,7 +568,8 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
       final description = titles
           ? strings.libraryTitlesConfirm
           : count > 0 ? strings.libraryPlotsConfirm : strings.libraryPlotsEmpty;
-      final summary = _translationSummary(kind, data, strings);
+      final summary = [_translationSummary(kind, data, strings), strings.scopeSummary(data)]
+          .where((text) => text.isNotEmpty).join('\n');
       final skippedTitles = <String, String>{
         if (titles && (_taskInt(data['number_only_titles']) ?? 0) > 0)
           'number_only_numbers': strings.numberOnlyTitles(_taskInt(data['number_only_titles'])!),
@@ -1063,6 +1069,47 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
     }
   }
 
+  Future<void> _confirmReset() async {
+    if (_resetting || _runningTask) return;
+    final api = ref.read(apiClientProvider);
+    final strings = ref.read(stringsProvider);
+    bool current() => mounted && identical(api, ref.read(apiClientProvider)) && !_runningTask;
+    setState(() => _resetting = true);
+    try {
+      final impact = await api.getJson('/api/gallery/cache/impact');
+      if (!mounted || !current()) return;
+      if (impact['files'] is! num) {
+        _toast(strings.resetStopped);
+        return;
+      }
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          scrollable: true,
+          title: Text(strings.resetIndex),
+          content: Text('${strings.resetHint}\n\n${strings.resetImpact(impact)}'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(strings.cancel)),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: Theme.of(ctx).colorScheme.error,
+                  foregroundColor: Theme.of(ctx).colorScheme.onError),
+              onPressed: () => Navigator.pop(ctx, true), child: Text(strings.saveAndReset),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !current()) return;
+      final refresh = ref.read(libraryRevisionProvider.notifier).refreshOnCommit(api);
+      final backup = await backupAndResetIndex(api, current);
+      if (backup != null) refresh();
+      if (current()) _toast(backup == null ? strings.resetStopped : '${strings.taskDone} · $backup');
+    } catch (_) {
+      if (current()) _toast(strings.resetStopped);
+    } finally {
+      if (mounted) setState(() => _resetting = false);
+    }
+  }
+
   Future<void> _confirmClearCache() async {
     final api = ref.read(apiClientProvider);
     final strings = ref.read(stringsProvider);
@@ -1152,6 +1199,12 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                       ),
                     ],
                   ),
+                  if (_versions > 0 && (_versions != _totalVideos || _files != _totalVideos))
+                    Padding(
+                      padding: const EdgeInsets.only(left: 32, bottom: 6),
+                      child: Text(strings.fileTotals(_versions, _files),
+                          style: TextStyle(color: palette.textMuted, fontSize: 13)),
+                    ),
                   if (_loadError != null) ...[
                     const SizedBox(height: 6),
                     Text(_loadError!, style: TextStyle(color: palette.danger, fontSize: 12)),
@@ -1362,7 +1415,14 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                       icon: Icons.delete_sweep_outlined,
                       title: strings.clearCache,
                       subtitle: strings.clearCacheDesc,
-                      onTap: _runningTask ? null : _confirmClearCache,
+                      onTap: _runningTask || _resetting ? null : _confirmClearCache,
+                    ),
+                    _BackfillTile(
+                      key: const Key('reset-video-index'),
+                      icon: Icons.settings_backup_restore_rounded,
+                      title: strings.resetIndex,
+                      subtitle: _resetting ? strings.loading : strings.resetHint,
+                      onTap: _runningTask || _resetting ? null : _confirmReset,
                     ),
                   ],
                 ),

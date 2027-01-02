@@ -1,6 +1,10 @@
 package dev.openaver.mobile;
 
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
 import java.io.IOException;
 
 /** Pure-JVM helpers for cached temp-file validation and safe download filenames. */
@@ -24,6 +28,30 @@ final class DownloadFileUtils {
             return canonicalTarget;
         } catch (IOException | SecurityException error) {
             return null;
+        }
+    }
+
+    /** Compare the exported bytes before a reset. The caller owns the copy stream. */
+    static boolean matchesCopy(File source, InputStream copy) throws IOException {
+        if (copy == null || source.length() == 0) {
+            return false;
+        }
+        byte[] a = new byte[65536];
+        byte[] b = new byte[a.length];
+        DataInputStream saved = new DataInputStream(copy);
+        try (FileInputStream expected = new FileInputStream(source)) {
+            int read;
+            while ((read = expected.read(a)) != -1) {
+                saved.readFully(b, 0, read);
+                for (int i = 0; i < read; i++) {
+                    if (a[i] != b[i]) {
+                        return false;
+                    }
+                }
+            }
+            return saved.read() == -1;
+        } catch (EOFException truncated) {
+            return false;
         }
     }
 

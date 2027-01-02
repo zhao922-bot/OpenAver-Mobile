@@ -48,12 +48,12 @@
 
 ## 📦 下载与安装
 
-> 移动版沿用 `v0.18.17` 版本线。详见 [r118 更新说明](docs/releases/v0.18.17-android-r118.md)。请使用同一签名的 APK 覆盖升级。
+> 移动版沿用 `v0.18.17` 版本线。详见 [r119 更新说明](docs/releases/v0.18.17-android-r119.md)。请使用同一签名的 APK 覆盖升级。
 
 | 项目 | 说明 |
 | :--- | :--- |
-| **直接下载** | [`openaver-v0.18.17-android-r118-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r118/openaver-v0.18.17-android-r118-arm64-v8a.apk) |
-| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r118` (`versionCode 18118`) |
+| **直接下载** | [`openaver-v0.18.17-android-r119-arm64-v8a.apk`](https://github.com/zhao922-bot/OpenAver-Mobile/releases/download/v0.18.17-android-r119/openaver-v0.18.17-android-r119-arm64-v8a.apk) |
+| **应用包名 / 版本** | `dev.openaver.mobile` · `0.18.17-r119` (`versionCode 18119`) |
 | **系统与架构要求** | Android 10+ (API 29+) · 仅 `arm64-v8a` |
 | **校验文件** | 见 Release 附件中的 `SHA256SUMS.txt` |
 

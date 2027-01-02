@@ -182,6 +182,26 @@ Widget videoPage(List<VideoItem> updates) => VideoDetailPage(
 );
 
 void main() {
+  testWidgets('reset requires impact review, cancel keeps the index and all files', (tester) async {
+    final server = _Server((r) => switch (r.path) {
+      '/api/gallery/stats' => jsonBody({'data': {'total': 1, 'versions': 2, 'files': 3}}),
+      '/api/gallery/cache/impact' => jsonBody({'files': 3, 'favorites': 1, 'cast': 2, 'tags': 1, 'crops': 0}),
+      _ => null,
+    });
+    final scope = await mount(tester, _Client(server), const ScannerPage());
+    expect(find.text('2 versions · 3 files'), findsOneWidget);
+    await press(tester, find.text(strings.advancedMaintenance));
+    await tester.pumpAndSettle();
+    await press(tester, find.byKey(const Key('reset-video-index')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Favorites 1'), findsOneWidget);
+    await press(tester, find.text(strings.cancel));
+    await tester.pumpAndSettle();
+    expect(server.calls('/api/gallery/cache/reset-backup'), isEmpty);
+    expect(server.calls('/api/gallery/cache/reset'), isEmpty);
+    expect(scope.read(libraryRevisionProvider), 0);
+  });
+
   testWidgets('correct cast for this edition even if empty, cancel and restore', (tester) async {
     var custom = false;
     final server = _Server((r) {

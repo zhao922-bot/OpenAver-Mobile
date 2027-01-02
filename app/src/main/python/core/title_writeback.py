@@ -24,6 +24,7 @@ from core.nfo_locator import (
     locate_output_nfo,
     resolve_current_output_nfo_dir,
     resolve_library_media,
+    local_media_error,
     writable_nfo,
 )
 from core.nfo_read import nfo_first_text, nfo_text, nfo_title_record
@@ -185,6 +186,8 @@ def _locate_title_nfo(video, config: dict, path_mappings: dict, repo=None, *, co
         if not (source and source.readonly):
             if owning is not None:
                 return None, "invalid_path"
+            if problem := local_media_error(media, root, source):
+                return None, problem
             return writable_nfo(
                 media, root, get_video_extensions(config), video=video, repo=repo, mappings=path_mappings,
                 conflict=conflict,
@@ -254,6 +257,7 @@ def capture_title_sources(repo, members, targets, config, mappings):
     sources = {}
     owners = set()
     target_paths = {v.path for v in targets}
+    shared_text = {}
     for member in members:
         path, error = _locate_title_nfo(member, config, mappings, repo)
         if member.path not in target_paths:
@@ -262,6 +266,9 @@ def capture_title_sources(repo, members, targets, config, mappings):
             continue
         if path is None:
             raise TitleSourceError(error or "invalid_path", member.path)
+        context = (member.title, member.number, tuple(member.actresses or ()))
+        if shared_text.setdefault(path, context) != context:
+            raise TitleSourceError("source_changed", member.path)
         fields, _ = _checked_source(path, member, fmt)
         sources[member.path] = (path, fields)
     for member_path, (path, _) in sources.items():

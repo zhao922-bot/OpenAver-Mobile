@@ -456,7 +456,7 @@ def test_sample_backfill_fetches_concurrently_and_logs_progress(
     db_path.write_bytes(b"")
     candidates = [
         Video(
-            path=f"file:///ABC-{index}.mp4",
+            path=to_file_uri(str(tmp_path / f"ABC-{index}.mp4")),
             number=f"ABC-{index}",
             title=f"Missing samples {index}",
             sample_images=[],
@@ -495,6 +495,10 @@ def test_sample_backfill_fetches_concurrently_and_logs_progress(
                 with self.lock:
                     self.active -= 1
 
+    # Scope the five synthetic rows to the library being tested. An empty
+    # directory selection explicitly excludes all records.
+    monkeypatch.setattr(scanner_router, "load_config",
+                        lambda: {"gallery": {"directories": [str(tmp_path)]}})
     fetcher = FakeFetcher()
     monkeypatch.setattr(scanner_router, "get_db_path", lambda: db_path)
     monkeypatch.setattr(scanner_router, "VideoRepository", FakeRepo)

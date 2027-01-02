@@ -8,8 +8,9 @@ export '../../core/media_strings.dart';
 int restoreCardIndex(
   List<VideoItem> before,
   int previous,
-  List<VideoItem> after,
-) {
+  List<VideoItem> after, {
+  int? fallback,
+}) {
   if (after.isEmpty || before.isEmpty) return 0;
   final old = before[previous];
   var i = after.indexWhere((v) => v.containsPath(old.path));
@@ -27,7 +28,7 @@ int restoreCardIndex(
     i = after.indexWhere((v) => v.containsPath(before[adjacent].path));
     if (i >= 0) return i;
   }
-  return previous.clamp(0, after.length - 1);
+  return (fallback ?? previous).clamp(0, after.length - 1);
 }
 
 Future<String?> showMediaOptions(

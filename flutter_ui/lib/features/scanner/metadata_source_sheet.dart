@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/api_client.dart';
 import '../../core/app_theme.dart';
 import '../../core/l10n.dart';
+import '../../core/library_maintenance_strings.dart';
 import '../../core/file_edit_strings.dart';
 import '../../core/metadata_labels.dart';
 import '../../core/ui_choices.dart';
@@ -33,12 +34,15 @@ class SourceSelection extends UnmodifiableMapView<MetadataField, MetadataSource>
     Map<MetadataField, MetadataSource> fields,
     this.includeDetails, {
     this.reviewAllTitles = false,
+    this.scopeId,
   }) : super(Map.of(fields));
 
   final bool includeDetails;
+  final String? scopeId;
   final bool reviewAllTitles;
 
   Map<String, Object> get request => {
+    'scope_id': ?scopeId,
     'sources': {for (final entry in entries) entry.key.name: entry.value.id},
     if (containsKey(MetadataField.plot) && includeDetails) ...{
       'include_details': true,
@@ -51,8 +55,11 @@ Future<Map<MetadataField, Map<String, String>>> loadMetadataSources(
   ApiClient api,
   AppStrings strings, {
   List<MetadataField> fields = MetadataField.values,
+  void Function(Map)? onScope,
 }) async {
-  final response = await api.getJson('$metadataBackfillPath/sources');
+  final response = await api.getJson('$metadataBackfillPath/sources',
+      queryParameters: onScope == null ? null : {'library': true});
+  if (response['scope'] case final Map scope) onScope?.call(scope);
   final sources = response['sources'];
   if (response['success'] != true || sources is! Map) {
     throw FormatException(
@@ -103,6 +110,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
   Map<MetadataField, Map<String, String>>? _options;
   String? _error;
   bool _submitted = false;
+  Map _scope = const {};
 
   @override
   void initState() {
@@ -113,7 +121,9 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
   Future<void> _load() async {
     setState(() => _error = null);
     try {
-      final options = await loadMetadataSources(widget.api, widget.strings);
+      _scope = const {};
+      final options = await loadMetadataSources(widget.api, widget.strings,
+          onScope: widget.videoLabel == null ? (value) => _scope = value : null);
       if (!mounted) return;
       final saved = ref.read(uiChoicesProvider).read(_group);
       _includeDetails = saved['excludeDetails'] != true;
@@ -152,6 +162,7 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
     Navigator.pop(context, SourceSelection(
       _selected, _includeDetails,
       reviewAllTitles: widget.videoLabel == null && _reviewAllTitles,
+      scopeId: _scope['scope_id'] as String?,
     ));
   }
 
@@ -195,6 +206,11 @@ class _MetadataSourceSheetState extends ConsumerState<MetadataSourceSheet> {
               Text(videoLabel == null
                   ? strings.metadataBackfillHint
                   : strings.rescrapeFieldsHint(videoLabel)),
+              if (_scope.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(strings.scopeSummary(_scope), style: Theme.of(context).textTheme.bodySmall),
+                ),
               for (final field in MetadataField.values) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(

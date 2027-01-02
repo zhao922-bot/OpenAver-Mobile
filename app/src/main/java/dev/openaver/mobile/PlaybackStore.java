@@ -12,6 +12,7 @@ import io.flutter.plugin.common.MethodChannel;
 
 final class PlaybackStore {
     // Uri.encode(path) escapes '#', so these keys cannot collide with existing bookmarks.
+    private static final String IDENTITY = "#identity.";
     private static final String PATH = "#latest.path";
     private static final String TITLE = "#latest.title";
     private static final String PART_LABEL = "#latest.partLabel";
@@ -27,7 +28,12 @@ final class PlaybackStore {
         switch (call.method) {
             case "readPlaybackPosition": {
                 String path = call.argument("path");
-                result.success(path == null ? 0L : prefs.getLong(Uri.encode(path), 0L));
+                String key = path == null ? null : Uri.encode(path);
+                String savedTitle = path != null && path.equals(prefs.getString(PATH, null))
+                        ? prefs.getString(TITLE, null) : null;
+                boolean valid = key != null && acceptsPosition(prefs.getString(IDENTITY + key, null),
+                        call.argument("identity"), savedTitle, call.argument("title"), call.argument("originalTitle"));
+                result.success(valid ? prefs.getLong(key, 0L) : 0L);
                 break;
             }
             case "savePlaybackPosition":
@@ -58,6 +64,15 @@ final class PlaybackStore {
         }
     }
 
+    static boolean acceptsPosition(String saved, String current, String savedTitle,
+                                   String title, String originalTitle) {
+        if (saved != null && !saved.isEmpty()) return saved.equals(current);
+        // Only pre-identity installs need the weaker legacy check. Never
+        // invalidate a verified bookmark because of a title translation.
+        return savedTitle == null || savedTitle.isEmpty() || title == null || title.isEmpty()
+                || savedTitle.equals(title) || savedTitle.equals(originalTitle);
+    }
+
     static boolean movePositions(SharedPreferences prefs, Map<String, String> paths) {
         if (paths == null || paths.isEmpty()) return true;
         String latest = prefs.getString(PATH, null);
@@ -70,7 +85,9 @@ final class PlaybackStore {
             String key = Uri.encode(before);
             long position = prefs.getLong(key, 0L);
             if (position <= 0L) continue;
-            editor.remove(key).putLong(Uri.encode(after), position);
+            String next = Uri.encode(after);
+            editor.remove(key).putLong(next, position);
+            editor.remove(IDENTITY + key).putString(IDENTITY + next, prefs.getString(IDENTITY + key, null));
             if (before.equals(latest)) {
                 editor.putString(PATH, after);
                 editor.putLong(REVISION, prefs.getLong(REVISION, 0L) + 1L);
@@ -88,9 +105,14 @@ final class PlaybackStore {
         }
         String key = Uri.encode(path);
         boolean samePath = path.equals(prefs.getString(PATH, null));
+        String identity = call.argument("identity");
+        String previous = prefs.getString(IDENTITY + key, null);
+        boolean verified = identity != null && !identity.isEmpty();
+        if (!verified && previous != null && !previous.isEmpty()) return;
         SharedPreferences.Editor editor = prefs.edit();
         if (milliseconds.longValue() <= 0L) {
-            editor.remove(key);
+            if (previous != null && !previous.equals(identity)) return;
+            editor.remove(key).remove(IDENTITY + key);
             if (samePath) {
                 clearLatest(editor);
             }
@@ -102,6 +124,7 @@ final class PlaybackStore {
             if (!samePath || duration != null) {
                 editor.putLong(DURATION, duration == null ? 0L : Math.max(0L, duration.longValue()));
             }
+            if (verified) editor.putString(IDENTITY + key, identity);
             editor.putLong(key, milliseconds.longValue());
             editor.putString(PATH, path);
             editor.putLong(REVISION, prefs.getLong(REVISION, 0L) + 1L);
@@ -129,6 +152,7 @@ final class PlaybackStore {
         }
         Map<String, Object> entry = new HashMap<>();
         entry.put("path", path);
+        entry.put("identity", prefs.getString(IDENTITY + Uri.encode(path), ""));
         entry.put("milliseconds", milliseconds);
         entry.put("title", prefs.getString(TITLE, ""));
         entry.put("partLabel", prefs.getString(PART_LABEL, ""));

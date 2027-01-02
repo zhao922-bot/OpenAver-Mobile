@@ -9,7 +9,7 @@ from datetime import datetime
 
 from core.logger import get_logger
 
-from . import connection
+from . import connection, video_edits
 
 logger = get_logger(__name__)
 
@@ -31,6 +31,11 @@ _SCAN_TAG_BASELINE_MATCHES = (
 class _CountRow(NamedTuple):
     path: str
     size_bytes: Optional[int]
+    number: Optional[str]
+    nfo_mtime: float
+    duration: Optional[int]
+    mtime: float
+    cover_path: str
 
 
 class MtimeIndexEntry(NamedTuple):
@@ -495,7 +500,13 @@ class VideoRepository:
                     updated_at = CURRENT_TIMESTAMP
             """
 
+            cursor.execute("BEGIN IMMEDIATE")
+            inserting = not cursor.execute("SELECT 1 FROM videos WHERE path = ?", (video.path,)).fetchone()
             cursor.execute(sql, list(video_dict.values()))
+            if inserting:
+                restore = video_edits.reclaim(cursor, video)
+                if restore:
+                    self._restore_work_edits(cursor, video, restore)
             conn.commit()
 
             # invalidate ranker cache（寫成功才 invalidate；commit 失敗跳過）
@@ -592,9 +603,13 @@ class VideoRepository:
             """
 
             cursor.execute(sql, list(video_dict.values()))
+            inserted = cursor.rowcount > 0
+            if inserted:
+                restore = video_edits.reclaim(cursor, video)
+                if restore:
+                    self._restore_work_edits(cursor, video, restore)
             conn.commit()
 
-            inserted = cursor.rowcount > 0
             if inserted:
                 # invalidate ranker cache（實際插入才 invalidate；DO NOTHING 命中則跳過）
                 try:
@@ -1168,6 +1183,8 @@ class VideoRepository:
         cursor = conn.cursor()
 
         try:
+            cursor.execute("BEGIN IMMEDIATE")
+            has_archive = cursor.execute("SELECT 1 FROM video_edit_archive LIMIT 1").fetchone()
             # 先取得現有 path 列表（分塊避免超過 SQLite 變數上限）
             paths = [v.path for v in videos]
             existing_paths: set[str] = set()
@@ -1264,6 +1281,9 @@ class VideoRepository:
                         tag_mtime = scan_row.nfo_mtime
                     video_dict['scan_tag_mtime'] = tag_mtime
                 cursor.execute(sql, video_dict)
+                if has_archive and not restore and (video.path not in existing_paths or
+                                                    getattr(video, "_replaced_work", False)):
+                    restore = video_edits.reclaim(cursor, video)
                 if restore:
                     self._restore_work_edits(cursor, video, restore)
                 if scan_rows is not None and hasattr(video, "_scan_signature"):
@@ -1439,7 +1459,7 @@ class VideoRepository:
         conn = self._get_connection()
         try:
             return [_CountRow(*row) for row in conn.execute(
-                "SELECT path, size_bytes FROM videos ORDER BY id"
+                "SELECT path, size_bytes, number, nfo_mtime, duration, mtime, cover_path FROM videos ORDER BY id"
             )]
         finally:
             conn.close()
@@ -1490,13 +1510,13 @@ class VideoRepository:
         try:
             cursor = conn.execute(
                 """
-                SELECT path, number, title, sample_images
+                SELECT path, number, title, sample_images, size_bytes, mtime
                 FROM videos
                 ORDER BY id
                 """
             )
             candidates: List[Video] = []
-            for path, number, title, raw_samples in cursor.fetchall():
+            for path, number, title, raw_samples, size, mtime in cursor.fetchall():
                 parsed = []
                 if raw_samples:
                     try:
@@ -1511,7 +1531,7 @@ class VideoRepository:
                 )
                 if not has_sample:
                     candidates.append(
-                        Video(path=path, number=number, title=title or '')
+                        Video(path=path, number=number, title=title or '', size_bytes=size, mtime=mtime)
                     )
             return candidates
         finally:
@@ -1747,7 +1767,7 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def delete_by_paths(self, paths: List[str]) -> int:
+    def delete_by_paths(self, paths: List[str], *, missing=False) -> int:
         """批次刪除
 
         Returns:
@@ -1760,9 +1780,12 @@ class VideoRepository:
         cursor = conn.cursor()
 
         try:
+            cursor.execute("BEGIN IMMEDIATE")
             deleted_count = 0
             for start in range(0, len(paths), _SQLITE_IN_CHUNK):
                 chunk = paths[start:start + _SQLITE_IN_CHUNK]
+                if missing:
+                    video_edits.archive_edits(cursor, chunk)
                 placeholders = ', '.join(['?'] * len(chunk))
                 cursor.execute(
                     f"DELETE FROM videos WHERE path IN ({placeholders})",
@@ -1804,7 +1827,7 @@ class VideoRepository:
         finally:
             conn.close()
 
-    def clear_all(self) -> int:
+    def clear_all(self, *, reset_revision: bytes | None = None) -> int:
         """清除所有影片快取
 
         Returns:
@@ -1814,8 +1837,16 @@ class VideoRepository:
         cursor = conn.cursor()
 
         try:
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute("SELECT COUNT(*) FROM videos")
             count = cursor.fetchone()[0]
+            if reset_revision is None:
+                video_edits.archive_edits(cursor)
+            elif reset_revision == video_edits.reset_revision(conn):
+                cursor.execute("DELETE FROM video_edit_archive")
+            else:
+                raise ValueError("library_changed")
+            cursor.execute("DELETE FROM video_embeddings")
             cursor.execute("DELETE FROM videos")
             conn.commit()
 

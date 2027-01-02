@@ -39,7 +39,7 @@ class Work:
 
 def work_identity(group):
     row = group.members[0]
-    return _key(row.path, row.number or '')
+    return _key(row.path, getattr(row, "number", "") or "")
 
 
 @lru_cache(maxsize=8192)

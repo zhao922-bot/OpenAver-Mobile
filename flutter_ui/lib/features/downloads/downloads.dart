@@ -94,6 +94,7 @@ String linkName(String text) {
 class Download {
   Download(Map raw)
     : id = raw['id'] as String,
+      order = raw['order'] as int? ?? 0,
       name = raw['name'] as String,
       folderName = (raw['folder_name'] ?? raw['name']) as String,
       recordOnly = raw['record_only'] == true,
@@ -128,7 +129,7 @@ class Download {
       ext = raw['ext'] as String;
   final String id, name, folderName, root, state, error, ext, path;
   final String? cipher;
-  final int received, total, speed, connections, segmentsDone, segmentsTotal;
+  final int order, received, total, speed, connections, segmentsDone, segmentsTotal;
   final bool resumable, hls, localReady, recordOnly, canMatchFile;
   final String format;
   final String? sourceExt;
@@ -207,6 +208,37 @@ class Downloads extends Notifier<List<Download>> {
   _Limits? _limits;
   String _preferredFormat = 'mp4';
   String _notice = '';
+  String? _revision;
+  int _historyBefore = 0;
+  bool _paging = false;
+
+  Future<String?> older() async {
+    if (_historyBefore == 0 || _paging) return null;
+    _paging = true;
+    try {
+      return await send('list', {'before': _historyBefore});
+    } finally {
+      _paging = false;
+    }
+  }
+
+  List<Download> _merge(List<Download> incoming, Set removed) {
+    // Both sequences already descend by creation order. Keep unchanged objects
+    // without sorting or reconstructing the full history on each progress tick.
+    final changed = {for (final item in incoming) item.id};
+    final result = <Download>[];
+    var i = 0;
+    for (final job in state) {
+      if (changed.contains(job.id) || removed.contains(job.id)) continue;
+      while (i < incoming.length && incoming[i].order > job.order) {
+        result.add(incoming[i++]);
+      }
+      result.add(job);
+    }
+    result.addAll(incoming.skip(i));
+    return result;
+  }
+
   @override
   List<Download> build() {
     ref.onDispose(() {
@@ -227,14 +259,25 @@ class Downloads extends Notifier<List<Download>> {
     try {
       final response = await NativeBridge.instance.videoDownloads({
         'op': op,
+        if (_revision != null || op == 'list') 'compact': true,
+        if (_revision != null) 'revision': _revision,
         ...data,
       });
       if (response['error'] case final String error) return error;
       if (!ref.mounted || sequence <= _applied) return null;
-      final rows = (response['items'] as List)
+      final incoming = (response['items'] as List)
           .whereType<Map>()
           .map(Download.new)
           .toList();
+      final modern = response['revision'] is String;
+      final reset = response['reset'] == true || !modern;
+      final rows = reset
+          ? incoming
+          : _merge(incoming, (response['removed'] as List? ?? const []).toSet());
+      _revision = response['revision'] as String?;
+      if (reset || response.containsKey('history_before')) {
+        _historyBefore = response['history_before'] as int? ?? 0;
+      }
       _applied = sequence;
       _notice = response['notice'] as String? ?? '';
       _preferredFormat = _knownFormat(
@@ -248,24 +291,26 @@ class Downloads extends Notifier<List<Download>> {
           threads: opts['threads'] as int,
         );
       }
-      // A long history must not turn every progress refresh into a quadratic scan.
       final previousDone = {
-        for (final job in state)
-          if (job.state == 'done') job.id,
+        if (!modern)
+          for (final job in state)
+            if (job.state == 'done') job.id,
       };
-      final completed =
-          _loaded &&
-          rows.any(
-            (job) => job.state == 'done' && !previousDone.contains(job.id),
-          );
+      final completed = _loaded && (modern
+          ? (response['completed'] as List? ?? const []).isNotEmpty ||
+              (reset && state.any((job) => job.active))
+          : rows.any((job) => job.state == 'done' && !previousDone.contains(job.id)));
       _loaded = true;
       state = rows;
       if (completed) ref.read(libraryRevisionProvider.notifier).bump();
       _timer?.cancel();
-      final working = rows.where((job) => job.active).toList();
+      final blocked = _notice == 'save_failed' || _notice == 'cleanup_failed';
+      final working = rows.where((job) => job.active &&
+          !(blocked && (job.state == 'queued' || job.state == 'removing'))).toList();
       if (working.isEmpty) {
         _lease?.release();
         _lease = null;
+        if (response['retrying'] == true) _poll();
       } else {
         _lease ??= NativeBridge.instance.acquireTaskKeepAlive();
         final active = working.where((j) => j.state == 'running').toList();
@@ -990,7 +1035,11 @@ class _QueueNotice extends ConsumerWidget {
                   context,
                 ).showSnackBar(SnackBar(content: Text(s.downloadError(error))));
               },
-              child: Text(notice == 'rebuild' ? s.dl('recover') : s.close),
+              child: Text(switch (notice) {
+                'rebuild' => s.dl('recover'),
+                'save_failed' || 'cleanup_failed' => s.retry,
+                _ => s.close,
+              }),
             ),
           ],
         ),
@@ -1005,7 +1054,9 @@ class DownloadsPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(stringsProvider);
     final jobs = ref.watch(downloadsProvider);
-    final notice = ref.read(downloadsProvider.notifier)._notice;
+    final controller = ref.read(downloadsProvider.notifier);
+    final notice = controller._notice;
+    final more = controller._historyBefore > 0;
     final palette = OpenAverPalette.of(context);
     return Scaffold(
       appBar: AppBar(
@@ -1029,7 +1080,7 @@ class DownloadsPage extends ConsumerWidget {
               children: [
                 if (notice != 'rebuild') const _DownloadSettingsBar(),
                 Expanded(
-                  child: jobs.isEmpty && notice.isEmpty
+                  child: jobs.isEmpty && notice.isEmpty && !more
                       ? Center(
                           child: SingleChildScrollView(
                             child: Padding(
@@ -1072,14 +1123,28 @@ class DownloadsPage extends ConsumerWidget {
                         )
                       : ListView.separated(
                           padding: const EdgeInsets.fromLTRB(14, 8, 14, 32),
-                          itemCount: jobs.length + (notice.isEmpty ? 0 : 1),
+                          itemCount: jobs.length + (notice.isEmpty ? 0 : 1) + (more ? 1 : 0),
                           separatorBuilder: (_, _) =>
                               const SizedBox(height: 12),
                           itemBuilder: (_, index) {
                             if (notice.isNotEmpty && index == 0) {
                               return _QueueNotice(notice);
                             }
-                            final job = jobs[index - (notice.isEmpty ? 0 : 1)];
+                            final offset = index - (notice.isEmpty ? 0 : 1);
+                            if (offset == jobs.length) {
+                              return TextButton(
+                                key: const ValueKey('download-history-more'),
+                                onPressed: () async {
+                                  final error = await controller.older();
+                                  if (!context.mounted || error == null) return;
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(content: Text(s.downloadError(error))),
+                                  );
+                                },
+                                child: Text(s.nextPhotoBatch),
+                              );
+                            }
+                            final job = jobs[offset];
                             return DownloadCard(
                               key: ValueKey(job.id),
                               item: job,

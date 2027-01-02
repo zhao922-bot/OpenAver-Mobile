@@ -162,6 +162,10 @@ final class FlutterEngineManager {
         info.put("openaverRelease", BuildConfig.OPENAVER_RELEASE);
         info.put("openaverCommit", BuildConfig.OPENAVER_COMMIT);
         info.put("abi", MobileRuntimeSession.getAbi());
+        // Virtual Android graphics often reject mpv's GPU output only after
+        // opening the stream. Try the codec surface first on those devices.
+        String hardware = android.os.Build.HARDWARE;
+        info.put("preferDirectVideo", "ranchu".equals(hardware) || "goldfish".equals(hardware));
         info.put("uiLocale", prefs.getString(PREF_UI_LOCALE, DEFAULT_UI_LOCALE));
         info.put("galleryRevision", prefs.getLong("gallery_revision", 0L));
         info.put("uiChoices", prefs.getString("ui_choices_v1", ""));

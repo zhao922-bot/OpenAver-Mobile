@@ -61,12 +61,16 @@ class VideoDetailPage extends ConsumerStatefulWidget {
     this.onSelectTag,
     this.onSelectFilterText,
     this.totalVideos,
+    this.firstIndex = 0,
+    this.loadPreviousVideos,
     this.loadMoreVideos,
   });
 
   final List<VideoItem> videos;
   final int initialIndex;
   final int? totalVideos;
+  final int firstIndex;
+  final Future<List<VideoItem>?> Function()? loadPreviousVideos;
   final Future<({List<VideoItem> videos, bool hasMore})?> Function()? loadMoreVideos;
   final ValueChanged<VideoItem> onVideoUpdated;
   final ValueChanged<String> onVideoDeleted;
@@ -87,6 +91,9 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
   late int _totalVideos;
   late bool _hasMoreVideos;
   bool _loadingMoreVideos = false;
+  late int _firstIndex;
+  bool _loadingPrevious = false;
+  int? _waitingPage;
   Timer? _coverTimer;
   VoidCallback? _releaseCover;
   int _direction = 1;
@@ -98,13 +105,14 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
     super.initState();
     _api = ref.read(apiClientProvider);
     _videos = List<VideoItem>.from(widget.videos);
+    _firstIndex = widget.firstIndex;
     _currentIndex = widget.initialIndex.clamp(
       0,
       _videos.isEmpty ? 0 : _videos.length - 1,
     );
     WidgetsBinding.instance.addObserver(this);
     _pageController = PageController(
-      initialPage: _currentIndex,
+      initialPage: _firstIndex + _currentIndex,
       onAttach: (position) => position.isScrollingNotifier.addListener(_scheduleCover),
       onDetach: (position) => position.isScrollingNotifier.removeListener(_scheduleCover),
     );
@@ -155,7 +163,39 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
     });
   }
 
+  Future<void> _prefetchPrevious() async {
+    if (_loadingPrevious || _firstIndex == 0 || widget.loadPreviousVideos == null) return;
+    _loadingPrevious = true;
+    try {
+      final previous = await widget.loadPreviousVideos!();
+      if (!mounted || _videos.isEmpty) return;
+      if (previous == null || previous.isEmpty) {
+        if (_waitingPage != null && _pageController.hasClients) {
+          _waitingPage = null;
+          _pageController.jumpToPage(_firstIndex);
+        }
+        return;
+      }
+      final seen = _videos.map((v) => v.path).toSet();
+      final earlier = previous.where((v) => seen.add(v.path)).take(_firstIndex).toList();
+      setState(() {
+        _firstIndex -= earlier.length;
+        _videos.insertAll(0, earlier);
+        _currentIndex += earlier.length;
+        final page = _waitingPage;
+        if (page != null && page >= _firstIndex) {
+          _currentIndex = page - _firstIndex;
+          _waitingPage = null;
+        }
+      });
+      _scheduleCover();
+    } finally {
+      _loadingPrevious = false;
+    }
+  }
+
   Future<void> _prefetchVideos() async {
+    if (mounted && _currentIndex < 4 && _firstIndex > 0) unawaited(_prefetchPrevious());
     if (!mounted || !_hasMoreVideos || _loadingMoreVideos ||
         _currentIndex < _videos.length - 3) {
       return;
@@ -223,7 +263,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
         navigator.removeRoute(route);
       }
     } else if (_currentIndex != previousIndex && _pageController.hasClients) {
-      _pageController.jumpToPage(_currentIndex);
+      _pageController.jumpToPage(_firstIndex + _currentIndex);
     }
   }
 
@@ -256,7 +296,7 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
             padding: const EdgeInsets.only(right: 12),
             child: Center(
               child: Text(
-                '${_currentIndex + 1} / $_totalVideos',
+                '${_firstIndex + _currentIndex + 1} / $_totalVideos',
                 style: TextStyle(color: palette.textMuted, fontSize: 12),
               ),
             ),
@@ -265,13 +305,21 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
       ),
       body: PageView.builder(
         controller: _pageController,
-        itemCount: _videos.length,
+        itemCount: _firstIndex + _videos.length,
         findChildIndexCallback: (key) {
           if (key is! ValueKey<String>) return null;
           final index = _videos.indexWhere((video) => video.path == key.value);
-          return index == -1 ? null : index;
+          return index == -1 ? null : _firstIndex + index;
         },
-        onPageChanged: (index) {
+        onPageChanged: (page) {
+          final index = page - _firstIndex;
+          if (index < 0) {
+            _waitingPage = page;
+            unawaited(_prefetchPrevious());
+            return;
+          }
+          _waitingPage = null;
+          if (index >= _videos.length) return;
           final direction = (index - _currentIndex).sign;
           if (direction != 0 && direction != _direction) {
             _stopCover();
@@ -296,7 +344,9 @@ class _VideoDetailPageState extends ConsumerState<VideoDetailPage>
           _scheduleCover();
           _prefetchVideos();
         },
-        itemBuilder: (_, index) {
+        itemBuilder: (_, page) {
+          final index = page - _firstIndex;
+          if (index < 0) return const Center(child: CircularProgressIndicator());
           final item = _videos[index];
           return _VideoDetailBody(
             key: ValueKey(item.path),

@@ -7,6 +7,7 @@ Showcase API 路由 - 影片展示資料端點
 """
 
 import json
+from collections import OrderedDict
 import os
 import random
 import threading
@@ -138,6 +139,8 @@ def _clear_showcase_groups_cache() -> None:
     global _showcase_groups_cache
     with _showcase_groups_cache_lock:
         _showcase_groups_cache = None
+    with _order_lock:
+        _ordered_pages.clear()
 
 
 def _serialize_video(
@@ -225,10 +228,10 @@ class _BrowseGroup(VideoGroup):
     playable_indices: list[int]
 
 
-def _visible_group(group, extensions: set[str], min_size_bytes: int) -> Optional[_BrowseGroup]:
+def _visible_group(group, extensions: set[str], min_size_bytes: int, mappings=None) -> Optional[_BrowseGroup]:
     playable_indices = [
         i for i, member in enumerate(group.members)
-        if video_matches_scan_filters(member, extensions, min_size_bytes)
+        if video_matches_scan_filters(member, extensions, min_size_bytes, mappings)
     ]
     if playable_indices:
         return _BrowseGroup(group.members, group.part_tokens, playable_indices)
@@ -285,6 +288,8 @@ def _group_sort_key(group, sort: str):
 
 
 def _browse_lower(value: str) -> str:
+    import unicodedata
+    value = " ".join(unicodedata.normalize("NFKC", value).split())
     # Match Dart's simple lowercase mapping for dotted I and Greek sigma.
     return value.replace('İ', 'i').replace('Σ', 'σ').lower()
 
@@ -308,7 +313,8 @@ def _matches_browse_filters(video, keyword: str, tag: str, favorites_only: bool,
     if alias_hits and any(n in alias_hits for n in video.actresses or []):
         return True
     fields = (
-        video.number, video.title, video.maker, video.director, video.series, video.label,
+        video.number, video.title, getattr(video, "original_title", ""),
+        video.maker, video.director, video.series, video.label,
         *_browse_csv_values(video.actresses), *tags,
     )
     return any(keyword in _browse_lower(str(value)) for value in fields if value is not None)
@@ -389,6 +395,12 @@ def remember_version(body: EditionChoice):
     return {"success": mobile_media.library_index(get_db_path()).choose(body.path)}
 
 
+# These tuples contain references to the shared read-only library rows. Bound
+# retention across sort/filter changes and never cache rendered JSON or URLs.
+_order_lock = threading.Lock()
+_ordered_pages = OrderedDict()
+
+
 def _load_showcase_groups(
     db_path: Path,
     configured_dir_uris: set[str],
@@ -435,7 +447,7 @@ def _load_showcase_groups(
             all_videos,
             fs_path_of=lambda v: uri_to_local_fs_path(v.path, path_mappings),
         )
-        if (visible := _visible_group(group, video_extensions, min_size_bytes)) is not None
+        if (visible := _visible_group(group, video_extensions, min_size_bytes, path_mappings)) is not None
     ]
     if can_cache and cache_key is not None:
         with _showcase_groups_cache_lock:
@@ -597,33 +609,63 @@ def get_videos(
             index.register((v for group in groups for v in mobile_works.playable(group)),
                            config, partial=bool(actress_names),
                            snapshot_key=(revision, db_fingerprint, tuple(sorted(video_extensions)), min_size_bytes))
+            media_revision = index.status().get("revision", 0)
             facts = index.snapshot()
-            groups = mobile_works.group_works(
-                groups, facts, index.choices(), quality=quality,
-                accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
-                if keyword or browse_tag else None,
-            )
             ids = getattr(getattr(request, 'state', None), 'insights_ids', None)
-            if ids is not None:
-                groups = [work for work in groups if mobile_works.selection_id(work) in ids]
-            if favorites_only or favorite_tier:
-                # Seeded shuffle depends on input length. Shuffle the same works
-                # as All, then collect each tier in that relative order.
-                if use_pagination and requested_sort == 'random':
-                    groups = _sort_groups(groups, requested_sort, requested_order,
-                                          random_seed=random_seed)
-                by_grade = {}
-                for work in groups:
-                    rating = _work_rating(work)
-                    if rating and matches_rating(rating, favorite_tier, favorite_op):
-                        by_grade.setdefault(rating, []).append(work)
-                groups = []
-                for rating in sorted(by_grade):
-                    bucket = by_grade[rating]
-                    if use_pagination and requested_sort != 'random':
-                        bucket = _sort_groups(bucket, requested_sort, requested_order,
-                                              filtered=bool(keyword or browse_tag), aliases=aliases)
-                    groups.extend(bucket)
+            order_key = None
+            ordered = None
+            if use_pagination and VideoRepository is _DEFAULT_VIDEO_REPOSITORY and (
+                    VideoRepository.get_showcase_browse_rows is _DEFAULT_GET_SHOWCASE_BROWSE_ROWS):
+                # The selection excludes page, page size and anchor. Transient
+                # thumbnail existence and pending counts are still read live.
+                order_key = (
+                    str(db_path), revision, db_fingerprint, index, media_revision,
+                    tuple(sorted(configured_dir_uris)), tuple(sorted(path_mappings.items())),
+                    tuple(sorted(video_extensions)), min_size_bytes, tuple(actress_names or ()),
+                    requested_sort, requested_order, random_seed, keyword, browse_tag,
+                    favorites_only, favorite_tier, favorite_op, quality, frozenset(hidden),
+                    tuple(sorted(aliases.items())), None if ids is None else frozenset(ids),
+                )
+                with _order_lock:
+                    ordered = _ordered_pages.get(order_key)
+                    if ordered is not None:
+                        _ordered_pages.move_to_end(order_key)
+            if ordered is None:
+                groups = mobile_works.group_works(
+                    groups, facts, index.choices(), quality=quality,
+                    accept=(lambda row: _matches_browse_filters(row, keyword, browse_tag, False, hidden, alias_hits))
+                    if keyword or browse_tag else None,
+                )
+                if ids is not None:
+                    groups = [work for work in groups if mobile_works.selection_id(work) in ids]
+                if favorites_only or favorite_tier:
+                    # Seeded shuffle depends on input length. Shuffle the same works
+                    # as All, then collect each tier in that relative order.
+                    if use_pagination and requested_sort == 'random':
+                        groups = _sort_groups(groups, requested_sort, requested_order,
+                                              random_seed=random_seed)
+                    by_grade = {}
+                    for work in groups:
+                        rating = _work_rating(work)
+                        if rating and matches_rating(rating, favorite_tier, favorite_op):
+                            by_grade.setdefault(rating, []).append(work)
+                    groups = []
+                    for rating in sorted(by_grade):
+                        bucket = by_grade[rating]
+                        if use_pagination and requested_sort != 'random':
+                            bucket = _sort_groups(bucket, requested_sort, requested_order,
+                                                  filtered=bool(keyword or browse_tag), aliases=aliases)
+                        groups.extend(bucket)
+                elif use_pagination:
+                    groups = _sort_groups(groups, requested_sort, requested_order, random_seed=random_seed,
+                                          filtered=has_browse_filters, aliases=aliases)
+                if order_key is not None:
+                    with _order_lock:
+                        _ordered_pages[order_key] = tuple(groups)
+                        while len(_ordered_pages) > 3:
+                            _ordered_pages.popitem(last=False)
+            else:
+                groups = ordered
         elif has_browse_filters:
             groups = [
                 group for group in groups
@@ -634,7 +676,7 @@ def get_videos(
         total_pages = 1
         anchor_index = -1
         if use_pagination:
-            if not (mobile_view and (favorites_only or favorite_tier)):
+            if not mobile_view:
                 groups = _sort_groups(
                     groups, requested_sort, requested_order,
                     random_seed=random_seed, filtered=has_browse_filters, aliases=aliases,
@@ -723,7 +765,42 @@ def _resolve_browse_group(repo, video, in_scope, path_mappings, config):
     if group is None or not all(in_scope(member.path) for member in group.members):
         group = VideoGroup(members=[video], part_tokens=[])
     min_size_bytes = config.get('gallery', {}).get('min_size_mb', 0) * 1024 * 1024
-    return _visible_group(group, get_video_extensions(config), min_size_bytes)
+    return _visible_group(group, get_video_extensions(config), min_size_bytes, path_mappings)
+
+
+def _playback_identity(video, config):
+    """Bounded reads on the HTTP worker, never on the UI thread or per grid item."""
+    import hashlib
+    from core.mobile_download_state import file_stamp
+    from core.mobile_transfer import DownloadError
+    from core.nfo_locator import resolve_library_media
+    from core.scrapers.utils import normalize_number_impl
+
+    if not video:
+        return ""
+    mappings = (config.get("gallery") or {}).get("path_mappings", {})
+    try:
+        local = uri_to_local_fs_path(video.path, mappings)
+        media, _, _ = resolve_library_media(local, config, mappings)
+        stamp = file_stamp(media)
+    except (DownloadError, OSError, RuntimeError, ValueError):
+        return ""
+    # A rename or metadata edit need not reset progress. Include catalogue
+    # identity to distinguish different releases with identical samples.
+    number = normalize_number_impl(video.number or "").replace("_", "-")
+    body = f"{number}:{stamp['size']}:{stamp['sample']}"
+    return "v1-" + hashlib.sha256(body.encode()).hexdigest()
+
+
+@router.get("/video/playback-identity")
+def playback_identity(path: str):
+    db = get_db_path()
+    if not db.is_file():
+        return {"identity": ""}
+    config = load_config()
+    row = VideoRepository(db).get_by_path(path)
+    identity = _playback_identity(row, config)
+    return {"identity": identity, "original_title": row.original_title if identity else ""}
 
 
 @router.get("/video/lookup")
@@ -732,6 +809,7 @@ def lookup_video(
     number: Optional[str] = None,
     title: Optional[str] = None,
     mobile_view: bool = False,
+    include_identity: bool = False,
 ):
     """Find one logical Showcase video by path, exact number, or exact title."""
     locale = None
@@ -753,7 +831,10 @@ def lookup_video(
                 if mobile_view:
                     card = _mobile_for_path(db_path, video.path, config, locale)
                     if card is not None:
-                        return JSONResponse({"success": True, "video": card})
+                        response = {"success": True, "video": card}
+                        if include_identity and path == video.path:
+                            response["playback_identity"] = _playback_identity(video, config)
+                        return JSONResponse(response)
                     continue
                 group = _resolve_browse_group(repo, video, in_scope, path_mappings, config)
                 if group is None:

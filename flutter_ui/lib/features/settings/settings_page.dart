@@ -1040,10 +1040,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
     final strings = ref.read(stringsProvider);
     final api = ref.read(apiClientProvider);
     _toast(strings.loading);
-    final tempFile = File(
-      '${Directory.systemTemp.path}/openaver_export_${DateTime.now().microsecondsSinceEpoch}.zip',
-    );
+    Directory? temp;
+    File? tempFile;
     try {
+      temp = await NativeBridge.instance.createExportDirectory();
+      tempFile = File('${temp.path}/backup.zip');
       final resp = await api.dio.download(
         '/api/database/export',
         tempFile.path,
@@ -1073,6 +1074,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
         tempPath: tempFile.path,
         filename: name,
         mimeType: 'application/zip',
+        verifyCopy: true,
       );
       _toast(saved != null ? '${strings.exportDone}: $saved' : strings.saveFailed);
     } catch (e) {
@@ -1080,9 +1082,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> with WidgetsBinding
       _toast(strings.requestFailed('$e'));
     } finally {
       try {
-        if (await tempFile.exists()) {
+        if (tempFile != null && await tempFile.exists()) {
           await tempFile.delete();
         }
+        await temp?.delete();
       } catch (_) {}
     }
   }

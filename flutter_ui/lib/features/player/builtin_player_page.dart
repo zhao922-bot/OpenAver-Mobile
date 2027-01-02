@@ -99,6 +99,10 @@ class PlaybackProgress {
   }
 }
 
+// A retry always switches the backend. Only one retry is allowed per session.
+bool androidDirectVideoOutput(BootstrapInfo info, {required bool retried}) =>
+    info.preferDirectVideo != retried;
+
 @visibleForTesting
 bool isVideoOutputFailure(String prefix, String message) {
   // EGL may try several configurations. Only fall back after the final
@@ -229,6 +233,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
   late final Future<void> _playbackSetup;
   late final VoidCallback _releaseWarmup;
   late final VideoController _controller;
+  late final bool _directOutput;
   PlayerDiagnostics? _diagnostics;
   late final StreamSubscription<bool> _completedSub;
   late final StreamSubscription<String> _errorSub;
@@ -250,6 +255,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
   int _loadGeneration = 0;
   int _orientationEpoch = 0;
   String? _loadedPath;
+  String? _loadedIdentity;
   Duration _resumeFloor = Duration.zero;
 
   @override
@@ -265,9 +271,11 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
     final fallback = widget.fallback;
     _rate = fallback?.speed ?? 1.0;
     _landscape = fallback?.landscape ?? false;
+    _directOutput = defaultTargetPlatform == TargetPlatform.android &&
+        androidDirectVideoOutput(ref.read(bootstrapProvider), retried: fallback != null);
     _controller = VideoController(
       _player,
-      configuration: fallback == null
+      configuration: !_directOutput
           ? const VideoControllerConfiguration()
           : const VideoControllerConfiguration(
               vo: 'mediacodec_embed',
@@ -396,7 +404,22 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
             native is NativePlayer
         ? NativeBridge.instance.playbackHasAudio(path)
         : null;
-    var savedPosition = await NativeBridge.instance.readPlaybackPosition(path);
+    // One bounded file probe per open, in parallel with the native audio
+    // probe. No identity reads on progress ticks or the Android UI thread.
+    String? identity;
+    String? originalTitle;
+    try {
+      final result = await widget.api.getJson('/api/showcase/video/playback-identity',
+          queryParameters: {'path': path}).timeout(const Duration(seconds: 2));
+      identity = result['identity'] as String?;
+      originalTitle = result['original_title'] as String?;
+    } catch (_) {
+      // An unavailable source must not overwrite a verified bookmark.
+    }
+    if (!_ownsLoad(generation)) return;
+    var savedPosition = await NativeBridge.instance.readPlaybackPosition(
+      path, identity: identity, title: widget.title, originalTitle: originalTitle,
+    );
     await _playbackSetup;
     if (!_ownsLoad(generation)) return;
     if (audio != null && native is NativePlayer) {
@@ -426,8 +449,8 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
         start,
       );
       _activeStreamUrl = media.uri;
-      await _player.open(media, play: widget.fallback == null);
-      if (widget.fallback != null) {
+      await _player.open(media, play: !_directOutput);
+      if (_directOutput) {
         // MediaCodec direct output needs a valid Android surface before
         // unpausing, particularly on the first part of a silent clip.
         await _waitForPlayerState(
@@ -468,6 +491,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
         debugPrint('Could not restore playback position.');
       }
       _loadedPath = path;
+      _loadedIdentity = identity;
       _player.progress.reset(savedPosition);
       _resumeFloor = restored ? Duration.zero : savedPosition;
       if (_player.state.completed) {
@@ -561,6 +585,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
       NativeBridge.instance.savePlaybackPosition(
         path,
         position,
+        identity: _loadedIdentity,
         title: widget.title,
         partIndex: _currentPart,
         duration: _player.state.duration,
@@ -590,7 +615,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
     }
     _player.progress.reset(Duration.zero);
     _diagnostics?.finish('completed');
-    unawaited(NativeBridge.instance.savePlaybackPosition(path, Duration.zero));
+    unawaited(NativeBridge.instance.savePlaybackPosition(path, Duration.zero, identity: _loadedIdentity));
     if (_currentPart + 1 < widget.partPaths.length) {
       unawaited(_loadPart(_currentPart + 1));
     }
@@ -760,7 +785,7 @@ class _PlaybackSessionState extends ConsumerState<_PlaybackSession> {
           _player.state.position,
         )) {
       unawaited(
-        NativeBridge.instance.savePlaybackPosition(_loadedPath!, Duration.zero),
+        NativeBridge.instance.savePlaybackPosition(_loadedPath!, Duration.zero, identity: _loadedIdentity),
       );
     } else {
       _savePosition();

@@ -12,12 +12,11 @@ from .actress import ActressRepository
 from .alias import AliasRepository
 from .video import VideoRepository
 from core.config import load_config
-from core.multipart_group import group_rows
-from core.path_utils import uri_to_local_fs_path
+from core.mobile_library import editions, work_groups
 from core.recent_rules import FavStat, effective_score, video_weight
 
 
-def get_library_actresses() -> List[dict]:
+def get_library_actresses(config=None) -> List[dict]:
     """依 alias group 聚合庫內全部女優，回傳每筆 { primary_name, names[], video_count,
     is_favorite }。
 
@@ -63,19 +62,11 @@ def get_library_actresses() -> List[dict]:
     """
     pairs = ActressRepository().get_video_actress_pairs()
     videos = VideoRepository().get_all()
-    path_mappings = (
-        load_config().get("gallery", {}).get("path_mappings", {})
-    )
-    logical_groups = group_rows(
-        videos,
-        fs_path_of=lambda video: uri_to_local_fs_path(
-            video.path, path_mappings
-        ),
-    )
+    logical_groups = work_groups(editions(videos, load_config() if config is None else config))
     logical_group_by_rowid = {
         video.id: group_index
-        for group_index, group in enumerate(logical_groups)
-        for video in group.members
+        for group_index, versions in enumerate(logical_groups)
+        for group in versions for video in group.members
     }
 
     # name -> (primary_name, names_list)；names_list 對同一 group 內每個名字共用同一物件
@@ -91,6 +82,8 @@ def get_library_actresses() -> List[dict]:
     covers = {v.id: v.cover_path for v in videos if getattr(v, "cover_path", None)}
     groups: dict = {}  # primary_name -> {"names": list, "logical_ids": set}
     for rowid, name in pairs:
+        if rowid not in logical_group_by_rowid:
+            continue
         primary_name, names_list = lookup.get(name, (name, [name]))
         group = groups.get(primary_name)
         if group is None:
@@ -100,9 +93,7 @@ def get_library_actresses() -> List[dict]:
             group["latest_added_at"] = max(group.get("latest_added_at", ""), added[rowid])
         if rowid in covers:
             group.setdefault("sample_cover", covers[rowid])
-        group["logical_ids"].add(
-            logical_group_by_rowid.get(rowid, f"rowid:{rowid}")
-        )
+        group["logical_ids"].add(logical_group_by_rowid[rowid])
 
     result = []
     for primary_name, group in groups.items():
@@ -159,20 +150,12 @@ def get_favorite_actress_stats(now=None, *, actress_repo=None, alias_repo=None) 
         if custom_repo
         else VideoRepository().get_all()
     )
-    path_mappings = (
-        load_config().get("gallery", {}).get("path_mappings", {})
-    )
-    logical_groups = group_rows(
-        videos,
-        fs_path_of=lambda video: uri_to_local_fs_path(
-            video.path, path_mappings
-        ),
-    )
+    logical_groups = work_groups(editions(videos, load_config()))
     logical_id_by_rowid: dict = {}
     group_mtime_by_id: dict = {}
-    for logical_id, group in enumerate(logical_groups):
+    for logical_id, versions in enumerate(logical_groups):
         mtimes = []
-        for video in group.members:
+        for video in (v for group in versions for v in group.members):
             logical_id_by_rowid[video.id] = logical_id
             if isinstance(video.mtime, (int, float)):
                 mtimes.append(video.mtime)

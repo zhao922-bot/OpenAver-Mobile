@@ -422,6 +422,19 @@ def import_database(file: UploadFile = File(...)) -> dict:
                 raise _backup_error(409, "runtime.database.import_task_running")
             backup_name = _restore_snapshot(db_path, new_db)
             try:
+                # A snapshot replaces the index, not the external artwork.
+                # Verify only current library rows, retaining offline thumbnails.
+                from core import mobile_library, thumbnail_cache
+                from core.config import load_config
+                from core.database import VideoRepository
+                config = load_config()
+                gallery = config.get("gallery") or {}
+                if gallery.get("directories"):
+                    rows = mobile_library.visible_rows(VideoRepository(db_path).get_count_rows(), config)
+                    thumbnail_cache.refresh_cached_covers(rows, gallery.get("path_mappings", {}))
+            except Exception:
+                logger.warning("Could not refresh thumbnails after database restore", exc_info=True)
+            try:
                 reconcile_restored_downloads(db_path)
             except Exception:
                 # The database is already restored. Never report a failed import
@@ -454,8 +467,11 @@ def import_database(file: UploadFile = File(...)) -> dict:
 
 @router.get("/export")
 def export_database() -> FileResponse:
-    """Download a consistent database snapshot as a ZIP archive."""
-    db_path = get_db_path()
+    """Export a consistent database snapshot as a ZIP archive."""
+    return export_database_file(get_db_path())
+
+
+def export_database_file(db_path: Path) -> FileResponse:
     if not db_path.exists():
         raise HTTPException(
             status_code=404,

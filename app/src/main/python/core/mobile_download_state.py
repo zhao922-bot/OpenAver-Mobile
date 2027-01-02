@@ -101,6 +101,99 @@ def _valid_item(item):
     return True
 
 
+class HistoryPages:
+    """Immutable completed pages. Publish a new manifest only after all pages exist.
+
+    A restart reads the previous all-in-one format as well. Small queues stay
+    in that format. Numbered buckets avoid rewriting every page after a removal.
+    """
+    _PAGE = 128
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.sequence = 0
+        self.cached = {}
+        self.published = None
+        self.owned = set()
+
+    def order(self, row):
+        pos = row.get("_order")
+        if type(pos) is not int or not 0 < pos < 2**62:
+            pos = row["_order"] = self.sequence + 1
+        self.sequence = max(pos, self.sequence)
+        return pos
+
+    @staticmethod
+    def signature(rows):
+        # A finished record is immutable except for rename and reindex.
+        return tuple((r["id"], r.get("path"), r["name"], r.get("folder_name"),
+                      r.get("indexed_mtime")) for r in rows)
+
+    def split(self, items, write):
+        pending, buckets = [], {}
+        for row in items.values():
+            pos = row.get("_order") or self.order(row)
+            if row["state"] == "done" and not row.get("url"):
+                buckets.setdefault((pos - 1) // self._PAGE, []).append(row)
+            else:
+                pending.append(row)
+        # Keep small, legacy-compatible queues in the journal.
+        if not self.cached and len(items) <= 32:
+            return list(items.values()), []
+        pages = {}
+        for bucket, rows in buckets.items():
+            signature = self.signature(rows)
+            cached = self.cached.get(bucket)
+            if cached and cached[0] == signature:
+                pages[bucket] = cached
+                continue
+            content = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+            name = "video-history-" + hashlib.sha256(content).hexdigest() + ".json"
+            write(self.folder / name, content)
+            self.owned.add(name)
+            pages[bucket] = (signature, name)
+        self.cached = pages
+        return pending, [name for _, name in pages.values()]
+
+    def committed(self, pages):
+        # Both journal copies now reference this generation. Never prune on
+        # a failed save or when a damaged manifest may need manual recovery.
+        if self.published == pages:
+            return
+        self.published = pages
+        try:
+            if (self.folder / "video-downloads.damaged").exists():
+                return
+            # Only collect verified pages we read or wrote. Partial recovery
+            # never authorizes deleting a corrupt or unrelated file.
+            for name in self.owned.difference(pages):
+                (self.folder / name).unlink(missing_ok=True)
+                self.owned.discard(name)
+        except OSError:
+            pass
+
+
+def _read_page(folder, name):
+    if not isinstance(name, str) or not re.fullmatch(r"video-history-[a-f0-9]{64}\.json", name):
+        raise ValueError("invalid history file")
+    page = folder / name
+    if page.is_symlink():
+        raise ValueError("invalid history path")
+    payload = page.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != name[14:-5]:
+        raise ValueError("history changed")
+    rows = json.loads(payload)
+    if not isinstance(rows, list) or not 0 < len(rows) <= HistoryPages._PAGE:
+        raise ValueError("invalid history page")
+    previous = 0
+    for row in rows:
+        if (not _valid_item(row) or row["state"] != "done" or type(row.get("_order")) is not int
+                or not previous < row["_order"] < 2**62):
+            raise ValueError("invalid completed download")
+        previous = row["_order"]
+    return rows
+
+
 def _read_doc(path):
     doc = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(doc, list):
@@ -114,14 +207,38 @@ def _read_doc(path):
     except (TypeError, AttributeError, DownloadError):
         limits, output, partial = DEFAULTS.copy(), "mp4", True
     valid = {}
+    archived = doc.get("history", [])
+    if not isinstance(archived, list):
+        raise ValueError("invalid history")
+    pages = {}
+    for name in archived:
+        try:
+            rows = _read_page(path.parent, name)
+            keys = {row["id"] for row in rows}
+            buckets = {(r["_order"] - 1) // HistoryPages._PAGE for r in rows}
+            if len(keys) != len(rows) or not keys.isdisjoint(valid) or len(buckets) != 1:
+                raise ValueError("overlapping history pages")
+            bucket = buckets.pop()
+            if bucket in pages:
+                raise ValueError("repeated bucket")
+            pages[bucket] = (HistoryPages.signature(rows), name)
+            valid.update((row["id"], row) for row in rows)
+        except (OSError, ValueError, RecursionError, OverflowError):
+            # Both journal copies may reference the damaged page. Keep all
+            # other pages and the separately committed in-progress jobs.
+            partial = True
     for row in doc["items"]:
         if _valid_item(row) and row["id"] not in valid:
             valid[row["id"]] = row
         else:
             partial = True
-    if doc["items"] and not valid:
+    if (doc["items"] or archived) and not valid:
         raise ValueError("no valid records")
-    return valid, limits, output, partial
+    if archived:
+        if not all(type(r.get("_order")) is int and 0 < r["_order"] < 2**62 for r in valid.values()):
+            raise ValueError("invalid history order")
+        valid = dict(sorted(valid.items(), key=lambda pair: pair[1]["_order"]))
+    return valid, limits, output, partial, pages
 
 
 def restore_snapshot(queue):
@@ -130,12 +247,14 @@ def restore_snapshot(queue):
         return
     for path in (queue.journal, queue.backup):
         try:
-            rows, limits, output, partial = _read_doc(path)
+            rows, limits, output, partial, pages = _read_doc(path)
         except (ValueError, OSError, RecursionError, OverflowError):
             continue
         queue.settings = limits
         queue.preferred_format = output
         queue.items = rows
+        queue._history.cached = pages
+        queue._history.owned.update(name for _, name in pages.values())
         if partial or path != queue.journal:
             queue.notice = "partial" if partial else "recovered"
         return

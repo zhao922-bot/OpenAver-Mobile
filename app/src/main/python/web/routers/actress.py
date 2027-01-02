@@ -827,7 +827,7 @@ def _proxy_portrait(url):
 def list_library_actresses() -> LibraryActressesResponse:
     """Resolve already-known portraits and local covers in a single pass. No scraping."""
     init_db()
-    groups = get_library_actresses()
+    groups = get_library_actresses(load_config())
     profiles, extras = cards.list_profiles(), cards.list_extras()
     try:
         photos = {p.stem for p in GFRIENDS_DIR.iterdir()
@@ -1400,14 +1400,12 @@ def _count_logical_actress_videos(names) -> int:
     rows = repo.get_videos_by_actress_names(list(names))
     if not rows:
         return 0
-    path_mappings = (
-        load_config().get("gallery", {}).get("path_mappings", {})
-    )
-    return len(resolve_logical_video_groups(
-        repo,
-        rows,
-        path_mappings,
-    ))
+    from core.mobile_library import visible_rows, work_groups
+
+    config = load_config()
+    groups = resolve_logical_video_groups(repo, visible_rows(rows, config),
+                                          config.get("gallery", {}).get("path_mappings", {}))
+    return len(work_groups(groups))
 
 
 def _try_local_crop_photo(name: str, videos: list) -> bool:

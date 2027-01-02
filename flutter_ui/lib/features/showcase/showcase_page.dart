@@ -111,6 +111,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   String _order = 'desc';
   int? _randomSeed;
   int? _columnOverride; // null = responsive Auto
+  int _firstPage = 1;
+  int get _windowStart => (_firstPage - 1) * _perPage;
+  Future<void>? _pendingEarlier;
+  bool _restoring = false;
   int _page = 1;
   int _totalPages = 1;
   int _total = 0;
@@ -219,6 +223,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final cancel = _loadCancel;
     _loadCancel = null;
     _pendingMore = null;
+    _pendingEarlier = null;
+    _restoring = false;
     cancel?.cancel();
   }
 
@@ -229,6 +235,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     _filtering = false;
     _loadingMore = false;
     _error = null;
+    _firstPage = 1;
     _page = 1;
     _totalPages = 1;
     _total = 0;
@@ -261,10 +268,16 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
   }
 
   void _onScroll() {
-    if (_actressMode || _loading || _filtering || _loadingMore || _page >= _totalPages) return;
-    if (!_gridScroll.hasClients) return;
+    if (_actressMode || _loading || _filtering || _loadingMore || _restoring ||
+        !_gridScroll.hasClients || _pendingEarlier != null) {
+      return;
+    }
     final pos = _gridScroll.position;
-    if (pos.pixels >= pos.maxScrollExtent - 320) {
+    final first = _windowStart ~/ _columns * _rowExtent;
+    if (_firstPage > 1 && pos.pixels < first + 320) {
+      final top = (max(0.0, pos.pixels - 6) / _rowExtent).floor() * _columns;
+      _loadEarlier(visiblePage: 1 + top ~/ _perPage);
+    } else if (_page < _totalPages && pos.pixels >= pos.maxScrollExtent - 320) {
       _loadMore();
     }
   }
@@ -362,7 +375,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final stride = _rowExtent;
     final columns = _columns;
     final row = (max(0.0, pixels - 6) / stride).floor();
-    final oldIndex = _videos.isEmpty ? 0 : min(row * columns, _videos.length - 1);
+    final oldStart = _windowStart;
+    final oldIndex = _videos.isEmpty ? 0 : (row * columns - oldStart).clamp(0, _videos.length - 1);
     final anchor = pixels > 6 ? _videos[oldIndex] : null;
     final offset = pixels - row * stride;
     _reloadTimer?.cancel();
@@ -371,7 +385,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final cancel = CancelToken();
     _loadCancel = cancel;
     if (!keepGrid && !restore) setState(_resetLoadingState);
-    if (restore) _loadingMore = false;
+    if (restore) {
+      _loadingMore = false;
+      _restoring = true;
+    }
 
     if (_actressMode) {
       await _loadActresses(cancel);
@@ -383,6 +400,10 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       final resp = await _fetchVideoPage(1, cancel, anchor: anchor?.path);
       if (!_ownsLoad(cancel)) return;
       if (resp['success'] != true) {
+        if (restore) {
+          _toast(strings.loadLibraryFailed);
+          return;
+        }
         setState(() {
           _resetLoadingState();
           _loading = false;
@@ -392,20 +413,17 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       }
       final parsed = VideosPageResponse.fromJson(resp);
       final before = _videos;
-      final fresh = parsed.videos;
-      var page = parsed.page;
-      if (anchor != null) {
-        final hint = (resp['anchor_index'] as num?)?.toInt() ?? -1;
-        final target = min(parsed.total - 1, (hint < 0 ? oldIndex : hint) + _perPage ~/ 2);
-        // Keep the visible page and its prefix so scrolling back stays seamless.
-        while (fresh.length <= target && page < parsed.totalPages) {
-          final next = await _fetchVideoPage(page + 1, cancel);
-          if (!_ownsLoad(cancel)) return;
-          final part = VideosPageResponse.fromJson(next);
-          if (next['success'] != true || part.page <= page || part.videos.isEmpty) break;
-          fresh.addAll(_newCards(fresh, part.videos));
-          page = part.page;
-        }
+      var fresh = parsed.videos;
+      var firstPage = 1, page = parsed.page;
+      final hint = (resp['anchor_index'] as num?)?.toInt() ?? -1;
+      final target = min(parsed.total - 1, hint < 0 ? oldStart + oldIndex : hint);
+      if (anchor != null && parsed.totalPages > 1 && target >= 0) {
+        final window = await _readWindow(1 + target ~/ _perPage, parsed.totalPages, cancel,
+            initial: parsed);
+        if (!_ownsLoad(cancel)) return;
+        firstPage = window.first;
+        page = window.last;
+        fresh = window.items;
       }
       if (resp['media_status'] is Map) {
         _media.value = LibraryReadStatus.fromJson(resp['media_status']);
@@ -415,13 +433,15 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       setState(() {
         _filtering = false;
         _videos = fresh;
+        _firstPage = firstPage;
         _total = parsed.total;
         _page = page;
         _totalPages = parsed.totalPages;
         _loading = false;
       });
       if (anchor != null && fresh.isNotEmpty) {
-        final index = restoreCardIndex(before, oldIndex, fresh);
+        final index = _windowStart + restoreCardIndex(before, oldIndex, fresh,
+            fallback: target - _windowStart);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!_ownsLoad(cancel) || !_gridScroll.hasClients) return;
           final pos = _gridScroll.position;
@@ -442,6 +462,76 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
         _loading = false;
         _error = e.toString();
       });
+    } finally {
+      if (_ownsLoad(cancel)) _restoring = false;
+    }
+  }
+
+  Future<({int first, int last, List<VideoItem> items})> _readWindow(
+    int center, int pages, CancelToken cancel, {VideosPageResponse? initial}
+  ) async {
+    final first = max(1, center - 1), last = min(pages, center + 1);
+    Future<List<VideoItem>> fetch(int page) async {
+      if (page == 1 && initial != null) return initial.videos;
+      final response = await _fetchVideoPage(page, cancel);
+      final part = VideosPageResponse.fromJson(response);
+      if (response['success'] != true || page != part.page || part.videos.isEmpty ||
+          (initial != null && initial.total != part.total)) {
+        throw StateError('Library changed while refreshing');
+      }
+      return part.videos;
+    }
+    final batches = await Future.wait([for (int p = first; p <= last; p++) fetch(p)]);
+    return (first: first, last: last, items: _newCards(const [], batches.expand((v) => v).toList()));
+  }
+
+  Future<void> _loadEarlier({int? visiblePage}) {
+    final pending = _pendingEarlier;
+    if (pending != null) return pending;
+    final cancel = _loadCancel;
+    if (cancel == null || _loading || _filtering || _restoring || _actressMode || _firstPage <= 1) {
+      return Future.value();
+    }
+    return _pendingEarlier = _requestEarlier(cancel, visiblePage);
+  }
+
+  Future<void> _requestEarlier(CancelToken cancel, int? visiblePage) async {
+    final previous = _firstPage - 1;
+    try {
+      if (visiblePage != null && visiblePage < previous) {
+        // A fling can skip many pages. Recenter directly at the visible page.
+        final window = await _readWindow(visiblePage, _totalPages, cancel);
+        if (!_ownsLoad(cancel)) return;
+        setState(() {
+          _firstPage = window.first;
+          _page = window.last;
+          _videos = window.items;
+        });
+      } else {
+        final response = await _fetchVideoPage(previous, cancel);
+        if (!_ownsLoad(cancel)) return;
+        final part = VideosPageResponse.fromJson(response);
+        if (response['success'] != true || part.page != previous || part.videos.isEmpty) {
+          throw StateError('Previous page unavailable');
+        }
+        final earlier = _newCards(_videos, part.videos);
+        setState(() {
+          _videos = [...earlier, ..._videos];
+          _firstPage = previous;
+          _total = part.total;
+          _totalPages = part.totalPages;
+        });
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_ownsLoad(cancel) && _gridScroll.hasClients && ModalRoute.of(context)?.isCurrent == true &&
+            _gridScroll.offset < (_windowStart ~/ _columns) * _rowExtent) {
+          _onScroll();
+        }
+      });
+    } catch (_) {
+      if (_ownsLoad(cancel)) _toast(ref.read(stringsProvider).loadLibraryFailed);
+    } finally {
+      if (_ownsLoad(cancel)) _pendingEarlier = null;
     }
   }
 
@@ -827,6 +917,14 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     );
   }
 
+  Widget _earlierPlaceholder() => Center(
+    child: IconButton(
+      tooltip: ref.read(stringsProvider).retry,
+      onPressed: _onScroll,
+      icon: const Icon(Icons.more_horiz),
+    ),
+  );
+
   Future<void> _openDetail(int index) async {
     if (_savingVideos.contains(_videos[index].path) ||
         _choosingGrade.contains(_videos[index].path)) {
@@ -836,6 +934,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
     final videos = _videos;
     final total = _total;
     final hasMore = _page < _totalPages;
+    var detailStart = _windowStart;
+    final firstIndex = detailStart;
     var browseChanged = false;
     var userTagsChanged = false;
     var detailClosed = false;
@@ -847,13 +947,25 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
           videos: videos,
           initialIndex: index,
           totalVideos: total,
+          firstIndex: firstIndex,
+          loadPreviousVideos: cancel == null || firstIndex == 0
+              ? null
+              : () async {
+                  if (browseChanged || !_ownsLoad(cancel)) return null;
+                  if (_windowStart >= detailStart) await _loadEarlier();
+                  if (browseChanged || !_ownsLoad(cancel) || _windowStart >= detailStart) return null;
+                  final earlier = _videos.take(detailStart - _windowStart).toList();
+                  detailStart = _windowStart;
+                  return earlier;
+                },
           loadMoreVideos: cancel == null || !hasMore
               ? null
               : () async {
                   if (browseChanged || !_ownsLoad(cancel)) return null;
                   await _loadMore();
                   if (browseChanged || !_ownsLoad(cancel)) return null;
-                  return (videos: _videos, hasMore: _page < _totalPages);
+                  final skip = max(0, detailStart - _windowStart);
+                  return (videos: _videos.skip(skip).toList(), hasMore: _page < _totalPages);
                 },
           onVideoUpdated: (updated) {
             if (!mounted || ref.read(apiClientProvider) != api) return;
@@ -1371,9 +1483,11 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
       return ListView.separated(
         controller: _gridScroll,
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 24),
-        itemCount: _videos.length + (_loadingMore || _page < _totalPages ? 1 : 0),
+        itemCount: _windowStart + _videos.length + (_loadingMore || _page < _totalPages ? 1 : 0),
         separatorBuilder: (_, _) => const SizedBox(height: 8),
-        itemBuilder: (_, index) {
+        itemBuilder: (_, slot) {
+          final index = slot - _windowStart;
+          if (index < 0) return SizedBox(height: _listHeight, child: _earlierPlaceholder());
           if (index >= _videos.length) {
             return Padding(
               padding: const EdgeInsets.symmetric(vertical: 16),
@@ -1444,7 +1558,9 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
               childAspectRatio: columns >= 4 ? 0.68 : 0.72,
             ),
             delegate: SliverChildBuilderDelegate(
-              (_, index) {
+              (_, slot) {
+                final index = slot - _windowStart;
+                if (index < 0) return _earlierPlaceholder();
                 final v = _videos[index];
                 return GestureDetector(
                   onTap: () => _openDetail(index),
@@ -1539,7 +1655,7 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   ),
                 );
               },
-              childCount: _videos.length,
+              childCount: _windowStart + _videos.length,
             ),
           ),
         ),
@@ -1555,7 +1671,8 @@ class _ShowcasePageState extends ConsumerState<ShowcasePage> {
                   : (_page < _totalPages
                       ? OutlinedButton(onPressed: _loadMore, child: Text(strings.loadingMore))
                       : Text(
-                          '${_videos.length} / $_total · ${strings.allLoaded}',
+                          _firstPage == 1 ? '${_videos.length} / $_total · ${strings.allLoaded}'
+                              : '${_windowStart + 1}–${_windowStart + _videos.length} / $_total',
                           style: TextStyle(color: palette.textMuted, fontSize: 11.5),
                         )),
             ),

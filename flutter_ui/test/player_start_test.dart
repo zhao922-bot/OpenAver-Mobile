@@ -1,7 +1,17 @@
+import 'package:flutter_ui/core/native_bridge.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_ui/features/player/builtin_player_page.dart';
 
 void main() {
+  test('selects one video output at a time and tries the alternative only once', () {
+    final ordinary = BootstrapInfo.fromMap(const {});
+    final virtual = BootstrapInfo.fromMap(const {'preferDirectVideo': true});
+    expect(androidDirectVideoOutput(ordinary, retried: false), isFalse);
+    expect(androidDirectVideoOutput(ordinary, retried: true), isTrue);
+    expect(androidDirectVideoOutput(virtual, retried: false), isTrue);
+    expect(androidDirectVideoOutput(virtual, retried: true), isFalse);
+  });
+
   test('switch Android output only on definitive GPU init failures', () {
     expect(
       isVideoOutputFailure(

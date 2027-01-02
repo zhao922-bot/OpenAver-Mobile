@@ -139,6 +139,36 @@ Future<void> _pump(
 }
 
 void main() {
+  testWidgets('same path replacement hides the previous resume, including on tap', (tester) async {
+    final playback = _Playback()..latest = {..._latest, 'identity': 'old-file'};
+    final library = _Library()..lookup = () => {..._lookup(), 'playback_identity': 'old-file'};
+    final routes = _Routes();
+    await _pump(tester, library, playback, observer: routes);
+    expect(find.text(_heading), findsOneWidget);
+    library.lookup = () => {..._lookup(), 'playback_identity': 'replacement'};
+    await tester.tap(find.text(_heading));
+    await tester.pumpAndSettle();
+    expect(routes.pushed, isEmpty);
+    expect(find.text(_heading), findsNothing);
+    expect(playback.latest, isNotNull);
+  });
+
+  testWidgets('a legacy bookmark is hidden for a conflicting title but retained for its translation', (tester) async {
+    final library = _Library()..lookup = () => {
+      'success': true, 'video': {'path': _disc2, 'title': 'Different', 'number': 'SYN-202'},
+    };
+    await _pump(tester, library, _Playback());
+    expect(find.text(_heading), findsNothing);
+  });
+
+  testWidgets('translation leaves resume visible when the original matches the saved legacy title', (tester) async {
+    final library = _Library()..lookup = () => {
+      'success': true, 'video': {'path': _disc2, 'title': 'Translation', 'original_title': _title},
+    };
+    await _pump(tester, library, _Playback());
+    expect(find.text(_heading), findsOneWidget);
+  });
+
   test('small videos have a nonzero size', () {
     String shown(int n) => VideoItem.fromJson({'size': n}).formattedSize;
     expect(shown(0), isEmpty);

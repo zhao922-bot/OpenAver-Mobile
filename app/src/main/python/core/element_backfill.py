@@ -876,12 +876,12 @@ def _prefetch_dmm_fields(movies, elements, cancel):
 
 
 def backfill_events(db_path, config, sources, cancel, *, file_path=None, include_details=False,
-                    review_all_titles=False):
+                    review_all_titles=False, scope_id=None):
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='metadata-site') as pool:
-        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles)
+        yield from _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles, scope_id)
 
 
-def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles):
+def _events(db_path, config, sources, cancel, file_path, include_details, pool, review_all_titles, scope_id=None):
     locale = get_config_locale(config)
     summary = {'success': 0, 'failed': 0, 'skipped': 0, 'total': 0, 'failed_items': [],
                'fields_filled': dict.fromkeys(ELEMENTS, 0), 'translation_count': 0}
@@ -894,7 +894,17 @@ def _events(db_path, config, sources, cancel, file_path, include_details, pool, 
         directories, mappings = get_configured_gallery_dirs(config)
         movie_type = _Movie
         if file_path is None:
-            groups = logical_video_groups(rows_in_library_dirs(repo.get_all(), directories), mappings)
+            from core.mobile_library import visible_rows, maintenance_scope
+            rows = repo.get_all()
+            if scope_id:
+                scope, rows = maintenance_scope(rows, config)
+                if scope["scope_id"] != scope_id:
+                    yield {"type": "error", "code": "scope_changed",
+                           "message": t("runtime.scanner.maintenance_scope_changed", locale)}
+                    return
+            else:
+                rows = visible_rows(rows, config)
+            groups = logical_video_groups(rows, mappings)
         else:
             from core.element_rescrape import DetailMovie
             row = repo.get_by_path(file_path)
